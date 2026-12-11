@@ -23,7 +23,7 @@ Start anywhere in a single-seed **144,000 km²** region, drop smoothly from regi
 
 ## Showcase
 
-All loops below are direct, in-engine Vulkan captures recorded from the playable Rust/Bevy client (no pre-rendered cinematics):
+All loops below are direct, in-engine Vulkan captures recorded from the playable Rust/Bevy client (no pre-rendered cinematics). **Full-length HD videos with audio** are attached to the latest release ([`10m 30s` 10-chapter showcase](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-10/living-town-showcase-10m30s.mp4) · [`5m 36s` continuous 24h day](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-10/living-town-24h-full-day.mp4) · [release notes & chapters](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-10)):
 
 <table>
   <tr>
