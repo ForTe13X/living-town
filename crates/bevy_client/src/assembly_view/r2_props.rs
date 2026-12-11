@@ -1,0 +1,580 @@
+//! R2 venue, kitchen, household, and parked-bicycle prop placements using MikkTSpace GLBs.
+
+use super::{
+    Batch, FLOOR, FRAC_PI_2, ImportedFixture, Lod, color, facade::BuildingGeometry, ground,
+};
+use bevy::prelude::*;
+use sandbox_world::{Sandbox, WorldSource};
+use worldgen::{
+    BuildingKind, BuildingPlan, ChunkCoord, Point, PropRole, RoomKind,
+    config::{FixtureKind, R2VenueKind},
+    storeys::{FloorCellKind, FloorPlan},
+};
+
+pub(super) const COFFEE_MACHINE: &str = "kits/models/coffee_machine.glb";
+pub(super) const MOKA_POT: &str = "kits/models/moka_pot.glb";
+pub(super) const BREAKFAST_PLATE: &str = "kits/models/breakfast_plate.glb";
+pub(super) const RADIO_FIXTURE: &str = "kits/models/radio_fixture.glb";
+pub(super) const HEADPHONES_PLAYER: &str = "kits/models/headphones_player.glb";
+pub(super) const GAMING_HANDHELD: &str = "kits/models/gaming_handheld.glb";
+pub(super) const BICYCLE_PARKED: &str = "kits/models/bicycle_parked.glb";
+pub(super) const GYM_EQUIPMENT: &str = "kits/models/gym_equipment.glb";
+pub(super) const KARAOKE_BOOTH: &str = "kits/models/karaoke_booth.glb";
+pub(super) const RESTAURANT_TABLE: &str = "kits/models/restaurant_table.glb";
+
+fn hash_point(seed: u64, pt: Point) -> u64 {
+    let mut x = seed ^ ((pt.x as i64 as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    x ^= (pt.y as i64 as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 30;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+/// Returns `true` strictly when `populate_building` replaces `prop` with a bespoke GLB mesh at
+/// `point`, so `facade.rs` never drops a supporting table/machine that leaves dressing floating.
+pub(super) fn replaces_prop(
+    world: &Sandbox,
+    plan: &BuildingPlan,
+    point: Point,
+    role: PropRole,
+) -> bool {
+    let WorldSource::Region(region) = world.worldgen() else {
+        return false;
+    };
+    let Some(venue) = region.building_r2_venue(plan.id) else {
+        return false;
+    };
+    let fixtures = region.building_fixtures(plan);
+    match role {
+        PropRole::Table => {
+            matches!(
+                venue,
+                R2VenueKind::Restaurant | R2VenueKind::PartyHall | R2VenueKind::KaraokeLounge
+            ) && fixtures
+                .iter()
+                .any(|f| f.point == point && f.kind == FixtureKind::DiningTable)
+        }
+        PropRole::MachineFrame => fixtures
+            .iter()
+            .any(|f| f.point == point && f.kind == FixtureKind::GymEquipment),
+        _ => false,
+    }
+}
+
+pub(super) fn populate_building(
+    world: &Sandbox,
+    plan: &BuildingPlan,
+    coord: ChunkCoord,
+    origin: Vec3,
+    lod: Lod,
+    surface_tops: (f32, f32),
+    output: &mut BuildingGeometry,
+) {
+    let (kit_table_top, kit_counter_top) = surface_tops;
+    if lod == Lod::Far {
+        return;
+    }
+    let WorldSource::Region(region) = world.worldgen() else {
+        return;
+    };
+    let r2_venue = region.building_r2_venue(plan.id);
+    let fixtures = region.building_fixtures(plan);
+    let seed = world.seed();
+
+    if let Some(kind) = r2_venue
+        && let Some(floor) = plan.resolved_storeys.as_deref().and_then(|s| s.floor(0))
+    {
+        draw_r2_venue_cutaway_walls(
+            &mut output.cutaway,
+            floor,
+            origin,
+            FLOOR,
+            kind,
+            false,
+            plan.door,
+            Some(coord),
+        );
+    }
+
+    for slot in &fixtures {
+        if slot.point.chunk() != coord {
+            continue;
+        }
+        let rot = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(slot.facing));
+        let base = ground(slot.point) - origin + Vec3::Y * FLOOR;
+
+        let counter_y = if r2_venue.is_some() {
+            kit_counter_top
+        } else {
+            0.90
+        };
+        let stove_y = if r2_venue.is_some() {
+            kit_counter_top
+        } else {
+            0.92
+        };
+        match slot.kind {
+            FixtureKind::CoffeeMachine => {
+                output.interior_imports.push(ImportedFixture {
+                    path: COFFEE_MACHINE,
+                    pose: Transform::from_translation(
+                        base + rot * Vec3::new(-0.18, counter_y, 0.0),
+                    )
+                    .with_rotation(rot),
+                });
+                output.interior_imports.push(ImportedFixture {
+                    path: MOKA_POT,
+                    pose: Transform::from_translation(
+                        base + rot * Vec3::new(0.22, counter_y, 0.06),
+                    )
+                    .with_rotation(rot),
+                });
+            }
+            FixtureKind::Stove => {
+                output.interior_imports.push(ImportedFixture {
+                    path: MOKA_POT,
+                    pose: Transform::from_translation(base + rot * Vec3::new(0.14, stove_y, -0.05))
+                        .with_rotation(rot),
+                });
+            }
+            FixtureKind::Toaster => {
+                output.interior_imports.push(ImportedFixture {
+                    path: BREAKFAST_PLATE,
+                    pose: Transform::from_translation(
+                        base + rot * Vec3::new(-0.12, counter_y, 0.04),
+                    )
+                    .with_rotation(rot),
+                });
+            }
+            FixtureKind::Radio => {
+                output.cutaway.oriented_box(
+                    base + Vec3::Y * 0.39,
+                    Vec3::new(0.56, 0.78, 0.44),
+                    rot,
+                    color([0.46, 0.33, 0.22], 1.0),
+                );
+                output.interior_imports.push(ImportedFixture {
+                    path: RADIO_FIXTURE,
+                    pose: Transform::from_translation(base + rot * Vec3::new(0.0, 0.78, 0.0))
+                        .with_rotation(rot),
+                });
+            }
+            FixtureKind::DiningTable => {
+                let has_r2_table = matches!(
+                    r2_venue,
+                    Some(
+                        R2VenueKind::Restaurant
+                            | R2VenueKind::PartyHall
+                            | R2VenueKind::KaraokeLounge
+                    )
+                );
+                if has_r2_table {
+                    output.interior_imports.push(ImportedFixture {
+                        path: RESTAURANT_TABLE,
+                        pose: Transform::from_translation(base).with_rotation(rot),
+                    });
+                    for side in [-1.0_f32, 1.0_f32] {
+                        let chair_rot = rot
+                            * Quat::from_rotation_y(if side < 0.0 {
+                                std::f32::consts::FRAC_PI_2
+                            } else {
+                                -std::f32::consts::FRAC_PI_2
+                            });
+                        output.interior_imports.push(ImportedFixture {
+                            path: "kits/models/home-activity-dining-chair.glb",
+                            pose: Transform::from_translation(
+                                base + rot * Vec3::new(side * 0.72, 0.0, 0.0),
+                            )
+                            .with_rotation(chair_rot),
+                        });
+                    }
+                }
+                let plate_y = if has_r2_table { 0.76 } else { kit_table_top };
+                output.interior_imports.push(ImportedFixture {
+                    path: BREAKFAST_PLATE,
+                    pose: Transform::from_translation(base + Vec3::Y * plate_y).with_rotation(rot),
+                });
+            }
+            FixtureKind::GymEquipment => {
+                let row_flip = if (slot.point.x + slot.point.y).rem_euclid(2) == 0 {
+                    Quat::IDENTITY
+                } else {
+                    Quat::from_rotation_y(std::f32::consts::PI)
+                };
+                output.cutaway.oriented_box(
+                    base + Vec3::Y * 0.012,
+                    Vec3::new(2.2, 0.024, 1.8),
+                    rot,
+                    color([0.16, 0.18, 0.21], 1.0),
+                );
+                output.interior_imports.push(ImportedFixture {
+                    path: GYM_EQUIPMENT,
+                    pose: Transform::from_translation(base).with_rotation(rot * row_flip),
+                });
+            }
+            FixtureKind::KaraokeStage => {
+                // Seat karaoke booth squarely atop the 0.16 m dais (was sinking 0.16 m at floor Y).
+                output.interior_imports.push(ImportedFixture {
+                    path: KARAOKE_BOOTH,
+                    pose: Transform::from_translation(base + Vec3::Y * 0.16).with_rotation(rot),
+                });
+                output.cutaway.oriented_box(
+                    base + rot * Vec3::new(0.0, 0.08, 0.0),
+                    Vec3::new(2.5, 0.16, 1.7),
+                    rot,
+                    color([0.32, 0.19, 0.25], 1.0),
+                );
+                // Front brass-trimmed access step & side wedge monitor speakers + mic stand.
+                output.cutaway.oriented_box(
+                    base + rot * Vec3::new(0.0, 0.04, 0.96),
+                    Vec3::new(1.4, 0.08, 0.26),
+                    rot,
+                    color([0.52, 0.40, 0.26], 1.0),
+                );
+                for sx in [-0.95_f32, 0.95_f32] {
+                    output.cutaway.oriented_box(
+                        base + rot * Vec3::new(sx, 0.30, 0.56),
+                        Vec3::new(0.36, 0.28, 0.28),
+                        rot,
+                        color([0.14, 0.15, 0.18], 1.0),
+                    );
+                }
+                output.cutaway.oriented_box(
+                    base + rot * Vec3::new(0.0, 0.80, 0.42),
+                    Vec3::new(0.03, 1.28, 0.03),
+                    rot,
+                    color([0.78, 0.80, 0.84], 1.0),
+                );
+                output.cutaway.oriented_box(
+                    base + rot * Vec3::new(0.0, 0.96, -0.58),
+                    Vec3::new(2.15, 1.62, 0.10),
+                    rot,
+                    color([0.38, 0.21, 0.32], 1.0),
+                );
+                output.cutaway.oriented_box(
+                    base + rot * Vec3::new(0.0, 1.18, -0.52),
+                    Vec3::new(1.28, 0.74, 0.04),
+                    rot,
+                    color([0.12, 0.13, 0.17], 1.0),
+                );
+                output.cutaway.oriented_box(
+                    base + rot * Vec3::new(0.0, 1.18, -0.49),
+                    Vec3::new(1.18, 0.64, 0.03),
+                    rot,
+                    color([0.36, 0.78, 0.86], 1.0),
+                );
+            }
+            FixtureKind::BarCounter
+                if r2_venue.is_some()
+                    || region.building_civic_archetype(plan.id)
+                        == Some(worldgen::config::CivicArchetypeKind::Supermarket) =>
+            {
+                output.interior_imports.push(ImportedFixture {
+                    path: COFFEE_MACHINE,
+                    pose: Transform::from_translation(
+                        base + rot * Vec3::new(-0.20, kit_counter_top, 0.0),
+                    )
+                    .with_rotation(rot),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // Domestic leisure props (headphones & gaming handheld) on Living/Rest tables.
+    if matches!(
+        plan.kind,
+        BuildingKind::House | BuildingKind::Apartment | BuildingKind::Motel
+    ) {
+        for prop in plan.props.iter().filter(|p| {
+            p.point.chunk() == coord && matches!(p.role, PropRole::Table | PropRole::Counter)
+        }) {
+            let room = plan
+                .room_tiles
+                .iter()
+                .find(|&&(pt, _)| pt == prop.point)
+                .map(|&(_, r)| r);
+            if !matches!(
+                room,
+                Some(RoomKind::Living | RoomKind::Rest | RoomKind::Reading)
+            ) {
+                continue;
+            }
+            let h = hash_point(seed, prop.point);
+            let path = if h & 1 == 0 {
+                HEADPHONES_PLAYER
+            } else {
+                GAMING_HANDHELD
+            };
+            let rot = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(prop.facing));
+            let top_y = if prop.role == PropRole::Counter {
+                kit_counter_top
+            } else {
+                kit_table_top
+            };
+            let base = ground(prop.point) - origin + Vec3::Y * (FLOOR + top_y);
+            output.interior_imports.push(ImportedFixture {
+                path,
+                pose: Transform::from_translation(base + rot * Vec3::new(0.18, 0.0, -0.06))
+                    .with_rotation(rot),
+            });
+        }
+    }
+
+    // Parked bicycle outside deterministic subset of residences, shops, and R2 venues.
+    if lod == Lod::Near
+        && plan.door.chunk() == coord
+        && (r2_venue.is_some()
+            || (matches!(
+                plan.kind,
+                BuildingKind::House | BuildingKind::Apartment | BuildingKind::Shop
+            ) && hash_point(seed, plan.id).is_multiple_of(3)))
+    {
+        let side = ((hash_point(seed ^ 0x55, plan.door) & 1) as f32) * 2.0 - 1.0;
+        let rot = Quat::from_rotation_y(FRAC_PI_2 * side);
+        let door_pos = ground(plan.door) - origin + Vec3::Y * FLOOR;
+        output.exterior_imports.push(ImportedFixture {
+            path: BICYCLE_PARKED,
+            pose: Transform::from_translation(door_pos + Vec3::new(side * 1.4, 0.0, 0.85))
+                .with_rotation(rot),
+        });
+    }
+}
+
+/// Emit full-height far (north/west) plastered interior cutaway walls, low foreground (south/east)
+/// knee curbs, themed floor zone mats, and (on upper floors) an opaque sub-floor stairwell well so
+/// thin-edge `venues_v2` interiors enclose paintings, stairs, and multi-row furnishings cleanly.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_r2_venue_cutaway_walls(
+    batch: &mut Batch,
+    floor: &FloorPlan,
+    origin: Vec3,
+    base_y: f32,
+    kind: R2VenueKind,
+    is_upper_floor: bool,
+    door: Point,
+    only_chunk: Option<ChunkCoord>,
+) {
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+    for cell in &floor.cells {
+        min_x = min_x.min(cell.point.x);
+        max_x = max_x.max(cell.point.x);
+        min_y = min_y.min(cell.point.y);
+        max_y = max_y.max(cell.point.y);
+    }
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    let (wall_rgb, wainscot_rgb, cap_rgb, mat_rgb) = match kind {
+        R2VenueKind::Restaurant => (
+            [0.83, 0.76, 0.66],
+            [0.44, 0.30, 0.21],
+            [0.26, 0.22, 0.19],
+            [0.54, 0.25, 0.22],
+        ),
+        R2VenueKind::Gym => (
+            [0.77, 0.80, 0.83],
+            [0.34, 0.40, 0.46],
+            [0.22, 0.25, 0.29],
+            [0.26, 0.34, 0.40],
+        ),
+        R2VenueKind::KaraokeLounge => (
+            [0.38, 0.32, 0.44],
+            [0.56, 0.42, 0.26],
+            [0.20, 0.17, 0.24],
+            [0.32, 0.20, 0.34],
+        ),
+        R2VenueKind::PartyHall => (
+            [0.85, 0.81, 0.73],
+            [0.48, 0.35, 0.24],
+            [0.25, 0.22, 0.19],
+            [0.46, 0.31, 0.24],
+        ),
+        R2VenueKind::SportsCourt => (
+            [0.78, 0.81, 0.77],
+            [0.35, 0.44, 0.36],
+            [0.22, 0.26, 0.23],
+            [0.64, 0.48, 0.30],
+        ),
+    };
+    let h = 3.24_f32;
+    let curb_h = 0.42_f32;
+    let t = 0.18_f32;
+    let frame_col = color([0.28, 0.23, 0.18], 1.0);
+    let glass_col = color([0.36, 0.48, 0.56], 1.0);
+    let well_floor_col = color([0.46, 0.43, 0.39], 1.0);
+    let well_wall_col = color([0.52, 0.49, 0.44], 1.0);
+
+    for cell in &floor.cells {
+        let p = cell.point;
+        if only_chunk.is_some_and(|c| p.chunk() != c) {
+            continue;
+        }
+        let tile_base = ground(p) - origin + Vec3::Y * base_y;
+        // Subtle recessed floor mat accent spanning the interior hall (leaving a 2-tile border).
+        if cell.kind != FloorCellKind::Opening
+            && p.x >= min_x + 2
+            && p.x <= max_x - 2
+            && p.y >= min_y + 3
+            && p.y <= max_y - 2
+        {
+            batch.box_at(
+                tile_base + Vec3::Y * 0.012,
+                Vec3::new(0.99, 0.014, 0.99),
+                color(mat_rgb, 1.0),
+            );
+        }
+        // North far perimeter wall (full height with door opening and periodic framed windows).
+        if p.y == min_y {
+            let z = tile_base.z - 0.5 + t * 0.5;
+            let is_door = !is_upper_floor && p == door;
+            let has_window =
+                !is_door && p.x > min_x + 1 && p.x < max_x - 1 && (p.x - min_x).rem_euclid(4) == 2;
+            if is_door {
+                batch.box_at(
+                    Vec3::new(tile_base.x, base_y + 2.74, z),
+                    Vec3::new(1.02, 1.00, t),
+                    color(wall_rgb, 1.0),
+                );
+                for sx in [-0.46_f32, 0.46] {
+                    batch.box_at(
+                        Vec3::new(tile_base.x + sx, base_y + 1.12, z),
+                        Vec3::new(0.10, 2.24, t + 0.04),
+                        frame_col,
+                    );
+                }
+            } else if has_window {
+                batch.box_at(
+                    Vec3::new(tile_base.x, base_y + 0.52, z),
+                    Vec3::new(1.02, 1.04, t),
+                    color(wainscot_rgb, 1.0),
+                );
+                batch.box_at(
+                    Vec3::new(tile_base.x, base_y + 1.76, z),
+                    Vec3::new(0.92, 1.38, t * 0.45),
+                    glass_col,
+                );
+                batch.box_at(
+                    Vec3::new(tile_base.x, base_y + 1.06, z),
+                    Vec3::new(1.04, 0.09, t + 0.06),
+                    frame_col,
+                );
+                batch.box_at(
+                    Vec3::new(tile_base.x, base_y + 2.46, z),
+                    Vec3::new(1.04, 0.09, t + 0.06),
+                    frame_col,
+                );
+                batch.box_at(
+                    Vec3::new(tile_base.x, base_y + 2.86, z),
+                    Vec3::new(1.02, 0.76, t),
+                    color(wall_rgb, 1.0),
+                );
+            } else {
+                batch.box_at(
+                    Vec3::new(tile_base.x, base_y + 0.48, z),
+                    Vec3::new(1.02, 0.96, t),
+                    color(wainscot_rgb, 1.0),
+                );
+                batch.box_at(
+                    Vec3::new(tile_base.x, base_y + 2.10, z),
+                    Vec3::new(1.02, 2.28, t),
+                    color(wall_rgb, 1.0),
+                );
+            }
+            batch.box_at(
+                Vec3::new(tile_base.x, base_y + h + 0.04, z),
+                Vec3::new(1.04, 0.08, t + 0.04),
+                color(cap_rgb, 1.0),
+            );
+            // On upper storeys, extend an opaque interior wall face downward behind the north edge
+            // so sightlines down through a stairwell opening never look straight onto outdoor grass.
+            if is_upper_floor && p.x <= min_x + 8 {
+                batch.box_at(
+                    Vec3::new(tile_base.x, base_y - h * 0.5, z),
+                    Vec3::new(1.04, h, t),
+                    well_wall_col,
+                );
+            }
+        }
+        // West far perimeter wall (full height with periodic framed windows).
+        if p.x == min_x {
+            let x = tile_base.x - 0.5 + t * 0.5;
+            let has_window = p.y > min_y + 1 && p.y < max_y - 1 && (p.y - min_y).rem_euclid(4) == 2;
+            if has_window {
+                batch.box_at(
+                    Vec3::new(x, base_y + 0.52, tile_base.z),
+                    Vec3::new(t, 1.04, 1.02),
+                    color(wainscot_rgb, 1.0),
+                );
+                batch.box_at(
+                    Vec3::new(x, base_y + 1.76, tile_base.z),
+                    Vec3::new(t * 0.45, 1.38, 0.92),
+                    glass_col,
+                );
+                batch.box_at(
+                    Vec3::new(x, base_y + 1.06, tile_base.z),
+                    Vec3::new(t + 0.06, 0.09, 1.04),
+                    frame_col,
+                );
+                batch.box_at(
+                    Vec3::new(x, base_y + 2.46, tile_base.z),
+                    Vec3::new(t + 0.06, 0.09, 1.04),
+                    frame_col,
+                );
+                batch.box_at(
+                    Vec3::new(x, base_y + 2.86, tile_base.z),
+                    Vec3::new(t, 0.76, 1.02),
+                    color(wall_rgb, 1.0),
+                );
+            } else {
+                batch.box_at(
+                    Vec3::new(x, base_y + 0.48, tile_base.z),
+                    Vec3::new(t, 0.96, 1.02),
+                    color(wainscot_rgb, 1.0),
+                );
+                batch.box_at(
+                    Vec3::new(x, base_y + 2.10, tile_base.z),
+                    Vec3::new(t, 2.28, 1.02),
+                    color(wall_rgb, 1.0),
+                );
+            }
+            batch.box_at(
+                Vec3::new(x, base_y + h + 0.04, tile_base.z),
+                Vec3::new(t + 0.04, 0.08, 1.04),
+                color(cap_rgb, 1.0),
+            );
+            if is_upper_floor && p.y <= min_y + 5 {
+                batch.box_at(
+                    Vec3::new(x, base_y - h * 0.5, tile_base.z),
+                    Vec3::new(t, h, 1.04),
+                    well_wall_col,
+                );
+            }
+        }
+        // Low cutaway foreground rims along south and east sides.
+        if p.y == max_y {
+            let z = tile_base.z + 0.5 - t * 0.5;
+            batch.box_at(
+                Vec3::new(tile_base.x, base_y + curb_h * 0.5, z),
+                Vec3::new(1.02, curb_h, t),
+                color(cap_rgb, 1.0),
+            );
+        }
+        if p.x == max_x {
+            let x = tile_base.x + 0.5 - t * 0.5;
+            batch.box_at(
+                Vec3::new(x, base_y + curb_h * 0.5, tile_base.z),
+                Vec3::new(t, curb_h, 1.02),
+                color(cap_rgb, 1.0),
+            );
+        }
+        // Opaque sub-floor lobby slab beneath upper-storey stairwell openings.
+        if is_upper_floor && cell.kind == FloorCellKind::Opening {
+            batch.box_at(
+                Vec3::new(tile_base.x, base_y - h + 0.06, tile_base.z),
+                Vec3::new(3.2, 0.14, 3.2),
+                well_floor_col,
+            );
+        }
+    }
+}

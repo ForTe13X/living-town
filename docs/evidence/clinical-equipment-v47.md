@@ -1,0 +1,69 @@
+# From packed tiles to a playable hospital ward
+
+A patient bed occupies two adjoining tiles. Its head, foot and working aisle determine where two people can pass, where a bedside table fits and which direction the player sees the pillow and rails. This study follows that relationship through the installed 42.22.2 game, the procedural floor plan, resident movement and the native Bevy camera. [Building and department measurements](clinical-programs-v47.md)
+
+![Inpatient and examination rooms in three generated regions](clinical-rounds-v47.jpg)
+
+The local comparison pairs the two original ward visits with seed 42. Its film has separate selectable audio tracks for the installed mixer and the Bevy mix. The two players followed independent walks. [Paired native frames](../../local/evidence/clinical47/installed-vs-bevy-hospital.jpg) · [Paired ten-second recording](../../local/evidence/clinical47/installed-vs-bevy-ward-final.mp4)
+
+## Recovering bed footprints
+
+The compiled `zombie.iso.IsoObject.getSpriteGridObjects` obtains the owner's X, Y and Z offset within its sprite grid. It uses the grid dimensions and world-square position to visit the participating squares and checks each object's sprite grid. In the shipped bed definitions, `Facing` and `SpriteGridPos` describe oriented sections. The audit resolves shipped tile aliases, groups each bed family and direction by its inferred origin, then requires the entire declared offset set inside the same named room. A two-tile bed contributes one object. The measurement covered 15,433 square stacks across five clinical labels with zero unresolved sprite entries. [Reproduce the audit](../../tools/capture/observe_clinical_equipment.py)
+
+| Complete beds per installed `hospitalroom` | Rooms | Rooms with blue curtain tiles | Room area in tiles, min / median / max |
+| --- | ---: | ---: | --- |
+| One | 29 | 4 | 20 / 35 / 40 |
+| Two | 20 | 19 | 24 / 36.5 / 125 |
+| Three | 2 | 2 | 45 / 48.5 / 52 |
+| Four | 5 | 4 | 54 / 72 / 184 |
+| Six to fifteen | 8 | 8 | 105 to 264 across these rooms |
+
+The 64 rooms contained 165 complete large medical beds and three complete hospital beds. The two native upper-floor bedside visits independently verified the room label and photographed a single and a curtained pair. A grade-floor visit also registered a bedside, though most of its framebuffer was black. Use the upper-floor visits for visual comparison. Across the three walks, the separate Rust compatibility runner reproduced all 24 sampled wall-distance, listener and footstep results on their recorded inputs. [Native single](../../local/reference/runs/clinical47-7a056377/walk.mp4) · [Native pair](../../local/reference/runs/clinical47-de407c88/walk.mp4) · [Installed audit output](../../local/reports/clinical47-equipment.json)
+
+## Building and rendering a bed space
+
+1. Fit the facility to a serviced parcel, lay out public and service entrances, connect floor landings, then allocate exam rooms and wards. Within a ward, reserve each head and foot as solid cells before adding furniture. Protect the working aisle of each bed and adjacent table. Select sufficiently large rooms for paired beds. [Clinical generator](../../crates/worldgen/src/regional/hospital/program.rs)
+2. Resolve a room address from the connected floor cells and its entrance. Assign one patient per physical bed. Players and staff use the same occupied tile positions. The two residents of a shared room retain separate identities, resting positions and assignments after reload. [Sandbox verification](..\..\crates\sandbox_world\tests\inhabitants\hospital.rs)
+3. Fit each model between the claimed head and foot. Casters, half rails, piping, crowned pillows, folded blankets, cushioned exam tables, mobile tables and stools have original geometry. For a screened twin, put one rail along a tile edge between the beds. The room-level screen selection uses 4/29 for singles and 19/20 for twins. It is deterministic at each address. The cubicle panels are fixed furnishings. [Fixture placement](../../crates/bevy_client/src/assembly_view/clinical.rs) · [Mesh and texture authoring](../../tools/art_pipeline/build_clinical_equipment.py)
+4. A room receives cleanable sheet flooring. Its far walls rise behind the beds as the camera turns. Window bays track the exterior cadence, door leaves follow the actual opening, and the active room owns the view. Washable paint, a lower wear band, skirting and bedside fittings give the room a visible scale. The existing roof and wall envelope casts the shadows. [Room enclosure](../../crates/bevy_client/src/assembly_view/clinical/enclosure.rs)
+5. Replay an occupied room beside a closed ward and an unrelated venue before accepting a lighting change. In the archived calibration frame, the three occupied patches moved from median linear luminance 0.1645 to 0.4898 against 0.4884 in the installed frame. A second generated ward reached 0.4500 against 0.4908 on a second installed visit. The measurements use independently selected room patches and native camera framing. [Coordinates and control frames](../../local/evidence/clinical47/ward-light/README.md)
+
+## What the player hears
+
+The installed game reported a ceramic base, no overlay and an inside fraction of exactly 1.0 at all six bedside sample positions. A subsequent in-game walk in the corridor next to a ward supplied two further ceramic samples with no overlay and full enclosure. The compatibility runner matched the eight recorded corridor values and detected deliberately changed outputs. [Installed corridor walk](../../local/reference/runs/clinical47-hall-72b01e11/walk.mp4)
+
+A separate count of packed floor stacks found ceramic as the sole explicit footstep material on 3,833 of 3,837 inpatient room squares and 7,105 of 7,139 squares labeled hospital hallway. All 2,022 `medclinic` squares in the inpatient building records carried ceramic alone. Ordinary halls and medical offices had a wider material mix. Some squares have multiple tags, no tags or a missing stack. The count records each case separately. [Floor-tag reader](../../tools/capture/observe_clinical_floors.py) · [Private per-department totals](../../local/reports/clinical47-floor-tags.json)
+
+Bevy now looks up the occupied floor cell after each successful step. In wards, examination rooms, nursing rooms, clinical stores and their corridors, the player hears the original procedural ceramic sound. The same finish carries across internal doorways joining two such rooms. Walls, windows and the current state of every door feed the enclosure calculation. The open stairwell remains inside the envelope of the building. The live output and the movie recorder consume the same sound event. [Clinical material selection](../../crates/sandbox_world/src/clinical_sound.rs) · [Listener calculation](../../crates/sandbox_world/src/hotel_sound.rs) · [Audio synthesis and dispatch](../../crates/bevy_client/src/footfall_audio.rs)
+
+Two native Bevy runs resumed the same seed-42 twin-room checkpoint, walked 27 steps and recorded 181 frames each. All 27 steps used the ceramic cue and the highest enclosure bin. The complete gameplay traces, event timing and decoded PCM were byte-identical between the runs. Of the GPU frame pairs, 95 were byte-identical. The two arrival PNGs matched exactly and the later PNGs differed at two pixels by up to four channel values. Exactness here measures repeatability in Bevy. The two games have distinct scenes, cameras and recordings. [Replay counts and digests](../../local/evidence/clinical47/ward-and-hall-replay.json)
+
+## What still looks different
+
+In both installed bedside captures, the background above the occupied room falls almost entirely to black. Bevy shows a sunlit street, grass and outside walls behind the same part of the composition. In the central half-width band between 10% and 25% of frame height, 100.0% and 99.83% of the installed pixels have all RGB channels at or below 16. The corresponding generated bands measure 0.0% and 10.15%. This captures a visible difference in framing and what the player can see. The two sites, storeys and exterior lighting differ. To isolate the cause, record the approach to the same window from the clinical hallway, the bedside and outdoors at fixed daylight. Add an open-door and covered-window control before changing the visibility rule. Compare the exterior seen through the opening with the exterior hidden behind opaque walls. [Frame coordinates and measurements](../../local/evidence/clinical47/ward-context.json) · [Installed lighting fields and current Bevy implementation](room-lighting.md)
+
+## Replaying the study
+
+The capture driver reads an existing installation and starts an isolated game cache using settings from a profile that has completed first launch. Native screenshots, PCM, movie and raw inputs stay under ignored local storage. Use a Python environment with Shapely 2, a JDK with `javac` on PATH, and the installed game’s bundled Java runtime. Run once without `--settings` for the static census. Supply `--curtains` to select a ward with curtain sections for the optional live walk.
+
+```powershell
+python tools/capture/observe_clinical_floors.py '../Project.Zomboid.v42.22.2' local/reports/clinical47-floor-tags.json
+python tools/capture/observe_clinical_equipment.py '../Project.Zomboid.v42.22.2' local/reports/clinical47-equipment.json --settings local/reference/game-cache/options.ini
+cargo run --release -p sandbox_world --example clinical_rounds -- local/evidence/clinical47/replay 42 47
+cargo run --release -p bevy_client --bin sandbox -- --resume --save local/evidence/clinical47/replay/twin.json --kit survey --hide-hud --observe --capture local/evidence/clinical47/replay-twin
+```
+
+The rounds example walks in from the street, opens actual doors and uses the staircase. It checks the save bytes after immediate deserialization at each checkpoint. Seed 42, 97 and 731 each produced an examination, single and twin bedside checkpoint. Each render can resume the same position in either art kit. [Walk and checkpoint implementation](../../crates/sandbox_world/examples/clinical_rounds.rs)
+
+## Where the comparison leads
+
+The two generated bed arrangements cover 49 of the 64 installed room records by capacity class. The other 15 contain three to fifteen beds and account for 99 of the 168 complete beds. Fourteen of those rooms contain beds facing in opposing directions, and fourteen contain curtain sections. Every one has a regular door to a hall. Two four-bed rooms each fit two opposing pairs in 54 squares with four tiles between neighboring centers on the same wall. The two triples measure 45 and 52 tiles and each has a hall door and a bathroom door. [Private room-by-room measurements](../../local/reports/clinical47-openwards/openwards.json) A six-seed generated sample contains 104 ward rooms with a median area of 35 tiles. In a separate nine-seed fit check, 23 pairs of adjacent ward bays could be combined into a 7 × 11 room without taking a stair or support room. At 77 cells, that is close to the installed four-bed median of 72. A 7 × 7 subdivision gives a 49-cell candidate for the three-bed rooms. No generated inpatient site in that sample approaches the installed campuses’ ground area. [Six-seed capacity comparison](clinical-programs-v47.md)
+
+| Next implementation | Evidence that would justify accepting it |
+| --- | --- |
+| Assemble multi-parcel hospital wings around shared service courts, corridors and stairs. | Compare connected ground-floor area, department counts and walking distances with both installed campuses. Verify a route from the public entrance and an independent supply route. |
+| Fit three- and four-bed wards on an existing upper floor. Combine adjacent ward bays when their shared wall can be removed without losing a corridor or stair. Keep one continuous working aisle between the facing rows. | Use entire held-out regions. Check that both tiles of each bed are occupied, each patient has a distinct bedside position, and staff can reach every bed from the hall door. Compare area, row spacing, screens and capacity frequencies. Replay a shift and cold-load mid-route before moving to six-bed rooms. |
+| Extend the district model from shop medians to the tails of the distribution. | Check room and building uses in 100-tile windows around held-out residential shopping streets, industrial edges and downtown intersections. Compare quartiles as well as medians. [Commercial baseline](../COMMERCIAL_BLOCKS_V47.md) |
+| Give medical receiving and linen stores explicit uses in the floor plan. | In the two generated clinics checked, both reserve shelves held groceries. Measure depot receipt, shelf contents and aide deliveries with ordinary open and closed routes. The installed hospital records distinguish medical stores, breakrooms and maintenance stores. Preserve existing saved inventories. [Source distribution and generated stock trials](../../local/reports/clinical47-stock-research/README.md) |
+| Fit specialty shops with real stocked furniture at the depth seen through their windows. | The installed bookstore has six tall rear bookcase bays across 284 native pixels. At seed 17 the two rear display tables are now visible through the eastern window, and the rear wall hides them. Compare shelf height, goods, number of bays and depth from the threshold for held-out shops. [Paired storefront detail](../../local/evidence/clinical47/retail-sight/native-source-and-window-details.jpg) · [Integrated replay](../../local/evidence/clinical47/integrated-shop/replay-check.json) |
+| Compare whole-room visibility, material wear and sound as the player crosses thresholds. | Record both cameras and mixers on the same defined actions. Keep exact state checks, image measurements and audio measurements separate and report the first divergence in each. [Cross-system roadmap](distributable-calibration.md) |

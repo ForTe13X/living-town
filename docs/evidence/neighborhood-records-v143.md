@@ -1,0 +1,17 @@
+# Working neighborhood records rooms in v143
+
+The neighborhood hall archives now count as a reading and records workplace. The desk uses the same table and reserve-shelf rules as other reading rooms. The ordinary resident planner assigns an Archivist and uses the working sides measured in the hall plan. The staff door and the public reception route keep their existing positions. A semantic civic visit starts at public reception when it selects a fitted hall. [Records plan](../../crates/worldgen/src/regional/neighborhood_hall.rs) · [Resident stations](../../crates/sandbox_world/src/inhabitants/plan.rs)
+
+The records desk starts with three reference books. The reserve shelf holds four additional reference books, three notebooks, and four pencils. The quantities use the ordinary conserved stock ledger. The hall plan keeps both signed fixture addresses, the completed parcel, and the records door when it assigns the new room role. Older saves select the earlier Staff/Counter role and fixture presentation. [Stock setup](../../crates/sandbox_world/src/stock.rs) · [Plan comparison](..\..\crates\worldgen\tests\regional\neighborhood_records.rs)
+
+## Fitted furniture
+
+A timber worktop carries a reading lamp and pigeonholes on its rear strip. Most of its depth remains available to the live reference books and stationery. Archive drawers and label rails make the reserve shelf specific to the room. The shelf uses the measured upper deck for live stock. Timber and painted metal take the hall's existing school and program colors. Each fixture stays inside its original occupied tile. [Records meshes and stock supports](../../crates/bevy_client/src/assembly_view/neighborhood_hall.rs)
+
+## Native and simulation checks
+
+The Local hall in seed 731 and the District hall in seed 20261117 each replayed the same signed approach to the records room in v142 and v143. The terminal snapshots restored byte for byte. In v143, Lin March was working at the Local desk and Robin Avery was working at the District shelf. Both held working sides from the plan and were classified as Archivists. The earlier runs classified the corresponding job as Cook. The District pair matched 11 signed states, timed events, and 203,200 decoded PCM samples. The Local pair matched eight signed states. Its timing and audio length differed across the two schedules. [Matched in-game views](../../local/verification/neighborhood-records-v143/quick-check/native-records-comparison.png) · [Native snapshots and replays](../../local/verification/neighborhood-records-v143/quick-check/native-records-comparison.json)
+
+The final executable loaded the archived Local v142 route with matching signed events, exact save bytes, and 193,600 identical decoded PCM samples. Its records still matched pixel for pixel. The reception and staff entrance stills each differed by two pixels and 58 of 121 raw movie frames matched. All five bounded captures used RTX 4090 DX12 and logged no new hardware or display errors. Peak reported GPU temperature was 39.48 °C.
+
+The simulation test verifies working Archivists and total stationery across 48 resident ticks in each hall, then restores the exact checkpoint. The paired floor-plan test verifies the preserved geometry and contacts. All three hall renderer tests and strict workspace Clippy passed. [Job and conservation test](..\..\crates\sandbox_world\tests\stock\neighborhood_records_stock.rs)

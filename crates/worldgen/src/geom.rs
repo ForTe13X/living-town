@@ -1,0 +1,172 @@
+//! Consolidated integer/grid geometry primitives shared across `worldgen`.
+
+use crate::Point;
+
+/// Cardinal directions in clockwise order starting North: `(dx, dy)` where North is `(0, -1)`.
+pub const CARDINAL: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
+
+/// Cardinal directions as `(i32, i32)` tuples in clockwise order starting North.
+pub const CARDINAL_TUPLES: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+
+/// Cardinal unit offsets as `Point`s in clockwise order starting North.
+pub const CARDINAL_POINTS: [Point; 4] = [
+    Point::new(0, -1),
+    Point::new(1, 0),
+    Point::new(0, 1),
+    Point::new(-1, 0),
+];
+
+/// Orthogonal local coordinate frame anchored at `origin` with unit cardinal `forward`.
+///
+/// `right` is 90 degrees clockwise from `forward` in screen/world-XY coordinates (`y` south):
+/// `right = [-forward[1], forward[0]]`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LocalFrame {
+    pub origin: Point,
+    pub forward: [i32; 2],
+    pub right: [i32; 2],
+}
+
+impl LocalFrame {
+    #[inline]
+    pub const fn new(origin: Point, forward: [i32; 2]) -> Self {
+        Self {
+            origin,
+            forward,
+            right: [-forward[1], forward[0]],
+        }
+    }
+
+    #[inline]
+    pub const fn from_facing(origin: Point, facing: u8) -> Self {
+        let forward = CARDINAL[(facing as usize) & 3];
+        Self::new(origin, forward)
+    }
+
+    /// Maps `(along, right_offset)` in local frame coordinates to a world `Point`.
+    #[inline]
+    pub const fn to_world(self, along: i32, right: i32) -> Point {
+        Point::new(
+            self.origin.x + self.forward[0] * along + self.right[0] * right,
+            self.origin.y + self.forward[1] * along + self.right[1] * right,
+        )
+    }
+
+    /// Maps a world `Point` to `(along, right_offset)` in local frame coordinates.
+    #[inline]
+    pub const fn to_local(self, world: Point) -> (i32, i32) {
+        let dx = world.x - self.origin.x;
+        let dy = world.y - self.origin.y;
+        (
+            dx * self.forward[0] + dy * self.forward[1],
+            dx * self.right[0] + dy * self.right[1],
+        )
+    }
+
+    /// Clockwise quarter-turn facing index (`0=N, 1=E, 2=S, 3=W`).
+    #[inline]
+    pub const fn facing_index(self) -> u8 {
+        match self.forward {
+            [0, -1] => 0,
+            [1, 0] => 1,
+            [0, 1] => 2,
+            [-1, 0] => 3,
+            _ => 0,
+        }
+    }
+}
+
+#[inline]
+pub const fn distance_squared(a: Point, b: Point) -> i64 {
+    let dx = (a.x as i64) - (b.x as i64);
+    let dy = (a.y as i64) - (b.y as i64);
+    dx * dx + dy * dy
+}
+
+#[inline]
+pub fn distance(a: Point, b: Point) -> u64 {
+    distance_squared(a, b).isqrt() as u64
+}
+
+/// Inclusive-min, exclusive-max bounds for two points with optional `margin`.
+#[inline]
+pub fn bounds_with_margin(a: Point, b: Point, margin: i32) -> (Point, Point) {
+    (
+        Point::new(a.x.min(b.x) - margin, a.y.min(b.y) - margin),
+        Point::new(a.x.max(b.x) + margin + 1, a.y.max(b.y) + margin + 1),
+    )
+}
+
+/// Inclusive min and max `(min, max)` over an iterator of points.
+pub fn bounds(points: impl IntoIterator<Item = Point>) -> Option<(Point, Point)> {
+    let mut iter = points.into_iter();
+    let first = iter.next()?;
+    let (mut min_x, mut min_y) = (first.x, first.y);
+    let (mut max_x, mut max_y) = (first.x, first.y);
+    for p in iter {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    Some((Point::new(min_x, min_y), Point::new(max_x, max_y)))
+}
+
+#[inline]
+pub const fn rect_intersects(a_min: Point, a_max: Point, b_min: Point, b_max: Point) -> bool {
+    a_min.x < b_max.x && a_min.y < b_max.y && a_max.x > b_min.x && a_max.y > b_min.y
+}
+
+#[inline]
+pub fn in_corridor(point: Point, from: Point, to: Point, radius: i32) -> bool {
+    let [dx, dy] = [i64::from(to.x - from.x), i64::from(to.y - from.y)];
+    let [px, py] = [i64::from(point.x - from.x), i64::from(point.y - from.y)];
+    let projection = dx * px + dy * py;
+    let length = dx * dx + dy * dy;
+    let radius_squared = i64::from(radius).pow(2);
+    if projection <= 0 {
+        distance_squared(point, from) <= radius_squared
+    } else if projection >= length {
+        distance_squared(point, to) <= radius_squared
+    } else {
+        i128::from(dx * py - dy * px).pow(2) <= i128::from(radius_squared) * i128::from(length)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_frame_roundtrips_all_four_orientations() {
+        let origin = Point::new(-17, 42);
+        for facing in 0..4u8 {
+            let frame = LocalFrame::from_facing(origin, facing);
+            assert_eq!(frame.facing_index(), facing);
+            for along in -4..=4 {
+                for right in -3..=3 {
+                    let world = frame.to_world(along, right);
+                    assert_eq!(frame.to_local(world), (along, right));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_and_corridor_work_across_signed_coordinates() {
+        let b = bounds([Point::new(-5, 3), Point::new(2, -8), Point::new(0, 0)]).unwrap();
+        assert_eq!(b, (Point::new(-5, -8), Point::new(2, 3)));
+        assert!(in_corridor(
+            Point::new(0, 1),
+            Point::new(-10, 0),
+            Point::new(10, 0),
+            2
+        ));
+        assert!(!in_corridor(
+            Point::new(0, 3),
+            Point::new(-10, 0),
+            Point::new(10, 0),
+            2
+        ));
+    }
+}

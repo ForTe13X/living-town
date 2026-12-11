@@ -1,0 +1,5749 @@
+//! Survival Lab Bevy client library and composable simulation/view plugins.
+#![allow(
+    unknown_lints,
+    clippy::too_many_arguments,
+    clippy::type_complexity,
+    clippy::chunks_exact_to_as_chunks
+)]
+
+pub mod adapter;
+pub mod assembly_view;
+pub mod audio;
+pub mod bank_service;
+pub mod construction;
+pub mod corrugated;
+pub mod demos;
+pub mod explorer_figure;
+pub mod footfall_audio;
+pub mod gameplay;
+pub mod home_activity;
+pub mod hotel_reception;
+pub mod household_desk;
+pub mod houseplants;
+pub mod hud;
+pub mod journey_metrics;
+pub mod lighting_cycle;
+pub mod loading;
+#[cfg(feature = "demos")]
+pub mod lodging_path;
+pub mod native_movie;
+pub mod oilseed;
+pub mod pottery;
+pub mod preserves_market;
+pub mod rain;
+pub mod room_probes;
+pub mod save;
+pub mod scene_kit;
+pub mod shop_lighting;
+pub mod site_observation;
+pub mod streaming;
+pub mod stretcher;
+pub mod television;
+
+#[cfg(feature = "demos")]
+pub mod cellar_demo;
+#[cfg(feature = "demos")]
+pub mod civic_demo;
+#[cfg(feature = "demos")]
+pub mod compact_demo;
+#[cfg(feature = "demos")]
+pub mod court_demo;
+#[cfg(feature = "demos")]
+pub mod dense_block_demo;
+#[cfg(feature = "demos")]
+pub mod estate_demo;
+#[cfg(feature = "demos")]
+pub mod fringe_demo;
+#[cfg(feature = "demos")]
+pub mod hall_hotel_demo;
+#[cfg(feature = "demos")]
+pub mod hotel_demo;
+#[cfg(feature = "demos")]
+pub mod housing_demo;
+#[cfg(feature = "demos")]
+pub mod housing_district_demo;
+#[cfg(feature = "demos")]
+pub mod industry_demo;
+#[cfg(feature = "demos")]
+pub mod loft_demo;
+#[cfg(feature = "demos")]
+pub mod market_demo;
+#[cfg(feature = "demos")]
+pub mod motel_demo;
+#[cfg(feature = "demos")]
+pub mod road_tour;
+#[cfg(feature = "demos")]
+pub mod rural_demo;
+#[cfg(feature = "demos")]
+pub mod shop_flat_demo;
+#[cfg(feature = "demos")]
+pub mod tract_demo;
+
+pub use adapter::{
+    AdapterCatalog, AdapterCheckConfig, AdapterCheckPlugin, AdapterDiagnostic, AdapterSummary,
+    validate_requested_adapter,
+};
+pub use assembly_view::quality::QualityTier;
+pub use assembly_view::{
+    ActiveStoreyView, AssemblyViewPlugin, Cutaway, ImportedProp, Lod, OcclusionCue,
+    OcclusionViewer, PartyWall, RegionalOccluder, StoreySceneKey, VehicleCutawayLight,
+    VehicleCutawayRoof, ViewAssets, draw_chunk, ground, terrain_active, terrain_y,
+};
+#[cfg_attr(not(feature = "demos"), allow(unused_imports))]
+pub(crate) use assembly_view::{
+    ForegroundCutaway, airport, airport_coach, airport_link, airport_passenger_hall, ferry,
+    laundry, library_print, on_open_shop_stair, parking, postal, rail, subway, subway_transfer,
+    surface_rail, transit,
+};
+pub use audio::{AudioPlugin, SoundCueMessage};
+#[cfg(feature = "demos")]
+pub use demos::enabled::{Demo, DemoStage, DemosPlugin};
+pub use demos::{DemoHarness, missing_demos_feature_message, requested_demo_flag};
+pub use gameplay::GameplayPlugin;
+#[cfg_attr(not(feature = "demos"), allow(unused_imports))]
+pub(crate) use hud::label;
+pub use hud::{HudField, HudPanel, HudPlugin, HudVisibility, TourHudOverride};
+pub use loading::{LoadingOverlay, LoadingPlugin, LoadingState, PendingWorldBuild, world_ready};
+pub use save::{
+    MAX_SAVE_BYTES, SavePlugin, load_world, read_save, restore, restore_with_streaming,
+    save_expedition, save_world,
+};
+pub use streaming::{
+    ChunkTaskKey, MAIN_COMMIT_BUDGET, MAX_INFLIGHT_CHUNK_TASKS, MAX_INFLIGHT_MESH_TASKS,
+    MAX_MAIN_COMMITS_PER_FRAME, MAX_VISITED_CHUNKS, StreamTelemetry, StreamingPlugin,
+    StreamingState, VisitedChunks, chunk_distance,
+};
+
+use bevy::{
+    anti_alias::fxaa::{Fxaa, Sensitivity},
+    app::ScheduleRunnerPlugin,
+    asset::AssetPlugin,
+    camera::{Projection, RenderTarget, ScalingMode},
+    ecs::system::SystemParam,
+    input::mouse::MouseWheel,
+    light::{CascadeShadowConfig, CascadeShadowConfigBuilder},
+    prelude::*,
+    render::{
+        render_resource::TextureFormat,
+        view::screenshot::{Screenshot, save_to_disk},
+    },
+    ui::IsDefaultUiCamera,
+    window::{ExitCondition, PresentMode, PrimaryWindow, WindowResolution},
+    winit::WinitPlugin,
+};
+use sandbox_world::{ActionResult, OutdoorSite, STREAM_RADIUS, Sandbox};
+use scene_kit::{FixtureTier, Kit};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    fs::{self, File},
+    io::Read,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime},
+};
+use worldgen::{CHUNK_SIZE, ChunkCoord, Feature, Point, regional::SiteKind};
+
+#[cfg(feature = "demos")]
+use worldgen::{CourtKind, DetachedHouseFamily, IndustryKind};
+
+pub const DEFAULT_SEED: u64 = 573_114;
+pub const STEP_SECONDS: f32 = 0.09;
+pub const STAIR_SECONDS: f32 = 0.46;
+pub const LOAD_BUDGET: usize = 3;
+pub const REBASE_DISTANCE: u32 = (CHUNK_SIZE * 4) as u32;
+pub const VIEW_HEIGHT: f32 = 16.0;
+pub const CLOSE_ZOOM: f32 = 0.80;
+pub const STANDARD_ZOOM: f32 = 1.15;
+pub const OVERVIEW_ZOOM: f32 = 2.45;
+pub const WIDE_OVERVIEW_ZOOM: f32 = 6.8;
+pub const CAMERA_OFFSET: Vec3 = Vec3::new(36.0, 43.0, 40.0);
+pub const CELLAR_CAMERA_OFFSET: Vec3 = Vec3::new(18.0, 60.0, 20.0);
+pub const CAPTURE_WIDTH: u32 = 1440;
+pub const CAPTURE_HEIGHT: u32 = 900;
+pub const ACCENT: Color = Color::srgb(0.47, 0.90, 0.73);
+pub const ACCENT_WARM: Color = Color::srgb(0.96, 0.78, 0.42);
+pub const ACCENT_COOL: Color = Color::srgb(0.45, 0.78, 0.96);
+pub const INK: Color = Color::srgb(0.93, 0.96, 0.95);
+pub const MUTED: Color = Color::srgb(0.60, 0.71, 0.70);
+pub const PANEL: Color = Color::srgba(0.052, 0.086, 0.098, 0.88);
+pub const PANEL_ELEVATED: Color = Color::srgba(0.086, 0.136, 0.152, 0.92);
+pub const PANEL_BORDER: Color = Color::srgba(0.42, 0.66, 0.61, 0.34);
+pub const PANEL_DIVIDER: Color = Color::srgba(0.46, 0.66, 0.62, 0.18);
+pub const PANEL_SHADOW: Color = Color::srgba(0.01, 0.02, 0.03, 0.48);
+pub const DEMO_SHOTS: [&str; 5] = [
+    "01-generated-junction.png",
+    "02-generated-outpost.png",
+    "03-furnished-cutaway.png",
+    "04-cutaway-overview.png",
+    "05-relay-restored.png",
+];
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub enum SimSet {
+    Input,
+    TourOrDemo,
+    SimClock,
+    Rebase,
+    Stream,
+    SyncViews,
+    Cutaway,
+    Hud,
+}
+
+#[derive(Resource, Default)]
+struct SimSetConfigured;
+
+pub fn configure_sim_sets(app: &mut App) {
+    if app.world().contains_resource::<SimSetConfigured>() {
+        return;
+    }
+    app.init_resource::<SimSetConfigured>();
+    app.configure_sets(
+        Update,
+        (
+            SimSet::Input,
+            SimSet::TourOrDemo,
+            SimSet::SimClock,
+            SimSet::Rebase,
+            SimSet::Stream,
+            SimSet::SyncViews,
+            SimSet::Cutaway,
+            SimSet::Hud,
+        )
+            .chain()
+            .run_if(loading::world_ready),
+    );
+}
+
+#[derive(Resource, Default)]
+pub struct ActiveTourOrIndustry;
+
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct ExplorerMotionOverride {
+    /// Constant horizontal render speed (m/s) for smooth joystick-style walking.
+    pub(crate) smooth_walk_mps: Option<f32>,
+    /// Next tile past `world.player()` used for gentle Chaikin corner rounding.
+    pub(crate) lookahead_tile: Option<Point>,
+    /// Optional seated pose `(heading_rad, world_offset)` on a real chair or sofa.
+    pub(crate) seated_pose: Option<(f32, Vec3)>,
+    /// Optional standing facing override (e.g. facing a toilet, shower, vanity, counter, or TV).
+    pub(crate) standing_facing: Option<f32>,
+    /// Optional subtle standing offset (e.g. stepping onto a shower tray or toilet fixture).
+    pub(crate) standing_offset: Vec3,
+}
+
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct LaunchVisuals {
+    pub demo_active: bool,
+    pub demo_finished: bool,
+    pub studio_sunlight: Option<Vec3>,
+    pub is_tour: bool,
+    pub is_industry: bool,
+    pub tour_rotation: Option<Quat>,
+    pub industry_vehicle_facing: Option<Quat>,
+}
+
+/// Ensures headless `MinimalPlugins` apps have the non-GPU asset/input primitives needed by
+/// `StreamingPlugin`, `GameplayPlugin`, `AssemblyViewPlugin`, `HudPlugin`, `AudioPlugin`, and `SavePlugin`.
+pub fn ensure_headless_primitives(app: &mut App) {
+    if !app.is_plugin_added::<AssetPlugin>() {
+        app.add_plugins(AssetPlugin::default());
+    }
+    if !app.world().contains_resource::<Assets<Mesh>>() {
+        app.init_asset::<Mesh>();
+    }
+    if !app.world().contains_resource::<Assets<StandardMaterial>>() {
+        app.init_asset::<StandardMaterial>();
+    }
+    if !app.world().contains_resource::<Assets<Image>>() {
+        app.init_asset::<Image>();
+    }
+    if !app.world().contains_resource::<Assets<AudioSource>>() {
+        app.init_asset::<AudioSource>();
+    }
+    if !app
+        .world()
+        .contains_resource::<Assets<bevy::gltf::GltfMaterial>>()
+    {
+        app.init_asset::<bevy::gltf::GltfMaterial>();
+    }
+    if !app.world().contains_resource::<Assets<bevy::gltf::Gltf>>() {
+        app.init_asset::<bevy::gltf::Gltf>();
+    }
+    if !app
+        .world()
+        .contains_resource::<Assets<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>()
+    {
+        app.init_asset::<bevy::mesh::skinning::SkinnedMeshInverseBindposes>();
+    }
+    if !app
+        .world()
+        .contains_resource::<Assets<bevy::world_serialization::WorldAsset>>()
+    {
+        app.init_asset::<bevy::world_serialization::WorldAsset>();
+    }
+    if !app
+        .world()
+        .contains_resource::<Assets<bevy::light::atmosphere::ScatteringMedium>>()
+    {
+        app.init_asset::<bevy::light::atmosphere::ScatteringMedium>();
+    }
+    if !app
+        .world()
+        .contains_resource::<Assets<assembly_view::surfaces::WaterMaterial>>()
+    {
+        app.init_asset::<assembly_view::surfaces::WaterMaterial>();
+    }
+    if !app
+        .world()
+        .contains_resource::<Assets<assembly_view::outdoors::GrassWindMaterial>>()
+    {
+        app.init_asset::<assembly_view::outdoors::GrassWindMaterial>();
+    }
+    if !app
+        .world()
+        .contains_resource::<Assets<bevy::render::storage::ShaderBuffer>>()
+    {
+        app.init_asset::<bevy::render::storage::ShaderBuffer>();
+    }
+    if !app
+        .world()
+        .contains_resource::<Assets<assembly_view::inhabited::CharacterPaletteMaterial>>()
+    {
+        app.init_asset::<assembly_view::inhabited::CharacterPaletteMaterial>();
+    }
+    if !app
+        .world()
+        .contains_resource::<Assets<assembly_view::crowd::CrowdVatMaterial>>()
+    {
+        app.init_asset::<assembly_view::crowd::CrowdVatMaterial>();
+    }
+    if !app
+        .world()
+        .contains_resource::<Assets<assembly_view::crowd::CrowdImpostorMaterial>>()
+    {
+        app.init_asset::<assembly_view::crowd::CrowdImpostorMaterial>();
+    }
+    if !app.world().contains_resource::<ButtonInput<KeyCode>>() {
+        app.init_resource::<ButtonInput<KeyCode>>();
+    }
+    if !app.world().contains_resource::<ButtonInput<MouseButton>>() {
+        app.init_resource::<ButtonInput<MouseButton>>();
+    }
+    if !app.world().contains_resource::<Messages<MouseWheel>>() {
+        app.add_message::<MouseWheel>();
+    }
+    if !app
+        .world()
+        .contains_resource::<Messages<bevy::input::keyboard::KeyboardInput>>()
+    {
+        app.add_message::<bevy::input::keyboard::KeyboardInput>();
+    }
+    if !app.world().contains_resource::<ActiveKit>() {
+        app.init_resource::<ActiveKit>();
+    }
+    if !app.world().contains_resource::<LaunchVisuals>() {
+        app.init_resource::<LaunchVisuals>();
+    }
+    if !app.world().contains_resource::<ViewAssets>() {
+        let kit = app.world().resource::<ActiveKit>().0.clone();
+        let asset_server = app.world().resource::<AssetServer>().clone();
+        app.world_mut()
+            .resource_scope(|world, mut materials: Mut<Assets<StandardMaterial>>| {
+                let assets = ViewAssets::new(&kit, &mut materials, &asset_server);
+                world.insert_resource(assets);
+            });
+    }
+}
+
+/// Composable bundle of all client gameplay/world/view/HUD/audio/save plugins.
+pub struct ClientPlugins {
+    pub open_inventory: bool,
+    pub hide_hud: bool,
+    pub enable_sound_bank: bool,
+}
+
+impl Default for ClientPlugins {
+    fn default() -> Self {
+        Self {
+            open_inventory: false,
+            hide_hud: false,
+            enable_sound_bank: true,
+        }
+    }
+}
+
+impl Plugin for ClientPlugins {
+    fn build(&self, app: &mut App) {
+        configure_sim_sets(app);
+        app.init_resource::<ActiveKit>()
+            .init_resource::<LaunchVisuals>()
+            .add_plugins((
+                StreamingPlugin,
+                GameplayPlugin {
+                    open_inventory: self.open_inventory,
+                },
+                AssemblyViewPlugin,
+                lighting_cycle::CircadianLightingPlugin,
+                rain::RainPlugin,
+                HudPlugin {
+                    hidden: self.hide_hud,
+                },
+                AudioPlugin {
+                    enable_sound_bank: self.enable_sound_bank,
+                },
+                SavePlugin,
+            ));
+    }
+}
+
+#[derive(Resource)]
+pub struct Expedition {
+    // Presentation layers consume this once per successful cold or in-session restore.
+    pub view_restore_epoch: u64,
+    pub(crate) desk_draft: Option<household_desk::Draft>,
+    pub(crate) sounds: Vec<footfall_audio::Sound>,
+    pub(crate) plant_motion: Option<houseplants::TransferMotion>,
+    pub(crate) shelf_reach: Option<explorer_figure::ShelfReach>,
+    pub(crate) wall_transfer: Option<gameplay::WallTransfer>,
+    pub ordinary_play: bool,
+    pub hotel_camera: bool,
+    pub archived_suite_camera: bool,
+    pub survey_label: Option<&'static str>,
+    pub world: Sandbox,
+    pub views: BTreeMap<ChunkCoord, ChunkView>,
+    pub dirty: BTreeSet<ChunkCoord>,
+    pub path: VecDeque<Point>,
+    pub save_path: PathBuf,
+    pub capture_dir: PathBuf,
+    pub capture_image: Option<Handle<Image>>,
+    pub status: String,
+    pub step_cooldown: f32,
+    pub zoom: f32,
+    pub camera_scale: f32,
+    pub camera_focus: Option<Vec3>,
+    pub studio_camera_offset: Option<Vec3>,
+    pub room_camera_turn: u8,
+    pub camera_turn_override: Option<u8>,
+    pub camera_orbit_deg: f32,
+    pub camera_orbit_elapsed: f32,
+    pub foreground_cutaways_enabled: bool,
+    pub(crate) stair_motion: Option<StairMotion>,
+    pub(crate) door_transfer: Option<transit::DoorTransfer>,
+    pub distance_walked: u32,
+    pub visited: VisitedChunks,
+    pub evictions: usize,
+    pub render_origin: Point,
+    pub origin_shifts: u32,
+    pub camera_snap: bool,
+}
+
+impl Expedition {
+    pub fn uses_world_fxaa(&self) -> bool {
+        false
+    }
+
+    pub fn in_furnished_dwelling(&self) -> bool {
+        self.studio_camera_offset.is_none()
+            && self.world.player_level() > 0
+            && self.world.generation_version()
+                >= worldgen::regional::HOUSEHOLD_ACTIVITY_REGION_GENERATOR_VERSION
+            && self
+                .world
+                .active_interior()
+                .and_then(|s| s.upper_home.get(&self.world.player_level()))
+                .is_some_and(|rooms| !rooms.is_empty())
+    }
+
+    pub fn in_fitted_kitchen(&self) -> bool {
+        let level = self.world.player_level();
+        self.world.active_interior().is_some_and(|plan| {
+            !plan.kitchen_runs(level).is_empty()
+                && plan
+                    .floor(level)
+                    .and_then(|floor| floor.cell(self.world.player()))
+                    == Some(worldgen::storeys::FloorCellKind::Room(
+                        worldgen::RoomKind::Kitchen,
+                    ))
+        })
+    }
+
+    pub fn in_fitted_domestic_room(&self) -> bool {
+        use worldgen::{RoomKind, storeys::FloorCellKind};
+
+        let level = self.world.player_level();
+        let point = self.world.player();
+        self.world.active_building_plan().is_some_and(|plan| {
+            let rooms = plan.domestic_rooms(level);
+            !rooms.is_empty()
+                && plan
+                    .resolved_storeys
+                    .as_deref()
+                    .and_then(|s| s.floor(level))
+                    .is_some_and(|floor| {
+                        if !matches!(
+                            floor.cell(point),
+                            Some(FloorCellKind::Room(RoomKind::Bath | RoomKind::Rest))
+                        ) {
+                            return false;
+                        }
+                        let region = floor.room_region(point, |_| true);
+                        rooms.iter().any(|room| {
+                            region.contains(&room.anchor)
+                                || room
+                                    .bedroom
+                                    .as_ref()
+                                    .and_then(|bedroom| bedroom.subdivision.as_ref())
+                                    .is_some_and(|suite| {
+                                        suite
+                                            .rooms
+                                            .iter()
+                                            .any(|room| room.cells.binary_search(&point).is_ok())
+                                    })
+                        })
+                    })
+        })
+    }
+
+    pub fn in_lodging_suite(&self) -> bool {
+        use sandbox_world::WorldSource;
+        use worldgen::{
+            BuildingKind,
+            hall_hotel::HallHotelSpace,
+            hotel::HotelSpace,
+            regional::{
+                GUEST_SUITE_REGION_GENERATOR_VERSION, LODGING_PORCELAIN_REGION_GENERATOR_VERSION,
+            },
+        };
+
+        let version = self.world.generation_version();
+        let level = self.world.player_level();
+        if level <= 0
+            || (version < GUEST_SUITE_REGION_GENERATOR_VERSION
+                && !(self.archived_suite_camera
+                    && version == LODGING_PORCELAIN_REGION_GENERATOR_VERSION))
+            || self.world.active_building_kind() != Some(BuildingKind::Hotel)
+        {
+            return false;
+        }
+        let WorldSource::Region(region) = self.world.worldgen() else {
+            return false;
+        };
+        let point = self.world.player();
+        let seed = self.world.seed();
+        region.hotel_building_on(point, level).is_some_and(|hotel| {
+            matches!(
+                hotel.site.space_at(seed, point, level),
+                Some(HotelSpace::Guest { .. } | HotelSpace::Bath { .. })
+            )
+        }) || region
+            .hall_hotel_building_on(point, level)
+            .is_some_and(|hotel| {
+                matches!(
+                    hotel.site.space_at(seed, point, level),
+                    Some(HallHotelSpace::Guest { .. } | HallHotelSpace::Bath { .. })
+                )
+            })
+    }
+
+    pub fn in_fitted_exam(&self) -> bool {
+        use sandbox_world::WorldSource;
+        use worldgen::{BuildingKind, RoomKind, storeys::FloorCellKind};
+
+        let WorldSource::Region(region) = self.world.worldgen() else {
+            return false;
+        };
+        let Some(plan) = self
+            .world
+            .active_building_plan()
+            .filter(|p| p.kind == BuildingKind::Hospital)
+        else {
+            return false;
+        };
+        let level = self.world.player_level();
+        let groups = region.medical_exam_workgroups(plan.id);
+        !groups.is_empty()
+            && self
+                .world
+                .active_interior()
+                .and_then(|s| s.floor(level))
+                .is_some_and(|floor| {
+                    let eye = self.world.player();
+                    if floor.cell(eye) != Some(FloorCellKind::Room(RoomKind::Examination)) {
+                        return false;
+                    }
+                    let room = floor.room_region(eye, |_| true);
+                    groups
+                        .iter()
+                        .any(|group| group.room.level == level && room.contains(&group.room.point))
+                })
+    }
+
+    pub fn passage_inward(&self) -> Option<[i32; 2]> {
+        if self.world.player_level() != 0 || self.studio_camera_offset.is_some() {
+            return None;
+        }
+        let sandbox_world::WorldSource::Region(region) = self.world.worldgen() else {
+            return None;
+        };
+        Some(region.works_passage_at(self.world.player())?.inward)
+    }
+
+    pub fn at_neighborhood_cinema(&self) -> bool {
+        let sandbox_world::WorldSource::Region(region) = self.world.worldgen() else {
+            return false;
+        };
+        if let Some(plan) = self.world.active_building_plan() {
+            return region.urban_cinema_access(plan.id).is_some();
+        }
+        let player = self.world.player();
+        self.world.player_level() == 0
+            && region
+                .urban_cinema_accesses()
+                .any(|site| site.street_to_door.contains(&player))
+    }
+
+    pub fn at_dual_bay_warehouse(&self) -> bool {
+        use sandbox_world::WorldSource;
+        use worldgen::regional::DUAL_BAY_WAREHOUSE_REGION_GENERATOR_VERSION;
+        let WorldSource::Region(region) = self.world.worldgen() else {
+            return false;
+        };
+        if self.world.generation_version() < DUAL_BAY_WAREHOUSE_REGION_GENERATOR_VERSION
+            || self.world.player_level() != 0
+        {
+            return false;
+        }
+        let player = self.world.player();
+        if let Some(inside) = region.works_tenant_at(player) {
+            return inside.loading_bays().nth(1).is_some();
+        }
+        region
+            .works_districts()
+            .iter()
+            .flat_map(|district| &district.tenants)
+            .any(|address| {
+                address.loading_bays().nth(1).is_some()
+                    && address.loading_bays().any(|bay| {
+                        bay.anchor
+                            .x
+                            .abs_diff(player.x)
+                            .saturating_add(bay.anchor.y.abs_diff(player.y))
+                            <= 12
+                    })
+            })
+    }
+
+    pub fn in_hospital_reception(&self) -> bool {
+        use worldgen::{BuildingKind, RoomKind, storeys::FloorCellKind};
+        if self.world.player_level() != 0 {
+            return false;
+        }
+        let Some(plan) = self.world.active_building_plan() else {
+            return false;
+        };
+        if plan.kind != BuildingKind::Hospital {
+            return false;
+        }
+        let Some(floor) = plan
+            .resolved_storeys
+            .as_ref()
+            .and_then(|plan| plan.floor(0))
+        else {
+            return false;
+        };
+        let at = self.world.player();
+        let reception = Some(FloorCellKind::Room(RoomKind::Reception));
+        floor.cell(at) == reception
+            || floor.cell(at) == Some(FloorCellKind::Door)
+                && [(1, 0), (0, 1), (-1, 0), (0, -1)]
+                    .into_iter()
+                    .any(|(dx, dy)| floor.cell(Point::new(at.x + dx, at.y + dy)) == reception)
+    }
+
+    pub fn can_turn_camera(&self) -> bool {
+        self.world.on_service_roof()
+            || self.in_furnished_dwelling()
+            || construction::yard(&self.world).is_some()
+            || corrugated::site(&self.world).is_some()
+            || preserves_market::active(&self.world).is_some()
+            || oilseed::yard_inward(&self.world).is_some()
+            || postal::active_branch(&self.world).is_some()
+            || (self.studio_camera_offset.is_none()
+                && postal::collection_inward(&self.world).is_some())
+            || laundry::active_plan(&self.world).is_some()
+            || library_print::active_room(&self.world).is_some()
+            || airport_link::view_offset(&self.world, 0).is_some()
+            || airport_passenger_hall::view_offset(&self.world, 0).is_some()
+            || airport_coach::view_offset(&self.world, 0).is_some()
+            || subway_transfer::view_offset(&self.world, 0).is_some()
+            || assembly_view::hospital_lift::near(&self.world)
+            || self.passage_inward().is_some()
+            || self.approach_forward().is_some()
+            || self.hotel_service_inward().is_some()
+            || matches!(self.world.worldgen(), sandbox_world::WorldSource::Region(region)
+                if self.world.active_building_plan().is_some_and(|plan| region.vocational_site(plan.id).is_some() || region.feed_mill(plan.id).is_some() || region.livestock_farm(plan.id).is_some()))
+            || (self.studio_camera_offset.is_none()
+                && (self.in_fitted_kitchen()
+                    || self.in_fitted_domestic_room()
+                    || self.in_lodging_suite()
+                    || self.in_fitted_exam()
+                    || self.in_hospital_reception()
+                    || self.at_neighborhood_cinema()
+                    || self.at_dual_bay_warehouse()
+                    || room_probes::near_highstreet(&self.world)))
+    }
+
+    pub fn hotel_service_inward(&self) -> Option<Vec3> {
+        if self.world.generation_version()
+            < worldgen::regional::HOTEL_SERVICE_CORRIDOR_REGION_GENERATOR_VERSION
+            || self.world.player_level() != 0
+        {
+            return None;
+        }
+        let sandbox_world::WorldSource::Region(region) = self.world.worldgen() else {
+            return None;
+        };
+        let plan = self.world.active_building_plan()?;
+        let hotel = region.hotel_building_at(plan.id)?;
+        let corridor = hotel.service_corridor()?;
+        if hotel.site.entrance != plan.id || !corridor.contains(self.world.player()) {
+            return None;
+        }
+        let a = corridor.rows.first()?[0];
+        let b = corridor.rows.last()?[0];
+        Some(Vec3::new(
+            (b.x - a.x).signum() as f32,
+            0.,
+            (b.y - a.y).signum() as f32,
+        ))
+    }
+
+    pub fn approach_forward(&self) -> Option<Vec3> {
+        use sandbox_world::WorldSource;
+        use worldgen::regional::{TractTile, WAREHOUSE_KEEPER_REGION_GENERATOR_VERSION};
+        let WorldSource::Region(region) = self.world.worldgen() else {
+            return None;
+        };
+        if self.world.generation_version() < WAREHOUSE_KEEPER_REGION_GENERATOR_VERSION
+            || self.world.player_level() != 0
+        {
+            return None;
+        }
+        let player = self.world.player();
+        let district = region.urban_district_at(player)?;
+        let [dx, dy] = district.forward;
+        let station = (player.x - district.id.x) * dx + (player.y - district.id.y) * dy;
+        (station <= 0 && district.tile(player) == Some(TractTile::Street))
+            .then_some(Vec3::new(dx as f32, 0., dy as f32))
+    }
+
+    pub fn view_offset(&self) -> Option<Vec3> {
+        if self.camera_turn_override.is_some() || self.camera_orbit_deg.abs() > 0.01 {
+            let base = self
+                .studio_camera_offset
+                .unwrap_or(if self.world.player_level() < 0 {
+                    CELLAR_CAMERA_OFFSET
+                } else {
+                    CAMERA_OFFSET
+                });
+            let base_yaw = std::f32::consts::FRAC_PI_2
+                * f32::from(self.camera_turn_override.unwrap_or(self.room_camera_turn) % 4);
+            let t = (self.camera_orbit_elapsed / 8.0).clamp(0.0, 1.0);
+            let smooth = t * t * (3.0 - 2.0 * t);
+            let yaw = base_yaw + smooth * self.camera_orbit_deg.to_radians();
+            return Some(Quat::from_rotation_y(yaw) * base);
+        }
+        if self.studio_camera_offset.is_none()
+            && let Some(offset) =
+                airport_passenger_hall::view_offset(&self.world, self.room_camera_turn)
+        {
+            return Some(offset);
+        }
+        if self.studio_camera_offset.is_none()
+            && let Some(offset) = airport_link::view_offset(&self.world, self.room_camera_turn)
+        {
+            return Some(offset);
+        }
+        if self.studio_camera_offset.is_none()
+            && let Some(offset) = airport_coach::view_offset(&self.world, self.room_camera_turn)
+                .or_else(|| subway_transfer::view_offset(&self.world, self.room_camera_turn))
+        {
+            return Some(offset);
+        }
+        if self.room_camera_turn == 0 {
+            return self.studio_camera_offset;
+        }
+        if self.world.on_service_roof() {
+            return Some(
+                Quat::from_rotation_y(
+                    std::f32::consts::FRAC_PI_2 * f32::from(self.room_camera_turn),
+                ) * CAMERA_OFFSET,
+            );
+        }
+        if self.studio_camera_offset.is_none()
+            && let Some((_, _, [dx, dz])) = corrugated::site(&self.world)
+        {
+            let inward = Vec3::new(dx as f32, 0., dz as f32);
+            let across = Vec3::new(inward.z, 0., -inward.x);
+            return Some(match self.room_camera_turn {
+                1 => -inward * 34. + across * 24. + Vec3::Y * 48.,
+                2 => inward * 22. - across * 31. + Vec3::Y * 52.,
+                _ => -inward * 14. + across * 22. + Vec3::Y * 63.,
+            });
+        }
+        if self.studio_camera_offset.is_none()
+            && let Some(yard) = construction::yard(&self.world)
+        {
+            let [dx, dz] = yard.inward;
+            let inward = Vec3::new(dx as f32, 0., dz as f32);
+            let across = Vec3::new(inward.z, 0., -inward.x);
+            return Some(match self.room_camera_turn {
+                1 => -inward * 32. - across * 24. + Vec3::Y * 46.,
+                2 => inward * 19. + across * 36. + Vec3::Y * 52.,
+                _ => -inward * 14. + across * 18. + Vec3::Y * 66.,
+            });
+        }
+        if self.studio_camera_offset.is_none()
+            && let Some([dx, dz]) = oilseed::yard_inward(&self.world)
+        {
+            let forward = Vec3::new(dx as f32, 0., dz as f32);
+            let across = Vec3::new(forward.z, 0., -forward.x);
+            return Some(match self.room_camera_turn {
+                1 => -forward * 38. - across * 16. + Vec3::Y * 48.,
+                2 => forward * 22. + across * 32. + Vec3::Y * 50.,
+                _ => -forward * 10. + across * 13. + Vec3::Y * 66.,
+            });
+        }
+        if self.studio_camera_offset.is_none()
+            && let Some(inward) = postal::collection_inward(&self.world)
+        {
+            let across = Vec3::new(-inward.z, 0., inward.x);
+            return Some(match self.room_camera_turn {
+                1 => -inward * 40. + across * 12. + Vec3::Y * 54.,
+                2 => -inward * 40. - across * 12. + Vec3::Y * 54.,
+                _ => -inward * 16. + Vec3::Y * 68.,
+            });
+        }
+        if let Some([dx, dy]) = self.passage_inward() {
+            let inward = Vec3::new(dx as f32, 0., dy as f32);
+            return Some(match self.room_camera_turn {
+                1 => -inward * 38. + Vec3::Y * 52.,
+                2 => inward * 38. + Vec3::Y * 52.,
+                _ => inward * 10. + Vec3::Y * 65.,
+            });
+        }
+        if let Some(forward) = self
+            .approach_forward()
+            .or_else(|| self.hotel_service_inward())
+        {
+            let across = Vec3::new(-forward.z, 0., forward.x);
+            return Some(match self.room_camera_turn {
+                1 => -forward * 38. + across * 10. + Vec3::Y * 50.,
+                2 => forward * 38. - across * 10. + Vec3::Y * 50.,
+                _ => forward * 3. + across * 14. + Vec3::Y * 68.,
+            });
+        }
+        if !self.can_turn_camera() {
+            return self.studio_camera_offset;
+        }
+        if self.world.player_level() == 0
+            && self.world.active_building_plan().is_none()
+            && !room_probes::near_highstreet_receiving(&self.world)
+            && let Some(window) = room_probes::highstreet_window(&self.world, self.world.player())
+        {
+            let [dx, dy] = window.inward;
+            let outward = Vec3::new(-dx as f32, 0., -dy as f32);
+            let across = Vec3::new(outward.z, 0., -outward.x);
+            let offset = (f32::from(self.room_camera_turn) - 2.) * 11.;
+            return Some(outward * 62. + Vec3::Y * 17. + across * offset);
+        }
+        let p = CAMERA_OFFSET;
+        Some(match self.room_camera_turn {
+            1 => Vec3::new(p.z, p.y, -p.x),
+            2 => Vec3::new(-p.x, p.y, -p.z),
+            _ => Vec3::new(-p.z, p.y, p.x),
+        })
+    }
+
+    pub fn set_room_camera(&mut self, turns: u8) -> bool {
+        if turns > 3 || !self.can_turn_camera() {
+            return false;
+        }
+        if self.room_camera_turn != turns {
+            self.room_camera_turn = turns;
+            self.camera_snap = true;
+        }
+        true
+    }
+
+    pub fn test_instance(world: Sandbox) -> Self {
+        Self {
+            view_restore_epoch: 0,
+            desk_draft: None,
+            sounds: Vec::new(),
+            plant_motion: None,
+            shelf_reach: None,
+            wall_transfer: None,
+            ordinary_play: true,
+            hotel_camera: false,
+            archived_suite_camera: false,
+            survey_label: None,
+            visited: [world.player().chunk()].into(),
+            render_origin: world.player().chunk().origin(),
+            zoom: STANDARD_ZOOM,
+            world,
+            views: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            path: VecDeque::new(),
+            save_path: PathBuf::new(),
+            capture_dir: PathBuf::new(),
+            capture_image: None,
+            status: String::new(),
+            step_cooldown: 0.0,
+            camera_scale: STANDARD_ZOOM,
+            camera_focus: None,
+            studio_camera_offset: None,
+            room_camera_turn: 0,
+            camera_turn_override: None,
+            camera_orbit_deg: 0.0,
+            camera_orbit_elapsed: 0.0,
+            foreground_cutaways_enabled: true,
+            stair_motion: None,
+            door_transfer: None,
+            distance_walked: 0,
+            evictions: 0,
+            origin_shifts: 0,
+            camera_snap: true,
+        }
+    }
+}
+
+pub fn shadow_cascade_config(zoom: f32) -> CascadeShadowConfig {
+    let factor = (zoom / STANDARD_ZOOM).clamp(0.6, 2.5);
+    let minimum_distance = (68.88 - 33.88 * factor).clamp(15.0, 48.0);
+    let first_cascade_far_bound = (68.88 + 13.12 * factor).max(76.0);
+    let maximum_distance = (68.88 + 66.12 * factor).clamp(first_cascade_far_bound + 25.0, 175.0);
+    CascadeShadowConfigBuilder {
+        num_cascades: 3,
+        minimum_distance,
+        first_cascade_far_bound,
+        maximum_distance,
+        ..default()
+    }
+    .build()
+}
+
+pub struct StairMotion {
+    pub start: Vec3,
+    pub end: Vec3,
+    pub progress: f32,
+    pub profiled_flight: bool,
+    pub subway_flight: bool,
+    pub frame_at_half: bool,
+}
+
+impl StairMotion {
+    pub fn position(&self) -> Vec3 {
+        let mut point = self.start.lerp(self.end, self.progress);
+        if self.profiled_flight {
+            let up = self.end.y > self.start.y;
+            let along = if up {
+                self.progress
+            } else {
+                1. - self.progress
+            };
+            let rise = if along <= 0.125 {
+                0.
+            } else if along >= 0.875 {
+                1.
+            } else {
+                sandbox_world::compat_math::flight_rise((along * 4. - 0.5) / 3., true)
+            };
+            point.y = self.start.y.min(self.end.y) + (self.end.y - self.start.y).abs() * rise;
+        }
+        point
+    }
+
+    pub fn seconds(&self) -> f32 {
+        if self.subway_flight {
+            1.8
+        } else if self.profiled_flight {
+            0.96
+        } else {
+            STAIR_SECONDS
+        }
+    }
+}
+
+pub struct ChunkView {
+    pub entity: Entity,
+    pub lod: Lod,
+}
+
+#[derive(Resource, Default)]
+pub struct ActiveKit(pub Kit);
+
+#[derive(Component)]
+pub struct ExplorerView;
+
+#[derive(Component)]
+pub struct ObjectiveBeacon;
+
+#[derive(Component)]
+pub enum IndustryActor {
+    Worker,
+    Vehicle,
+}
+
+pub type ExplorerOnly = (
+    With<ExplorerView>,
+    Without<Camera3d>,
+    Without<ObjectiveBeacon>,
+    Without<IndustryActor>,
+);
+pub type CameraOnly = (
+    With<Camera3d>,
+    Without<ObjectiveBeacon>,
+    Without<ExplorerView>,
+    Without<IndustryActor>,
+);
+pub type IndustryParts = (
+    Without<ObjectiveBeacon>,
+    Without<ExplorerView>,
+    Without<Camera3d>,
+);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CivicScene {
+    Library,
+    EveningMeeting,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MarketMode {
+    Explore,
+    Observe,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartSite {
+    Building(SiteKind),
+    Outdoors(OutdoorSite),
+    Works(worldgen::regional::WorksDistrictKind),
+    Primary(worldgen::regional::PrimaryCrop),
+    R2Venue(worldgen::config::R2VenueKind),
+    CivicVenue(worldgen::config::CivicArchetypeKind),
+    NtsMicro(worldgen::regional::NtsMicroKind),
+    CableBridge,
+    VehicleCutaway(sandbox_world::VehicleCutawayKind),
+    GrainElevator,
+    FeedMill,
+    OilseedWorks,
+    ConstructionYard,
+    CartonWorks,
+    LivestockFarm,
+    PublicMarket,
+    MarketReceiving,
+    Airport,
+    AirportLink,
+    AirportHall,
+    AirportCoach,
+    SubwayTransfer,
+    Postal,
+    LibraryPrint,
+    Laundry(worldgen::hall_hotel::HallHotelProgram),
+    HomeAt(Point),
+    ParkedSample(worldgen::regional::ParkedBody, u8, u8),
+    AirportApron(worldgen::regional::AirportTier, bool),
+    FactoryDockV217,
+    SubwayCutawayV217,
+    CoachAtVehicle,
+}
+
+impl StartSite {
+    pub fn parse(name: &str) -> Option<Self> {
+        use sandbox_world::VehicleCutawayKind;
+        use worldgen::{config::R2VenueKind, regional::WorksDistrictKind};
+        match name {
+            "gym" => return Some(Self::R2Venue(R2VenueKind::Gym)),
+            "karaoke" => return Some(Self::R2Venue(R2VenueKind::KaraokeLounge)),
+            "restaurant" => return Some(Self::R2Venue(R2VenueKind::Restaurant)),
+            "party-hall" => return Some(Self::R2Venue(R2VenueKind::PartyHall)),
+            "supermarket" => {
+                return Some(Self::CivicVenue(
+                    worldgen::config::CivicArchetypeKind::Supermarket,
+                ));
+            }
+            "nts-studio" => {
+                return Some(Self::NtsMicro(
+                    worldgen::regional::NtsMicroKind::RailwayStudio,
+                ));
+            }
+            "nts-plinth" => {
+                return Some(Self::NtsMicro(
+                    worldgen::regional::NtsMicroKind::SplitPlinthFlat,
+                ));
+            }
+            "cable-bridge" => return Some(Self::CableBridge),
+            "bus-cutaway" => return Some(Self::VehicleCutaway(VehicleCutawayKind::Bus)),
+            "train-cutaway" => return Some(Self::VehicleCutaway(VehicleCutawayKind::SurfaceRail)),
+            "subway-cutaway" => return Some(Self::VehicleCutaway(VehicleCutawayKind::Subway)),
+            "airplane-cutaway" => return Some(Self::VehicleCutaway(VehicleCutawayKind::Airplane)),
+            "car-cutaway" => return Some(Self::VehicleCutaway(VehicleCutawayKind::Car)),
+            "rv-cutaway" => return Some(Self::VehicleCutaway(VehicleCutawayKind::Rv)),
+            "ferry-cutaway" => return Some(Self::VehicleCutaway(VehicleCutawayKind::Ferry)),
+            "grain-elevator" => return Some(Self::GrainElevator),
+            "feed-mill" => return Some(Self::FeedMill),
+            "oilseed-works" => return Some(Self::OilseedWorks),
+            "construction-yard" => return Some(Self::ConstructionYard),
+            "carton-works" => return Some(Self::CartonWorks),
+            "livestock-farm" => return Some(Self::LivestockFarm),
+            "public-market" => return Some(Self::PublicMarket),
+            "market-receiving" => return Some(Self::MarketReceiving),
+            "airport" => return Some(Self::Airport),
+            "airport-link" => return Some(Self::AirportLink),
+            "airport-hall" => return Some(Self::AirportHall),
+            "airport-coach" => return Some(Self::AirportCoach),
+            "subway-transfer" => return Some(Self::SubwayTransfer),
+            "postal" => return Some(Self::Postal),
+            "library-print" => return Some(Self::LibraryPrint),
+            "hotel-laundry" => {
+                return Some(Self::Laundry(
+                    worldgen::hall_hotel::HallHotelProgram::Compact32,
+                ));
+            }
+            "dining-laundry" => {
+                return Some(Self::Laundry(
+                    worldgen::hall_hotel::HallHotelProgram::Dining34,
+                ));
+            }
+            "works-block" => return Some(Self::Works(WorksDistrictKind::ArterialBlock)),
+            "works-estate" => return Some(Self::Works(WorksDistrictKind::DepotEstate)),
+            "parked-van" => {
+                return Some(Self::ParkedSample(
+                    worldgen::regional::ParkedBody::CargoVan,
+                    0,
+                    2,
+                ));
+            }
+            "parked-pickup" => {
+                return Some(Self::ParkedSample(
+                    worldgen::regional::ParkedBody::CargoVan,
+                    3,
+                    5,
+                ));
+            }
+            "parked-suv" => {
+                return Some(Self::ParkedSample(
+                    worldgen::regional::ParkedBody::Wagon,
+                    0,
+                    5,
+                ));
+            }
+            "parked-hatchback" => {
+                return Some(Self::ParkedSample(
+                    worldgen::regional::ParkedBody::Compact,
+                    0,
+                    5,
+                ));
+            }
+            "e175-apron" => {
+                return Some(Self::AirportApron(
+                    worldgen::regional::AirportTier::Municipal,
+                    false,
+                ));
+            }
+            "e175-apron-v217" => {
+                return Some(Self::AirportApron(
+                    worldgen::regional::AirportTier::Municipal,
+                    true,
+                ));
+            }
+            "regional-apron" => {
+                return Some(Self::AirportApron(
+                    worldgen::regional::AirportTier::Regional,
+                    false,
+                ));
+            }
+            "regional-apron-v217" => {
+                return Some(Self::AirportApron(
+                    worldgen::regional::AirportTier::Regional,
+                    true,
+                ));
+            }
+            "factory-v217" => return Some(Self::FactoryDockV217),
+            "subway-cutaway-v217" => return Some(Self::SubwayCutawayV217),
+            "j4500-coach" => return Some(Self::CoachAtVehicle),
+            _ => {}
+        }
+        if let Some(coords) = name.strip_prefix("home-at:")
+            && let Some((xs, ys)) = coords.split_once(',')
+            && let (Ok(x), Ok(y)) = (xs.trim().parse::<i32>(), ys.trim().parse::<i32>())
+        {
+            return Some(Self::HomeAt(Point::new(x, y)));
+        }
+        SiteKind::ALL
+            .into_iter()
+            .find(|site| site.slug() == name)
+            .map(Self::Building)
+            .or_else(|| {
+                OutdoorSite::ALL
+                    .into_iter()
+                    .find(|site| site.slug() == name)
+                    .map(Self::Outdoors)
+            })
+            .or_else(|| {
+                worldgen::regional::PrimaryCrop::ALL
+                    .into_iter()
+                    .find(|crop| crop.slug() == name)
+                    .map(Self::Primary)
+            })
+    }
+
+    pub fn start(self, seed: u64) -> Option<Sandbox> {
+        self.start_with_options(seed, false, false, false)
+    }
+
+    pub fn start_with_options(
+        self,
+        seed: u64,
+        pcg_v2: bool,
+        venues_v2: bool,
+        non_grid_towns: bool,
+    ) -> Option<Sandbox> {
+        match self {
+            Self::R2Venue(_) | Self::CivicVenue(_) => {
+                let target_cat = match self {
+                    Self::R2Venue(k) => worldgen::regional::VenueCategory::R2(k),
+                    Self::CivicVenue(k) => worldgen::regional::VenueCategory::Civic(k),
+                    _ => unreachable!(),
+                };
+                let region = build_region_world(seed, pcg_v2, true, non_grid_towns)?;
+                let spawn = region.spawn();
+                let venue = region
+                    .venues_v2()
+                    .iter()
+                    .filter(|v| {
+                        matches!(
+                            (&v.category, &target_cat),
+                            (
+                                worldgen::regional::VenueCategory::R2(a),
+                                worldgen::regional::VenueCategory::R2(b),
+                            ) if a == b
+                        ) || matches!(
+                            (&v.category, &target_cat),
+                            (
+                                worldgen::regional::VenueCategory::Civic(a),
+                                worldgen::regional::VenueCategory::Civic(b),
+                            ) if a == b
+                        )
+                    })
+                    .min_by_key(|v| (manhattan(v.id, spawn), v.id))?;
+                let mut entry_pt = venue.plan.door;
+                if let Some(floor) = venue
+                    .plan
+                    .resolved_storeys
+                    .as_deref()
+                    .and_then(|s| s.floor(0))
+                {
+                    let (min_x, max_x, min_y, max_y) = floor.cells.iter().fold(
+                        (i32::MAX, i32::MIN, i32::MAX, i32::MIN),
+                        |acc, c| {
+                            (
+                                acc.0.min(c.point.x),
+                                acc.1.max(c.point.x),
+                                acc.2.min(c.point.y),
+                                acc.3.max(c.point.y),
+                            )
+                        },
+                    );
+                    let target_x = (min_x + max_x) / 2;
+                    let target_y = (min_y + max_y) / 2;
+                    if let Some(cell) = floor
+                        .cells
+                        .iter()
+                        .filter(|c| {
+                            matches!(c.kind, worldgen::storeys::FloorCellKind::Room(_))
+                                && region.tile(c.point).walkable()
+                                && region.tile(c.point).feature.is_none()
+                                && floor.props.iter().all(|p| p.point != c.point)
+                        })
+                        .min_by_key(|c| {
+                            (
+                                c.point.x.abs_diff(target_x) + c.point.y.abs_diff(target_y),
+                                c.point.y,
+                                c.point.x,
+                            )
+                        })
+                    {
+                        entry_pt = cell.point;
+                    }
+                }
+                Sandbox::from_region_at(region, entry_pt)
+            }
+            Self::NtsMicro(kind) => {
+                let region =
+                    build_region_world_ext(seed, pcg_v2, venues_v2, non_grid_towns, false, true)?;
+                let spawn_pt = region.nts_micro_by_kind(kind)?.spawn_point;
+                Sandbox::from_region_at(region, spawn_pt)
+            }
+            Self::CableBridge => {
+                let region =
+                    build_region_world_ext(seed, pcg_v2, venues_v2, non_grid_towns, true, false)?;
+                let plan = region.megaprojects().first()?;
+                let anchor = plan.anchor;
+                let mut chosen = plan.portals[0].point;
+                let mut best_d = i32::MAX;
+                for r in (0_i32..=96).step_by(2) {
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            if dx.abs() != r && dy.abs() != r {
+                                continue;
+                            }
+                            let p = Point::new(anchor.x + dx, anchor.y + dy);
+                            if region.atlas().sample(p).is_none() {
+                                continue;
+                            }
+                            let t = region.tile(p);
+                            if t.feature.is_none()
+                                && !matches!(
+                                    t.terrain,
+                                    worldgen::Terrain::Water | worldgen::Terrain::Rock
+                                )
+                            {
+                                let d = dx.abs() + dy.abs();
+                                if d < best_d {
+                                    best_d = d;
+                                    chosen = p;
+                                }
+                            }
+                        }
+                    }
+                    if best_d < i32::MAX {
+                        break;
+                    }
+                }
+                Sandbox::from_region_at(region, chosen)
+            }
+            Self::VehicleCutaway(kind) => {
+                use sandbox_world::VehicleCutawayKind;
+
+                let region = build_region_world(seed, pcg_v2, venues_v2, non_grid_towns)?;
+                let spawn = region.spawn();
+                let start_pt = match kind {
+                    VehicleCutawayKind::Bus => {
+                        region.bus_loops().next().map(|b| b.stops[0].boarding)
+                    }
+                    VehicleCutawayKind::Subway => {
+                        region.subway_transfer_courts().next().map(|c| c.station)
+                    }
+                    VehicleCutawayKind::SurfaceRail => {
+                        region.surface_rail_stops().first().map(|s| s.id)
+                    }
+                    VehicleCutawayKind::Airplane => {
+                        region.airports().first().map(|ap| ap.at(0, -4))
+                    }
+                    VehicleCutawayKind::Rv => region.rv_sites().first().map(|s| s.center),
+                    VehicleCutawayKind::Ferry => region.ferry_routes().first().map(|r| r.pier_a),
+                    VehicleCutawayKind::Car => None,
+                }
+                .unwrap_or(spawn);
+                let mut world = Sandbox::from_region_at(region, start_pt).or_else(|| {
+                    let r = build_region_world(seed, pcg_v2, venues_v2, non_grid_towns)?;
+                    let fallback = r.spawn();
+                    Sandbox::from_region_at(r, fallback)
+                })?;
+                world.ensure_showcase_vehicle(kind);
+                world.board_showcase_vehicle(kind);
+                Some(world)
+            }
+            Self::Building(kind) => {
+                if (!pcg_v2 && !venues_v2 && !non_grid_towns) || kind == SiteKind::Outpost {
+                    Sandbox::new_site_visit(seed, kind)
+                } else {
+                    let region = build_region_world(seed, pcg_v2, venues_v2, non_grid_towns)?;
+                    let spawn = region.spawn();
+                    Sandbox::from_region_at(region, spawn)?.fresh_site_visit(kind)
+                }
+            }
+            Self::Works(kind) => Sandbox::new_region_at(seed, |r| Some(r.works_visit(kind)?.road)),
+            Self::Outdoors(kind) => Sandbox::new_outdoor_visit(seed, kind),
+            Self::Primary(crop) => Sandbox::new_region(seed)?.fresh_primary_visit(crop),
+            Self::Airport => Sandbox::new_region_at(seed, |region| {
+                let start = region.spawn();
+                region
+                    .airports()
+                    .iter()
+                    .min_by_key(|site| (manhattan(site.id, start), site.id))
+                    .map(|site| site.at(0, -4))
+            }),
+            Self::AirportLink => Sandbox::new_region_at(seed, |region| {
+                let start = region.spawn();
+                region
+                    .airport_links()
+                    .min_by_key(|line| (manhattan(line.stops[0].boarding, start), line.id))
+                    .map(|line| line.stops[0].boarding)
+            }),
+            Self::SubwayTransfer => Sandbox::new_region_at(seed, subway_transfer::start),
+            Self::AirportHall => Sandbox::new_region_at(seed, airport_passenger_hall::start),
+            Self::AirportCoach => Sandbox::new_region_at(seed, airport_coach::start),
+            Self::ParkedSample(body, paint_lo, paint_hi) => {
+                Sandbox::new_region_at(seed, |region| {
+                    let origin = region.spawn().chunk();
+                    let mut best: Option<(i32, Point)> = None;
+                    for r in 0..=40i32 {
+                        for dx in -r..=r {
+                            for dy in -r..=r {
+                                if dx.abs().max(dy.abs()) != r {
+                                    continue;
+                                }
+                                let c = worldgen::ChunkCoord {
+                                    x: origin.x + dx,
+                                    y: origin.y + dy,
+                                };
+                                for bay in region.parking_bays_in_chunk(c) {
+                                    let Some(car) = bay.vehicle else { continue };
+                                    if car.body != body
+                                        || car.paint < paint_lo
+                                        || car.paint > paint_hi
+                                    {
+                                        continue;
+                                    }
+                                    // Prefer open southern/eastern curb tiles so nearby roofs don't mask the body.
+                                    let stand = [
+                                        (3, 3),
+                                        (3, 0),
+                                        (0, 3),
+                                        (-3, 3),
+                                        (3, -3),
+                                        (-3, 0),
+                                        (0, -3),
+                                    ]
+                                    .into_iter()
+                                    .map(|(ox, oy)| {
+                                        Point::new(bay.center.x + ox, bay.center.y + oy)
+                                    })
+                                    .find(|&pt| region.building_id_at(pt).is_none());
+                                    let Some(pt) = stand else { continue };
+                                    let clear_sw = (1..=8)
+                                        .filter(|&k| {
+                                            region
+                                                .building_id_at(Point::new(
+                                                    bay.center.x + k,
+                                                    bay.center.y + k,
+                                                ))
+                                                .is_none()
+                                        })
+                                        .count()
+                                        as i32;
+                                    let score = r * 4 - clear_sw * 5;
+                                    if clear_sw >= 7 {
+                                        return Some(pt);
+                                    }
+                                    if best.is_none_or(|(bs, _)| score < bs) {
+                                        best = Some((score, pt));
+                                    }
+                                }
+                            }
+                        }
+                        if r >= 12 && best.is_some() {
+                            break;
+                        }
+                    }
+                    best.map(|(_, pt)| pt)
+                })
+            }
+            Self::AirportApron(tier, v217) => {
+                let region = if v217 {
+                    worldgen::regional::RegionalWorld::load_or_build_cached(
+                        seed,
+                        worldgen::regional::REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION,
+                    )?
+                } else {
+                    build_region_world(seed, pcg_v2, venues_v2, non_grid_towns)?
+                };
+                let start = region.spawn();
+                let site = region
+                    .airports()
+                    .iter()
+                    .filter(|s| s.tier == tier)
+                    .min_by_key(|s| (manhattan(s.id, start), s.id))?;
+                let target = if v217 && tier == worldgen::regional::AirportTier::Regional {
+                    // Center on the landside crosswalk (`public_walk`) so both flanks of the 105 m
+                    // frontage, both glass jetbridges, and both 737-800 stands fit symmetrically.
+                    site.at(0, -2)
+                } else {
+                    let stand = site.stands.first().copied()?;
+                    site.at(site.local(stand).x, site.local(stand).y - 6)
+                };
+                Sandbox::from_region_near_outdoor(region, target, 48)
+            }
+            Self::FactoryDockV217 => {
+                let region = worldgen::regional::RegionalWorld::load_or_build_cached(
+                    seed,
+                    worldgen::regional::REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION,
+                )?;
+                let start = region.spawn();
+                let link = region.corrugated_links().min_by_key(|link| {
+                    let faces_camera = region
+                        .industrial_site_at(link.converter)
+                        .is_some_and(|s| s.forward == [0, -1] || s.forward == [-1, 0]);
+                    (
+                        !faces_camera,
+                        manhattan(link.converter, start),
+                        link.converter,
+                    )
+                })?;
+                let site = region.industrial_site_at(link.converter)?;
+                let [dx, dz] = site.forward;
+                let target = Point::new(site.loading_door.x - dx * 4, site.loading_door.y - dz * 4);
+                Sandbox::from_region_near_outdoor(region, target, 12)
+            }
+            Self::SubwayCutawayV217 => {
+                let region = worldgen::regional::RegionalWorld::load_or_build_cached(
+                    seed,
+                    worldgen::regional::REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION,
+                )?;
+                let spawn = region.spawn();
+                let station_id = region
+                    .subway_rail_lines()
+                    .filter_map(|line| {
+                        let st = region.subway_station(line.stops[0].station)?;
+                        let len = st.track.len();
+                        let open_turn0 = st.inward == [0, -1] || st.inward == [-1, 0];
+                        Some((
+                            (
+                                len < 60,
+                                !open_turn0,
+                                std::cmp::Reverse(len),
+                                manhattan(st.id, spawn),
+                                st.id,
+                            ),
+                            st.id,
+                        ))
+                    })
+                    .min_by_key(|(key, _)| *key)
+                    .map(|(_, id)| id)
+                    .or_else(|| {
+                        region
+                            .subway_stations()
+                            .max_by_key(|st| {
+                                (st.track.len(), std::cmp::Reverse(manhattan(st.id, spawn)))
+                            })
+                            .map(|st| st.id)
+                    })?;
+                let mut world = Sandbox::from_region_at(region, station_id)?;
+                world.board_showcase_vehicle(sandbox_world::VehicleCutawayKind::Subway);
+                Some(world)
+            }
+            Self::CoachAtVehicle => {
+                let region = build_region_world(seed, pcg_v2, venues_v2, non_grid_towns)?;
+                let fallback_spawn =
+                    airport_coach::start(&region).unwrap_or_else(|| region.spawn());
+                let mut world = Sandbox::from_region_near_outdoor(region, fallback_spawn, 24)?;
+                let anchor = match world.worldgen() {
+                    sandbox_world::WorldSource::Region(r) => r
+                        .airport_coach_circuits()
+                        .find_map(|c| world.airport_coach_pose(c.airport).map(|p| p.anchor))
+                        .or_else(|| {
+                            r.airport_coach_circuits()
+                                .next()
+                                .map(|c| c.stops[0].boarding)
+                        }),
+                    _ => None,
+                };
+                if let Some(anchor) = anchor {
+                    let _ = world.move_near_outdoor(Point::new(anchor.x, anchor.y + 4), 24);
+                }
+                Some(world)
+            }
+            Self::Postal => Sandbox::new_region_at(seed, |region| {
+                let start = region.spawn();
+                region
+                    .postal_branches()
+                    .filter_map(|branch| branch.street_to_entrance.first().copied())
+                    .min_by_key(|point| (manhattan(*point, start), *point))
+            }),
+            Self::LibraryPrint => Sandbox::new_region_at(seed, |region| {
+                let start = region.spawn();
+                region
+                    .library_print_rooms()
+                    .min_by_key(|room| (manhattan(room.entrance, start), room.entrance))
+                    .and_then(|room| room.approach_from_street.get(1).copied())
+            }),
+            Self::Laundry(program) => Sandbox::new_region_at(seed, |region| {
+                let hotel = region.first_hall_hotel(program)?;
+                hotel.laundry()?;
+                Some(hotel.sidewalk)
+            }),
+            Self::HomeAt(door) => Sandbox::new_region_at(seed, |region| {
+                use worldgen::{
+                    furnishing::domestic::DomesticRole,
+                    storeys::{FloorCellKind, plan_building},
+                };
+                let plan = region
+                    .buildings_in_chunk(door.chunk())
+                    .into_iter()
+                    .find(|p| p.door == door || p.id == door)?;
+                let generated;
+                let storeys = if let Some(s) = plan.resolved_storeys.as_deref() {
+                    s
+                } else {
+                    generated = plan_building(&plan);
+                    &generated
+                };
+                for room in storeys.domestic_rooms(0) {
+                    for f in &room.fixtures {
+                        if f.role == DomesticRole::Bed
+                            && f.footprint == [f.point]
+                            && let Some(&work_pt) = f.working.first()
+                        {
+                            return Some(work_pt);
+                        }
+                    }
+                }
+                if let Some(floor) = storeys.floor(0) {
+                    for dy in -12..=12 {
+                        for dx in -12..=12 {
+                            let pt = Point::new(plan.door.x + dx, plan.door.y + dy);
+                            if floor.cell(pt).is_some_and(FloorCellKind::walkable)
+                                && floor.props.iter().all(|pr| pr.point != pt)
+                            {
+                                return Some(pt);
+                            }
+                        }
+                    }
+                }
+                Some(plan.door)
+            }),
+            Self::MarketReceiving => Sandbox::new_region_at(seed, |region| {
+                let start = region.spawn();
+                region
+                    .market_receivers()
+                    .iter()
+                    .min_by_key(|site| {
+                        (
+                            site.court.x.abs_diff(start.x) + site.court.y.abs_diff(start.y),
+                            site.court,
+                        )
+                    })
+                    .map(|site| site.dock_door)
+            }),
+            Self::PublicMarket => Sandbox::new_region_at(seed, |region| {
+                let start = region.spawn();
+                region
+                    .market_pavilions()
+                    .iter()
+                    .flat_map(|site| site.court.entrances)
+                    .min_by_key(|entry| {
+                        (
+                            entry.x.abs_diff(start.x) + entry.y.abs_diff(start.y),
+                            *entry,
+                        )
+                    })
+            }),
+            Self::LivestockFarm => Sandbox::new_region_at(seed, |region| {
+                let start = region.spawn();
+                let site = region.livestock_farms().iter().min_by_key(|site| {
+                    (
+                        site.id.x.abs_diff(start.x) + site.id.y.abs_diff(start.y),
+                        site.id,
+                    )
+                })?;
+                site.staff_route.first().copied()
+            }),
+            Self::FeedMill => Sandbox::new_region_at(seed, |region| {
+                let start = region.spawn();
+                let mill = region.feed_mills().iter().min_by_key(|site| {
+                    (
+                        site.id.x.abs_diff(start.x) + site.id.y.abs_diff(start.y),
+                        site.id,
+                    )
+                })?;
+                mill.staff_route.first().copied()
+            }),
+            Self::OilseedWorks => Sandbox::new_region_at(seed, |region| {
+                let start = region.spawn();
+                region
+                    .oilseed_presses()
+                    .iter()
+                    .min_by_key(|site| (manhattan(site.id, start), site.id))
+                    .and_then(|site| site.staff_route.first().copied())
+            }),
+            Self::ConstructionYard => Sandbox::new_region_at(seed, |region| {
+                let start = region.spawn();
+                region
+                    .construction_pairs()
+                    .iter()
+                    .map(|pair| &pair.reclamation)
+                    .min_by_key(|yard| (manhattan(yard.id, start), yard.id))
+                    .and_then(|yard| yard.staff_route.first().copied())
+            }),
+            Self::CartonWorks => Sandbox::new_region_at(seed, |region| {
+                let start = region.spawn();
+                let link = region
+                    .corrugated_links()
+                    .min_by_key(|link| (manhattan(link.converter, start), link.converter))?;
+                let site = region.industrial_site_at(link.converter)?;
+                let [dx, dz] = site.forward;
+                Some(Point::new(site.id.x - dx, site.id.y - dz))
+            }),
+            Self::GrainElevator => Sandbox::new_region_at(seed, |region| {
+                let start = region.spawn();
+                region
+                    .grain_elevators()
+                    .iter()
+                    .min_by_key(|site| {
+                        (
+                            site.entrance.x.abs_diff(start.x) + site.entrance.y.abs_diff(start.y),
+                            site.id,
+                        )
+                    })
+                    .map(|site| site.entrance)
+            }),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct Options {
+    pub seed: u64,
+    pub save: PathBuf,
+    pub capture: PathBuf,
+    pub record: Option<PathBuf>,
+    pub(crate) record_rate: Option<native_movie::FrameRate>,
+    pub capture_fixed: bool,
+    pub hide_hud: bool,
+    pub overview: bool,
+    pub resume: bool,
+    pub market: Option<MarketMode>,
+    pub visit: Option<StartSite>,
+    pub observe: bool,
+    pub walkthrough: Option<u32>,
+    pub routine_act: Option<site_observation::daily_showcase::RoutineAct>,
+    pub observe_route: Option<PathBuf>,
+    pub dump_commonsense_trace: Option<PathBuf>,
+    pub profile_route: bool,
+    pub region: bool,
+    pub pcg_v2: bool,
+    pub venues_v2: bool,
+    pub non_grid_towns: bool,
+    pub megaprojects: bool,
+    pub nts_micro: bool,
+    pub start_hour: Option<f32>,
+    pub camera_turn: Option<u8>,
+    pub camera_zoom: Option<f32>,
+    pub camera_orbit: f32,
+    pub crowd: Option<usize>,
+    pub kit: String,
+    pub(crate) fixture_tier: FixtureTier,
+    pub allow_adapter_fallback: bool,
+    pub present_mode: Option<PresentMode>,
+    pub quality: QualityTier,
+
+    #[cfg(feature = "demos")]
+    pub demo: bool,
+    #[cfg(feature = "demos")]
+    pub(crate) tour: Option<road_tour::TourKind>,
+    #[cfg(feature = "demos")]
+    pub journey_rate: Option<f32>,
+    #[cfg(feature = "demos")]
+    pub stairs_demo: bool,
+    #[cfg(feature = "demos")]
+    pub workshop_demo: bool,
+    #[cfg(feature = "demos")]
+    pub cellar_demo: bool,
+    #[cfg(feature = "demos")]
+    pub civic_scene: Option<CivicScene>,
+    #[cfg(feature = "demos")]
+    pub fringe_demo: bool,
+    #[cfg(feature = "demos")]
+    pub compact_demo: bool,
+    #[cfg(feature = "demos")]
+    pub court_scene: Option<CourtKind>,
+    #[cfg(feature = "demos")]
+    pub hotel_demo: bool,
+    #[cfg(feature = "demos")]
+    pub hall_hotel: Option<worldgen::hall_hotel::HallHotelProgram>,
+    #[cfg(feature = "demos")]
+    pub hall_at: Option<Point>,
+    #[cfg(feature = "demos")]
+    pub(crate) shop_flat: Option<shop_flat_demo::Program>,
+    #[cfg(feature = "demos")]
+    pub shop_at: Option<Point>,
+    #[cfg(feature = "demos")]
+    pub motel_demo: bool,
+    #[cfg(feature = "demos")]
+    pub industry_scene: Option<IndustryKind>,
+    #[cfg(feature = "demos")]
+    pub estate_demo: bool,
+    #[cfg(feature = "demos")]
+    pub(crate) tract_demo: Option<tract_demo::VisitKind>,
+    #[cfg(feature = "demos")]
+    pub tract_at: Option<Point>,
+    #[cfg(feature = "demos")]
+    pub dense_block_demo: bool,
+    #[cfg(feature = "demos")]
+    pub housing_mix_demo: bool,
+    #[cfg(feature = "demos")]
+    pub compact_row_demo: Option<bool>,
+    #[cfg(feature = "demos")]
+    pub row_at: Option<Point>,
+    #[cfg(feature = "demos")]
+    pub hotel_at: Option<Point>,
+    #[cfg(feature = "demos")]
+    pub motel_at: Option<Point>,
+    #[cfg(feature = "demos")]
+    pub attached_homes_demo: bool,
+    #[cfg(feature = "demos")]
+    pub attached_jog_demo: bool,
+    #[cfg(feature = "demos")]
+    pub housing_district_demo: bool,
+    #[cfg(feature = "demos")]
+    pub(crate) rural_scene: Option<rural_demo::RuralScene>,
+    #[cfg(feature = "demos")]
+    pub(crate) housing_scene: Option<housing_demo::HousingScene>,
+}
+
+#[derive(Resource, Default, Clone)]
+pub(crate) struct CommonsenseTracePath(pub(crate) Option<PathBuf>);
+
+pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--pcg-v2] [--venues-v2] [--non-grid-towns] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|wetland] [--observe | --walkthrough SECONDS | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--kit coastal|survey|PATH] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
+
+impl Options {
+    pub fn parse() -> Result<Self, String> {
+        Self::parse_args(std::env::args().skip(1))
+    }
+
+    pub fn parse_args(args: impl Iterator<Item = String>) -> Result<Self, String> {
+        let collected: Vec<String> = args.collect();
+        #[cfg(not(feature = "demos"))]
+        if let Some(flag) = requested_demo_flag(&collected) {
+            return Err(missing_demos_feature_message(flag));
+        }
+
+        let mut options = Self {
+            seed: DEFAULT_SEED,
+            save: PathBuf::new(),
+            capture: "local/evidence/sandbox".into(),
+            record: None,
+            record_rate: None,
+            capture_fixed: false,
+            hide_hud: false,
+            overview: false,
+            resume: false,
+            market: None,
+            visit: None,
+            observe: false,
+            walkthrough: None,
+            routine_act: None,
+            observe_route: None,
+            dump_commonsense_trace: None,
+            profile_route: false,
+            region: false,
+            pcg_v2: false,
+            venues_v2: false,
+            non_grid_towns: false,
+            megaprojects: false,
+            nts_micro: false,
+            start_hour: None,
+            camera_turn: None,
+            camera_zoom: None,
+            camera_orbit: 0.0,
+            crowd: None,
+            kit: "coastal".into(),
+            fixture_tier: FixtureTier::default(),
+            allow_adapter_fallback: false,
+            present_mode: None,
+            quality: QualityTier::default(),
+
+            #[cfg(feature = "demos")]
+            demo: false,
+            #[cfg(feature = "demos")]
+            tour: None,
+            #[cfg(feature = "demos")]
+            journey_rate: None,
+            #[cfg(feature = "demos")]
+            stairs_demo: false,
+            #[cfg(feature = "demos")]
+            workshop_demo: false,
+            #[cfg(feature = "demos")]
+            cellar_demo: false,
+            #[cfg(feature = "demos")]
+            civic_scene: None,
+            #[cfg(feature = "demos")]
+            fringe_demo: false,
+            #[cfg(feature = "demos")]
+            compact_demo: false,
+            #[cfg(feature = "demos")]
+            court_scene: None,
+            #[cfg(feature = "demos")]
+            hotel_demo: false,
+            #[cfg(feature = "demos")]
+            hall_hotel: None,
+            #[cfg(feature = "demos")]
+            hall_at: None,
+            #[cfg(feature = "demos")]
+            shop_flat: None,
+            #[cfg(feature = "demos")]
+            shop_at: None,
+            #[cfg(feature = "demos")]
+            motel_demo: false,
+            #[cfg(feature = "demos")]
+            industry_scene: None,
+            #[cfg(feature = "demos")]
+            estate_demo: false,
+            #[cfg(feature = "demos")]
+            tract_demo: None,
+            #[cfg(feature = "demos")]
+            tract_at: None,
+            #[cfg(feature = "demos")]
+            dense_block_demo: false,
+            #[cfg(feature = "demos")]
+            housing_mix_demo: false,
+            #[cfg(feature = "demos")]
+            compact_row_demo: None,
+            #[cfg(feature = "demos")]
+            row_at: None,
+            #[cfg(feature = "demos")]
+            hotel_at: None,
+            #[cfg(feature = "demos")]
+            motel_at: None,
+            #[cfg(feature = "demos")]
+            attached_homes_demo: false,
+            #[cfg(feature = "demos")]
+            attached_jog_demo: false,
+            #[cfg(feature = "demos")]
+            housing_district_demo: false,
+            #[cfg(feature = "demos")]
+            rural_scene: None,
+            #[cfg(feature = "demos")]
+            housing_scene: None,
+        };
+        let mut supplied_seed = false;
+        let mut selected_region = None;
+        let mut iter = collected.into_iter().peekable();
+        while let Some(arg) = iter.next() {
+            match arg.as_str() {
+                "--seed" => {
+                    let value = iter.next().ok_or("--seed requires an unsigned integer")?;
+                    options.seed = value.parse().map_err(|_| format!("Invalid seed {value}"))?;
+                    supplied_seed = true;
+                }
+                "--save" => options.save = iter.next().ok_or("--save requires a path")?.into(),
+                "--capture" => {
+                    options.capture = iter.next().ok_or("--capture requires a path")?.into()
+                }
+                "--hide-hud" => options.hide_hud = true,
+                "--overview" => options.overview = true,
+                "--camera-turn" => {
+                    let raw = iter.next().ok_or("--camera-turn expects 0, 1, 2, or 3")?;
+                    let turns: u8 = raw
+                        .parse()
+                        .map_err(|_| format!("Invalid --camera-turn {raw}; expected 0..=3"))?;
+                    if turns > 3 {
+                        return Err(format!("Invalid --camera-turn {turns}; expected 0..=3"));
+                    }
+                    options.camera_turn = Some(turns);
+                }
+                "--camera-zoom" => {
+                    let raw = iter
+                        .next()
+                        .ok_or("--camera-zoom expects a scale in 0.35..=8.0")?;
+                    let scale: f32 = raw
+                        .parse()
+                        .map_err(|_| format!("Invalid --camera-zoom {raw}"))?;
+                    if !scale.is_finite() || !(0.35..=8.0).contains(&scale) {
+                        return Err(format!(
+                            "Invalid --camera-zoom {scale}; expected 0.35..=8.0"
+                        ));
+                    }
+                    options.camera_zoom = Some(scale);
+                }
+                "--camera-orbit" => {
+                    let raw = iter
+                        .next()
+                        .ok_or("--camera-orbit expects degrees in -360..=360")?;
+                    let deg: f32 = raw
+                        .parse()
+                        .map_err(|_| format!("Invalid --camera-orbit {raw}"))?;
+                    if !deg.is_finite() || !(-360.0..=360.0).contains(&deg) {
+                        return Err(format!("Invalid --camera-orbit {deg}; expected -360..=360"));
+                    }
+                    options.camera_orbit = deg;
+                }
+                "--capture-fixed" => options.capture_fixed = true,
+                "--allow-adapter-fallback" => options.allow_adapter_fallback = true,
+                "--record-fps" => {
+                    options.record_rate = Some(
+                        iter.next()
+                            .ok_or("--record-fps expects 15 or 30")?
+                            .parse()?,
+                    );
+                }
+                "--record" => {
+                    options.record =
+                        Some(iter.next().ok_or("--record requires an MP4 path")?.into());
+                }
+                "--resume" => options.resume = true,
+                "--market" => {
+                    if options.market.replace(MarketMode::Explore).is_some() {
+                        return Err("Choose one market mode".into());
+                    }
+                }
+                "--visit" => {
+                    let site = iter.next().ok_or("--visit expects a site kind")?;
+                    if options
+                        .visit
+                        .replace(
+                            StartSite::parse(&site)
+                                .ok_or_else(|| format!("Unknown site kind {site}"))?,
+                        )
+                        .is_some()
+                    {
+                        return Err("Choose one starting site".into());
+                    }
+                }
+                "--observe" => options.observe = true,
+                "--observe-route" => {
+                    let path = iter
+                        .next()
+                        .ok_or("--observe-route requires an itinerary file")?;
+                    if options.observe_route.replace(PathBuf::from(path)).is_some() {
+                        return Err("Choose one observation itinerary".into());
+                    }
+                    options.observe = true;
+                }
+                "--profile-route" => options.profile_route = true,
+                "--walkthrough" => {
+                    let seconds = iter
+                        .next()
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .filter(|s| (8..=600).contains(s))
+                        .ok_or("--walkthrough requires 8 to 600 seconds")?;
+                    options.walkthrough = Some(seconds);
+                    options.observe = true;
+                }
+                "--routine-act" => {
+                    let raw = iter
+                        .next()
+                        .ok_or("--routine-act requires morning|breakfast|commute|work|lunch|leisure|bedtime")?;
+                    options.routine_act = Some(raw.parse()?);
+                    options.observe = true;
+                }
+                "--region" | "--expedition" => {
+                    let region = arg == "--region";
+                    if selected_region
+                        .replace(region)
+                        .is_some_and(|prev| prev != region)
+                    {
+                        return Err("Choose one world source".into());
+                    }
+                }
+                "--pcg-v2" => options.pcg_v2 = true,
+                "--venues-v2" => options.venues_v2 = true,
+                "--non-grid-towns" => options.non_grid_towns = true,
+                "--megaprojects" => options.megaprojects = true,
+                "--nts-micro" => options.nts_micro = true,
+                "--hour" => {
+                    let raw = iter.next().ok_or("--hour requires a value in 0..24")?;
+                    let parsed = raw
+                        .parse::<f32>()
+                        .map_err(|_| format!("Invalid --hour value: {raw}"))?;
+                    if !parsed.is_finite() {
+                        return Err("--hour must be finite".into());
+                    }
+                    options.start_hour = Some(parsed.rem_euclid(24.0));
+                }
+                "--dump-commonsense-trace" => {
+                    let path = iter
+                        .next()
+                        .ok_or("--dump-commonsense-trace requires a file path")?;
+                    options.dump_commonsense_trace = Some(PathBuf::from(path));
+                }
+                "--crowd" => {
+                    let count = if let Some(next) = iter.peek()
+                        && !next.starts_with('-')
+                        && let Ok(parsed) = next.parse::<usize>()
+                    {
+                        let _ = iter.next();
+                        parsed.max(1)
+                    } else {
+                        1_000
+                    };
+                    options.crowd = Some(count);
+                }
+                "--kit" => options.kit = iter.next().ok_or("--kit requires a name or path")?,
+                "--fixture-tier" => {
+                    options.fixture_tier = iter
+                        .next()
+                        .ok_or("--fixture-tier expects base or detailed")?
+                        .parse()?;
+                }
+                "--present-mode" => {
+                    let value = iter
+                        .next()
+                        .ok_or("--present-mode expects fifo, mailbox, or immediate")?;
+                    options.present_mode = Some(parse_present_mode(&value)?);
+                }
+                "--quality" => {
+                    let value = iter
+                        .next()
+                        .ok_or("--quality expects balanced, high, or path-traced")?;
+                    options.quality = value.parse()?;
+                }
+                #[cfg(feature = "demos")]
+                _ => Self::parse_demo_arg(arg.as_str(), &mut iter, &mut options)?,
+                #[cfg(not(feature = "demos"))]
+                _ => return Err(format!("Unknown option {arg}")),
+            }
+        }
+        Self::finalize_options(&mut options, supplied_seed, selected_region)?;
+        Ok(options)
+    }
+
+    #[cfg(feature = "demos")]
+    fn parse_demo_arg(
+        arg: &str,
+        args: &mut impl Iterator<Item = String>,
+        options: &mut Self,
+    ) -> Result<(), String> {
+        use housing_demo::HousingScene;
+        use road_tour::TourKind;
+        use rural_demo::RuralScene;
+        match arg {
+            "--demo" => options.demo = true,
+            "--fringe-demo" => options.fringe_demo = true,
+            "--compact-demo" => options.compact_demo = true,
+            "--estate-demo" => options.estate_demo = true,
+            "--tract-demo" => options.tract_demo = Some(tract_demo::VisitKind::Street),
+            "--urban-block-demo" => options.tract_demo = Some(tract_demo::VisitKind::UrbanLoop),
+            "--dense-block-demo" => options.dense_block_demo = true,
+            "--tract-at" | "--row-at" | "--motel-at" | "--hotel-at" | "--hall-hotel-at"
+            | "--shop-flat-at" => {
+                let address = match arg {
+                    "--tract-at" => &mut options.tract_at,
+                    "--row-at" => &mut options.row_at,
+                    "--hotel-at" => &mut options.hotel_at,
+                    "--shop-flat-at" => &mut options.shop_at,
+                    "--hall-hotel-at" => &mut options.hall_at,
+                    _ => &mut options.motel_at,
+                };
+                if address.is_some() {
+                    return Err(format!("Specify one {arg} X Y address."));
+                }
+                let mut coordinate = || {
+                    args.next()
+                        .and_then(|v| v.parse::<i32>().ok())
+                        .ok_or("expected two signed integer coordinates")
+                };
+                *address = Some(Point::new(coordinate()?, coordinate()?));
+            }
+            "--compact-row-demo" | "--compact-row-jog-demo" => {
+                if options
+                    .compact_row_demo
+                    .replace(arg == "--compact-row-jog-demo")
+                    .is_some()
+                {
+                    return Err("Choose one compact-row walk.".into());
+                }
+            }
+            "--attached-jog-demo" => options.attached_jog_demo = true,
+            "--attached-homes-demo" => options.attached_homes_demo = true,
+            "--housing-mix-demo" => options.housing_mix_demo = true,
+            "--housing-district-demo" => options.housing_district_demo = true,
+            "--tract-pair-demo" => options.tract_demo = Some(tract_demo::VisitKind::NeighborPair),
+            "--civic-demo" | "--civic-evening" => {
+                if options.civic_scene.is_some() {
+                    return Err("Choose one civic walkthrough".into());
+                }
+                options.civic_scene = Some(if arg == "--civic-evening" {
+                    CivicScene::EveningMeeting
+                } else {
+                    CivicScene::Library
+                });
+            }
+            "--tour" => options.select_tour(TourKind::Town)?,
+            "--metro-tour" => options.select_tour(TourKind::Metro)?,
+            "--downtown-tour" => options.select_tour(TourKind::Downtown)?,
+            "--approach-tour" => {
+                options.select_tour(TourKind::Approach(road_tour::Approach::parse(args)?))?
+            }
+            "--journey" => options.select_tour(TourKind::Journey)?,
+            "--journey-rate" => {
+                let value = args.next().ok_or("--journey-rate requires a number")?;
+                let rate = value
+                    .parse::<f32>()
+                    .map_err(|_| format!("Invalid journey rate {value}"))?;
+                if !(1.0..=6.0).contains(&rate) {
+                    return Err("--journey-rate must be between 1 and 6".into());
+                }
+                options.journey_rate = Some(rate);
+            }
+            "--stairs-demo" => options.stairs_demo = true,
+            "--workshop-demo" => options.workshop_demo = true,
+            "--cellar-demo" => options.cellar_demo = true,
+            "--hotel-demo" => options.hotel_demo = true,
+            "--shop-flat-demo" => {
+                use shop_flat_demo::Program;
+                options.shop_flat = Some(match args.next().as_deref() {
+                    Some("exterior") => Program::Exterior,
+                    Some("business") => Program::Business,
+                    Some("rear") => Program::Rear,
+                    Some("transverse") => Program::Transverse,
+                    Some("gallery") => Program::Gallery,
+                    Some("gallery-other") => Program::GalleryOther,
+                    Some("gallery-three") => Program::GalleryThree,
+                    Some("gallery-hall") => Program::GalleryHall,
+                    Some("gallery-living") => Program::GalleryLiving,
+                    _ => {
+                        return Err(
+                            "--shop-flat-demo requires exterior, business, rear, transverse, gallery, gallery-other, gallery-three, gallery-hall or gallery-living"
+                                .into(),
+                        );
+                    }
+                });
+            }
+            "--hall-hotel-demo" => {
+                options.hall_hotel = Some(match args.next().as_deref() {
+                    Some("compact") => worldgen::hall_hotel::HallHotelProgram::Compact32,
+                    Some("dining") => worldgen::hall_hotel::HallHotelProgram::Dining34,
+                    _ => return Err("--hall-hotel-demo requires compact or dining".into()),
+                })
+            }
+            "--motel-demo" => options.motel_demo = true,
+            "--court-demo" => {
+                options.court_scene = Some(match args.next().as_deref() {
+                    Some("garden") => CourtKind::Garden,
+                    Some("market") => CourtKind::Market,
+                    _ => return Err("--court-demo expects garden or market".into()),
+                });
+            }
+            "--industry-demo" => {
+                options.industry_scene = Some(match args.next().as_deref() {
+                    Some("warehouse") => IndustryKind::Warehouse,
+                    Some("fabrication") => IndustryKind::Fabrication,
+                    _ => return Err("--industry-demo expects warehouse or fabrication".into()),
+                });
+            }
+            "--studio-demo" | "--studio-hall-demo" | "--studio-transfer-demo" => {
+                if options.housing_scene.is_some() {
+                    return Err("Choose one housing visit".into());
+                }
+                let layout = match arg {
+                    "--studio-hall-demo" => housing_demo::StudioLayout::Branched,
+                    "--studio-transfer-demo" => housing_demo::StudioLayout::Transfer,
+                    _ => housing_demo::StudioLayout::Straight,
+                };
+                options.housing_scene = Some(HousingScene::Studio(layout));
+            }
+            "--housing-demo" => {
+                if options.housing_scene.is_some() {
+                    return Err("Choose one housing visit".into());
+                }
+                options.housing_scene = Some(match args.next().as_deref() {
+                    Some("apartment") => HousingScene::Apartment,
+                    Some("shop") => HousingScene::Shop,
+                    Some("shop-front") => {
+                        HousingScene::ShopAccess(worldgen::regional::ShopAccessKind::FrontLobby)
+                    }
+                    Some("shop-side") => {
+                        HousingScene::ShopAccess(worldgen::regional::ShopAccessKind::SidePassage)
+                    }
+                    Some("retail-stack") => HousingScene::RetailStack,
+                    Some("setback") => HousingScene::Setback,
+                    Some("tower") => HousingScene::Tower,
+                    Some("infill") => HousingScene::Infill,
+                    Some("walkup-hall") => HousingScene::WalkupHall,
+                    Some("walkup-vestibule") => HousingScene::WalkupVestibule,
+                    Some("center-hall") => HousingScene::Detached(DetachedHouseFamily::CenterHall),
+                    Some("side-hall-wing") => {
+                        HousingScene::Detached(DetachedHouseFamily::SideHallWing)
+                    }
+                    Some("rear-stair") => HousingScene::Detached(DetachedHouseFamily::RearStair),
+                    _ => {
+                        return Err(
+                            "--housing-demo expects apartment, shop, shop-front, shop-side, retail-stack, setback, tower, infill, walkup-hall, walkup-vestibule, center-hall, side-hall-wing or rear-stair"
+                                .into(),
+                        );
+                    }
+                });
+            }
+            "--rural-demo" => {
+                options.rural_scene = Some(match args.next().as_deref() {
+                    Some("farm") => RuralScene::Farm,
+                    Some("shore") => RuralScene::Shore,
+                    _ => return Err("--rural-demo requires farm or shore".into()),
+                });
+            }
+            "--market-demo" => {
+                if options.market.replace(MarketMode::Observe).is_some() {
+                    return Err("Choose one market mode".into());
+                }
+            }
+            _ => return Err(format!("Unknown option {arg}")),
+        }
+        Ok(())
+    }
+
+    fn finalize_options(
+        options: &mut Self,
+        supplied_seed: bool,
+        selected_region: Option<bool>,
+    ) -> Result<(), String> {
+        if options.market.is_some() && options.visit.is_some() {
+            return Err("Choose either a market visit or --visit".into());
+        }
+        if options.walkthrough.is_some() && options.observe_route.is_some() {
+            return Err("Choose one walkthrough or observation itinerary".into());
+        }
+        if options.profile_route {
+            if options.observe_route.is_none() {
+                return Err("--profile-route requires --observe-route".into());
+            }
+            if options.record.is_some() || options.record_rate.is_some() || options.capture_fixed {
+                return Err("--profile-route requires a live window without recording".into());
+            }
+        }
+        if (options.visit.is_some() || options.observe) && options.historical_capture()
+            || options.observe && options.market == Some(MarketMode::Observe)
+        {
+            return Err("Use --visit and --observe with an ordinary world".into());
+        }
+
+        #[cfg(feature = "demos")]
+        let approach = matches!(options.tour, Some(road_tour::TourKind::Approach(_)));
+        #[cfg(not(feature = "demos"))]
+        let approach = false;
+
+        if approach
+            && (selected_region == Some(false)
+                || (options.resume && options.save.as_os_str().is_empty()))
+        {
+            return Err(
+                "Use a regional world and specify --save when resuming an approach tour".into(),
+            );
+        }
+        let starting_site = options.starting_site();
+        if let (Some(region), Some(kind)) = (selected_region, starting_site)
+            && region == (kind == StartSite::Building(SiteKind::Outpost))
+        {
+            return Err("Starting site belongs to another world source".into());
+        }
+        options.region = selected_region.unwrap_or_else(|| {
+            starting_site.map_or(!options.historical_capture() || approach, |k| {
+                k != StartSite::Building(SiteKind::Outpost)
+            })
+        });
+        if options.market.is_some() && !supplied_seed {
+            options.seed = 42;
+        }
+        #[cfg(feature = "demos")]
+        if options.housing_district_demo && !supplied_seed {
+            options.seed = housing_district_demo::STUDY_SEED;
+        }
+
+        #[cfg(feature = "demos")]
+        {
+            use road_tour::TourKind;
+            if [
+                options.demo,
+                options.market.is_some(),
+                options.tour.is_some(),
+                options.stairs_demo,
+                options.workshop_demo,
+                options.cellar_demo,
+                options.civic_scene.is_some(),
+                options.fringe_demo,
+                options.compact_demo,
+                options.court_scene.is_some(),
+                options.hotel_demo,
+                options.hall_hotel.is_some(),
+                options.shop_flat.is_some(),
+                options.motel_demo,
+                options.industry_scene.is_some(),
+                options.estate_demo,
+                options.tract_demo.is_some(),
+                options.dense_block_demo,
+                options.housing_mix_demo,
+                options.compact_row_demo.is_some(),
+                options.attached_homes_demo,
+                options.attached_jog_demo,
+                options.housing_district_demo,
+                options.rural_scene.is_some(),
+                options.housing_scene.is_some(),
+                options.resume
+                    && !approach
+                    && options.market != Some(MarketMode::Explore)
+                    && !options.hotel_demo
+                    && options.hall_hotel.is_none()
+                    && options.shop_flat.is_none(),
+            ]
+            .into_iter()
+            .filter(|&mode| mode)
+            .count()
+                > 1
+            {
+                return Err("Choose a single demo or --resume".into());
+            }
+            if options.journey_rate.is_some() && options.tour != Some(TourKind::Journey) {
+                return Err("--journey-rate requires --journey".into());
+            }
+            if options.shop_at.is_some() && (options.shop_flat.is_none() || options.resume) {
+                return Err("--shop-flat-at requires a fresh shop-flat visit".into());
+            }
+            if options.hall_at.is_some() && options.hall_hotel.is_none() {
+                return Err("--hall-hotel-at requires --hall-hotel-demo".into());
+            }
+            if options.capture_fixed
+                && ((options.hall_hotel.is_none()
+                    && options.shop_flat.is_none()
+                    && options.market != Some(MarketMode::Observe)
+                    && !approach
+                    && !options.observe)
+                    || options.record.is_none()
+                    || (options.resume && !options.observe && !approach))
+            {
+                return Err(
+                    "--capture-fixed requires a recorded hall hotel, shop-flat, market or approach tour, or --observe"
+                        .into(),
+                );
+            }
+            if options.hotel_at.is_some() && !options.hotel_demo {
+                return Err("--hotel-at requires --hotel-demo".into());
+            }
+            if options.hotel_at.is_some() && options.resume {
+                return Err("A resumed hotel tour uses the building in its checkpoint".into());
+            }
+            if options.motel_at.is_some() && !options.motel_demo {
+                return Err("--motel-at requires --motel-demo".into());
+            }
+            if options.tract_at.is_some()
+                && options.tract_demo != Some(tract_demo::VisitKind::Street)
+            {
+                return Err("--tract-at requires --tract-demo".into());
+            }
+            if options.row_at.is_some() && options.compact_row_demo.is_none() {
+                return Err(
+                    "--row-at requires --compact-row-demo or --compact-row-jog-demo".into(),
+                );
+            }
+        }
+        #[cfg(not(feature = "demos"))]
+        {
+            if options.market.is_some() && options.resume {
+                // Allowed only for MarketMode::Explore.
+            }
+            if options.capture_fixed && (!options.observe || options.record.is_none()) {
+                return Err("--capture-fixed requires --observe --record".into());
+            }
+        }
+
+        if options.record_rate.is_some() && options.record.is_none() {
+            return Err("--record-fps requires --record".into());
+        }
+        if options.record.is_some() && !options.offscreen_capture() {
+            return Err("--record requires a demo or driving tour".into());
+        }
+        if options.save.as_os_str().is_empty() {
+            options.save = Self::default_save_path(options, selected_region, starting_site);
+        }
+        Ok(())
+    }
+
+    pub fn effective_present_mode(&self) -> PresentMode {
+        self.present_mode.unwrap_or(if self.profile_route {
+            PresentMode::AutoNoVsync
+        } else {
+            PresentMode::Fifo
+        })
+    }
+
+    fn default_save_path(
+        options: &Self,
+        selected_region: Option<bool>,
+        starting_site: Option<StartSite>,
+    ) -> PathBuf {
+        if options.market == Some(MarketMode::Explore) {
+            return PathBuf::from(format!("local/sandbox/market-{}.json", options.seed));
+        }
+        if options.market == Some(MarketMode::Observe) {
+            return options.capture.join("market-checkpoint.json");
+        }
+        #[cfg(feature = "demos")]
+        if let Some(p) = Self::default_demo_save_path(options) {
+            return p;
+        }
+        let path = |region| {
+            PathBuf::from(format!(
+                "local/sandbox/{}-{}.json",
+                if region { "region" } else { "expedition" },
+                options.seed
+            ))
+        };
+        let preferred = path(options.region);
+        if options.resume
+            && selected_region.is_none()
+            && starting_site.is_none()
+            && !preferred.exists()
+            && path(false).is_file()
+        {
+            path(false)
+        } else {
+            preferred
+        }
+    }
+
+    #[cfg(feature = "demos")]
+    fn default_demo_save_path(options: &Self) -> Option<PathBuf> {
+        use housing_demo::HousingScene;
+        if options.drive_capture() {
+            Some(options.capture.join("tour-end.json"))
+        } else if options.cellar_demo {
+            Some(options.capture.join("cellar.json"))
+        } else if options.fringe_demo {
+            Some(options.capture.join("fringe-house.json"))
+        } else if options.compact_demo {
+            Some(options.capture.join("compact-house.json"))
+        } else if let Some(scene) = options.civic_scene {
+            Some(options.capture.join(match scene {
+                CivicScene::Library => "civic-library.json",
+                CivicScene::EveningMeeting => "civic-evening.json",
+            }))
+        } else if options.shop_flat.is_some() {
+            Some(options.capture.join("shop-flat-checkpoint.json"))
+        } else if options.hall_hotel.is_some() {
+            Some(options.capture.join("hall-hotel-checkpoint.json"))
+        } else if options.hotel_demo {
+            Some(options.capture.join("hotel-checkpoint.json"))
+        } else if options.motel_demo {
+            Some(options.capture.join("motel-checkpoint.json"))
+        } else if options.court_scene.is_some() {
+            Some(options.capture.join("court.json"))
+        } else if options.industry_scene.is_some() {
+            Some(options.capture.join("industry.json"))
+        } else if options.estate_demo {
+            Some(options.capture.join("estate-checkpoint.json"))
+        } else if options.tract_demo == Some(tract_demo::VisitKind::UrbanLoop) {
+            Some(options.capture.join("urban-block-checkpoint.json"))
+        } else if options.dense_block_demo {
+            Some(options.capture.join("dense-block-checkpoint.json"))
+        } else if options.attached_homes_demo
+            || options.attached_jog_demo
+            || options.compact_row_demo.is_some()
+        {
+            Some(options.capture.join("attached-checkpoint.json"))
+        } else if options.housing_mix_demo {
+            Some(options.capture.join("housing-mix-checkpoint.json"))
+        } else if options.tract_demo.is_some() {
+            Some(options.capture.join("tract-checkpoint.json"))
+        } else if options.storey_capture() {
+            Some(options.capture.join("upstairs.json"))
+        } else if options.rural_scene.is_some() {
+            Some(options.capture.join("farm-expedition.json"))
+        } else if matches!(options.housing_scene, Some(HousingScene::Studio(_))) {
+            Some(options.capture.join("studio-checkpoint.json"))
+        } else if options.housing_scene.is_some() {
+            Some(options.capture.join("upstairs.json"))
+        } else if options.demo {
+            Some(options.capture.join("demo-expedition.json"))
+        } else {
+            None
+        }
+    }
+
+    pub fn storey_capture(&self) -> bool {
+        #[cfg(feature = "demos")]
+        {
+            self.stairs_demo || self.workshop_demo || self.cellar_demo
+        }
+        #[cfg(not(feature = "demos"))]
+        {
+            false
+        }
+    }
+
+    pub fn drive_capture(&self) -> bool {
+        #[cfg(feature = "demos")]
+        {
+            self.tour.is_some()
+        }
+        #[cfg(not(feature = "demos"))]
+        {
+            false
+        }
+    }
+
+    pub fn starting_site(&self) -> Option<StartSite> {
+        self.visit
+            .or(self.market.map(|_| StartSite::Building(SiteKind::Grocery)))
+    }
+
+    pub fn offscreen_capture(&self) -> bool {
+        !self.profile_route
+            && (self.observe
+                || self.market == Some(MarketMode::Observe)
+                || self.historical_capture())
+    }
+
+    pub fn historical_capture(&self) -> bool {
+        #[cfg(feature = "demos")]
+        {
+            self.demo
+                || self.drive_capture()
+                || self.storey_capture()
+                || self.rural_scene.is_some()
+                || self.housing_scene.is_some()
+                || self.hotel_demo
+                || self.hall_hotel.is_some()
+                || self.shop_flat.is_some()
+                || self.motel_demo
+                || self.court_scene.is_some()
+                || self.civic_scene.is_some()
+                || self.fringe_demo
+                || self.compact_demo
+                || self.industry_scene.is_some()
+                || self.estate_demo
+                || self.tract_demo.is_some()
+                || self.dense_block_demo
+                || self.housing_mix_demo
+                || self.compact_row_demo.is_some()
+                || self.attached_homes_demo
+                || self.attached_jog_demo
+                || self.housing_district_demo
+        }
+        #[cfg(not(feature = "demos"))]
+        {
+            false
+        }
+    }
+
+    #[cfg(feature = "demos")]
+    fn select_tour(&mut self, tour: road_tour::TourKind) -> Result<(), String> {
+        if self.tour.is_some_and(|earlier| earlier != tour) {
+            return Err("Choose a single road survey".into());
+        }
+        self.tour = Some(tour);
+        Ok(())
+    }
+}
+
+fn ordinary_status(options: &Options) -> &'static str {
+    if matches!(options.visit, Some(StartSite::Outdoors(OutdoorSite::Park))) && !options.resume {
+        "Follow a park path to the sidewalk and a neighboring building."
+    } else if matches!(options.visit, Some(StartSite::Works(_))) && !options.resume {
+        "Follow the public path to the workplace entrance or the service lane to receiving."
+    } else if matches!(options.visit, Some(StartSite::Outdoors(_))) && !options.resume {
+        "Walk the habitat. Use the wheel to look more closely."
+    } else if options.visit == Some(StartSite::Airport) && !options.resume {
+        "Follow the covered curb to the public entrance."
+    } else if options.visit == Some(StartSite::AirportLink) && !options.resume {
+        "Board at the tactile pad for the airport terminal."
+    } else if options.visit == Some(StartSite::AirportHall) && !options.resume {
+        "Read the shuttle board or follow the floor inlay to check-in."
+    } else if options.visit == Some(StartSite::AirportCoach) && !options.resume {
+        "Read the local bus board and follow the public walk to its curb."
+    } else if options.visit == Some(StartSite::SubwayTransfer) && !options.resume {
+        "Check live departures here. Follow the inlaid walk to the subway entrance."
+    } else if options.visit == Some(StartSite::Postal) && !options.resume {
+        "Follow the paved walk to Prairie Post. The service counter has parcels for sorting."
+    } else if options.visit == Some(StartSite::LibraryPrint) && !options.resume {
+        "Follow the walk to Print & Copy. Request a reading guide at the front desk."
+    } else if matches!(options.visit, Some(StartSite::Laundry(_))) && !options.resume {
+        "Follow the hotel hall to the linen workroom. The dining hotel has its laundry upstairs."
+    } else if options.visit.is_some() && !options.resume {
+        "Explore the building. Open your inventory beside a fixture to use its contents."
+    } else if options.market.is_some() {
+        "Inspect the counter, take supplies or share food with a neighbor."
+    } else if options.resume {
+        "Saved expedition restored."
+    } else {
+        "Follow the road to the marked outpost."
+    }
+}
+
+fn build_region_world(
+    seed: u64,
+    pcg_v2: bool,
+    venues_v2: bool,
+    non_grid_towns: bool,
+) -> Option<worldgen::regional::RegionalWorld> {
+    build_region_world_ext(seed, pcg_v2, venues_v2, non_grid_towns, false, false)
+}
+
+fn build_region_world_ext(
+    seed: u64,
+    pcg_v2: bool,
+    venues_v2: bool,
+    non_grid_towns: bool,
+    megaprojects: bool,
+    nts_micro: bool,
+) -> Option<worldgen::regional::RegionalWorld> {
+    use worldgen::regional::{
+        PCG_V2_REGION_GENERATOR_VERSION, PCG_V3_REGION_GENERATOR_VERSION, REGION_GENERATOR_VERSION,
+        RegionalWorld, WorldFeatures,
+    };
+
+    if !pcg_v2 && !venues_v2 && !non_grid_towns && !megaprojects && !nts_micro {
+        return RegionalWorld::new(seed);
+    }
+    let version = if pcg_v2 && non_grid_towns {
+        PCG_V3_REGION_GENERATOR_VERSION
+    } else if pcg_v2 {
+        PCG_V2_REGION_GENERATOR_VERSION
+    } else {
+        REGION_GENERATOR_VERSION
+    };
+    let mut features = WorldFeatures::for_version(version);
+    if venues_v2 {
+        features.venues_v2 = true;
+    }
+    if non_grid_towns {
+        features.non_grid_towns = true;
+    }
+    if megaprojects {
+        features.megaprojects = true;
+    }
+    if nts_micro {
+        features.nts_micro = true;
+    }
+    RegionalWorld::load_or_build_cached_with_features(seed, version, features, "local/cache")
+}
+
+fn start_region_with_options(
+    seed: u64,
+    pcg_v2: bool,
+    venues_v2: bool,
+    non_grid_towns: bool,
+) -> Option<Sandbox> {
+    if !pcg_v2 && !venues_v2 && !non_grid_towns {
+        return Sandbox::new_region(seed);
+    }
+    let region = build_region_world(seed, pcg_v2, venues_v2, non_grid_towns)?;
+    let start = if non_grid_towns {
+        region.non_grid_start_point()
+    } else {
+        region.spawn()
+    };
+    Sandbox::from_region_at(region, start)
+}
+
+fn build_ordinary_expedition(options: &Options) -> Result<Expedition, String> {
+    let mut world = if let Some(kind) = options.starting_site()
+        && !options.resume
+    {
+        kind.start_with_options(
+            options.seed,
+            options.pcg_v2,
+            options.venues_v2,
+            options.non_grid_towns,
+        )
+        .ok_or_else(|| format!("No accessible {kind:?} was found for seed {}", options.seed))?
+    } else if options.resume {
+        load_world(&options.save)
+            .map_err(|error| format!("Cannot resume {}: {error}", options.save.display()))?
+    } else if options.region {
+        if options.megaprojects || options.nts_micro {
+            let region = build_region_world_ext(
+                options.seed,
+                options.pcg_v2,
+                options.venues_v2,
+                options.non_grid_towns,
+                options.megaprojects,
+                options.nts_micro,
+            )
+            .ok_or_else(|| {
+                format!(
+                    "No expedition site is available for regional seed {}",
+                    options.seed
+                )
+            })?;
+            let start = if options.non_grid_towns {
+                region.non_grid_start_point()
+            } else {
+                region.spawn()
+            };
+            Sandbox::from_region_at(region, start).ok_or_else(|| {
+                format!(
+                    "No expedition site is available for regional seed {}",
+                    options.seed
+                )
+            })?
+        } else {
+            start_region_with_options(
+                options.seed,
+                options.pcg_v2,
+                options.venues_v2,
+                options.non_grid_towns,
+            )
+            .ok_or_else(|| {
+                format!(
+                    "No expedition site is available for regional seed {}",
+                    options.seed
+                )
+            })?
+        }
+    } else {
+        Sandbox::new(options.seed)
+    };
+    if let Some(hour) = options.start_hour {
+        let minute = (hour.rem_euclid(24.0) * 60.0).round() as u16 % 1_440;
+        world.set_clock_minute_of_day(minute);
+    }
+    let status = ordinary_status(options);
+    let zoom = options.camera_zoom.unwrap_or_else(|| {
+        if options.overview {
+            WIDE_OVERVIEW_ZOOM
+        } else if options.starting_site().is_some() || options.observe {
+            0.72
+        } else if world.atlas().is_some() {
+            OVERVIEW_ZOOM
+        } else {
+            STANDARD_ZOOM
+        }
+    });
+    let render_origin = world.player().chunk().origin();
+    let visited = [world.player().chunk()].into();
+    Ok(Expedition {
+        view_restore_epoch: u64::from(options.resume),
+        desk_draft: None,
+        sounds: Vec::new(),
+        plant_motion: None,
+        shelf_reach: None,
+        wall_transfer: None,
+        ordinary_play: !options.historical_capture(),
+        hotel_camera: false,
+        archived_suite_camera: options.capture_fixed && options.observe_route.is_some(),
+        survey_label: None,
+        visited,
+        render_origin,
+        zoom,
+        world,
+        views: BTreeMap::new(),
+        dirty: BTreeSet::new(),
+        path: VecDeque::new(),
+        save_path: options.save.clone(),
+        capture_dir: options.capture.clone(),
+        capture_image: None,
+        status: status.into(),
+        step_cooldown: 0.0,
+        camera_scale: zoom,
+        camera_focus: None,
+        studio_camera_offset: None,
+        room_camera_turn: 0,
+        camera_turn_override: options.camera_turn,
+        camera_orbit_deg: options.camera_orbit,
+        camera_orbit_elapsed: 0.0,
+        foreground_cutaways_enabled: true,
+        stair_motion: None,
+        door_transfer: None,
+        distance_walked: 0,
+        evictions: 0,
+        origin_shifts: 0,
+        camera_snap: true,
+    })
+}
+
+pub fn run_sandbox(options: Options) -> AppExit {
+    let mut kit = match options.kit.as_str() {
+        "coastal" | "survey" => Kit::builtin(&options.kit),
+        path => Kit::load(path),
+    }
+    .unwrap_or_else(|error| {
+        eprintln!("Cannot load kit {}: {error}", options.kit);
+        std::process::exit(2);
+    });
+    kit.fixture_tier = options.fixture_tier;
+    if let Err(error) = fs::create_dir_all(&options.capture) {
+        eprintln!("Cannot create {}: {error}", options.capture.display());
+        std::process::exit(2);
+    }
+
+    let mut app = App::new();
+    let asset_root = std::env::var_os("BEVY_ASSET_ROOT")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("assets");
+    let asset_root = std::path::absolute(&asset_root).unwrap_or(asset_root);
+    let plugins = DefaultPlugins.set(AssetPlugin {
+        file_path: asset_root.to_string_lossy().into_owned(),
+        ..default()
+    });
+    let plugins = if options.capture_fixed {
+        plugins
+            .set(bevy::render::RenderPlugin {
+                synchronous_pipeline_compilation: true,
+                ..default()
+            })
+            .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>()
+    } else {
+        plugins
+    };
+    #[cfg(feature = "demos")]
+    let runner_hz = if options.drive_capture() {
+        demos::enabled::SURVEY_RUNNER_HZ
+    } else {
+        60.0
+    };
+    #[cfg(not(feature = "demos"))]
+    let runner_hz = 60.0;
+
+    if options.offscreen_capture() {
+        app.add_plugins(
+            plugins
+                .set(WindowPlugin {
+                    primary_window: None,
+                    exit_condition: ExitCondition::DontExit,
+                    ..default()
+                })
+                .disable::<WinitPlugin>(),
+        )
+        .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::from_secs_f64(
+            1.0 / runner_hz,
+        )))
+        .add_systems(PreStartup, setup_demo_target);
+    } else {
+        app.add_plugins(
+            plugins.set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: "Survival Lab · Field Expedition".into(),
+                    resolution: WindowResolution::new(CAPTURE_WIDTH, CAPTURE_HEIGHT)
+                        .with_scale_factor_override(1.0),
+                    present_mode: options.effective_present_mode(),
+                    ..default()
+                }),
+                ..default()
+            }),
+        );
+    }
+
+    app.add_plugins(AdapterCheckPlugin {
+        allow_fallback: options.allow_adapter_fallback,
+        ..default()
+    });
+
+    app.insert_resource(ClearColor(Color::srgb(0.035, 0.075, 0.075)))
+        .insert_resource(options.quality)
+        .insert_resource(ActiveKit(kit))
+        .insert_resource(GlobalAmbientLight {
+            color: Color::srgb(0.76, 0.86, 1.0),
+            brightness: 120.0,
+            ..default()
+        });
+
+    let use_async_loading = !options.offscreen_capture()
+        && !options.historical_capture()
+        && options.observe_route.is_none();
+
+    #[cfg_attr(not(feature = "demos"), allow(unused_mut))]
+    let mut action_clock = options
+        .record
+        .as_ref()
+        .filter(|_| options.observe)
+        .map(|_| options.capture.join("observe-audio-clock.json"));
+    #[cfg(feature = "demos")]
+    if action_clock.is_none() {
+        action_clock = options
+            .motel_demo
+            .then(|| options.capture.join("motel-audio-clock.json"))
+            .or_else(|| {
+                options
+                    .shop_flat
+                    .map(|_| options.capture.join("shop-flat-audio-clock.json"))
+            })
+            .or_else(|| {
+                options
+                    .hotel_demo
+                    .then(|| options.capture.join("hotel-audio-clock.json"))
+            })
+            .or_else(|| {
+                options
+                    .hall_hotel
+                    .map(|_| options.capture.join("hall-hotel-audio-clock.json"))
+            });
+    }
+
+    let movie = options
+        .record
+        .as_ref()
+        .map(|path| {
+            native_movie::MovieCapture::start(
+                path,
+                CAPTURE_WIDTH,
+                CAPTURE_HEIGHT,
+                options.capture_fixed,
+                options.record_rate.unwrap_or_default(),
+            )
+        })
+        .transpose()
+        .unwrap_or_else(|error| {
+            eprintln!("Cannot start in-game recording: {error}");
+            std::process::exit(2);
+        });
+    let movie_output = if let Some((capture, output)) = movie {
+        app.insert_resource(capture);
+        if options.capture_fixed {
+            app.add_plugins(native_movie::CaptureTracePlugin)
+                .add_systems(First, native_movie::fixed::advance);
+        }
+        app.add_systems(Last, native_movie::capture_frame);
+        Some(output)
+    } else {
+        None
+    };
+
+    app.insert_resource(CommonsenseTracePath(options.dump_commonsense_trace.clone()));
+    #[cfg_attr(not(feature = "demos"), allow(unused_assignments))]
+    let mut open_inventory = false;
+    if use_async_loading {
+        let opts_clone = AsyncOrdinarySeed::from(&options);
+        open_inventory = options.starting_site().is_some() || options.observe;
+        app.insert_resource(PendingWorldBuild::spawn(move || {
+            opts_clone.build_expedition()
+        }))
+        .add_plugins(LoadingPlugin);
+        if options.observe {
+            site_observation::install(
+                &mut app,
+                options.walkthrough,
+                options.profile_route,
+                options.routine_act,
+            );
+        }
+    } else {
+        #[cfg(feature = "demos")]
+        if options.historical_capture() {
+            if let Some(exit) = setup_demo_world(&mut app, &options) {
+                return exit;
+            }
+        } else {
+            let expedition = build_ordinary_expedition(&options).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2);
+            });
+            open_inventory = expedition.world.active_building_plan().is_some()
+                && (options.starting_site().is_some() || options.observe);
+            if options.observe {
+                if let Some(path) = &options.observe_route
+                    && let Err(error) =
+                        site_observation::install_route(&mut app, path, &expedition.world)
+                {
+                    eprintln!("Cannot observe route from {}: {error}", path.display());
+                    return AppExit::error();
+                }
+                site_observation::install(
+                    &mut app,
+                    options.walkthrough,
+                    options.profile_route,
+                    options.routine_act,
+                );
+            }
+            app.insert_resource(expedition);
+        }
+
+        #[cfg(not(feature = "demos"))]
+        {
+            let expedition = build_ordinary_expedition(&options).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2);
+            });
+            open_inventory = expedition.world.active_building_plan().is_some()
+                && (options.starting_site().is_some() || options.observe);
+            if options.observe {
+                if let Some(path) = &options.observe_route
+                    && let Err(error) =
+                        site_observation::install_route(&mut app, path, &expedition.world)
+                {
+                    eprintln!("Cannot observe route from {}: {error}", path.display());
+                    return AppExit::error();
+                }
+                site_observation::install(
+                    &mut app,
+                    options.walkthrough,
+                    options.profile_route,
+                    options.routine_act,
+                );
+            }
+            app.insert_resource(expedition);
+        }
+    }
+
+    configure_sim_sets(&mut app);
+    app.add_plugins(ClientPlugins {
+        open_inventory,
+        hide_hud: options.hide_hud,
+        enable_sound_bank: !options.offscreen_capture(),
+    });
+    if let Some(target) = options.crowd {
+        app.insert_resource(assembly_view::crowd::CrowdTargetCount(target));
+    }
+    #[cfg(feature = "demos")]
+    app.add_plugins(DemosPlugin);
+
+    app.add_systems(Startup, setup.run_if(resource_exists::<Expedition>));
+
+    let exit = app.run();
+    if let Some(output) = movie_output
+        && let Err(error) = output.finish(exit.is_success(), action_clock.as_deref())
+    {
+        eprintln!("Cannot finish in-game recording: {error}");
+        return AppExit::error();
+    }
+    exit
+}
+
+#[derive(Clone)]
+struct AsyncOrdinarySeed {
+    seed: u64,
+    save: PathBuf,
+    capture: PathBuf,
+    resume: bool,
+    region: bool,
+    pcg_v2: bool,
+    venues_v2: bool,
+    non_grid_towns: bool,
+    overview: bool,
+    camera_turn: Option<u8>,
+    camera_zoom: Option<f32>,
+    camera_orbit: f32,
+    observe: bool,
+    capture_fixed: bool,
+    observe_route: bool,
+    visit: Option<StartSite>,
+    market: Option<MarketMode>,
+}
+
+impl From<&Options> for AsyncOrdinarySeed {
+    fn from(options: &Options) -> Self {
+        Self {
+            seed: options.seed,
+            save: options.save.clone(),
+            capture: options.capture.clone(),
+            resume: options.resume,
+            region: options.region,
+            pcg_v2: options.pcg_v2,
+            venues_v2: options.venues_v2,
+            non_grid_towns: options.non_grid_towns,
+            overview: options.overview,
+            camera_turn: options.camera_turn,
+            camera_zoom: options.camera_zoom,
+            camera_orbit: options.camera_orbit,
+            observe: options.observe,
+            capture_fixed: options.capture_fixed,
+            observe_route: options.observe_route.is_some(),
+            visit: options.visit,
+            market: options.market,
+        }
+    }
+}
+
+impl AsyncOrdinarySeed {
+    fn build_expedition(self) -> Result<Expedition, String> {
+        let starting_site = self
+            .visit
+            .or(self.market.map(|_| StartSite::Building(SiteKind::Grocery)));
+        let world = if let Some(kind) = starting_site
+            && !self.resume
+        {
+            kind.start_with_options(self.seed, self.pcg_v2, self.venues_v2, self.non_grid_towns)
+                .ok_or_else(|| format!("No accessible {kind:?} was found for seed {}", self.seed))?
+        } else if self.resume {
+            load_world(&self.save)
+                .map_err(|error| format!("Cannot resume {}: {error}", self.save.display()))?
+        } else if self.region {
+            start_region_with_options(self.seed, self.pcg_v2, self.venues_v2, self.non_grid_towns)
+                .ok_or_else(|| {
+                format!(
+                    "No expedition site is available for regional seed {}",
+                    self.seed
+                )
+            })?
+        } else {
+            Sandbox::new(self.seed)
+        };
+        let status =
+            if matches!(self.visit, Some(StartSite::Outdoors(OutdoorSite::Park))) && !self.resume {
+                "Follow a park path to the sidewalk and a neighboring building."
+            } else if matches!(self.visit, Some(StartSite::Works(_))) && !self.resume {
+                "Follow the public path to the workplace entrance or the service lane to receiving."
+            } else if matches!(self.visit, Some(StartSite::Outdoors(_))) && !self.resume {
+                "Walk the habitat. Use the wheel to look more closely."
+            } else if self.visit.is_some() && !self.resume {
+                "Explore the building. Open your inventory beside a fixture to use its contents."
+            } else if self.market.is_some() {
+                "Inspect the counter, take supplies or share food with a neighbor."
+            } else if self.resume {
+                "Saved expedition restored."
+            } else {
+                "Follow the road to the marked outpost."
+            };
+        let zoom = self.camera_zoom.unwrap_or_else(|| {
+            if self.overview {
+                WIDE_OVERVIEW_ZOOM
+            } else if starting_site.is_some() || self.observe {
+                0.72
+            } else if world.atlas().is_some() {
+                OVERVIEW_ZOOM
+            } else {
+                STANDARD_ZOOM
+            }
+        });
+        let render_origin = world.player().chunk().origin();
+        let visited = [world.player().chunk()].into();
+        Ok(Expedition {
+            view_restore_epoch: u64::from(self.resume),
+            desk_draft: None,
+            sounds: Vec::new(),
+            plant_motion: None,
+            shelf_reach: None,
+            wall_transfer: None,
+            ordinary_play: true,
+            hotel_camera: false,
+            archived_suite_camera: self.capture_fixed && self.observe_route,
+            survey_label: None,
+            visited,
+            render_origin,
+            zoom,
+            world,
+            views: BTreeMap::new(),
+            dirty: BTreeSet::new(),
+            path: VecDeque::new(),
+            save_path: self.save,
+            capture_dir: self.capture,
+            capture_image: None,
+            status: status.into(),
+            step_cooldown: 0.0,
+            camera_scale: STANDARD_ZOOM,
+            camera_focus: None,
+            studio_camera_offset: None,
+            room_camera_turn: 0,
+            camera_turn_override: self.camera_turn,
+            camera_orbit_deg: self.camera_orbit,
+            camera_orbit_elapsed: 0.0,
+            foreground_cutaways_enabled: true,
+            stair_motion: None,
+            door_transfer: None,
+            distance_walked: 0,
+            evictions: 0,
+            origin_shifts: 0,
+            camera_snap: true,
+        })
+    }
+}
+
+#[cfg(feature = "demos")]
+fn setup_demo_world(app: &mut App, options: &Options) -> Option<AppExit> {
+    use housing_demo::{HousingDemo, HousingScene};
+    use road_tour::{RoadTour, TourKind};
+    use rural_demo::{RuralDemo, RuralScene};
+
+    let mut cellar = None;
+    let mut civic = None;
+    let mut fringe = None;
+    let mut compact = None;
+    let mut court = None;
+    let mut motel = None;
+    let mut hotel = None;
+    let mut hall_hotel = None;
+    let mut shop_flat = None;
+    let mut industry = None;
+    let mut estate = None;
+    let mut tract = None;
+    let mut dense_block = None;
+    let mut housing_district = None;
+    let (world, tour, rural, housing) = if let Some(scene) = options.civic_scene {
+        let visit = match scene {
+            CivicScene::Library => civic_demo::CivicDemo::build(options.seed),
+            CivicScene::EveningMeeting => civic_demo::CivicDemo::build_evening(options.seed),
+        };
+        let (world, demo) = visit.unwrap_or_else(|| {
+            eprintln!(
+                "No civic library walkthrough is available for seed {}",
+                options.seed
+            );
+            std::process::exit(2);
+        });
+        civic = Some(demo);
+        (world, None, None, None)
+    } else if options.compact_demo {
+        let (world, demo) = compact_demo::CompactDemo::build(options.seed).unwrap_or_else(|| {
+            eprintln!(
+                "No connected compact-house walkthrough is available for seed {}",
+                options.seed
+            );
+            std::process::exit(2);
+        });
+        compact = Some(demo);
+        (world, None, None, None)
+    } else if options.fringe_demo {
+        let (world, demo) = fringe_demo::FringeDemo::build(options.seed).unwrap_or_else(|| {
+            eprintln!(
+                "No roadside housing walkthrough is available for seed {}",
+                options.seed
+            );
+            std::process::exit(2);
+        });
+        fringe = Some(demo);
+        (world, None, None, None)
+    } else if options.housing_district_demo {
+        let (world, demo) = housing_district_demo::DistrictWalk::build(options.seed)
+            .unwrap_or_else(|error| {
+                eprintln!("Housing district walk: {error}");
+                std::process::exit(2);
+            });
+        housing_district = Some(demo);
+        (world, None, None, None)
+    } else if options.attached_homes_demo
+        || options.attached_jog_demo
+        || options.compact_row_demo.is_some()
+    {
+        let (world, demo) = dense_block_demo::DenseBlockDemo::build_attached(
+            options.seed,
+            options
+                .compact_row_demo
+                .unwrap_or(options.attached_jog_demo),
+            options.compact_row_demo.is_some(),
+            options.row_at,
+        )
+        .unwrap_or_else(|| {
+            eprintln!("No connected attached-home route for seed {}", options.seed);
+            std::process::exit(2);
+        });
+        dense_block = Some(demo);
+        (world, None, None, None)
+    } else if options.housing_mix_demo {
+        let (world, demo) = dense_block_demo::DenseBlockDemo::build_mix(options.seed)
+            .unwrap_or_else(|| {
+                eprintln!(
+                    "No connected duplex and apartment route is available for seed {}",
+                    options.seed
+                );
+                std::process::exit(2);
+            });
+        dense_block = Some(demo);
+        (world, None, None, None)
+    } else if options.dense_block_demo {
+        let (world, demo) =
+            dense_block_demo::DenseBlockDemo::build(options.seed).unwrap_or_else(|| {
+                eprintln!(
+                    "No fitted dense-block route is available for seed {}",
+                    options.seed
+                );
+                std::process::exit(2);
+            });
+        dense_block = Some(demo);
+        (world, None, None, None)
+    } else if let Some(kind) = options.tract_demo {
+        let (world, demo) = tract_demo::TractDemo::build(options.seed, kind, options.tract_at)
+            .unwrap_or_else(|| {
+                eprintln!(
+                    "No connected tract route is available for seed {}",
+                    options.seed
+                );
+                std::process::exit(2);
+            });
+        tract = Some(demo);
+        (world, None, None, None)
+    } else if options.estate_demo {
+        let (world, demo) = estate_demo::EstateDemo::build(options.seed).unwrap_or_else(|| {
+            eprintln!(
+                "No employment estate route is available for seed {}",
+                options.seed
+            );
+            std::process::exit(2);
+        });
+        estate = Some(demo);
+        (world, None, None, None)
+    } else if let Some(kind) = options.industry_scene {
+        let (world, demo) =
+            industry_demo::IndustryDemo::build(options.seed, kind).unwrap_or_else(|| {
+                eprintln!(
+                    "No {kind:?} industrial route is available for seed {}",
+                    options.seed
+                );
+                std::process::exit(2);
+            });
+        industry = Some(demo);
+        (world, None, None, None)
+    } else if let Some(kind) = options.shop_flat {
+        let visit = if options.resume {
+            shop_flat_demo::ShopTour::resume(kind, &options.save)
+        } else {
+            shop_flat_demo::ShopTour::build(options.seed, kind, options.shop_at)
+        };
+        let Some((world, tour)) = visit else {
+            eprintln!(
+                "No reachable {kind:?} shop-flat visit at {:?}",
+                options.shop_at
+            );
+            return Some(AppExit::error());
+        };
+        shop_flat = Some(tour);
+        (world, None, None, None)
+    } else if let Some(program) = options.hall_hotel {
+        let visit = if options.resume {
+            hall_hotel_demo::HallTour::from_checkpoint(program, &options.save)
+        } else {
+            hall_hotel_demo::HallTour::build(options.seed, program, options.hall_at)
+        };
+        let Some((world, tour)) = visit else {
+            eprintln!("No reachable {program:?} hotel at {:?}", options.hall_at);
+            return Some(AppExit::error());
+        };
+        hall_hotel = Some(tour);
+        (world, None, None, None)
+    } else if options.hotel_demo {
+        let visit = if options.resume {
+            hotel_demo::HotelDemo::from_checkpoint(&options.save)
+        } else {
+            hotel_demo::HotelDemo::build(options.seed, options.hotel_at).ok_or_else(|| {
+                format!(
+                    "No visitable hotel for seed {} at {:?}",
+                    options.seed, options.hotel_at
+                )
+            })
+        };
+        let (world, demo) = match visit {
+            Ok(v) => v,
+            Err(message) => {
+                eprintln!("{message}");
+                return Some(AppExit::error());
+            }
+        };
+        hotel = Some(demo);
+        (world, None, None, None)
+    } else if options.motel_demo {
+        let Some((world, demo)) = motel_demo::MotelDemo::build(options.seed, options.motel_at)
+        else {
+            eprintln!("No playable two-front motel on seed {}", options.seed);
+            return Some(AppExit::error());
+        };
+        motel = Some(demo);
+        (world, None, None, None)
+    } else if let Some(kind) = options.court_scene {
+        let (world, demo) = court_demo::CourtDemo::build(options.seed, kind).unwrap_or_else(|| {
+            eprintln!(
+                "No {kind:?} court walk is available for seed {}",
+                options.seed
+            );
+            std::process::exit(2);
+        });
+        court = Some(demo);
+        (world, None, None, None)
+    } else if options.cellar_demo {
+        let (world, demo) = cellar_demo::CellarDemo::build(options.seed).unwrap_or_else(|| {
+            eprintln!("No cellar route is available for seed {}", options.seed);
+            std::process::exit(2);
+        });
+        cellar = Some(demo);
+        (world, None, None, None)
+    } else if let Some(scene) = options.housing_scene {
+        let (world, demo) = HousingDemo::build(options.seed, scene).unwrap_or_else(|| {
+            eprintln!("No {scene:?} route is available for seed {}", options.seed);
+            std::process::exit(2);
+        });
+        (world, None, None, Some(demo))
+    } else if let Some(scene) = options.rural_scene {
+        let (world, demo) = RuralDemo::build(options.seed, scene).unwrap_or_else(|| {
+            eprintln!("No {scene:?} route is available for seed {}", options.seed);
+            std::process::exit(2);
+        });
+        (world, None, Some(demo), None)
+    } else if let Some(TourKind::Approach(site)) = options.tour {
+        let (world, tour) = RoadTour::build_approach(
+            options.seed,
+            site,
+            options.resume.then_some(options.save.as_path()),
+        )
+        .unwrap_or_else(|error| {
+            eprintln!("Cannot start the approach tour: {error}");
+            std::process::exit(2);
+        });
+        (world, Some(tour), None, None)
+    } else if let Some(kind) = options.tour {
+        let survey = match kind {
+            TourKind::Town => Sandbox::new_road_survey(options.seed),
+            TourKind::Metro => Sandbox::new_metro_survey(options.seed),
+            TourKind::Downtown => Sandbox::new_downtown_survey(options.seed),
+            TourKind::Journey | TourKind::Approach(_) => None,
+        };
+        let (world, tour) = if kind == TourKind::Journey {
+            let (world, journey) =
+                Sandbox::new_regional_journey(options.seed).unwrap_or_else(|| {
+                    eprintln!(
+                        "No continuous regional journey is available for seed {}",
+                        options.seed
+                    );
+                    std::process::exit(2);
+                });
+            let tour = RoadTour::journey(&world, journey, options.journey_rate.unwrap_or(1.0));
+            (world, tour)
+        } else {
+            let (world, route) = survey.unwrap_or_else(|| {
+                eprintln!(
+                    "No road survey route is available for seed {}",
+                    options.seed
+                );
+                std::process::exit(2);
+            });
+            let tour = RoadTour::new(&world, route, kind);
+            (world, tour)
+        };
+        (world, Some(tour), None, None)
+    } else if options.workshop_demo {
+        let world =
+            Sandbox::new_region_at(options.seed, loft_demo::workshop_start).unwrap_or_else(|| {
+                eprintln!(
+                    "No seam-spanning workshop route is available for seed {}",
+                    options.seed
+                );
+                std::process::exit(2);
+            });
+        (world, None, None, None)
+    } else if options.stairs_demo {
+        let world = Sandbox::new_region(options.seed).unwrap_or_else(|| {
+            eprintln!(
+                "No expedition site is available for regional seed {}",
+                options.seed
+            );
+            std::process::exit(2);
+        });
+        (world, None, None, None)
+    } else {
+        (Sandbox::new(options.seed), None, None, None)
+    };
+
+    let survey_label = match (options.rural_scene, options.housing_scene) {
+        (Some(RuralScene::Farm), _) => Some("County farmstead"),
+        (Some(RuralScene::Shore), _) => Some("Eastern lake shore"),
+        (_, Some(HousingScene::Studio(_))) => Some("Studio apartments"),
+        (_, Some(HousingScene::Apartment)) => Some("Apartment and shared stair"),
+        (_, Some(HousingScene::Shop)) => Some("Shop and upstairs dwelling"),
+        (_, Some(HousingScene::ShopAccess(worldgen::regional::ShopAccessKind::FrontLobby))) => {
+            Some("Shop with a front stair entrance")
+        }
+        (_, Some(HousingScene::ShopAccess(worldgen::regional::ShopAccessKind::SidePassage))) => {
+            Some("Shop with a side stair entrance")
+        }
+        (_, Some(HousingScene::RetailStack)) => Some("Retail and apartments"),
+        (_, Some(HousingScene::Setback)) => Some("Apartment roof setbacks"),
+        (_, Some(HousingScene::Tower)) => Some("Downtown tower"),
+        (_, Some(HousingScene::Infill)) => Some("Suburban infill apartments"),
+        (_, Some(HousingScene::WalkupHall)) => Some("Walk-up common hall"),
+        (_, Some(HousingScene::WalkupVestibule)) => Some("Walk-up paired vestibules"),
+        _ if options.cellar_demo => Some("Cellar and street survey"),
+        _ if options.fringe_demo => Some("Houses at the edge of town"),
+        _ if options.compact_demo => Some("Three homes on a country road"),
+        _ if options.estate_demo => Some("Roadside employment estate"),
+        _ if options.tract_demo == Some(tract_demo::VisitKind::NeighborPair) => {
+            Some("Two neighboring homes")
+        }
+        _ if options.tract_demo == Some(tract_demo::VisitKind::UrbanLoop) => {
+            Some("Two occupied blocks on a street loop")
+        }
+        _ if options.tract_demo.is_some() => Some("Homes and service on a small street"),
+        _ if options.dense_block_demo => Some("Two apartment entrances on a dense block"),
+        _ if options.attached_homes_demo
+            || options.attached_jog_demo
+            || options.compact_row_demo.is_some() =>
+        {
+            Some("Two homes on the terrace")
+        }
+        _ if options.housing_mix_demo => Some("A duplex and its apartment-building neighbor"),
+        _ if options.housing_district_demo => Some("Between two duplexes"),
+        _ if options.civic_scene == Some(CivicScene::Library) => Some("Public branch library"),
+        _ if options.civic_scene == Some(CivicScene::EveningMeeting) => {
+            Some("Library meeting wing")
+        }
+        _ if options.shop_flat.is_some() => Some("Shop and flat"),
+        _ if options.hall_hotel.is_some() => Some("Hall hotel"),
+        _ if options.hotel_demo => Some("City hotel"),
+        _ if options.motel_demo => Some("Roadside motel"),
+        _ if options.court_scene == Some(CourtKind::Garden) => Some("Public garden"),
+        _ if options.court_scene == Some(CourtKind::Market) => Some("Market court"),
+        _ if options.industry_scene == Some(IndustryKind::Warehouse) => Some("Warehouse"),
+        _ if options.industry_scene == Some(IndustryKind::Fabrication) => Some("Fabrication hall"),
+        (_, Some(HousingScene::Detached(family))) => Some(match family {
+            DetachedHouseFamily::CenterHall => "Center-hall house",
+            DetachedHouseFamily::SideHallWing => "Side-hall house with a wing",
+            DetachedHouseFamily::RearStair => "Rear-stair house",
+        }),
+        _ => options.workshop_demo.then_some("Workshop and mezzanine"),
+    };
+
+    let studio_camera = housing
+        .as_ref()
+        .and_then(HousingDemo::initial_studio_camera)
+        .or_else(|| motel.as_ref().map(motel_demo::MotelDemo::initial_camera))
+        .or_else(|| hotel.as_ref().map(hotel_demo::HotelDemo::initial_camera))
+        .or_else(|| {
+            shop_flat
+                .as_ref()
+                .map(shop_flat_demo::ShopTour::initial_camera)
+        })
+        .or_else(|| {
+            hall_hotel
+                .as_ref()
+                .map(hall_hotel_demo::HallTour::initial_camera)
+        });
+    if options.market == Some(MarketMode::Observe) {
+        market_demo::install(app);
+    }
+    if world.generation_version() >= worldgen::regional::LODGING_FURNITURE_REGION_GENERATOR_VERSION
+        && (options.motel_demo || options.hotel_demo || options.hall_hotel.is_some())
+    {
+        gameplay::install_room_view(app);
+    }
+
+    let status = if options.drive_capture() {
+        "Preparing the regional road survey."
+    } else if options.civic_scene.is_some() {
+        "Walk from the street to the library entrance."
+    } else if options.fringe_demo {
+        "Follow the roadside drive to the house."
+    } else if matches!(options.housing_scene, Some(HousingScene::Studio(_))) {
+        "From the sidewalk to the shared stair."
+    } else if options.compact_demo {
+        "Follow the lane to the first house."
+    } else if options.estate_demo {
+        "Follow the driveway from the public junction into the working yard."
+    } else if options.tract_demo.is_some() {
+        "Follow the public road onto the new small street."
+    } else if options.dense_block_demo {
+        "Follow the public path across the apartment block."
+    } else if options.attached_homes_demo
+        || options.attached_jog_demo
+        || options.compact_row_demo.is_some()
+    {
+        "Visit neighboring homes along the terrace."
+    } else if options.housing_mix_demo {
+        "Walk from the duplex to the apartments on this street."
+    } else if options.housing_district_demo {
+        "Walk through the district to the second duplex."
+    } else {
+        ordinary_status(options)
+    };
+
+    let render_origin = world.player().chunk().origin();
+    let visited = [world.player().chunk()].into();
+    let expedition = Expedition {
+        view_restore_epoch: u64::from(options.resume),
+        desk_draft: None,
+        sounds: Vec::new(),
+        plant_motion: None,
+        shelf_reach: None,
+        wall_transfer: None,
+        ordinary_play: false,
+        hotel_camera: options.hotel_demo || options.hall_hotel.is_some(),
+        archived_suite_camera: options.capture_fixed && options.observe_route.is_some(),
+        survey_label,
+        visited,
+        render_origin,
+        zoom: if let Some((_, _, zoom)) = studio_camera {
+            zoom
+        } else if options.overview {
+            WIDE_OVERVIEW_ZOOM
+        } else if world.atlas().is_some() {
+            OVERVIEW_ZOOM
+        } else {
+            STANDARD_ZOOM
+        },
+        world,
+        views: BTreeMap::new(),
+        dirty: BTreeSet::new(),
+        path: VecDeque::new(),
+        save_path: options.save.clone(),
+        capture_dir: options.capture.clone(),
+        capture_image: None,
+        status: status.into(),
+        step_cooldown: 0.0,
+        camera_scale: if let Some((_, _, zoom)) = studio_camera {
+            zoom
+        } else if options.overview {
+            WIDE_OVERVIEW_ZOOM
+        } else {
+            STANDARD_ZOOM
+        },
+        camera_focus: studio_camera.map(|(_, focus, _)| focus),
+        studio_camera_offset: studio_camera
+            .map(|(offset, _, _)| offset)
+            .or_else(|| tour.as_ref().and_then(RoadTour::approach_camera)),
+        room_camera_turn: 0,
+        camera_turn_override: None,
+        camera_orbit_deg: 0.0,
+        camera_orbit_elapsed: 0.0,
+        foreground_cutaways_enabled: true,
+        stair_motion: None,
+        door_transfer: None,
+        distance_walked: 0,
+        evictions: 0,
+        origin_shifts: 0,
+        camera_snap: true,
+    };
+
+    let visuals = LaunchVisuals {
+        demo_active: options.demo,
+        demo_finished: false,
+        studio_sunlight: hotel
+            .as_ref()
+            .map(|h| h.sunlight())
+            .or_else(|| hall_hotel.as_ref().map(|h| h.sunlight()))
+            .or_else(|| shop_flat.as_ref().map(|s| s.sunlight())),
+        is_tour: tour.is_some(),
+        is_industry: industry.is_some(),
+        tour_rotation: tour.as_ref().map(|t| t.rotation()),
+        industry_vehicle_facing: industry.as_ref().and_then(|i| i.vehicle_facing()),
+    };
+    if tour.is_some() || industry.is_some() {
+        app.init_resource::<ActiveTourOrIndustry>();
+    }
+    app.insert_resource(expedition).insert_resource(visuals);
+
+    if options.demo {
+        app.insert_resource(Demo {
+            stage: DemoStage::Junction,
+            delay: 2.5,
+            done: false,
+            exit_wait: 0.0,
+            started: SystemTime::now(),
+            views: Vec::new(),
+            chunk_work_us: Vec::new(),
+        });
+    }
+    if let Some(tour) = tour {
+        app.insert_resource(tour);
+    }
+    if options.stairs_demo || options.workshop_demo {
+        app.insert_resource(loft_demo::LoftDemo::new(options.workshop_demo));
+    }
+    if let Some(rural) = rural {
+        app.insert_resource(rural);
+    }
+    if let Some(housing) = housing {
+        app.insert_resource(housing);
+    }
+    if let Some(cellar) = cellar {
+        app.insert_resource(cellar);
+    }
+    if let Some(tour) = shop_flat {
+        app.insert_resource(tour);
+    }
+    if let Some(tour) = hall_hotel {
+        app.insert_resource(tour);
+    }
+    if let Some(hotel) = hotel {
+        app.insert_resource(hotel);
+    }
+    if let Some(motel) = motel {
+        app.insert_resource(motel);
+    }
+    if let Some(court) = court {
+        app.insert_resource(court);
+    }
+    if let Some(civic) = civic {
+        app.insert_resource(civic);
+    }
+    if let Some(fringe) = fringe {
+        app.insert_resource(fringe);
+    }
+    if let Some(compact) = compact {
+        app.insert_resource(compact);
+    }
+    if let Some(industry) = industry {
+        app.insert_resource(industry);
+    }
+    if let Some(estate) = estate {
+        app.insert_resource(estate);
+    }
+    if let Some(tract) = tract {
+        app.insert_resource(tract);
+    }
+    if let Some(dense_block) = dense_block {
+        app.insert_resource(dense_block);
+    }
+    if let Some(district) = housing_district {
+        app.insert_resource(district);
+    }
+    None
+}
+
+fn setup_demo_target(
+    mut images: ResMut<Assets<Image>>,
+    mut expedition: ResMut<Expedition>,
+    movie: Option<ResMut<native_movie::MovieCapture>>,
+) {
+    let target = images.add(Image::new_target_texture(
+        CAPTURE_WIDTH,
+        CAPTURE_HEIGHT,
+        TextureFormat::Rgba8UnormSrgb,
+        None,
+    ));
+    if let Some(mut movie) = movie {
+        movie.attach(target.clone(), &mut images);
+    }
+    expedition.capture_image = Some(target);
+}
+
+pub fn world_fxaa() -> Fxaa {
+    Fxaa {
+        edge_threshold: Sensitivity::Medium,
+        edge_threshold_min: Sensitivity::Medium,
+        ..default()
+    }
+}
+
+fn parse_present_mode(value: &str) -> Result<PresentMode, String> {
+    match value.to_ascii_lowercase().as_str() {
+        "fifo" => Ok(PresentMode::Fifo),
+        "mailbox" => Ok(PresentMode::Mailbox),
+        "immediate" => Ok(PresentMode::Immediate),
+        _ => Err(format!(
+            "Invalid present mode '{value}' (expected fifo, mailbox, or immediate)"
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn setup(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut scattering_mediums: ResMut<Assets<bevy::light::atmosphere::ScatteringMedium>>,
+    asset_server: Res<AssetServer>,
+    kit: Res<ActiveKit>,
+    expedition: Res<Expedition>,
+    visuals: Option<Res<LaunchVisuals>>,
+    quality: Option<Res<QualityTier>>,
+) {
+    let quality = quality.as_deref().copied().unwrap_or_default();
+    let visuals = visuals.as_deref().copied().unwrap_or_default();
+    let studio_camera = expedition.studio_camera_offset.is_some();
+    let render_offset = ground(expedition.render_origin);
+    let player = vehicle_rider_position(&expedition.world, expedition.render_origin)
+        .unwrap_or_else(|| explorer_position(&expedition.world) - render_offset);
+    commands.insert_resource(ViewAssets::new(&kit.0, &mut materials, &asset_server));
+    let camera = commands
+        .spawn((
+            Camera3d::default(),
+            bevy::camera::ShadowLodOrigin,
+            IsDefaultUiCamera,
+            expedition
+                .capture_image
+                .as_ref()
+                .map_or_else(RenderTarget::default, |image| {
+                    RenderTarget::Image(image.clone().into())
+                }),
+            Projection::Orthographic(OrthographicProjection {
+                scaling_mode: ScalingMode::FixedVertical {
+                    viewport_height: VIEW_HEIGHT,
+                },
+                scale: if studio_camera || expedition.zoom > 3.0 {
+                    expedition.zoom
+                } else {
+                    STANDARD_ZOOM
+                },
+                near: if studio_camera || expedition.zoom >= OVERVIEW_ZOOM {
+                    -1000.0
+                } else {
+                    0.0
+                },
+                far: 2400.0,
+                ..OrthographicProjection::default_3d()
+            }),
+            camera_pose(
+                camera_subject(&expedition, player),
+                expedition.world.player_level(),
+                expedition.view_offset(),
+            ),
+        ))
+        .id();
+    assembly_view::quality::configure_camera(
+        &mut commands,
+        camera,
+        quality,
+        &mut scattering_mediums,
+        studio_camera,
+    );
+    let sun = commands
+        .spawn((
+            subway::StreetSun,
+            assembly_view::interior_light::light_layers(),
+            DirectionalLight::default(),
+            shadow_cascade_config(if studio_camera || expedition.zoom > 3.0 {
+                expedition.zoom
+            } else {
+                STANDARD_ZOOM
+            }),
+            Transform::from_translation(
+                visuals
+                    .studio_sunlight
+                    .unwrap_or(Vec3::new(-24.0, 40.0, 19.0)),
+            )
+            .looking_at(Vec3::ZERO, Vec3::Y),
+        ))
+        .id();
+    assembly_view::quality::configure_sun(&mut commands, sun, quality, studio_camera);
+
+    #[cfg(feature = "demos")]
+    if visuals.is_tour {
+        demos::enabled::spawn_tour_vehicle(&mut commands, &mut meshes, &mut materials, player);
+        return;
+    }
+
+    if expedition.world.atlas().is_some() {
+        assembly_view::spawn_occlusion_cue(&mut commands, &mut meshes, &mut materials);
+    }
+    let explorer = commands
+        .spawn((
+            ExplorerView,
+            assembly_view::OcclusionViewer,
+            Transform::from_translation(player),
+            Visibility::Inherited,
+        ))
+        .id();
+    if expedition.world.atlas().is_none()
+        || expedition.world.generation_version()
+            >= worldgen::regional::THREE_FLAT_SHOP_REGION_GENERATOR_VERSION
+    {
+        explorer_figure::spawn(
+            &mut commands,
+            &mut meshes,
+            &mut materials,
+            explorer,
+            visuals.is_industry,
+            expedition.world.generation_version()
+                >= worldgen::regional::HOUSEPLANT_REGION_GENERATOR_VERSION,
+            (expedition.world.atlas().is_some()
+                && expedition.world.generation_version()
+                    >= worldgen::regional::SKINNED_EXPLORER_REGION_GENERATOR_VERSION)
+                .then_some(&*asset_server),
+        );
+    } else {
+        let canvas = materials.add(Color::srgb(0.82, 0.40, 0.15));
+        let boots = materials.add(Color::srgb(0.13, 0.20, 0.22));
+        let cap = materials.add(Color::srgb(0.94, 0.84, 0.58));
+        commands.entity(explorer).with_children(|body| {
+            for (size, position, material) in [
+                (
+                    Vec3::new(0.39, 0.48, 0.28),
+                    Vec3::new(0.0, 0.57, 0.0),
+                    canvas,
+                ),
+                (Vec3::new(0.29, 0.18, 0.29), Vec3::new(0.0, 0.88, 0.0), cap),
+                (
+                    Vec3::new(0.14, 0.38, 0.2),
+                    Vec3::new(-0.10, 0.21, 0.0),
+                    boots.clone(),
+                ),
+                (
+                    Vec3::new(0.14, 0.38, 0.2),
+                    Vec3::new(0.10, 0.21, 0.0),
+                    boots,
+                ),
+            ] {
+                let mut limb = body.spawn((
+                    Mesh3d(meshes.add(Cuboid::from_size(size))),
+                    MeshMaterial3d(material),
+                    Transform::from_translation(position),
+                ));
+                if visuals.is_industry {
+                    limb.insert(IndustryActor::Worker);
+                }
+            }
+        });
+    }
+    #[cfg(feature = "demos")]
+    if visuals.is_industry {
+        let vehicle =
+            demos::enabled::spawn_industry_vehicle(&mut commands, &mut meshes, &mut materials);
+        commands
+            .entity(vehicle)
+            .remove::<ExplorerView>()
+            .insert((ChildOf(explorer), IndustryActor::Vehicle));
+    }
+    commands.spawn((
+        Mesh3d(meshes.add(Cuboid::from_size(Vec3::splat(0.25)))),
+        MeshMaterial3d(materials.add(StandardMaterial {
+            base_color: Color::srgb(1.0, 0.79, 0.35),
+            emissive: LinearRgba::new(1.0, 0.58, 0.13, 1.0),
+            unlit: true,
+            ..default()
+        })),
+        Transform::from_translation(
+            ground(target(&expedition.world)) - render_offset + Vec3::Y * 1.2,
+        )
+        .with_rotation(Quat::from_euler(EulerRot::XYZ, 0.35, 0.4, 0.6)),
+        ObjectiveBeacon,
+    ));
+}
+
+pub fn target(world: &Sandbox) -> Point {
+    if world.supplies() > 0 {
+        world.relay()
+    } else {
+        world.supply()
+    }
+}
+
+#[derive(SystemParam)]
+pub struct InputContext<'w, 's> {
+    keys: Res<'w, ButtonInput<KeyCode>>,
+    text: MessageReader<'w, 's, bevy::input::keyboard::KeyboardInput>,
+    buttons: Res<'w, ButtonInput<MouseButton>>,
+    wheel: MessageReader<'w, 's, MouseWheel>,
+    window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
+    camera: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<Camera3d>>,
+}
+
+pub(crate) fn input(
+    mut commands: Commands,
+    mut context: InputContext,
+    visuals: Option<Res<LaunchVisuals>>,
+    observer: Option<Res<site_observation::Observation>>,
+    mut streaming: Option<ResMut<StreamingState>>,
+    mut expedition: ResMut<Expedition>,
+) {
+    if visuals.is_some_and(|v| v.demo_active) {
+        return;
+    }
+    if household_desk::handle(&mut expedition, &context.keys, &mut context.text) {
+        return;
+    }
+    for event in context.wheel.read() {
+        expedition.zoom = (expedition.zoom * (-event.y * 0.12).exp())
+            .clamp(0.68, OVERVIEW_ZOOM.max(expedition.zoom));
+    }
+    let keys = &context.keys;
+    if keys.just_pressed(KeyCode::KeyM) {
+        expedition.zoom = if expedition.zoom > 1.65 {
+            STANDARD_ZOOM
+        } else {
+            OVERVIEW_ZOOM
+        };
+    }
+    if keys.just_pressed(KeyCode::F5) {
+        save_expedition(&mut expedition);
+    }
+    if keys.just_pressed(KeyCode::F9) {
+        restore_with_streaming(&mut commands, &mut expedition, streaming.as_deref_mut());
+    }
+    if keys.just_pressed(KeyCode::F12) && observer.as_ref().is_none_or(|obs| !obs.profiling()) {
+        let stamp = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        screenshot(
+            &mut commands,
+            &expedition.capture_dir,
+            &format!("field-{stamp}.png"),
+        );
+        expedition.status = "Screenshot requested.".into();
+    }
+    if keys.just_pressed(KeyCode::KeyQ) {
+        if let Some(turns) = expedition.camera_turn_override {
+            expedition.camera_turn_override = Some((turns + 1) % 4);
+        } else {
+            let turns = (expedition.room_camera_turn + 1) % 4;
+            expedition.set_room_camera(turns);
+        }
+    }
+    if expedition.door_transfer.is_some() {
+        return;
+    }
+    if expedition.world.flying() {
+        if keys.just_pressed(KeyCode::KeyE) {
+            airport::interact(&mut expedition);
+        }
+        return;
+    }
+    if expedition.world.riding_airport_link().is_some()
+        || expedition.world.riding_airport_coach().is_some()
+    {
+        if keys.just_pressed(KeyCode::KeyE) {
+            airport_link::interact(&mut expedition);
+        }
+        return;
+    }
+    if expedition.world.riding_bus().is_some() {
+        if keys.just_pressed(KeyCode::KeyE) {
+            transit::interact(&mut expedition);
+        }
+        return;
+    }
+    if expedition.world.riding_train().is_some() {
+        if keys.just_pressed(KeyCode::KeyE) {
+            rail::interact(&mut expedition);
+        }
+        return;
+    }
+    if expedition.world.riding_hotel_escalator() {
+        return;
+    }
+    if expedition.world.subway_lift_rider().is_some() {
+        use sandbox_world::subway_lift::LiftAction;
+        let level = expedition.world.player_level();
+        if let Some(floor) = [
+            (KeyCode::Digit0, 0),
+            (KeyCode::Digit1, -1),
+            (KeyCode::Digit2, -2),
+        ]
+        .into_iter()
+        .find_map(|(key, floor)| keys.just_pressed(key).then_some(floor))
+        {
+            subway::operate(&mut expedition, LiftAction::Select(floor));
+        } else if keys.just_pressed(KeyCode::PageUp) {
+            subway::operate(&mut expedition, LiftAction::Select(level.saturating_add(1)));
+        } else if keys.just_pressed(KeyCode::PageDown) {
+            subway::operate(&mut expedition, LiftAction::Select(level.saturating_sub(1)));
+        } else if keys.just_pressed(KeyCode::KeyE) {
+            subway::operate(&mut expedition, LiftAction::Exit);
+        }
+        return;
+    }
+    if expedition.world.hospital_lift_rider().is_some() {
+        use sandbox_world::hospital_lift::LiftAction;
+        let level = expedition.world.player_level();
+        let selected = [
+            KeyCode::Digit0,
+            KeyCode::Digit1,
+            KeyCode::Digit2,
+            KeyCode::Digit3,
+            KeyCode::Digit4,
+            KeyCode::Digit5,
+            KeyCode::Digit6,
+            KeyCode::Digit7,
+            KeyCode::Digit8,
+            KeyCode::Digit9,
+        ]
+        .into_iter()
+        .position(|digit| keys.just_pressed(digit))
+        .map(|digit| digit as i8);
+        if let Some(floor) = selected {
+            operate_hospital_lift(&mut expedition, LiftAction::Select(floor));
+        } else if keys.just_pressed(KeyCode::PageUp) {
+            operate_hospital_lift(&mut expedition, LiftAction::Select(level.saturating_add(1)));
+        } else if keys.just_pressed(KeyCode::PageDown) {
+            operate_hospital_lift(&mut expedition, LiftAction::Select(level.saturating_sub(1)));
+        } else if keys.just_pressed(KeyCode::KeyE) {
+            operate_hospital_lift(&mut expedition, LiftAction::Exit);
+        }
+        return;
+    }
+    if expedition.world.atlas().is_some()
+        && (keys.just_pressed(KeyCode::PageUp) || keys.just_pressed(KeyCode::PageDown))
+    {
+        let ascending = keys.just_pressed(KeyCode::PageUp);
+        if !begin_stair(&mut expedition, ascending) {
+            expedition.status = "Stand on a stair landing to change floors.".into();
+        }
+    }
+    if keys.just_pressed(KeyCode::KeyL) {
+        let p = expedition.world.player();
+        let result = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .find_map(|(dx, dy)| expedition.world.toggle_door_lock(offset(p, dx, dy)));
+        expedition.status = match result {
+            Some(true) => "Locked the door.",
+            Some(false) => "Unlocked the door.",
+            None => "Stand on the private side of a closed guest or bathroom door.",
+        }
+        .into();
+    }
+    if keys.just_pressed(KeyCode::KeyF) {
+        home_activity::keyboard(&mut expedition);
+    }
+    if keys.just_pressed(KeyCode::KeyB) {
+        operate_curtain(&mut expedition, None);
+    }
+    television::keyboard(keys, &mut expedition);
+    if keys.just_pressed(KeyCode::KeyP) {
+        houseplants::interact(&mut expedition, None);
+    }
+    if keys.just_pressed(KeyCode::KeyX) {
+        pottery::cancel(&mut expedition);
+    }
+    if keys.just_pressed(KeyCode::KeyJ) {
+        expedition.path.clear();
+        expedition.status = if expedition.world.player_bed_rest().is_some() {
+            if expedition.world.leave_bed() {
+                "Stood up."
+            } else {
+                "The aisle is occupied."
+            }
+        } else if expedition.world.rest_on_adjacent_bed() {
+            "Resting on the bed."
+        } else {
+            "Stand beside a free guest bed to sit down."
+        }
+        .into();
+    }
+    if keys.just_pressed(KeyCode::KeyG)
+        && expedition.world.generation_version()
+            >= worldgen::regional::MEDICAL_STRETCHER_REGION_GENERATOR_VERSION
+    {
+        stretcher::toggle_grip(&mut expedition);
+    }
+    if keys.just_pressed(KeyCode::KeyE)
+        && airport_link::interact(&mut expedition).is_none()
+        && airport::interact(&mut expedition).is_none()
+        && transit::interact(&mut expedition).is_none()
+        && rail::interact(&mut expedition).is_none()
+        && !subway::interact(&mut expedition)
+        && !interact_hospital_lift(&mut expedition)
+        && !board_hotel_escalator(&mut expedition)
+        && hotel_reception::interact(&mut expedition).is_none()
+        && bank_service::interact(&mut expedition).is_none()
+        && pottery::interact(&mut expedition).is_none()
+        && postal::interact(&mut expedition).is_none()
+        && oilseed::interact(&mut expedition).is_none()
+        && construction::interact(&mut expedition).is_none()
+        && preserves_market::interact(&mut expedition).is_none()
+        && corrugated::interact(&mut expedition).is_none()
+        && laundry::interact(&mut expedition).is_none()
+        && library_print::interact(&mut expedition).is_none()
+    {
+        let player = expedition.world.player();
+        let objective = target(&expedition.world);
+        let target_pt = if expedition.world.player_level() == 0 && manhattan(player, objective) <= 1
+        {
+            Some(objective)
+        } else {
+            expedition
+                .world
+                .works_loading_control_in_reach()
+                .or_else(|| hotel_reception::locked_suite(&expedition.world).map(|at| at.point))
+                .or_else(|| {
+                    [
+                        player,
+                        offset(player, 1, 0),
+                        offset(player, -1, 0),
+                        offset(player, 0, 1),
+                        offset(player, 0, -1),
+                    ]
+                    .into_iter()
+                    .find(|point| {
+                        matches!(
+                            expedition.world.interaction_feature(*point),
+                            Some(Feature::Door | Feature::Supply | Feature::Relay)
+                        )
+                    })
+                })
+        };
+        if let Some(point) = target_pt {
+            interact(&mut expedition, point);
+        } else {
+            expedition.status = "Move beside a door, cache, or relay to interact.".into();
+        }
+    }
+    if context.buttons.just_pressed(MouseButton::Right)
+        && let (Ok(window), Ok((camera, transform))) =
+            (context.window.single(), context.camera.single())
+        && let Some(cursor) = window.cursor_position()
+        && let Ok(ray) = camera.viewport_to_world(transform, cursor)
+        && let Some(point) = cursor_ground(&expedition, ray)
+    {
+        if keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+            && expedition.world.generation_version()
+                >= worldgen::regional::HOUSEHOLD_ACTIVITY_REGION_GENERATOR_VERSION
+        {
+            let at = worldgen::storeys::StoreyPosition {
+                point,
+                level: expedition.world.player_level(),
+            };
+            home_activity::use_at(&mut expedition, at, None);
+            return;
+        }
+        if expedition.world.player_level() > 0
+            && expedition.world.generation_version()
+                >= worldgen::regional::UPPER_FRONTAGE_REGION_GENERATOR_VERSION
+            && (keys.pressed(KeyCode::AltLeft) || keys.pressed(KeyCode::AltRight))
+        {
+            operate_curtain(&mut expedition, Some(point));
+            return;
+        }
+        if keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight) {
+            houseplants::interact(&mut expedition, Some(point));
+            return;
+        }
+        if expedition.world.rest_on_bed(point) {
+            expedition.path.clear();
+            expedition.status = "Resting on the selected bed.".into();
+            return;
+        }
+        let approach = expedition.world.interaction_feature(point) == Some(Feature::Door)
+            && if manhattan(expedition.world.player(), point) == 1 {
+                !expedition
+                    .world
+                    .can_step_between(expedition.world.player(), point)
+            } else {
+                !expedition
+                    .world
+                    .door_open_at(worldgen::storeys::StoreyPosition {
+                        point,
+                        level: expedition.world.player_level(),
+                    })
+            };
+        set_route(&mut expedition, point, approach);
+    }
+}
+
+/// When rendered position and logical player tile sit diagonally across a 90° bend whose
+/// inner corner is blocked, return the shared passable cardinal corner tile center so smooth
+/// interpolation never slices diagonally through wall corners, door jambs, or furniture.
+pub(crate) fn blocked_corner_pivot(world: &Sandbox, prev: Point, cur: Point) -> Option<Point> {
+    let dx = cur.x - prev.x;
+    let dy = cur.y - prev.y;
+    if dx.abs() != 1 || dy.abs() != 1 {
+        return None;
+    }
+    let a = Point::new(cur.x, prev.y);
+    let b = Point::new(prev.x, cur.y);
+    let a_ok = world.can_step_between(prev, a) && world.can_step_between(a, cur);
+    let b_ok = world.can_step_between(prev, b) && world.can_step_between(b, cur);
+    match (a_ok, b_ok) {
+        (true, false) => Some(a),
+        (false, true) => Some(b),
+        _ => None,
+    }
+}
+
+/// Clamp a continuous XZ walker coordinate (relative to `render_origin`) so a circular shoulder
+/// capsule of `radius` metres clears blocked cardinal tile edges and solid diagonal corner posts.
+pub(crate) fn clamp_walk_xz(world: &Sandbox, render_origin: Point, xz: Vec2, radius: f32) -> Vec2 {
+    let cell = render_cell(render_origin, Vec3::new(xz.x, 0.0, xz.y));
+    let center = (ground(cell) - ground(render_origin)).xz();
+    let max_off = (0.5 - radius).clamp(0.05, 0.48);
+    let mut lx = xz.x - center.x;
+    let mut lz = xz.y - center.y;
+    if lx > max_off && !world.can_step_between(cell, Point::new(cell.x + 1, cell.y)) {
+        lx = max_off;
+    } else if lx < -max_off && !world.can_step_between(cell, Point::new(cell.x - 1, cell.y)) {
+        lx = -max_off;
+    }
+    if lz > max_off && !world.can_step_between(cell, Point::new(cell.x, cell.y + 1)) {
+        lz = max_off;
+    } else if lz < -max_off && !world.can_step_between(cell, Point::new(cell.x, cell.y - 1)) {
+        lz = -max_off;
+    }
+    for sx in [-1_i32, 1] {
+        for sz in [-1_i32, 1] {
+            let sxf = sx as f32;
+            let szf = sz as f32;
+            let dx = lx - sxf * 0.5;
+            let dz = lz - szf * 0.5;
+            let dist_sq = dx * dx + dz * dz;
+            if dist_sq < radius * radius {
+                let nx = Point::new(cell.x + sx, cell.y);
+                let nz = Point::new(cell.x, cell.y + sz);
+                let diag = Point::new(cell.x + sx, cell.y + sz);
+                let open_corner = world.is_walkable(diag)
+                    && world.can_step_between(cell, nx)
+                    && world.can_step_between(cell, nz)
+                    && world.can_step_between(nx, diag)
+                    && world.can_step_between(nz, diag);
+                if !open_corner {
+                    let dist = dist_sq.sqrt();
+                    if dist > 1e-4 {
+                        lx = sxf * 0.5 + (dx / dist) * radius;
+                        lz = szf * 0.5 + (dz / dist) * radius;
+                    } else {
+                        lx = sxf * max_off;
+                        lz = szf * max_off;
+                    }
+                }
+            }
+        }
+    }
+    center + Vec2::new(lx.clamp(-0.49, 0.49), lz.clamp(-0.49, 0.49))
+}
+
+pub(crate) fn can_round_corner(
+    world: &Sandbox,
+    prev_tile: Point,
+    cur_tile: Point,
+    next_tile: Point,
+) -> bool {
+    if prev_tile == cur_tile || manhattan(cur_tile, next_tile) != 1 {
+        return false;
+    }
+    if !world.can_step_between(cur_tile, next_tile) {
+        return false;
+    }
+    let diag = Point::new(
+        prev_tile.x + (next_tile.x - cur_tile.x),
+        prev_tile.y + (next_tile.y - cur_tile.y),
+    );
+    if diag == cur_tile || diag == prev_tile || diag == next_tile {
+        return false;
+    }
+    world.is_walkable(diag)
+        && world.can_step_between(prev_tile, cur_tile)
+        && world.can_step_between(prev_tile, diag)
+        && world.can_step_between(diag, next_tile)
+}
+
+pub fn cursor_ground(expedition: &Expedition, ray: Ray3d) -> Option<Point> {
+    let world = &expedition.world;
+    let origin = expedition.render_origin;
+    let elevation = explorer_elevation(world);
+    let plane = ray.intersect_plane(Vec3::Y * elevation, InfinitePlane3d::new(Vec3::Y))?;
+    let distance = if world.player_level() == 0 {
+        terrain_hit_distance(ray, plane, |point| {
+            terrain_y(world, origin, point.x, point.z)
+        })
+    } else {
+        plane
+    };
+    let hit = ray.get_point(distance);
+    hit.is_finite().then(|| render_cell(origin, hit))
+}
+
+pub fn render_cell(origin: Point, at: Vec3) -> Point {
+    Point::new(
+        origin.x + at.x.round() as i32,
+        origin.y + at.z.round() as i32,
+    )
+}
+
+pub fn terrain_hit_distance(ray: Ray3d, flat: f32, height: impl Fn(Vec3) -> f32) -> f32 {
+    if ray.direction.y >= -1e-4 {
+        return flat;
+    }
+    let min = ((flat - assembly_view::MAX_COASTAL_RELIEF / -ray.direction.y) - 0.5).max(0.0);
+    let max = flat.max(min);
+    let clearance = |t| {
+        let point = ray.get_point(t);
+        point.y - height(point)
+    };
+    let steps = (((max - min) * 2.0).ceil() as usize).clamp(4, 32);
+    let mut prev_t = min;
+    if clearance(prev_t) <= 0.0 {
+        return prev_t;
+    }
+    for i in 1..=steps {
+        let next_t = min + (max - min) * i as f32 / steps as f32;
+        if clearance(next_t) <= 0.0 {
+            let mut lo = prev_t;
+            let mut hi = next_t;
+            for _ in 0..8 {
+                let mid = (lo + hi) * 0.5;
+                if clearance(mid) > 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return (lo + hi) * 0.5;
+        }
+        prev_t = next_t;
+    }
+    flat
+}
+
+fn operate_curtain(expedition: &mut Expedition, target: Option<Point>) -> Option<bool> {
+    let closed = match target {
+        Some(point) => expedition.world.toggle_upper_curtain_at(point),
+        None => expedition.world.toggle_nearby_curtain(),
+    };
+    expedition.status = match closed {
+        Some(true) => "Drew the curtains.",
+        Some(false) => "Opened the curtains.",
+        None => "Stand beside a curtained window on the room side.",
+    }
+    .into();
+    if let Some(closed) = closed
+        && expedition.world.player_level() > 0
+    {
+        sound(expedition, footfall_audio::Cue::Curtain { closing: closed });
+    }
+    closed
+}
+
+fn interact_hospital_lift(expedition: &mut Expedition) -> bool {
+    use sandbox_world::hospital_lift::{LiftAction, LiftPhase};
+    let Some(hospital) = expedition.world.nearby_hospital_lift() else {
+        return false;
+    };
+    let ready = expedition
+        .world
+        .hospital_lift_status(hospital)
+        .is_some_and(|status| {
+            status.floor == expedition.world.player_level() && status.phase == LiftPhase::Open
+        });
+    operate_hospital_lift(
+        expedition,
+        if ready {
+            LiftAction::Board
+        } else {
+            LiftAction::Call
+        },
+    );
+    true
+}
+
+pub fn operate_hospital_lift(
+    expedition: &mut Expedition,
+    action: sandbox_world::hospital_lift::LiftAction,
+) -> bool {
+    use sandbox_world::hospital_lift::LiftAction;
+    if !expedition.world.operate_hospital_lift(action) {
+        expedition.status = match action {
+            LiftAction::Exit => "Wait for the car to dock and the landing to clear.",
+            LiftAction::Select(_) => "Select a served floor while the car is docked.",
+            LiftAction::Board => "Wait for the doors. Park the stretcher before boarding.",
+            LiftAction::Call => "Stand at the service-lift call point.",
+        }
+        .into();
+        return false;
+    }
+    expedition.path.clear();
+    expedition.stair_motion = None;
+    expedition.status = match action {
+        LiftAction::Call => "Lift called. Press E at the open doors to board.".into(),
+        LiftAction::Board => "Service lift. Number keys select a served floor. E exits.".into(),
+        LiftAction::Select(level) => format!("Service lift travelling to level {level}."),
+        LiftAction::Exit => "Left the service lift.".into(),
+    };
+    true
+}
+
+pub fn explorer_elevation(world: &Sandbox) -> f32 {
+    if let Some(y) = subway::elevation(world) {
+        return y;
+    }
+    if let Some(status) = world
+        .hospital_lift_rider()
+        .and_then(|id| world.hospital_lift_status(id))
+    {
+        return assembly_view::hospital_lift::car_elevation(&status) + assembly_view::FLOOR;
+    }
+    world.active_building_kind().map_or(0.0, |kind| {
+        assembly_view::storey_elevation(kind, world.player_level())
+    })
+}
+
+pub fn board_hotel_escalator(expedition: &mut Expedition) -> bool {
+    if expedition.stair_motion.is_some() || !expedition.world.board_hotel_escalator() {
+        return false;
+    }
+    expedition.path.clear();
+    expedition.camera_focus = None;
+    expedition.status = "Riding to the transfer concourse.".into();
+    true
+}
+
+pub fn vehicle_rider_position(world: &Sandbox, origin: Point) -> Option<Vec3> {
+    airport_link::rider_position(world, origin)
+        .or_else(|| transit::rider_position(world, origin))
+        .or_else(|| rail::rider_position(world, origin))
+        .or_else(|| surface_rail::rider_position(world, origin))
+        .or_else(|| parking::car_or_rv_rider_position(world, origin))
+        .or_else(|| airport::airplane_rider_position(world, origin))
+        .or_else(|| ferry::rider_position(world, origin))
+        .or_else(|| assembly_view::hotel_escalator::rider_position(world, origin))
+}
+
+pub fn vehicle_seat_heading(world: &Sandbox) -> Option<f32> {
+    let fwd = airport_link::rider_forward(world)
+        .or_else(|| transit::rider_forward(world))
+        .or_else(|| rail::rider_forward(world))
+        .or_else(|| surface_rail::rider_forward(world))
+        .or_else(|| parking::car_or_rv_rider_forward(world))
+        .or_else(|| airport::airplane_rider_forward(world))
+        .or_else(|| ferry::rider_forward(world))?;
+    Some(fwd[0].atan2(fwd[1]))
+}
+
+pub fn explorer_position(world: &Sandbox) -> Vec3 {
+    if let Some(position) = vehicle_rider_position(world, Point::new(0, 0)) {
+        return position;
+    }
+    let mut at = ground(world.player()) + Vec3::Y * explorer_elevation(world);
+    if let Some(plan) = world.active_building_plan()
+        && let sandbox_world::WorldSource::Region(region) = world.worldgen()
+        && region.features().pcg_v2
+    {
+        if let Some(pad) = region.parcel_pad_at(plan.id) {
+            at.y += pad.pad_cm as f32 * 0.01;
+        } else if world.player_level() == 0 {
+            at.y += terrain_y(world, world.player(), 0., 0.);
+        }
+    } else if world.player_level() == 0 {
+        at.y += terrain_y(world, world.player(), 0., 0.);
+    }
+    if let Some(work) = world.player_home_activity() {
+        use worldgen::furnishing::activity::ActivityKind;
+        let offset = match work.kind {
+            ActivityKind::Study => 0.17,
+            ActivityKind::Music => 0.21,
+            ActivityKind::Dining => 0.14,
+        };
+        let [dx, dz] = match work.facing % 4 {
+            0 => [0.0f32, -1.0],
+            1 => [1.0, 0.0],
+            2 => [0.0, 1.0],
+            _ => [-1.0, 0.0],
+        };
+        at += Vec3::new(dx * offset, 0.0, dz * offset);
+    }
+    if let Some(rest) = world.player_bed_rest() {
+        let _ = rest;
+        at += Vec3::Y * 0.18;
+    }
+    at
+}
+
+pub fn begin_stair(expedition: &mut Expedition, ascending: bool) -> bool {
+    let start_level = expedition.world.player_level();
+    let start = explorer_position(&expedition.world);
+    let was_subway = expedition.world.active_subway_station().is_some();
+    if !expedition.world.use_stairs(ascending) {
+        return false;
+    }
+    let end = explorer_position(&expedition.world);
+    expedition.path.clear();
+    let next_level = expedition.world.player_level();
+    let profiled_flight = expedition.world.generation_version()
+        >= worldgen::regional::RESIDENTIAL_FRONT_WALK_REGION_GENERATOR_VERSION
+        && (start.x != end.x || start.z != end.z);
+    let subway_flight = was_subway || expedition.world.active_subway_station().is_some();
+    expedition.stair_motion = Some(StairMotion {
+        start,
+        end,
+        progress: 0.0,
+        profiled_flight,
+        subway_flight,
+        frame_at_half: false,
+    });
+    expedition.status = if subway_flight {
+        subway::level_name(next_level).into()
+    } else if next_level == -1 {
+        "Descended into the cellar.".into()
+    } else if start_level < 0 && next_level == 0 {
+        "Returned to ground floor.".into()
+    } else {
+        format!("Floor {}.", next_level + 1)
+    };
+    true
+}
+
+pub fn offset(point: Point, dx: i32, dy: i32) -> Point {
+    Point::new(point.x.saturating_add(dx), point.y.saturating_add(dy))
+}
+
+pub fn camera_pose(focus: Vec3, level: i8, viewing_offset: Option<Vec3>) -> Transform {
+    let offset = viewing_offset.unwrap_or(if level < 0 {
+        CELLAR_CAMERA_OFFSET
+    } else {
+        CAMERA_OFFSET
+    });
+    Transform::from_translation(focus + offset).looking_at(focus, Vec3::Y)
+}
+
+pub fn manhattan(a: Point, b: Point) -> u32 {
+    a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y))
+}
+
+pub fn route(world: &Sandbox, to: Point, adjacent: bool) -> Option<VecDeque<Point>> {
+    if let Some(path) = civic_walk(world, to, adjacent) {
+        return Some(path);
+    }
+    let start = world.player();
+    let goal = |p: Point| {
+        if adjacent {
+            manhattan(p, to) == 1 && world.can_step_between(p, to)
+        } else {
+            p == to
+        }
+    };
+    if goal(start) {
+        return Some(VecDeque::new());
+    }
+    let mut queue = VecDeque::from([start]);
+    let mut came_from = std::collections::HashMap::from([(start, start)]);
+    while let Some(current) = queue.pop_front() {
+        if goal(current) {
+            let mut path = VecDeque::new();
+            let mut step = current;
+            while step != start {
+                path.push_front(step);
+                step = came_from[&step];
+            }
+            return Some(path);
+        }
+        if came_from.len() >= 16_384 {
+            continue;
+        }
+        for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+            let next = offset(current, dx, dy);
+            if !came_from.contains_key(&next) && world.can_step_between(current, next) {
+                came_from.insert(next, current);
+                queue.push_back(next);
+            }
+        }
+    }
+    None
+}
+
+pub fn civic_walk(world: &Sandbox, to: Point, adjacent: bool) -> Option<VecDeque<Point>> {
+    use worldgen::regional::CIVIC_CROSSING_REGION_GENERATOR_VERSION;
+    let worldgen = world.worldgen();
+    let sandbox_world::WorldSource::Region(region) = worldgen else {
+        return None;
+    };
+    if region.version() < CIVIC_CROSSING_REGION_GENERATOR_VERSION
+        || world.player_level() != 0
+        || adjacent
+    {
+        return None;
+    }
+    let from = world.player();
+    for district in region.urban_districts() {
+        let Some(fit) = district.civic_crossing() else {
+            continue;
+        };
+        if [
+            fit.postal_sidewalk,
+            fit.fieldhouse_sidewalk,
+            fit.bus_boarding,
+        ]
+        .contains(&from)
+            && [
+                fit.postal_sidewalk,
+                fit.fieldhouse_sidewalk,
+                fit.bus_boarding,
+            ]
+            .contains(&to)
+            && let Some(path) = route_civic_crossing(world, from, to, &fit.crossing)
+        {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn civic_route_between(world: &Sandbox, from: Point, to: Point) -> Option<VecDeque<Point>> {
+    let mut best: Option<VecDeque<Point>> = None;
+    for padding in [8, 24] {
+        let Some(candidate) = civic_route_in_rectangle(world, from, to, padding) else {
+            continue;
+        };
+        let keep = best
+            .as_ref()
+            .is_none_or(|current| candidate.len() < current.len());
+        if keep {
+            best = Some(candidate);
+        }
+    }
+    best
+}
+
+pub fn route_between(
+    from: Point,
+    to: Point,
+    adjacent: bool,
+    mut passable: impl FnMut(Point) -> bool,
+) -> Option<VecDeque<Point>> {
+    let at_goal = |p: Point| {
+        if adjacent {
+            manhattan(p, to) == 1
+        } else {
+            p == to
+        }
+    };
+    if at_goal(from) {
+        return Some(VecDeque::new());
+    }
+    let mut queue = VecDeque::from([from]);
+    let mut came_from = std::collections::HashMap::from([(from, from)]);
+    while let Some(current) = queue.pop_front() {
+        if at_goal(current) {
+            let mut path = VecDeque::new();
+            let mut step = current;
+            while step != from {
+                path.push_front(step);
+                step = came_from[&step];
+            }
+            return Some(path);
+        }
+        if came_from.len() >= 16_384 {
+            continue;
+        }
+        for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+            let next = offset(current, dx, dy);
+            if !came_from.contains_key(&next) && passable(next) {
+                came_from.insert(next, current);
+                queue.push_back(next);
+            }
+        }
+    }
+    None
+}
+
+pub fn route_crossings(
+    from: Point,
+    to: Point,
+    adjacent: bool,
+    mut passable: impl FnMut(Point, Point) -> bool,
+) -> Option<VecDeque<Point>> {
+    let at_goal = |p: Point, pass: &mut dyn FnMut(Point, Point) -> bool| {
+        if adjacent {
+            manhattan(p, to) == 1 && pass(p, to)
+        } else {
+            p == to
+        }
+    };
+    if at_goal(from, &mut passable) {
+        return Some(VecDeque::new());
+    }
+    let mut queue = VecDeque::from([from]);
+    let mut came_from = std::collections::HashMap::from([(from, from)]);
+    while let Some(current) = queue.pop_front() {
+        if at_goal(current, &mut passable) {
+            let mut path = VecDeque::new();
+            let mut step = current;
+            while step != from {
+                path.push_front(step);
+                step = came_from[&step];
+            }
+            return Some(path);
+        }
+        if came_from.len() >= 16_384 {
+            continue;
+        }
+        for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+            let next = offset(current, dx, dy);
+            if !came_from.contains_key(&next) && passable(current, next) {
+                came_from.insert(next, current);
+                queue.push_back(next);
+            }
+        }
+    }
+    None
+}
+
+fn route_civic_crossing(
+    world: &Sandbox,
+    from: Point,
+    to: Point,
+    crossing: &worldgen::regional::UrbanCrossing,
+) -> Option<VecDeque<Point>> {
+    let mut best: Option<VecDeque<Point>> = None;
+    for end in crossing.road_cells() {
+        let Some(mut first) = civic_route_between(world, from, end) else {
+            continue;
+        };
+        let Some(rest) = civic_route_between(world, end, to) else {
+            continue;
+        };
+        first.extend(rest);
+        let keep = best
+            .as_ref()
+            .is_none_or(|current| first.len() < current.len());
+        if keep {
+            best = Some(first);
+        }
+    }
+    best
+}
+
+fn civic_route_in_rectangle(
+    world: &Sandbox,
+    from: Point,
+    to: Point,
+    padding: i32,
+) -> Option<VecDeque<Point>> {
+    let min_x = from.x.min(to.x) - padding;
+    let max_x = from.x.max(to.x) + padding;
+    let min_y = from.y.min(to.y) - padding;
+    let max_y = from.y.max(to.y) + padding;
+    let mut queue = VecDeque::from([from]);
+    let mut came_from = std::collections::HashMap::from([(from, from)]);
+    while let Some(current) = queue.pop_front() {
+        if current == to {
+            let mut path = VecDeque::new();
+            let mut step = to;
+            while step != from {
+                path.push_front(step);
+                step = came_from[&step];
+            }
+            return Some(path);
+        }
+        for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+            let next = Point::new(current.x + dx, current.y + dy);
+            if next.x < min_x || next.x > max_x || next.y < min_y || next.y > max_y {
+                continue;
+            }
+            if !came_from.contains_key(&next) && world.can_step_between(current, next) {
+                came_from.insert(next, current);
+                queue.push_back(next);
+            }
+        }
+    }
+    None
+}
+
+pub fn route_in_rectangle(
+    from: Point,
+    to: Point,
+    adjacent: bool,
+    bounds: [i32; 4],
+    mut passable: impl FnMut(Point, Point) -> bool,
+) -> Option<VecDeque<Point>> {
+    let [min_x, max_x, min_y, max_y] = bounds;
+    let at_goal = |p: Point| {
+        if adjacent {
+            manhattan(p, to) == 1
+        } else {
+            p == to
+        }
+    };
+    if at_goal(from) {
+        return Some(VecDeque::new());
+    }
+    let mut queue = VecDeque::from([from]);
+    let mut came_from = std::collections::HashMap::from([(from, from)]);
+    while let Some(current) = queue.pop_front() {
+        if at_goal(current) {
+            let mut path = VecDeque::new();
+            let mut step = current;
+            while step != from {
+                path.push_front(step);
+                step = came_from[&step];
+            }
+            return Some(path);
+        }
+        for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
+            let next = offset(current, dx, dy);
+            if next.x < min_x || next.x > max_x || next.y < min_y || next.y > max_y {
+                continue;
+            }
+            if !came_from.contains_key(&next) && passable(current, next) {
+                came_from.insert(next, current);
+                queue.push_back(next);
+            }
+        }
+    }
+    None
+}
+
+pub fn set_route(expedition: &mut Expedition, to: Point, adjacent: bool) -> bool {
+    let Some(path) = route(&expedition.world, to, adjacent) else {
+        expedition.status = "No clear path to that location.".into();
+        return false;
+    };
+    expedition.path = path;
+    expedition.status = "Moving to selected point.".into();
+    true
+}
+
+pub(crate) fn sound(expedition: &mut Expedition, cue: footfall_audio::Cue) {
+    let inside = expedition
+        .world
+        .on_service_roof()
+        .then_some(0.)
+        .or_else(|| {
+            expedition
+                .world
+                .shop_sound_fields()
+                .map(|s| s.inside_fraction)
+        })
+        .or_else(|| expedition.world.clinical_inside_fraction())
+        .or_else(|| expedition.world.cinema_inside_fraction())
+        .or_else(|| expedition.world.works_inside_fraction())
+        .or_else(|| expedition.world.mill_inside_fraction())
+        .or_else(|| expedition.world.hotel_inside_fraction());
+    expedition
+        .sounds
+        .push(footfall_audio::Sound::new(cue, inside));
+}
+
+pub fn interact(expedition: &mut Expedition, point: Point) -> ActionResult {
+    let loading = expedition.world.is_works_loading_action(point);
+    let result = expedition.world.interact(point);
+    match result {
+        ActionResult::DoorOpened if !loading => sound(expedition, footfall_audio::Cue::Open),
+        ActionResult::DoorClosed if !loading => sound(expedition, footfall_audio::Cue::Close),
+        ActionResult::HotelCheckIn(sandbox_world::hotel_reception::CheckIn::Assigned(_)) => {
+            sound(expedition, footfall_audio::Cue::BankPaper)
+        }
+        _ => {}
+    }
+    expedition.status = match result {
+        ActionResult::DoorOpened if loading => "Loading shutter opened.",
+        ActionResult::DoorClosed if loading => "Loading shutter closed.",
+        ActionResult::DoorOccupied if loading => "Keep the loading bay clear of people and carts.",
+        ActionResult::DoorOpened => "Door opened.",
+        ActionResult::DoorClosed => "Door closed.",
+        ActionResult::SupplyCollected => "Relay battery recovered. Follow the road to the relay.",
+        ActionResult::RelayActivated => "Relay online. You can keep exploring this world.",
+        ActionResult::NeedsSupply => "The relay needs a battery from the outpost.",
+        ActionResult::AlreadyActive => "The relay is already online.",
+        ActionResult::EmptyCache => "This cache has already been searched.",
+        ActionResult::NoFeature => "There is nothing to interact with here.",
+        ActionResult::OutOfReach => "Move closer to interact.",
+        ActionResult::DoorLocked => "The door is locked.",
+        ActionResult::DoorOccupied => "Step clear before closing the door.",
+        ActionResult::HotelCheckIn(outcome) => hotel_reception::status(outcome),
+    }
+    .into();
+    let exterior_flat_door = expedition.world.player_level() == 1
+        && matches!(result, ActionResult::DoorOpened | ActionResult::DoorClosed)
+        && expedition.world.active_shop_access().is_some_and(|a| {
+            a.kind == worldgen::regional::ShopAccessKind::ExteriorStair
+                && a.dwelling_doors()
+                    .chain(a.gallery_hall_door)
+                    .any(|d| d.point == point)
+        });
+    if !loading
+        && (expedition.world.player_level() == 0 || exterior_flat_door)
+        && matches!(
+            result,
+            ActionResult::DoorOpened
+                | ActionResult::DoorClosed
+                | ActionResult::SupplyCollected
+                | ActionResult::RelayActivated
+        )
+    {
+        expedition.dirty.extend([
+            point.chunk(),
+            offset(point, 1, 0).chunk(),
+            offset(point, -1, 0).chunk(),
+            offset(point, 0, 1).chunk(),
+            offset(point, 0, -1).chunk(),
+        ]);
+    }
+    result
+}
+
+pub(crate) fn move_explorer(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    visuals: Option<Res<LaunchVisuals>>,
+    mut expedition: ResMut<Expedition>,
+) {
+    let demo_active = visuals.is_some_and(|v| v.demo_active);
+    if expedition.desk_draft.is_some()
+        || expedition.world.riding_hotel_escalator()
+        || expedition.world.riding_bus().is_some()
+        || expedition.world.riding_airport_link().is_some()
+        || expedition.world.riding_airport_coach().is_some()
+        || expedition.world.riding_train().is_some()
+        || expedition.world.flying()
+        || expedition.world.subway_lift_rider().is_some()
+        || expedition.door_transfer.is_some()
+    {
+        return;
+    }
+    expedition.step_cooldown -= time.delta_secs();
+    if expedition.step_cooldown > 0.0 {
+        return;
+    }
+    if !demo_active && expedition.world.held_stretcher().is_some() {
+        if keys.pressed(KeyCode::KeyW) {
+            stretcher::drive(&mut expedition, true);
+            return;
+        }
+        if keys.pressed(KeyCode::KeyS) {
+            stretcher::drive(&mut expedition, false);
+            return;
+        }
+    }
+    let player = expedition.world.player();
+    let manual = [
+        (KeyCode::KeyW, 0, -1),
+        (KeyCode::KeyS, 0, 1),
+        (KeyCode::KeyA, -1, 0),
+        (KeyCode::KeyD, 1, 0),
+    ];
+    let movement = if let Some((_, dx, dy)) = manual
+        .into_iter()
+        .find(|(key, _, _)| !demo_active && keys.pressed(*key))
+    {
+        expedition.path.clear();
+        Some((dx, dy))
+    } else {
+        expedition
+            .path
+            .pop_front()
+            .map(|next| (next.x - player.x, next.y - player.y))
+    };
+    if let Some((dx, dy)) = movement {
+        expedition.step_cooldown = STEP_SECONDS;
+        if expedition.world.step(dx, dy) {
+            let point = expedition.world.player();
+            let alternate = (point.x ^ point.y) & 1 != 0;
+            let cue = footfall_audio::Cue::step(
+                expedition.world.tile(point).terrain,
+                expedition.world.player_level(),
+                alternate,
+            )
+            .on_surface(
+                expedition
+                    .world
+                    .on_service_roof()
+                    .then_some("Concrete")
+                    .or_else(|| expedition.world.pottery_step_surface())
+                    .or_else(|| expedition.world.rear_shop_surface())
+                    .or_else(|| expedition.world.clinical_step_surface())
+                    .or_else(|| expedition.world.cinema_step_surface())
+                    .or_else(|| expedition.world.works_step_surface())
+                    .or_else(|| expedition.world.mill_step_surface())
+                    .or_else(|| subway::step_surface(&expedition.world))
+                    .or_else(|| expedition.world.gallery_motel_step_surface()),
+                alternate,
+            );
+            sound(&mut expedition, cue);
+            expedition.visited.insert(point.chunk());
+            if demo_active {
+                expedition.distance_walked += 1;
+            }
+        } else if !expedition.path.is_empty() {
+            expedition.path.clear();
+            expedition.status = "The route is blocked.".into();
+        }
+    }
+}
+
+pub fn regional_exploration(expedition: &Expedition, objective_distance: u32) -> bool {
+    expedition.ordinary_play && expedition.world.atlas().is_some() && objective_distance > 192
+}
+
+pub fn resident_zoom(player: Point, focus: Vec3, requested: f32) -> f32 {
+    let at = ground(player);
+    let away = (focus - at).xz().length();
+    if away > 18.0 {
+        requested.max(STANDARD_ZOOM)
+    } else {
+        requested
+    }
+}
+
+pub fn camera_subject(expedition: &Expedition, player: Vec3) -> Vec3 {
+    let focus = expedition.camera_focus.unwrap_or(player);
+    if expedition.studio_camera_offset.is_some() {
+        focus
+    } else {
+        focus.clamp(player - Vec3::splat(8.0), player + Vec3::splat(8.0))
+    }
+}
+
+pub fn follow_explorer(
+    mut expedition: ResMut<Expedition>,
+    time: Res<Time>,
+    window: Query<&Window, With<PrimaryWindow>>,
+    visuals: Option<Res<LaunchVisuals>>,
+    motion_override: Option<Res<ExplorerMotionOverride>>,
+    mut player: Query<(&mut Transform, Option<&mut Visibility>), ExplorerOnly>,
+    mut camera: Query<(&mut Transform, &mut Projection), CameraOnly>,
+    mut shadow_cascades: Query<&mut CascadeShadowConfig, With<DirectionalLight>>,
+    mut beacon: Query<
+        (&mut Transform, &mut Visibility),
+        (
+            With<ObjectiveBeacon>,
+            Without<ExplorerView>,
+            Without<Camera3d>,
+            Without<IndustryActor>,
+        ),
+    >,
+    mut parts: Query<(&IndustryActor, &mut Visibility), IndustryParts>,
+    mut prev_origin: Local<Option<Point>>,
+) {
+    let visuals = visuals.as_deref().copied().unwrap_or_default();
+    let offset = ground(expedition.render_origin);
+    let origin_shift = prev_origin
+        .replace(expedition.render_origin)
+        .filter(|&prev| prev != expedition.render_origin)
+        .map_or(Vec3::ZERO, |prev| ground(prev) - offset);
+    let origin_rebased = origin_shift != Vec3::ZERO;
+    let ride = vehicle_rider_position(&expedition.world, expedition.render_origin);
+    let door = expedition.door_transfer.as_mut().map(|transfer| {
+        let done = transfer.advance(time.delta_secs());
+        (transfer.position() - offset, done)
+    });
+    let walking = door.is_none() && ride.is_none() && expedition.stair_motion.is_none();
+    let desired = if let Some((position, _)) = door {
+        position
+    } else if let Some(rider) = ride {
+        rider
+    } else if let Some(motion) = expedition.stair_motion.as_mut() {
+        let end = if motion.frame_at_half { 0.5 } else { 1.0 };
+        motion.progress = (motion.progress + time.delta_secs() / motion.seconds()).min(end);
+        let point = motion.position();
+        if motion.progress >= 1.0 {
+            expedition.stair_motion = None;
+        }
+        point - offset
+    } else {
+        explorer_position(&expedition.world) - offset
+    };
+    let fixed_photo =
+        expedition.studio_camera_offset.is_some() && expedition.camera_focus.is_some();
+    let smooth_walk_rebase = origin_rebased
+        && walking
+        && motion_override
+            .as_deref()
+            .is_some_and(|m| m.smooth_walk_mps.is_some());
+    let amount = if expedition.camera_snap && !smooth_walk_rebase {
+        1.0
+    } else {
+        1.0 - (-time.delta_secs() * 14.5).exp()
+    };
+    let discrete_walk = walking
+        && motion_override
+            .as_deref()
+            .is_none_or(|m| m.smooth_walk_mps.is_none());
+    let cam_amount = if expedition.camera_snap && !smooth_walk_rebase {
+        1.0
+    } else if discrete_walk {
+        1.0 - (-time.delta_secs() * 3.6).exp()
+    } else {
+        1.0 - (-time.delta_secs() * 6.8).exp()
+    };
+    if let Ok((mut transform, visibility)) = player.single_mut() {
+        if let Some(mut visibility) = visibility {
+            visibility.set_if_neq(Visibility::Inherited);
+        }
+        let previous = transform.translation + origin_shift;
+        let seat_delta = motion_override
+            .as_deref()
+            .map(|m| m.seated_pose.map_or(m.standing_offset, |(_, off)| off))
+            .unwrap_or(Vec3::ZERO);
+        let mut smooth_target = desired + seat_delta;
+        if walking
+            && let Some(mo) = motion_override.as_deref()
+            && let Some(next_tile) = mo.lookahead_tile
+        {
+            let cur_tile = expedition.world.player();
+            if manhattan(cur_tile, next_tile) == 1
+                && expedition.world.can_step_between(cur_tile, next_tile)
+            {
+                let next_local = ground(next_tile) - offset;
+                let prev_to_cur = (desired - previous).xz();
+                let cur_to_next = (next_local - desired).xz();
+                let turning = prev_to_cur.length_squared() > 0.01
+                    && cur_to_next.length_squared() > 0.01
+                    && prev_to_cur
+                        .normalize_or_zero()
+                        .dot(cur_to_next.normalize_or_zero())
+                        < 0.5;
+                if turning {
+                    let prev_tile = render_cell(expedition.render_origin, previous);
+                    if can_round_corner(&expedition.world, prev_tile, cur_tile, next_tile) {
+                        smooth_target.x += (next_local.x - desired.x) * 0.28;
+                        smooth_target.z += (next_local.z - desired.z) * 0.28;
+                    }
+                }
+            }
+        }
+        let mut next_xz_target = smooth_target.xz();
+        let free_walk = walking
+            && seat_delta == Vec3::ZERO
+            && motion_override
+                .as_deref()
+                .is_none_or(|m| m.seated_pose.is_none());
+        if free_walk {
+            let prev_tile = render_cell(expedition.render_origin, previous);
+            let cur_tile = expedition.world.player();
+            if let Some(pivot) = blocked_corner_pivot(&expedition.world, prev_tile, cur_tile) {
+                let pivot_local = (ground(pivot) - offset).xz();
+                if previous.xz().distance(pivot_local) > 0.14 {
+                    next_xz_target = pivot_local;
+                }
+            }
+        }
+        let target_v3 = Vec3::new(next_xz_target.x, smooth_target.y, next_xz_target.y);
+        let mut moved = if fixed_photo || ride.is_some() || door.is_some() {
+            desired
+        } else if expedition.camera_snap && !smooth_walk_rebase {
+            smooth_target
+        } else if walking
+            && let Some(mps) = motion_override.as_deref().and_then(|m| m.smooth_walk_mps)
+        {
+            let diff = target_v3 - previous;
+            let horiz = diff.xz().length();
+            if horiz > 3.5 || diff.y.abs() > 1.8 {
+                smooth_target
+            } else {
+                let step = (mps.max(0.35) * time.delta_secs()).min(horiz);
+                let xz = if horiz > 1e-4 {
+                    previous.xz() + diff.xz() * (step / horiz)
+                } else {
+                    target_v3.xz()
+                };
+                let ny = previous.y + (smooth_target.y - previous.y) * amount;
+                Vec3::new(xz.x, ny, xz.y)
+            }
+        } else {
+            previous.lerp(target_v3, amount)
+        };
+        if free_walk && !(expedition.camera_snap && !smooth_walk_rebase) {
+            let clamped = clamp_walk_xz(
+                &expedition.world,
+                expedition.render_origin,
+                moved.xz(),
+                0.24,
+            );
+            moved.x = clamped.x;
+            moved.z = clamped.y;
+        }
+        transform.translation = moved;
+        if walking
+            && expedition.world.player_level() == 0
+            && expedition.world.active_building_plan().is_none()
+            && [previous, transform.translation].into_iter().any(|at| {
+                terrain_active(&expedition.world, render_cell(expedition.render_origin, at))
+            })
+            && subway::elevation(&expedition.world).is_none()
+        {
+            let at = transform.translation;
+            transform.translation.y =
+                terrain_y(&expedition.world, expedition.render_origin, at.x, at.z);
+        }
+        if let Some(rot) = visuals.tour_rotation {
+            transform.rotation = transform.rotation.slerp(rot, amount);
+        } else if visuals.is_industry {
+            let facing = visuals.industry_vehicle_facing;
+            transform.rotation = facing.unwrap_or(Quat::IDENTITY);
+            for (role, mut visibility) in &mut parts {
+                let visible = matches!(role, IndustryActor::Vehicle) == facing.is_some();
+                visibility.set_if_neq(if visible {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                });
+            }
+        }
+    }
+    if let Ok((mut transform, mut projection)) = camera.single_mut() {
+        // Always anchor the orthographic camera onto the smoothly interpolated explorer
+        // translation while walking (not only under `smooth_walk_mps`), eliminating the
+        // 10-14 px per-tile sawtooth recoil whenever the logical tile snaps forward.
+        let cam_anchor = if walking && let Ok((ptf, _)) = player.single() {
+            ptf.translation
+        } else {
+            desired
+        };
+        let orbiting = expedition.camera_orbit_deg.abs() > 0.01;
+        if orbiting
+            && expedition
+                .views
+                .contains_key(&expedition.world.player().chunk())
+        {
+            expedition.camera_orbit_elapsed += time.delta_secs();
+        }
+        let focus = camera_subject(&expedition, cam_anchor);
+        let pose = camera_pose(
+            focus,
+            expedition.world.player_level(),
+            expedition.view_offset(),
+        );
+        transform.translation = if fixed_photo || orbiting {
+            pose.translation
+        } else {
+            (transform.translation + origin_shift).lerp(pose.translation, cam_amount)
+        };
+        transform.rotation = if fixed_photo
+            || orbiting
+            || expedition.camera_snap
+            || transform.rotation.dot(pose.rotation).abs() >= 0.999999
+        {
+            pose.rotation
+        } else {
+            transform.rotation.slerp(pose.rotation, cam_amount)
+        };
+        if let Projection::Orthographic(ortho) = &mut *projection {
+            let aspect = window
+                .single()
+                .map_or(1.6, |window| window.width() / window.height().max(1.0));
+            let pitch = transform.back().y;
+            let half_diagonal =
+                VIEW_HEIGHT * 0.5 * (aspect * aspect + 1.0 / (pitch * pitch)).sqrt();
+            let radius = if expedition.zoom > 3.0 {
+                if fixed_photo && expedition.hotel_camera {
+                    66.
+                } else {
+                    220.
+                }
+            } else {
+                (STREAM_RADIUS * CHUNK_SIZE - 7) as f32
+            };
+            let desired_scale = expedition.zoom.min(radius / half_diagonal);
+            if fixed_photo {
+                expedition.camera_scale = desired_scale;
+            } else {
+                expedition.camera_scale += (desired_scale - expedition.camera_scale) * cam_amount;
+            }
+            ortho.scale = expedition.camera_scale.min(radius / half_diagonal);
+            ortho.near = if ortho.scale >= OVERVIEW_ZOOM {
+                -1000.0
+            } else {
+                0.0
+            };
+            let next_cascades = shadow_cascade_config(ortho.scale);
+            for mut cascades in &mut shadow_cascades {
+                if cascades.bounds != next_cascades.bounds
+                    || (cascades.minimum_distance - next_cascades.minimum_distance).abs() > 1e-4
+                {
+                    *cascades = next_cascades.clone();
+                }
+            }
+        }
+    }
+    if let Ok((mut transform, mut visibility)) = beacon.single_mut() {
+        let objective = target(&expedition.world);
+        *visibility = if expedition.world.player_level() == 0
+            && expedition.survey_label.is_none()
+            && !regional_exploration(&expedition, manhattan(expedition.world.player(), objective))
+        {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+        let pulse = (time.elapsed_secs() * 3.0).sin();
+        let elevation = terrain_y(&expedition.world, objective, 0., 0.);
+        transform.translation =
+            ground(objective) - offset + Vec3::Y * (1.9 + pulse * 0.13 + elevation);
+        transform.scale = Vec3::splat(1.0 + pulse * 0.13);
+    }
+    if door.is_some_and(|(_, done)| done) {
+        expedition.door_transfer = None;
+    }
+    expedition.camera_snap = false;
+}
+
+pub fn screenshot(commands: &mut Commands, dir: &Path, name: &str) {
+    commands
+        .spawn(Screenshot::primary_window())
+        .observe(save_to_disk(dir.join(name)));
+}
+
+pub fn capture_frame(commands: &mut Commands, expedition: &Expedition, name: &str) {
+    let capture = expedition
+        .capture_image
+        .as_ref()
+        .map_or_else(Screenshot::primary_window, |image| {
+            Screenshot::image(image.clone())
+        });
+    commands
+        .spawn(capture)
+        .observe(save_to_disk(expedition.capture_dir.join(name)));
+}
+
+pub fn finished_demo_capture(path: &Path, started: SystemTime) -> bool {
+    let Ok(mut file) = File::open(path) else {
+        return false;
+    };
+    let fresh = file
+        .metadata()
+        .and_then(|metadata| metadata.modified())
+        .is_ok_and(|modified| modified >= started);
+    let mut header = [0; 24];
+    fresh
+        && file.read_exact(&mut header).is_ok()
+        && &header[..8] == b"\x89PNG\r\n\x1a\n"
+        && header[16..20] == CAPTURE_WIDTH.to_be_bytes()
+        && header[20..24] == CAPTURE_HEIGHT.to_be_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terrain_click_selects_the_first_surface_at_signed_coordinates() {
+        let ray = Ray3d::new(
+            Vec3::new(0., 8., 0.),
+            Dir3::new(Vec3::new(1., -1., 0.)).unwrap(),
+        );
+        let flat = ray
+            .intersect_plane(Vec3::ZERO, InfinitePlane3d::new(Vec3::Y))
+            .unwrap();
+        let origin = Point::new(-120_000, -300_000);
+        assert_eq!(terrain_hit_distance(ray, flat, |_| 0.), flat);
+
+        let distance = terrain_hit_distance(ray, flat, |p| (p.x * 0.5 - 1.).clamp(0., 6.));
+        let contact = ray.get_point(distance);
+        assert!((contact - Vec3::new(6., 2., 0.)).length() < 0.001);
+        assert_eq!(render_cell(origin, contact), Point::new(-119_994, -300_000));
+    }
+
+    #[test]
+    fn civic_click_routes_prefer_the_fitted_public_crossing() {
+        let region = worldgen::regional::RegionalWorld::with_version(
+            731,
+            worldgen::regional::CIVIC_CROSSING_REGION_GENERATOR_VERSION,
+        )
+        .unwrap();
+        let fit = *region
+            .urban_districts()
+            .iter()
+            .find_map(|district| district.civic_crossing())
+            .unwrap();
+        let world = Sandbox::from_region_at(region, fit.postal_sidewalk).unwrap();
+        for (target, expected) in [
+            (fit.fieldhouse_sidewalk, fit.fieldhouse_walk.after_metres),
+            (fit.bus_boarding, fit.bus_walk.after_metres),
+        ] {
+            let path = civic_walk(&world, target, false).unwrap();
+            assert_eq!(path.len(), expected);
+            assert_eq!(path.back().copied(), Some(target));
+            assert!(fit.crossing.road_cells().any(|point| path.contains(&point)));
+            assert_eq!(route(&world, target, false), Some(path));
+        }
+    }
+
+    #[test]
+    fn ordinary_launches_share_gameplay_and_preserve_historical_sources() {
+        let parse = |args: &str| Options::parse_args(args.split_whitespace().map(String::from));
+        let default = parse("--seed 998877").unwrap();
+        assert!(default.region && !default.historical_capture() && !default.overview);
+        assert!(parse("--resume --observe --overview").unwrap().overview);
+        let observed = parse("--resume --observe-route walk.json").unwrap();
+        assert!(observed.observe && observed.offscreen_capture());
+        assert_eq!(
+            observed.observe_route.as_deref(),
+            Some(Path::new("walk.json"))
+        );
+        assert!(default.save.ends_with("region-998877.json"));
+        let legacy = parse("--expedition --seed 998877").unwrap();
+        assert!(!legacy.region && !legacy.historical_capture());
+        assert!(legacy.save.ends_with("expedition-998877.json"));
+        for kind in SiteKind::ALL {
+            let v = parse(&format!("--visit {} --observe", kind.slug())).unwrap();
+            assert!(v.offscreen_capture() && !v.historical_capture());
+            assert_eq!(v.starting_site(), Some(StartSite::Building(kind)));
+            assert_eq!(v.region, kind != SiteKind::Outpost);
+        }
+        assert_eq!(
+            parse("--market").unwrap().starting_site(),
+            Some(StartSite::Building(SiteKind::Grocery))
+        );
+        for args in [
+            "--region --visit outpost",
+            "--visit home --market",
+            "--walkthrough 12 --observe-route walk.json",
+            "--observe-route first.json --observe-route second.json",
+        ] {
+            assert!(parse(args).is_err(), "{args}");
+        }
+
+        #[cfg(not(feature = "demos"))]
+        {
+            let err = parse("--demo").unwrap_err();
+            assert!(err.contains("--features demos"));
+            let tour_err = parse("--tour").unwrap_err();
+            assert!(tour_err.contains("--features demos"));
+        }
+
+        #[cfg(feature = "demos")]
+        {
+            assert!(parse("--demo").unwrap().historical_capture());
+            assert!(!parse("--demo").unwrap().region);
+            let bend = parse("--approach-tour 76473 -232379 0 out --resume --save gate.json --record road.mp4 --capture-fixed").unwrap();
+            assert!(bend.region && bend.drive_capture() && bend.capture_fixed);
+            for args in [
+                "--visit civic --demo",
+                "--observe --shop-flat-demo gallery",
+                "--approach-tour 76473 -232379 2 in",
+                "--approach-tour 76473 -232379 0 side",
+                "--approach-tour 76473 -232379 0 in --resume",
+                "--approach-tour 76473 -232379 0 in --expedition",
+            ] {
+                assert!(parse(args).is_err(), "{args}");
+            }
+        }
+    }
+
+    #[test]
+    fn profile_routes_use_the_live_window_without_capture() {
+        let parse = |args: &str| Options::parse_args(args.split_whitespace().map(String::from));
+        let profile = parse("--resume --observe-route walk.json --profile-route").unwrap();
+        assert!(profile.profile_route && profile.observe && !profile.offscreen_capture());
+        assert_eq!(profile.effective_present_mode(), PresentMode::AutoNoVsync);
+        assert_eq!(
+            parse("--resume --observe-route walk.json --profile-route --present-mode fifo")
+                .unwrap()
+                .effective_present_mode(),
+            PresentMode::Fifo
+        );
+        assert_eq!(
+            parse("--present-mode mailbox")
+                .unwrap()
+                .effective_present_mode(),
+            PresentMode::Mailbox
+        );
+        assert_eq!(
+            parse("--present-mode immediate")
+                .unwrap()
+                .effective_present_mode(),
+            PresentMode::Immediate
+        );
+        assert_eq!(parse("--quality high").unwrap().quality, QualityTier::High);
+        assert_eq!(
+            parse("--quality path-traced").unwrap().quality,
+            QualityTier::PathTraced
+        );
+        assert!(parse("--present-mode invalid").is_err());
+        assert!(parse("--quality invalid").is_err());
+        assert_eq!(
+            profile.observe_route.as_deref(),
+            Some(Path::new("walk.json"))
+        );
+        for args in [
+            "--profile-route",
+            "--observe --profile-route",
+            "--observe-route walk.json --profile-route --record footage.mp4",
+            "--observe-route walk.json --profile-route --record-fps 30",
+            "--observe-route walk.json --profile-route --capture-fixed",
+        ] {
+            assert!(parse(args).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn shadow_cascade_bounds_cover_player_across_zoom_range() {
+        let std = shadow_cascade_config(STANDARD_ZOOM);
+        assert_eq!(std.bounds.len(), 3);
+        assert!((std.minimum_distance - 35.0).abs() < 1e-4);
+        assert!((std.bounds[0] - 82.0).abs() < 1e-4);
+        assert!((std.bounds[2] - 135.0).abs() < 1e-4);
+
+        let player_distance = CAMERA_OFFSET.length();
+        let cellar_distance = CELLAR_CAMERA_OFFSET.length();
+        for zoom in [0.72, CLOSE_ZOOM, STANDARD_ZOOM, 1.75, OVERVIEW_ZOOM] {
+            let cfg = shadow_cascade_config(zoom);
+            assert_eq!(cfg.bounds.len(), 3);
+            assert!(
+                cfg.minimum_distance < cellar_distance && cellar_distance < cfg.bounds[0],
+                "zoom {zoom}: cellar ({cellar_distance}) outside cascade 0 [{}, {}]",
+                cfg.minimum_distance,
+                cfg.bounds[0]
+            );
+            assert!(
+                cfg.minimum_distance < player_distance && player_distance < cfg.bounds[0],
+                "zoom {zoom}: player ({player_distance}) outside cascade 0 [{}, {}]",
+                cfg.minimum_distance,
+                cfg.bounds[0]
+            );
+            assert!(cfg.bounds[0] < cfg.bounds[1] && cfg.bounds[1] < cfg.bounds[2]);
+        }
+
+        let now = std::time::Instant::now();
+        assert_eq!(
+            streaming::stream_deadline(now, false).duration_since(now),
+            Duration::from_millis(4)
+        );
+        assert_eq!(
+            streaming::stream_deadline(now, true).duration_since(now),
+            Duration::from_millis(5)
+        );
+    }
+
+    #[test]
+    fn corner_rounding_blocks_diagonal_wall_and_door_clipping() {
+        let world = Sandbox::new(17);
+        let p = world.player();
+        // Scan around spawn & buildings for both open 2x2 quads and wall/door-blocked L-turns.
+        let mut tested_blocked = false;
+        let mut tested_open = false;
+        for dy in -24..=24 {
+            for dx in -24..=24 {
+                let cur = Point::new(p.x + dx, p.y + dy);
+                let prev = Point::new(cur.x - 1, cur.y);
+                let next = Point::new(cur.x, cur.y + 1);
+                let diag = Point::new(prev.x, next.y);
+                if world.can_step_between(prev, cur)
+                    && world.can_step_between(cur, next)
+                    && (!world.is_walkable(diag)
+                        || !world.can_step_between(prev, diag)
+                        || !world.can_step_between(diag, next))
+                {
+                    assert!(
+                        !can_round_corner(&world, prev, cur, next),
+                        "corner rounding must block diagonal cut across wall/door edge"
+                    );
+                    tested_blocked = true;
+                }
+                if world.is_walkable(prev)
+                    && world.is_walkable(cur)
+                    && world.is_walkable(next)
+                    && world.is_walkable(diag)
+                    && world.can_step_between(prev, cur)
+                    && world.can_step_between(cur, next)
+                    && world.can_step_between(prev, diag)
+                    && world.can_step_between(diag, next)
+                {
+                    assert!(can_round_corner(&world, prev, cur, next));
+                    tested_open = true;
+                }
+            }
+        }
+        assert!(tested_open, "expected at least one open 2x2 corner quad");
+        assert!(
+            tested_blocked,
+            "expected at least one blocked wall/door corner"
+        );
+        // Same-tile prev must never trigger corner rounding.
+        assert!(!can_round_corner(&world, p, p, Point::new(p.x + 1, p.y)));
+    }
+
+    #[test]
+    fn clamp_walk_xz_keeps_capsule_clear_of_walls_and_corners() {
+        let world = Sandbox::new(17);
+        let p = world.player();
+        let origin = p;
+        let radius = 0.24_f32;
+        let mut checked_wall = false;
+        let mut checked_corner = false;
+        for dy in -24..=24 {
+            for dx in -24..=24 {
+                let cell = Point::new(p.x + dx, p.y + dy);
+                if !world.is_walkable(cell) {
+                    continue;
+                }
+                let center = (ground(cell) - ground(origin)).xz();
+                if !world.can_step_between(cell, Point::new(cell.x + 1, cell.y)) {
+                    let pushed =
+                        clamp_walk_xz(&world, origin, center + Vec2::new(0.46, 0.0), radius);
+                    assert!(pushed.x - center.x <= 0.5 - radius + 1e-4);
+                    checked_wall = true;
+                }
+                let nx = Point::new(cell.x + 1, cell.y);
+                let nz = Point::new(cell.x, cell.y + 1);
+                let diag = Point::new(cell.x + 1, cell.y + 1);
+                if world.can_step_between(cell, nx)
+                    && world.can_step_between(cell, nz)
+                    && !world.is_walkable(diag)
+                {
+                    let pushed =
+                        clamp_walk_xz(&world, origin, center + Vec2::new(0.44, 0.44), radius);
+                    let corner = center + Vec2::new(0.5, 0.5);
+                    assert!(pushed.distance(corner) >= radius - 1e-3);
+                    checked_corner = true;
+                }
+            }
+        }
+        assert!(checked_wall && checked_corner);
+    }
+
+    #[test]
+    fn venues_v2_r2_visits_spawn_inside_unblocked_interior() {
+        for kind in [
+            worldgen::config::R2VenueKind::Restaurant,
+            worldgen::config::R2VenueKind::Gym,
+            worldgen::config::R2VenueKind::KaraokeLounge,
+            worldgen::config::R2VenueKind::PartyHall,
+        ] {
+            let site = StartSite::R2Venue(kind);
+            let world = site
+                .start_with_options(DEFAULT_SEED, true, true, false)
+                .unwrap_or_else(|| panic!("{kind:?} failed to build with --venues-v2"));
+            assert!(
+                world.is_walkable(world.player()),
+                "{kind:?} player {:?} must land on walkable tile",
+                world.player()
+            );
+        }
+    }
+}

@@ -1,0 +1,29 @@
+# Fitted bank public halls in v149
+
+Each branch fits its public hall between the entrance and the actual teller case line. The plan joins the door to the forms counter and then to the active teller’s standing square. It follows walkable floor, respects the real rail edges and clears the furniture. The queue uses the existing circulation, with the signed front edge of the teller line, an entrance pad and pockets where visitors can stand by seats or work at a public counter. The compact, planted-office and public-terminal branches fit the same rules to their own plans. [Hall fit](../../crates/worldgen/src/regional/bank/hall.rs) · [Teller service](../../crates/sandbox_world/src/inhabitants/bank.rs)
+
+An original 1.80 m polished aggregate surface covers the visitor side. It has separate color, tangent-space normal and packed occlusion, roughness and metallic maps, with ten mip levels per channel. Grout and narrow flush inlays follow the actual cell boundaries. A darker vestibule and teller front, lighter circulation and woven waiting pockets give each use its own finish. The office tones are warm stone and tobacco. The public-terminal hall uses cooler stone and cloth. The compact branch has its own muted palette. Private areas keep their existing finishes. [Floor projection](../../crates/bevy_client/src/assembly_view/room_floors/bank_hall.rs) · [Aggregate recipe](../../tools/art_pipeline/build_bank149_aggregate.py)
+
+The forms and teller plaques mount to the public face of the selected old cases. Each sign has 14 triangles and an embedded enamel image. Independent Blender reimport measured 454 mm wide, 111 mm tall and 15 mm deep, with the intended case-relative bounds. The contact stays below the 991 mm transfer ledge. Both sign meshes and all three texture maps reproduced byte for byte. [Plaque recipe](../../tools/art_pipeline/build_bank149_counter_signs.py) · [Blender measurement](../../local/verification/bank-public-halls-v149/plaque-audit.json) · [Rebuild hashes](../../local/verification/bank-public-halls-v149/asset-hashes.json)
+
+## Generated plans
+
+The terminal on seed 191 approaches sideways from its retained porch. The lobby uses the teller face for its indoor orientation, and the signed street path still ends at the existing front door. A narrow entrance can fit one inlaid cell. The compact witness admits a three-cell entrance. [Measured floor diagrams](../../local/verification/bank-public-halls-v149/plans/signed-bank-halls.png) · [Cell and rail data](../../local/verification/bank-public-halls-v149/plans/signed-bank-halls.csv)
+
+| Branch and seed | Public floor | Entry | Queue | Teller | Waiting | Self-service |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Planted office, 42 | 139 | 1 | 6 | 8 | 8 | 0 |
+| Public terminal, 191 | 125 | 1 | 7 | 8 | 7 | 14 |
+| Compact, 170219 | 30 | 3 | 1 | 3 | 2 | 0 |
+
+The seven paired v148 and v149 branches across those seeds reproduced their underlying building plans, fixtures and parking. Marked terrain matched the prior world and streamed chunk. Both legs of the signed public route clear fixtures and rail edges, and the clerk has a separately reserved working side. [World generation regression](..\..\crates\worldgen\tests\buildings\bank_public_halls.rs) · [Measured contacts](../../local/verification/bank-public-halls-v149/plans/summary.json)
+
+Workspace formatting, strict all-target Clippy and the three bank service tests passed. The service tests include an empty drawer, an outstanding payment and the archived bank inventory. [Clippy](../../local/verification/bank-public-halls-v149/clippy.log) · [Bank service checks](../../local/verification/bank-public-halls-v149/service-tests.log)
+
+## In-game visits
+
+The visits use the existing staffed branches and pick up one of the finite blank forms. The player submits it at the teller, waits for the clerk to count the roll and collects the payment. The office visit also passes the visitor table and staff desk. Both office versions matched 59 signed states, timed events, six stock and service checkpoints, the end-of-visit save and 478,400 decoded PCM samples. The new floor separates warm polished stone from the darker staff side, and the forms and teller cases carry their own enamel signs. [Office v148](../../local/verification/bank-public-halls-v149/office-42/v148/warm/frames/stop-lobby-start.png) · [Office v149](../../local/verification/bank-public-halls-v149/office-42/v149/warm/frames/stop-lobby-start.png)
+
+The terminal visit passes the computer and two-sided writing island. The cooler public floor marks the rail approach, self-service standing sides and the waiting groups. Both versions matched 27 signed states, timed events, six checkpoints, the end-of-visit save and 355,200 decoded PCM samples. Saves in both branches match after normalizing the generator field. All five visits used RTX 4090 DX12 and recorded the same boot with no new hardware or display alerts. [Terminal v148](../../local/verification/bank-public-halls-v149/terminal-191/v148/warm/frames/stop-public-terminal.png) · [Terminal v149](../../local/verification/bank-public-halls-v149/terminal-191/v149/warm/frames/stop-public-terminal.png) · [Matched views](../../local/verification/bank-public-halls-v149/native-bank-public-halls-v149.png)
+
+The v149 executable also replayed the archived v148 terminal with its original floor and cases. It matched every tested save byte, service event and decoded audio sample. Ten of 222 raw frame hashes matched. At each of the nine held views only 2–17 pixels differed from the v148 executable. [Archive visit](../../local/verification/bank-public-halls-v149/terminal-191/v148/archive-control/visit.mp4) · [Native comparison receipt](../../local/verification/bank-public-halls-v149/native-bank-public-halls-v149.json)

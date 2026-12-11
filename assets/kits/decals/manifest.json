@@ -1,0 +1,245 @@
+{
+  "schema_version": 1,
+  "decals": [
+    {
+      "id": "plinth-damp-01",
+      "category": "plinth_damp",
+      "size_m": [
+        2.4,
+        0.65
+      ],
+      "roughness": 0.582,
+      "diffuse": "kits/decals/plinth-damp-01-Diffuse.ktx2",
+      "normal": "kits/decals/plinth-damp-01-nor_gl.ktx2",
+      "arm": "kits/decals/plinth-damp-01-arm.ktx2"
+    },
+    {
+      "id": "plinth-damp-02",
+      "category": "plinth_damp",
+      "size_m": [
+        2.8,
+        0.7
+      ],
+      "roughness": 0.563,
+      "diffuse": "kits/decals/plinth-damp-02-Diffuse.ktx2",
+      "normal": "kits/decals/plinth-damp-02-nor_gl.ktx2",
+      "arm": "kits/decals/plinth-damp-02-arm.ktx2"
+    },
+    {
+      "id": "plinth-moss-01",
+      "category": "plinth_moss",
+      "size_m": [
+        1.8,
+        0.55
+      ],
+      "roughness": 0.922,
+      "diffuse": "kits/decals/plinth-moss-01-Diffuse.ktx2",
+      "normal": "kits/decals/plinth-moss-01-nor_gl.ktx2",
+      "arm": "kits/decals/plinth-moss-01-arm.ktx2"
+    },
+    {
+      "id": "plinth-moss-02",
+      "category": "plinth_moss",
+      "size_m": [
+        2.2,
+        0.6
+      ],
+      "roughness": 0.921,
+      "diffuse": "kits/decals/plinth-moss-02-Diffuse.ktx2",
+      "normal": "kits/decals/plinth-moss-02-nor_gl.ktx2",
+      "arm": "kits/decals/plinth-moss-02-arm.ktx2"
+    },
+    {
+      "id": "curb-gutter-dirt-01",
+      "category": "curb_dirt",
+      "size_m": [
+        3.2,
+        0.75
+      ],
+      "roughness": 0.895,
+      "diffuse": "kits/decals/curb-gutter-dirt-01-Diffuse.ktx2",
+      "normal": "kits/decals/curb-gutter-dirt-01-nor_gl.ktx2",
+      "arm": "kits/decals/curb-gutter-dirt-01-arm.ktx2"
+    },
+    {
+      "id": "curb-gutter-dirt-02",
+      "category": "curb_dirt",
+      "size_m": [
+        2.6,
+        0.7
+      ],
+      "roughness": 0.895,
+      "diffuse": "kits/decals/curb-gutter-dirt-02-Diffuse.ktx2",
+      "normal": "kits/decals/curb-gutter-dirt-02-nor_gl.ktx2",
+      "arm": "kits/decals/curb-gutter-dirt-02-arm.ktx2"
+    },
+    {
+      "id": "leaf-scatter-01",
+      "category": "leaf_scatter",
+      "size_m": [
+        1.6,
+        1.6
+      ],
+      "roughness": 0.803,
+      "diffuse": "kits/decals/leaf-scatter-01-Diffuse.ktx2",
+      "normal": "kits/decals/leaf-scatter-01-nor_gl.ktx2",
+      "arm": "kits/decals/leaf-scatter-01-arm.ktx2"
+    },
+    {
+      "id": "leaf-scatter-02",
+      "category": "leaf_scatter",
+      "size_m": [
+        2.0,
+        2.0
+      ],
+      "roughness": 0.817,
+      "diffuse": "kits/decals/leaf-scatter-02-Diffuse.ktx2",
+      "normal": "kits/decals/leaf-scatter-02-nor_gl.ktx2",
+      "arm": "kits/decals/leaf-scatter-02-arm.ktx2"
+    },
+    {
+      "id": "asphalt-tar-crack-01",
+      "category": "tar_crack",
+      "size_m": [
+        2.4,
+        2.4
+      ],
+      "roughness": 0.24,
+      "diffuse": "kits/decals/asphalt-tar-crack-01-Diffuse.ktx2",
+      "normal": "kits/decals/asphalt-tar-crack-01-nor_gl.ktx2",
+      "arm": "kits/decals/asphalt-tar-crack-01-arm.ktx2"
+    },
+    {
+      "id": "asphalt-tar-crack-02",
+      "category": "tar_crack",
+      "size_m": [
+        2.8,
+        2.8
+      ],
+      "roughness": 0.24,
+      "diffuse": "kits/decals/asphalt-tar-crack-02-Diffuse.ktx2",
+      "normal": "kits/decals/asphalt-tar-crack-02-nor_gl.ktx2",
+      "arm": "kits/decals/asphalt-tar-crack-02-arm.ktx2"
+    },
+    {
+      "id": "patched-tarmac-01",
+      "category": "patched_tarmac",
+      "size_m": [
+        2.2,
+        1.8
+      ],
+      "roughness": 0.82,
+      "diffuse": "kits/decals/patched-tarmac-01-Diffuse.ktx2",
+      "normal": "kits/decals/patched-tarmac-01-nor_gl.ktx2",
+      "arm": "kits/decals/patched-tarmac-01-arm.ktx2"
+    },
+    {
+      "id": "patched-tarmac-02",
+      "category": "patched_tarmac",
+      "size_m": [
+        2.8,
+        2.1
+      ],
+      "roughness": 0.82,
+      "diffuse": "kits/decals/patched-tarmac-02-Diffuse.ktx2",
+      "normal": "kits/decals/patched-tarmac-02-nor_gl.ktx2",
+      "arm": "kits/decals/patched-tarmac-02-arm.ktx2"
+    },
+    {
+      "id": "tire-skid-01",
+      "category": "tire_skid",
+      "size_m": [
+        1.6,
+        3.6
+      ],
+      "roughness": 0.709,
+      "diffuse": "kits/decals/tire-skid-01-Diffuse.ktx2",
+      "normal": "kits/decals/tire-skid-01-nor_gl.ktx2",
+      "arm": "kits/decals/tire-skid-01-arm.ktx2"
+    },
+    {
+      "id": "tire-skid-02",
+      "category": "tire_skid",
+      "size_m": [
+        1.8,
+        4.2
+      ],
+      "roughness": 0.711,
+      "diffuse": "kits/decals/tire-skid-02-Diffuse.ktx2",
+      "normal": "kits/decals/tire-skid-02-nor_gl.ktx2",
+      "arm": "kits/decals/tire-skid-02-arm.ktx2"
+    },
+    {
+      "id": "oil-drip-01",
+      "category": "oil_drip",
+      "size_m": [
+        0.95,
+        0.95
+      ],
+      "roughness": 0.218,
+      "diffuse": "kits/decals/oil-drip-01-Diffuse.ktx2",
+      "normal": "kits/decals/oil-drip-01-nor_gl.ktx2",
+      "arm": "kits/decals/oil-drip-01-arm.ktx2"
+    },
+    {
+      "id": "oil-drip-02",
+      "category": "oil_drip",
+      "size_m": [
+        1.25,
+        1.15
+      ],
+      "roughness": 0.22,
+      "diffuse": "kits/decals/oil-drip-02-Diffuse.ktx2",
+      "normal": "kits/decals/oil-drip-02-nor_gl.ktx2",
+      "arm": "kits/decals/oil-drip-02-arm.ktx2"
+    },
+    {
+      "id": "mud-track-01",
+      "category": "mud_track",
+      "size_m": [
+        1.6,
+        3.0
+      ],
+      "roughness": 0.81,
+      "diffuse": "kits/decals/mud-track-01-Diffuse.ktx2",
+      "normal": "kits/decals/mud-track-01-nor_gl.ktx2",
+      "arm": "kits/decals/mud-track-01-arm.ktx2"
+    },
+    {
+      "id": "mud-track-02",
+      "category": "mud_track",
+      "size_m": [
+        1.8,
+        3.4
+      ],
+      "roughness": 0.809,
+      "diffuse": "kits/decals/mud-track-02-Diffuse.ktx2",
+      "normal": "kits/decals/mud-track-02-nor_gl.ktx2",
+      "arm": "kits/decals/mud-track-02-arm.ktx2"
+    },
+    {
+      "id": "puddle-01",
+      "category": "puddle",
+      "size_m": [
+        2.6,
+        2.4
+      ],
+      "roughness": 0.232,
+      "diffuse": "kits/decals/puddle-01-Diffuse.ktx2",
+      "normal": "kits/decals/puddle-01-nor_gl.ktx2",
+      "arm": "kits/decals/puddle-01-arm.ktx2"
+    },
+    {
+      "id": "crosswalk-wear-01",
+      "category": "crosswalk_wear",
+      "size_m": [
+        0.65,
+        2.4
+      ],
+      "roughness": 0.749,
+      "diffuse": "kits/decals/crosswalk-wear-01-Diffuse.ktx2",
+      "normal": "kits/decals/crosswalk-wear-01-nor_gl.ktx2",
+      "arm": "kits/decals/crosswalk-wear-01-arm.ktx2"
+    }
+  ]
+}

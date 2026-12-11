@@ -1,0 +1,351 @@
+{
+  "schema_version": 1,
+  "pack_id": "illinois-baseline-v1",
+  "default_temperature_ml": 450,
+  "commitment_bonus_ml": 900,
+  "gbdt_clamp_ml": 1500,
+  "items": {
+    "paperback": ["MOISTURE_SENSITIVE", "CONCEALABLE_POCKET"],
+    "daily_newspaper": ["MOISTURE_SENSITIVE", "CONCEALABLE_POCKET"],
+    "local_newspaper": ["MOISTURE_SENSITIVE", "CONCEALABLE_POCKET"],
+    "magazine": ["MOISTURE_SENSITIVE", "CONCEALABLE_POCKET"],
+    "picture_book": ["MOISTURE_SENSITIVE"],
+    "photo_book": ["MOISTURE_SENSITIVE"],
+    "reference_book": ["MOISTURE_SENSITIVE"],
+    "reading_guide": ["MOISTURE_SENSITIVE", "CONCEALABLE_POCKET"],
+    "blank_paper": ["MOISTURE_SENSITIVE"],
+    "notebook": ["MOISTURE_SENSITIVE", "CONCEALABLE_POCKET"],
+    "gaming_handheld": ["MOISTURE_SENSITIVE", "CONCEALABLE_POCKET", "NOISE_EMITTING"],
+    "portable_cd_player": ["WEATHERPROOF_AUDIO", "CONCEALABLE_POCKET"],
+    "prepared_breakfast": ["PLATED_MEAL"],
+    "convenience_sandwich": ["HANDHELD_EDIBLE", "CONCEALABLE_POCKET"],
+    "bread": ["HANDHELD_EDIBLE"],
+    "apple": ["HANDHELD_EDIBLE", "CONCEALABLE_POCKET"],
+    "popcorn": ["HANDHELD_EDIBLE", "MOISTURE_SENSITIVE"],
+    "brewed_coffee": ["HOT_BEVERAGE"],
+    "tea": ["HOT_BEVERAGE"],
+    "orange_juice": ["COLD_BEVERAGE"],
+    "milk": ["COLD_BEVERAGE"],
+    "timber": ["REQUIRES_TWO_HANDS"],
+    "rough_board": ["REQUIRES_TWO_HANDS"],
+    "board": ["REQUIRES_TWO_HANDS"],
+    "steel_stock": ["REQUIRES_TWO_HANDS"],
+    "corn_grain": ["REQUIRES_TWO_HANDS", "MOISTURE_SENSITIVE"],
+    "soybean_meal": ["REQUIRES_TWO_HANDS", "MOISTURE_SENSITIVE"],
+    "pelleted_feed": ["REQUIRES_TWO_HANDS", "MOISTURE_SENSITIVE"],
+    "cloth": ["CARRY_BAG"],
+    "wrench": ["WORK_TOOL"],
+    "pencil": ["WORK_TOOL", "CONCEALABLE_POCKET"],
+    "moka_pot": ["HEAT_HAZARD"],
+    "soap": ["PERSONAL_HYGIENE", "CONCEALABLE_POCKET"],
+    "toothbrush": ["PERSONAL_HYGIENE", "CONCEALABLE_POCKET"]
+  },
+  "garments": {
+    "sleepwear": ["SLEEPWEAR", "INDOOR_SOCKS_ONLY"],
+    "everyday": ["OUTDOOR_ACCEPTABLE"],
+    "work_uniform": ["OUTDOOR_ACCEPTABLE", "WORK_APPROPRIATE"],
+    "athletic": ["OUTDOOR_ACCEPTABLE", "ATHLETIC_FLEX"],
+    "formal": ["OUTDOOR_ACCEPTABLE", "FORMAL_GRADE"],
+    "cold_weather": ["OUTDOOR_ACCEPTABLE", "INSULATED", "WATER_RESISTANT"]
+  },
+  "hard_axioms": [
+    {
+      "id": "H01_moisture_sensitive_exposed",
+      "tier": "Physical",
+      "forbid": {
+        "all": [
+          { "object_or_media_has": "MOISTURE_SENSITIVE" },
+          "weather_precipitating",
+          { "not": { "space_has": "OVERHEAD_SHELTER" } },
+          { "not": { "object_or_media_has": "RAIN_SHIELD" } }
+        ]
+      },
+      "repairs": [
+        "seek_nearby_space:OVERHEAD_SHELTER:8",
+        "substitute_media:WEATHERPROOF_AUDIO",
+        "stow_media"
+      ]
+    },
+    {
+      "id": "H02_plated_meal_requires_seat_and_table",
+      "tier": "Physical",
+      "forbid": {
+        "all": [
+          { "action_class": "ConsumeMeal" },
+          { "object_or_media_has": "PLATED_MEAL" },
+          { "not": { "all": ["actor_seated", { "space_has": "TABLE_SUPPORT" }] } }
+        ]
+      },
+      "repairs": [
+        "seek_nearby_space:SEAT_SUPPORT+TABLE_SUPPORT:18",
+        "degrade_action:eat_seated_lap",
+        "degrade_item:HANDHELD_EDIBLE"
+      ]
+    },
+    {
+      "id": "H03_change_clothes_requires_storage",
+      "tier": "Custody",
+      "forbid": {
+        "all": [
+          { "action_class": "ChangeClothing" },
+          { "not": { "space_has": "GARMENT_STORAGE" } }
+        ]
+      },
+      "repairs": ["seek_nearby_space:GARMENT_STORAGE:20"]
+    },
+    {
+      "id": "H04_private_fixture_exclusion",
+      "tier": "SocialStrict",
+      "forbid": {
+        "all": [
+          { "space_has": "PRIVATE_ENCLOSURE" },
+          "space_occupied_by_other",
+          { "not": { "action_class": "EmergencyAid" } }
+        ]
+      },
+      "repairs": ["wait_outside_door:12", "seek_nearby_space:PLUMBING_BASIN:12"]
+    },
+    {
+      "id": "H05_no_cook_or_meal_in_bathroom",
+      "tier": "SocialStrict",
+      "forbid": {
+        "all": [
+          { "any": [{ "action_class": "CookMeal" }, { "action_class": "ConsumeMeal" }] },
+          { "space_has": "SANITARY_HAZARD" }
+        ]
+      },
+      "repairs": ["seek_nearby_space_without:SANITARY_HAZARD:12"]
+    },
+    {
+      "id": "H06_shower_requires_fixture_and_water",
+      "tier": "Physical",
+      "forbid": {
+        "all": [
+          { "action_is": "TakeShower" },
+          { "not": { "all": [{ "space_has": "PLUMBING_HYGIENE" }, { "space_has": "WATER_ACTIVE" }] } }
+        ]
+      },
+      "repairs": [
+        "seek_nearby_space:PLUMBING_HYGIENE+WATER_ACTIVE:16",
+        "degrade_action:wash_at_basin",
+        "log_gap_and_skip:no_working_hygiene_fixture"
+      ]
+    },
+    {
+      "id": "H07_cook_requires_heat_and_power",
+      "tier": "Physical",
+      "forbid": {
+        "all": [
+          { "action_class": "CookMeal" },
+          { "not": { "all": [{ "space_has": "COOKING_HEAT" }, { "space_has": "POWERED" }] } }
+        ]
+      },
+      "repairs": ["degrade_item:HANDHELD_EDIBLE", "log_gap_and_skip:no_cooking_heat"]
+    },
+    {
+      "id": "H08_sleep_requires_supine_support",
+      "tier": "Physical",
+      "forbid": {
+        "all": [
+          { "action_is": "Sleep" },
+          { "not": { "any": ["actor_lying", { "space_has": "SUPINE_SUPPORT" }] } }
+        ]
+      },
+      "repairs": ["seek_nearby_space:SUPINE_SUPPORT:24", "log_gap_and_skip:no_bed"]
+    },
+    {
+      "id": "H09_toilet_requires_plumbing_fixture",
+      "tier": "Physical",
+      "forbid": {
+        "all": [
+          { "action_is": "UseToilet" },
+          { "not": { "space_has": "PLUMBING_TOILET" } }
+        ]
+      },
+      "repairs": ["seek_nearby_space:PLUMBING_TOILET:20", "log_gap_and_skip:no_toilet"]
+    },
+    {
+      "id": "H10_no_carry_bag_while_sleeping_or_washing",
+      "tier": "Custody",
+      "forbid": {
+        "all": [
+          { "any": [{ "action_is": "Sleep" }, { "action_is": "TakeShower" }] },
+          { "object_or_media_has": "CARRY_BAG" },
+          "actor_carrying_visible_bag"
+        ]
+      },
+      "repairs": ["deposit_carry_bag_at_home"]
+    },
+    {
+      "id": "H11_stationary_action_while_moving",
+      "tier": "Spatial",
+      "forbid": {
+        "all": ["action_is_stationary", "actor_moving"]
+      },
+      "repairs": ["clear_stationary_action_until_arrival"]
+    },
+    {
+      "id": "H12_non_commute_action_while_riding",
+      "tier": "Spatial",
+      "forbid": {
+        "all": [
+          "actor_riding",
+          { "not": { "any": [{ "action_is": "CommuteTravel" }, { "action_is": "Idle" }] } }
+        ]
+      },
+      "repairs": ["set_action:CommuteTravel"]
+    },
+    {
+      "id": "H13_non_staff_in_restricted_zone",
+      "tier": "SocialStrict",
+      "forbid": {
+        "all": [
+          { "space_has": "RESTRICTED_STAFF" },
+          { "not": "actor_on_shift" },
+          { "not": { "action_is": "Idle" } }
+        ]
+      },
+      "repairs": ["exit_restricted_zone"]
+    },
+    {
+      "id": "H14_two_handed_carry_blocks_handheld_media",
+      "tier": "Physical",
+      "forbid": {
+        "all": [
+          { "object_or_media_has": "REQUIRES_TWO_HANDS" },
+          { "object_or_media_has": "MOISTURE_SENSITIVE" },
+          "actor_has_media"
+        ]
+      },
+      "repairs": ["stow_media"]
+    },
+    {
+      "id": "H15_athletic_workout_requires_athletic_venue",
+      "tier": "SocialStrict",
+      "forbid": {
+        "all": [
+          { "action_is": "LeisureActivity" },
+          { "garment_has": "ATHLETIC_FLEX" },
+          { "space_has": "ENCLOSED_INDOOR" },
+          { "not": { "space_has": "ATHLETIC_VENUE" } },
+          { "not": { "space_has": "HOME_DWELLING" } }
+        ]
+      },
+      "repairs": ["relocate_to_matching_venue"]
+    }
+  ],
+  "soft_clauses": [
+    {
+      "id": "S01_outdoor_sleepwear_penalty",
+      "when": {
+        "all": [
+          { "garment_has": "SLEEPWEAR" },
+          { "not": { "space_has": "ENCLOSED_INDOOR" } }
+        ]
+      },
+      "weight_ml": -5200
+    },
+    {
+      "id": "S02_sleep_in_sleepwear_bonus",
+      "when": {
+        "all": [
+          { "action_is": "Sleep" },
+          { "garment_has": "SLEEPWEAR" }
+        ]
+      },
+      "weight_ml": 2100
+    },
+    {
+      "id": "S03_cold_exposed_without_insulation",
+      "when": {
+        "all": [
+          { "temp_below_c": 6 },
+          { "not": { "space_has": "ENCLOSED_INDOOR" } },
+          { "not": { "garment_has": "INSULATED" } }
+        ]
+      },
+      "weight_ml": -2900
+    },
+    {
+      "id": "S04_quiet_venue_noise_penalty",
+      "when": {
+        "all": [
+          { "space_has": "QUIET_NORM" },
+          { "object_or_media_has": "NOISE_EMITTING" }
+        ]
+      },
+      "weight_ml": -3800
+    },
+    {
+      "id": "S05_nocturnal_offshift_awake_active",
+      "when": {
+        "all": [
+          "night_sleep_window",
+          { "not": "actor_on_shift" },
+          { "space_has": "HOME_DWELLING" },
+          { "not": { "any": [{ "action_is": "Sleep" }, { "action_is": "Resting" }, { "action_is": "UseToilet" }, { "action_is": "BrushTeeth" }, { "action_is": "SetAlarm" }, { "action_is": "ChangeClothes" }] } }
+        ]
+      },
+      "weight_ml": -2200
+    },
+    {
+      "id": "S06_nocturnal_offshift_sleep_bonus",
+      "when": {
+        "all": [
+          "night_sleep_window",
+          { "not": "actor_on_shift" },
+          { "any": [{ "action_is": "Sleep" }, { "action_is": "Resting" }] }
+        ]
+      },
+      "weight_ml": 3400
+    },
+    {
+      "id": "S07_sheltered_seated_read_bonus",
+      "when": {
+        "all": [
+          "actor_has_media",
+          { "space_has": "OVERHEAD_SHELTER" },
+          "actor_seated"
+        ]
+      },
+      "weight_ml": 1350
+    },
+    {
+      "id": "S08_change_clothes_privacy_bonus",
+      "when": {
+        "all": [
+          { "action_class": "ChangeClothing" },
+          { "space_has": "PRIVATE_ENCLOSURE" }
+        ]
+      },
+      "weight_ml": 1900
+    },
+    {
+      "id": "S09_handheld_edible_outdoor_ok",
+      "when": {
+        "all": [
+          { "action_class": "ConsumeMeal" },
+          { "object_or_media_has": "HANDHELD_EDIBLE" },
+          { "not": "weather_precipitating" }
+        ]
+      },
+      "weight_ml": 800
+    },
+    {
+      "id": "S10_wet_condition_comfort_penalty",
+      "when": "actor_wet",
+      "weight_ml": -1100
+    },
+    {
+      "id": "S11_freezing_exposed_extra_penalty",
+      "when": {
+        "all": [
+          { "temp_below_c": 0 },
+          { "not": { "space_has": "ENCLOSED_INDOOR" } },
+          { "not": { "garment_has": "INSULATED" } }
+        ]
+      },
+      "weight_ml": -1800
+    }
+  ]
+}

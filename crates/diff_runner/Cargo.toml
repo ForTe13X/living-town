@@ -1,0 +1,12 @@
+[package]
+name = "diff_runner"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+java_compat.workspace = true
+compat_core.workspace = true
+pz_formats.workspace = true
+serde.workspace = true
+serde_json.workspace = true

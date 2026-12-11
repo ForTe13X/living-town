@@ -1,0 +1,193 @@
+{
+  "schema_version": 1,
+  "vertex_count": 334,
+  "triangle_count": 640,
+  "total_frames": 488,
+  "vat_pos_file": "vat_pos.ktx2",
+  "vat_pos_vk_format": 97,
+  "vat_nrm_file": "vat_nrm.ktx2",
+  "vat_nrm_vk_format": 38,
+  "mesh_file": "humanoid_lod1.glb",
+  "billboard_file": "billboard_impostor.ktx2",
+  "bbox_min": [
+    -0.373114,
+    -0.085124,
+    -0.783877
+  ],
+  "bbox_max": [
+    0.342184,
+    1.73279,
+    0.93946
+  ],
+  "joint_names": [
+    "Hips",
+    "Spine",
+    "Chest",
+    "Neck",
+    "Head",
+    "L_Shoulder",
+    "L_UpperArm",
+    "L_Forearm",
+    "L_Hand",
+    "R_Shoulder",
+    "R_UpperArm",
+    "R_Forearm",
+    "R_Hand",
+    "L_Thigh",
+    "L_Shin",
+    "L_Foot",
+    "R_Thigh",
+    "R_Shin"
+  ],
+  "joint_parents": [
+    -1,
+    0,
+    1,
+    2,
+    3,
+    2,
+    5,
+    6,
+    7,
+    2,
+    9,
+    10,
+    11,
+    0,
+    13,
+    14,
+    0,
+    16
+  ],
+  "r_foot_driven_by": 17,
+  "clips": [
+    {
+      "id": 0,
+      "name": "Idle",
+      "start_row": 0,
+      "frame_count": 32,
+      "fps": 24.0,
+      "looping": true
+    },
+    {
+      "id": 1,
+      "name": "Walk",
+      "start_row": 32,
+      "frame_count": 32,
+      "fps": 30.0,
+      "looping": true
+    },
+    {
+      "id": 2,
+      "name": "Run",
+      "start_row": 64,
+      "frame_count": 24,
+      "fps": 36.0,
+      "looping": true
+    },
+    {
+      "id": 3,
+      "name": "Sit",
+      "start_row": 88,
+      "frame_count": 24,
+      "fps": 24.0,
+      "looping": false
+    },
+    {
+      "id": 4,
+      "name": "Work",
+      "start_row": 112,
+      "frame_count": 32,
+      "fps": 30.0,
+      "looping": true
+    },
+    {
+      "id": 5,
+      "name": "Carry",
+      "start_row": 144,
+      "frame_count": 32,
+      "fps": 30.0,
+      "looping": true
+    },
+    {
+      "id": 6,
+      "name": "Talk",
+      "start_row": 176,
+      "frame_count": 32,
+      "fps": 24.0,
+      "looping": true
+    },
+    {
+      "id": 7,
+      "name": "Wave",
+      "start_row": 208,
+      "frame_count": 28,
+      "fps": 24.0,
+      "looping": false
+    },
+    {
+      "id": 8,
+      "name": "Eat",
+      "start_row": 236,
+      "frame_count": 32,
+      "fps": 24.0,
+      "looping": true
+    },
+    {
+      "id": 9,
+      "name": "Sleep",
+      "start_row": 268,
+      "frame_count": 24,
+      "fps": 16.0,
+      "looping": true
+    },
+    {
+      "id": 10,
+      "name": "Limp",
+      "start_row": 292,
+      "frame_count": 32,
+      "fps": 24.0,
+      "looping": true
+    },
+    {
+      "id": 11,
+      "name": "Sport",
+      "start_row": 324,
+      "frame_count": 32,
+      "fps": 30.0,
+      "looping": true
+    },
+    {
+      "id": 12,
+      "name": "Sing",
+      "start_row": 356,
+      "frame_count": 32,
+      "fps": 24.0,
+      "looping": true
+    },
+    {
+      "id": 13,
+      "name": "Read",
+      "start_row": 388,
+      "frame_count": 32,
+      "fps": 24.0,
+      "looping": true
+    },
+    {
+      "id": 14,
+      "name": "Handheld",
+      "start_row": 420,
+      "frame_count": 32,
+      "fps": 24.0,
+      "looping": true
+    },
+    {
+      "id": 15,
+      "name": "Dance",
+      "start_row": 452,
+      "frame_count": 36,
+      "fps": 30.0,
+      "looping": true
+    }
+  ]
+}

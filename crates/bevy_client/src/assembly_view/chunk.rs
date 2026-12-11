@@ -1,0 +1,2646 @@
+//! Chunk-local terrain, road, field, and building assembly.
+use super::{assets::ChunkBuildConfig, *};
+
+#[derive(Component, Clone, Copy, Debug)]
+pub struct CurbsideLampAnchor(pub Vec3);
+
+#[derive(Default)]
+pub(super) struct ChunkGeometry {
+    pub(super) ground: Batch,
+    pub(super) substrate: substrate::Geometry,
+    pub(super) relief: Option<Arc<TerrainSurface>>,
+    pub(super) ground_surfaces: surfaces::SurfaceBatches,
+    pub(super) habitat_trees: bool,
+    pub(super) blended_road_shoulders: bool,
+    pub(super) fitted_soils: bool,
+    pub(super) pcg_v2: bool,
+    pub(super) cellar_grade: cellar::GradeGeometry,
+    pub(super) foundation: Batch,
+    pub(super) decor: Batch,
+    pub(super) lamp_bulbs: Batch,
+    pub(super) lamp_anchors: Vec<Vec3>,
+    pub(super) models: Vec<ModelPlacement>,
+    pub(super) outdoor_imports: Vec<ImportedFixture>,
+    pub(super) outdoor_stock: Vec<outdoor_worktop::Worktop>,
+    pub(super) bridge_spans: Vec<BridgeSpan>,
+    pub(super) bridge_crossings: Vec<worldgen::regional::BridgeCrossing>,
+    pub(super) arterial: Option<arterial::ArterialSurface>,
+}
+
+pub(in crate::assembly_view) fn pavement_fascia(
+    batch: &mut Batch,
+    center: Vec3,
+    rotation: Quat,
+    tint: Tint,
+) {
+    let at = |x, y| center + rotation * Vec3::new(x, y, -0.50);
+    let first = batch.colors.len();
+    batch.face(
+        [
+            at(0.5, -PAVEMENT_HEIGHT),
+            at(-0.5, -PAVEMENT_HEIGHT),
+            at(-0.5, 0.0),
+            at(0.5, 0.0),
+        ],
+        tint,
+    );
+    // Vertical contact AO at road gutter (0.65 at bottom, 0.78 at curb top).
+    for (idx, ao) in [(0, 0.65), (1, 0.65), (2, 0.78), (3, 0.78)] {
+        if let Some(c) = batch.colors.get_mut(first + idx) {
+            c[0] *= ao;
+            c[1] *= ao;
+            c[2] *= ao;
+        }
+    }
+}
+
+pub(crate) struct BuiltChunk {
+    pub(crate) coord: ChunkCoord,
+    pub(crate) lod: Lod,
+    origin: Point,
+    active: Option<Point>,
+    geom: ChunkGeometry,
+    pieces: Vec<BuiltPiece>,
+    direct_plans: Vec<BuildingPlan>,
+    pad_heights: std::collections::BTreeMap<Point, f32>,
+    uses_substrate: bool,
+    player_level: i8,
+}
+
+enum BuiltPiece {
+    Floors {
+        building: Point,
+        floors: surfaces::SurfaceBatches,
+    },
+    Commons {
+        building: Point,
+        fittings: Batch,
+    },
+    Entrance {
+        building: Point,
+        entrance: ExteriorLevels,
+    },
+    Building {
+        building: Point,
+        geometry: Box<BuildingGeometry>,
+        work_address: Option<Box<worldgen::regional::WorksAddress>>,
+        carton_link: Option<worldgen::regional::CorrugatedLink>,
+        preserves: Option<worldgen::regional::PreservesMarket>,
+    },
+    CompoundFrontage {
+        building: Point,
+        frontage: Box<BuildingGeometry>,
+    },
+}
+
+pub fn draw_chunk(
+    commands: &mut Commands,
+    world: &Sandbox,
+    coord: ChunkCoord,
+    lod: Lod,
+    assets: &ViewAssets,
+    meshes: &mut Assets<Mesh>,
+    active: Option<Point>,
+) -> Entity {
+    let built = build_chunk_cpu(world, coord, lod, &assets.chunk_config(), active);
+    commit_built_chunk(commands, meshes, assets, world, built)
+}
+
+pub(crate) fn build_chunk_cpu(
+    world: &Sandbox,
+    coord: ChunkCoord,
+    lod: Lod,
+    cfg: &ChunkBuildConfig,
+    active: Option<Point>,
+) -> BuiltChunk {
+    let origin = coord.origin();
+    let kit = &cfg.kit;
+    let has_live = cfg.live;
+    let uses_native_canopy = cfg.uses_native_canopy;
+    let stitched_edges =
+        world.generation_version() >= worldgen::regional::STITCHED_EDGE_REGION_GENERATOR_VERSION;
+    let pcg_v2 =
+        matches!(world.worldgen(), WorldSource::Region(region) if region.features().pcg_v2);
+    let (bridge_spans, bridge_crossings, road_spans) = match world.worldgen() {
+        WorldSource::Region(region) => (
+            region.bridge_spans_in_chunk(coord),
+            if pcg_v2 {
+                region.bridge_crossings_in_chunk(coord)
+            } else {
+                Vec::new()
+            },
+            if stitched_edges {
+                Vec::new()
+            } else {
+                region.road_spans_in_chunk(coord)
+            },
+        ),
+        WorldSource::Expedition(_) => (Vec::new(), Vec::new(), Vec::new()),
+    };
+    let mut plans = world.buildings_in_chunk(coord);
+    let mut ng_kept_ids = Vec::new();
+    let mut ng_suppressed_ids = std::collections::HashSet::new();
+    let ng_pinned = world.pinned_legacy_building();
+    if let WorldSource::Region(region) = world.worldgen() {
+        plans.retain(|plan| region.airport(plan.id).is_none());
+        if region.features().non_grid_towns {
+            ng_kept_ids = super::non_grid::kept_legacy_ids(world, region);
+            plans.retain(|plan| {
+                if region.is_legacy_building_suppressed(plan.id, ng_pinned) {
+                    ng_suppressed_ids.insert(plan.id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+    }
+    let compounds: Vec<_> = match world.worldgen() {
+        WorldSource::Region(region) => region
+            .compounds_in_chunk(coord)
+            .filter(|c| !ng_suppressed_ids.contains(&c.stationery.entrance))
+            .collect(),
+        WorldSource::Expedition(_) => Vec::new(),
+    };
+    let seed = world.seed();
+    let fitted_turf = substrate::uses_fitted_turf(world.generation_version());
+    let courts =
+        courts::ChunkCourts::new(coord, world.courts_in_chunk(coord), seed, kit, fitted_turf);
+    let markets = market_pavilion::ChunkMarkets::new(world, coord);
+    let market_receiving = market_receiving::ChunkReceiving::new(world, coord);
+    let civic = civic::ChunkCivic::new(coord, world, kit);
+    let fringe =
+        fringe::ChunkFringe::new(coord, world.fringe_sites_in_chunk(coord), kit, fitted_turf);
+    let estates = estate::ChunkEstate::new(
+        coord,
+        world.employment_estates_in_chunk(coord),
+        kit,
+        fitted_turf,
+    );
+    let district_drives = match world.worldgen() {
+        WorldSource::Region(r) => r.district_driveways_in_chunk(coord),
+        _ => Vec::new(),
+    };
+    let frontage_yards = match world.worldgen() {
+        WorldSource::Region(r) => r.frontage_yards_in_chunk(coord),
+        _ => Vec::new(),
+    };
+    let frontage_ops = match world.worldgen() {
+        WorldSource::Region(region) => region.frontage_operations_in_chunk(coord),
+        _ => Vec::new(),
+    };
+    let forecourts = match world.worldgen() {
+        WorldSource::Region(region) => {
+            let margin = i32::from(stitched_edges);
+            region
+                .neighborhood_forecourts()
+                .filter(|court| {
+                    court.min.x < origin.x + CHUNK_SIZE + margin
+                        && court.max.x > origin.x - margin
+                        && court.min.y < origin.y + CHUNK_SIZE + margin
+                        && court.max.y > origin.y - margin
+                })
+                .map(|court| (court, region.design_school_at(court.hall)))
+                .collect()
+        }
+        _ => Vec::new(),
+    };
+    let tracts = tract::ChunkTract::new(
+        coord,
+        world.settlement_tracts_in_chunk(coord),
+        world.urban_districts_in_chunk(coord),
+        forecourts,
+        kit,
+        world.generation_version(),
+    );
+    let curves = approach_curve::ChunkCurves::new(world, coord, kit);
+    let industrial =
+        industry::ChunkIndustry::new(coord, world.industrial_sites_in_chunk(coord), kit);
+    let works_surfaces = work_block::surfaces(world, coord);
+    let corner_commons = corner_commons::ChunkCorners::new(world, coord);
+    let postal_yards: Vec<_> = postal::collection_yards(world)
+        .map(|(_, yard)| yard)
+        .filter(|yard| yard.apron.iter().any(|cell| cell.chunk() == coord))
+        .collect();
+    let mut geom = ChunkGeometry {
+        habitat_trees: has_live,
+        blended_road_shoulders: stitched_edges && has_live,
+        fitted_soils: world.generation_version()
+            >= worldgen::regional::SOIL_MATERIAL_REGION_GENERATOR_VERSION,
+        pcg_v2,
+        bridge_spans,
+        bridge_crossings,
+        relief: match world.worldgen() {
+            WorldSource::Region(region) => region.terrain_surface(coord),
+            WorldSource::Expedition(_) => None,
+        },
+        cellar_grade: cellar::GradeGeometry::for_chunk(coord, &plans),
+        ..Default::default()
+    };
+    let mut pad_heights = std::collections::BTreeMap::new();
+    if let WorldSource::Region(region) = world.worldgen()
+        && pcg_v2
+    {
+        for pad in region.parcel_pads_in_chunk(coord) {
+            pad_heights.insert(pad.building_id, pad.pad_cm as f32 * 0.01);
+            if let Some(plan) = plans.iter().find(|p| p.id == pad.building_id) {
+                cellar::draw_parcel_foundation(
+                    &mut geom.foundation,
+                    region,
+                    &pad,
+                    plan,
+                    coord,
+                    geom.relief.as_deref(),
+                    kit,
+                );
+            }
+        }
+    }
+    let pre_site_decor = geom.decor.positions.len();
+    work_block::fence::draw(&mut geom.decor, world, coord, lod);
+    tracts.civic_markers(&mut geom, world);
+    work_block::loading::paint(&mut geom.decor, world, coord, lod);
+    grain_elevator::draw(world, coord, lod, &mut geom);
+    airport::draw_apron(world, coord, lod, &mut geom);
+    airport_link::draw_stops(world, coord, lod, &mut geom);
+    airport_coach::draw_fixtures(world, coord, lod, &mut geom, kit);
+    subway_transfer::draw_fixtures(world, coord, lod, &mut geom);
+    // Kit-supplied trees use the same stand locations as the native canopy.
+    let non_grid_mask_early: Option<(
+        Vec<worldgen::regional::NonGridRoadEdge>,
+        Vec<worldgen::regional::NonGridParcel>,
+    )> = match world.worldgen() {
+        WorldSource::Region(region) if region.features().non_grid_towns => Some((
+            region.non_grid_road_edges_in_chunk(coord),
+            region.non_grid_parcels_in_chunk(coord),
+        )),
+        _ => None,
+    };
+    if geom.habitat_trees && !uses_native_canopy {
+        let tree_style = kit.style(Role::Tree);
+        for stem in world.canopy_in_chunk(coord) {
+            let pose = canopy::placement(&stem, coord);
+            let stem_pt = Point::new(
+                origin.x + pose.translation.x.round() as i32,
+                origin.y + pose.translation.z.round() as i32,
+            );
+            if let Some((ref ng_roads, ref ng_parcels)) = non_grid_mask_early
+                && tile_inside_non_grid_footprint(stem_pt, ng_roads, ng_parcels)
+            {
+                continue;
+            }
+            let placement = ModelPlacement {
+                role: Role::Tree,
+                origin: pose.translation,
+                rotation: pose.rotation,
+                scale: pose.scale.x,
+            };
+            if lod == Lod::Near {
+                geom.models.push(placement);
+            } else {
+                let mut placement = placement;
+                if let Some(relief) = &geom.relief {
+                    placement.origin.y +=
+                        super::terrain_surface_y(relief, placement.origin.x, placement.origin.z);
+                }
+                tree(&mut geom.decor, placement, tree_style, lod);
+            }
+        }
+    }
+    let pre_tile_decor = geom.decor.positions.len();
+    let uses_substrate = has_live && substrate::enabled(world);
+    let airport_turnout_soils = airport_link::draw_gateway_turnouts(world, coord, &mut geom);
+    let county = match world.worldgen() {
+        WorldSource::Region(region)
+            if region.version() >= worldgen::regional::SURFACE_EDGE_REGION_GENERATOR_VERSION =>
+        {
+            Some(county_edges::ChunkCountyEdges::new(
+                region.atlas(),
+                coord,
+                kit,
+                |point| {
+                    (!adjacent_grain_vehicle(region, point))
+                        .then(|| region.county_edge_substrate(point))
+                        .flatten()
+                },
+            ))
+        }
+        _ => None,
+    };
+    let stitched = match world.worldgen() {
+        WorldSource::Region(region) if stitched_edges => {
+            let spans = region.stitched_edge_spans_in_chunk(coord);
+            (!spans.is_empty()).then(|| {
+                arterial::StitchedEdges::new(
+                    coord,
+                    spans,
+                    kit,
+                    |point| world.tile(point).terrain,
+                    |point| {
+                        (!curves.reserves(point) && !adjacent_grain_vehicle(region, point))
+                            .then(|| region.stitched_edge_substrate(point))
+                            .flatten()
+                    },
+                )
+            })
+        }
+        _ => None,
+    };
+    let river_ends = river_street_ends::ChunkEnds::new(world, coord, kit);
+    let fitted_soil = |point| {
+        airport_turnout_soils
+            .get(&point)
+            .copied()
+            .or_else(|| match world.worldgen() {
+                WorldSource::Region(region) => airport_coach::backing_terrain(region, point),
+                WorldSource::Expedition(_) => None,
+            })
+            .or_else(|| county.as_ref()?.backing_terrain(point))
+            .or_else(|| stitched.as_ref()?.backing_terrain(point))
+            .or_else(|| river_ends.backing_terrain(point))
+    };
+    let landscape_tile = |point| {
+        let mut tile = world.tile(point);
+        if let Some(terrain) = fitted_soil(point) {
+            tile.terrain = terrain;
+        }
+        tile
+    };
+    let landscape = world.atlas().map(|atlas| {
+        landscape::Landscaping::sample(origin, kit, landscape_tile, |point| {
+            atlas.sample(point).is_some_and(|sample| sample.water)
+        })
+        .with_substrate(
+            uses_substrate.then_some(atlas),
+            world.generation_version(),
+            landscape_tile,
+            || world.woodland_shelter_in_chunk(coord),
+        )
+    });
+    if !road_spans.is_empty() {
+        geom.arterial = Some(arterial::ArterialSurface::new(
+            origin,
+            road_spans,
+            kit.style(Role::Road).color,
+            |point| {
+                if point.chunk() == coord
+                    && let Some(land) = &landscape
+                    && fitted_soil(point).is_none()
+                {
+                    return land
+                        .at(point.x - origin.x, point.y - origin.y)
+                        .tile()
+                        .terrain;
+                }
+                world.tile(point).terrain
+            },
+        ));
+    }
+
+    let motel_parcels = motel::within_chunk(world, coord);
+    let park_fieldhouses = match world.worldgen() {
+        WorldSource::Region(region)
+            if world.generation_version()
+                >= worldgen::regional::PARK_FIELDHOUSE_REGION_GENERATOR_VERSION =>
+        {
+            Some(region)
+        }
+        _ => None,
+    };
+    let ng_in_core = matches!(world.worldgen(), WorldSource::Region(region)
+        if region.chunk_inside_non_grid_town_core(coord));
+    let non_grid_mask = non_grid_mask_early;
+    for z in 0..CHUNK_SIZE {
+        for x in 0..CHUNK_SIZE {
+            let point = Point::new(origin.x + x, origin.y + z);
+            let ng_bldg_id = world.worldgen().building_id_at(point);
+            let raw_terrain = world.tile(point).terrain;
+            if let Some((ref ng_roads, ref ng_parcels)) = non_grid_mask
+                && (ng_bldg_id.is_none()
+                    || ng_bldg_id.is_some_and(|id| ng_suppressed_ids.contains(&id)))
+                && (ng_bldg_id.is_some()
+                    || (ng_in_core
+                        && matches!(
+                            raw_terrain,
+                            Terrain::Road | Terrain::Pavement | Terrain::Floor
+                        ))
+                    || tile_inside_non_grid_footprint(point, ng_roads, ng_parcels))
+            {
+                let backing = Tile {
+                    terrain: Terrain::Grass,
+                    feature: None,
+                    ..world.tile(point)
+                };
+                geom.tile(world, point, backing, None, None, kit);
+                continue;
+            }
+            let at = worldgen::storeys::StoreyPosition { point, level: 0 };
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some(role) = region.airport_link_surface_at(point)
+            {
+                if let Some(&terrain) = airport_turnout_soils.get(&point) {
+                    let land = landscape.as_ref().map(|land| land.at(x, z));
+                    let tile = Tile {
+                        terrain,
+                        ..world.tile(point)
+                    };
+                    geom.tile(world, point, tile, land, None, kit);
+                } else {
+                    airport_link::draw_tile(&mut geom, role, point, origin, lod);
+                }
+                continue;
+            }
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some((site, surface)) = region.airport_at(point)
+            {
+                airport::draw_tile(&mut geom, site, surface, point, origin);
+                continue;
+            }
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some(station) = region.subway_station_on(at)
+                && let Some(role) = station.surface(at)
+            {
+                subway::draw_grade(&mut geom, station, role, point, origin, lod);
+                continue;
+            }
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some(role) = region.subway_transfer_surface_at(point)
+                && subway_transfer::draw_tile(&mut geom, region, role, point, origin, lod)
+            {
+                continue;
+            }
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some(role) = region.airport_coach_surface_at(point)
+            {
+                if let Some(terrain) = airport_coach::backing_terrain(region, point) {
+                    let land = landscape.as_ref().map(|land| land.at(x, z));
+                    let tile = Tile {
+                        terrain,
+                        ..world.tile(point)
+                    };
+                    geom.tile(world, point, tile, land, None, kit);
+                } else {
+                    airport_coach::draw_tile(&mut geom, region, role, point, origin, lod);
+                }
+                continue;
+            }
+            if let Some(region) = park_fieldhouses
+                && let Some(surface) = region.park_fieldhouse_surface_at(point)
+            {
+                civic::park_entry::paving(&mut geom, region, surface, point, origin, lod);
+                continue;
+            }
+            // Each motel section owns the finish visible under its removable roof.
+            if motel_parcels
+                .iter()
+                .any(|m| m.site.space_at(seed, point).is_some())
+            {
+                continue;
+            }
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some((yard, role)) = region.factory_yard_at(point)
+            {
+                industry::yard::draw_tile(&mut geom, yard, role, point, origin, lod, seed);
+                continue;
+            }
+            if let Some(&surface) = works_surfaces.get(&point) {
+                work_block::paving(&mut geom, world, surface, point, origin, lod);
+                continue;
+            }
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some(island) = region.medical_parking_island_at(point)
+            {
+                parking::island_tile(&mut geom, island, point, origin, lod, seed);
+                continue;
+            }
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some((farm, role)) = region.livestock_farm_at(point)
+            {
+                livestock_farm::tile(&mut geom, farm, role, point, seed);
+                if role.is_building() {
+                    continue;
+                }
+            }
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some((site, role)) = region.feed_mill_at(point)
+            {
+                feed_mill::tile(&mut geom, site, role, point, seed);
+                if role.is_building() {
+                    continue;
+                }
+            }
+            let land = landscape.as_ref().map(|land| land.at(x, z));
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some((site, role)) = region.oilseed_at(point)
+            {
+                if role == worldgen::regional::OilseedTile::Crop {
+                    geom.tile(world, point, world.tile(point), land, None, kit);
+                }
+                if oilseed_press::tile(&mut geom, site, role, point, lod) {
+                    continue;
+                }
+            }
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some((_, yard, role)) = region.construction_at(point)
+            {
+                construction_yard::tile(&mut geom, region, yard, role, point, lod);
+                continue;
+            }
+            let tile = land.map_or_else(|| world.tile(point), |land| land.tile());
+            if river_ends.draw_tile(&mut geom, point, lod) {
+                geom.tile(world, point, tile, land, None, kit);
+                continue;
+            }
+            if matches!(tile.terrain, Terrain::Pavement | Terrain::Rock)
+                && let WorldSource::Region(region) = world.worldgen()
+                && let Some(surface) = region.medical_emergency_surface_at(point)
+            {
+                emergency::draw_tile(&mut geom, origin, point, surface, seed);
+                continue;
+            }
+            if tile.terrain == Terrain::Pavement
+                && let WorldSource::Region(region) = world.worldgen()
+                && let Some((court, surface)) = region.grocery_service_court_at(point)
+            {
+                compound_grocery::delivery::draw_court(
+                    &mut geom, court, surface, point, origin, lod,
+                );
+                continue;
+            }
+            if tile.terrain == Terrain::Pavement
+                && matches!(world.worldgen(), WorldSource::Region(region) if region.bus_shelter_pad_at(point))
+            {
+                transit::draw_stop_pad(&mut geom, point, origin, lod);
+                continue;
+            }
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some(drive) = region.residential_drive_at(point)
+            {
+                parking::drive_tile(&mut geom, drive, point, origin, lod, seed);
+                continue;
+            }
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some((garden, cell)) = region.residential_front_garden_at(point)
+            {
+                residential_front_gardens::draw(&mut geom, garden, cell, origin, lod, seed);
+                continue;
+            }
+            if tile.terrain == Terrain::Pavement
+                && let WorldSource::Region(region) = world.worldgen()
+                && let Some(cell) = region
+                    .residential_front_walk_at(point)
+                    .or_else(|| tracts.home_walk_cell(region, point))
+            {
+                residential_walk::draw(&mut geom, cell, point, origin, lod, seed);
+                continue;
+            }
+            if tile.terrain == Terrain::Pavement
+                && let Some(operation) = frontage_ops.iter().find(|op| op.apron.contains(&point))
+            {
+                let at = ground(point) - ground(origin) + Vec3::Y * PAVEMENT_HEIGHT;
+                frontage_operations::draw(&mut geom, operation, point, at, lod);
+                continue;
+            }
+            if tile.terrain == Terrain::Pavement
+                && (matches!(world.worldgen(), WorldSource::Region(r) if r.parking_pavement_at(point))
+                    || district_drives.iter().any(|d| d.paved(point))
+                    || frontage_yards
+                        .iter()
+                        .any(|yard| yard.parking_pavement_at(point)))
+            {
+                let asphalt = geom.ground_surfaces.ground(
+                    &mut geom.ground,
+                    Terrain::Road,
+                    geom.habitat_trees,
+                    geom.fitted_soils,
+                );
+                let base = ground(point) - ground(origin) + Vec3::Y * PAVEMENT_HEIGHT;
+                asphalt.horizontal(
+                    base,
+                    Vec2::ONE,
+                    color(
+                        [0.47, 0.47, 0.455],
+                        0.97 + 0.045 * unit(visual_sample(seed, point) >> 5),
+                    ),
+                );
+                continue;
+            }
+            if curves.draw_tile(&mut geom, point, tile.terrain, lod, seed) {
+                continue;
+            }
+            if market_receiving.draw_tile(&mut geom, point, lod, seed)
+                || markets.draw_tile(&mut geom, point, lod, kit, seed)
+            {
+                continue;
+            }
+            if let Some(yard) = postal_yards.iter().find(|yard| yard.apron.contains(&point)) {
+                postal::collection_paving(&mut geom, world, yard, point, origin, lod);
+                continue;
+            }
+            let ground_batch = geom.ground_surfaces.ground(
+                &mut geom.ground,
+                tile.terrain,
+                geom.habitat_trees,
+                geom.fitted_soils,
+            );
+            if motel::paving(
+                ground_batch,
+                &mut geom.decor,
+                &motel_parcels,
+                point,
+                origin,
+                kit,
+            ) || industrial.draw_tile(ground_batch, &mut geom.decor, point, lod, seed)
+                || estates.draw_tile(ground_batch, &mut geom.decor, point, lod, seed)
+            {
+                continue;
+            }
+            if tracts.draw(
+                ground_batch,
+                &mut geom.decor,
+                &mut geom.lamp_bulbs,
+                &mut geom.lamp_anchors,
+                &mut geom.outdoor_imports,
+                point,
+                lod,
+                seed,
+            ) {
+                tracts.draw_walk_join(&mut geom, point);
+                continue;
+            }
+            if courts.draw_tile(ground_batch, &mut geom.decor, point, lod, kit)
+                || civic.draw_tile(ground_batch, &mut geom.decor, point, lod, seed)
+                || fringe.draw_tile(ground_batch, &mut geom.decor, point, lod, seed)
+            {
+                continue;
+            }
+            if let Some((surface, tint)) = compounds
+                .iter()
+                .find_map(|site| tract_trade::public_finish(site, point, seed))
+            {
+                let paving = if geom.habitat_trees {
+                    geom.ground_surfaces.with(surface)
+                } else {
+                    &mut geom.ground
+                };
+                let at = ground(point) - ground(origin) + Vec3::Y * PAVEMENT_HEIGHT;
+                paving.horizontal(at, Vec2::ONE, tint);
+                continue;
+            }
+            if corner_commons.draw(&mut geom, point, origin, lod, seed) {
+                continue;
+            }
+            let road_soil = county
+                .as_ref()
+                .and_then(|road| {
+                    let soil = road.backing_terrain(point)?;
+                    road.draw_tile(&mut geom, point, lod).then_some(soil)
+                })
+                .or_else(|| {
+                    let road = stitched.as_ref()?;
+                    let soil = road.backing_terrain(point)?;
+                    road.draw_tile(&mut geom, point, lod).then_some(soil)
+                });
+            if let Some(terrain) = road_soil {
+                geom.tile(world, point, Tile { terrain, ..tile }, land, None, kit);
+            } else {
+                geom.tile(world, point, tile, land, Some(lod), kit);
+            }
+        }
+    }
+
+    let mut pieces = Vec::new();
+    let mut direct_plans = Vec::new();
+    for plan in plans {
+        if matches!(world.worldgen(), WorldSource::Region(region) if region.subway_station(plan.id).is_some() || region.construction_pair(plan.id).is_some())
+        {
+            continue;
+        }
+        if lod != Lod::Far && plan.id.chunk() == coord {
+            compound_grocery::delivery::mark_bay(&mut geom.decor, world, &plan, origin);
+        }
+        if let WorldSource::Region(region) = world.worldgen()
+            && (region.livestock_farm(plan.id).is_some()
+                || region.feed_mill(plan.id).is_some()
+                || region.oilseed_press(plan.id).is_some())
+        {
+            direct_plans.push(plan);
+            continue;
+        }
+        let furnishings = cfg.furnishings(world, &plan);
+        let hall = neighborhood_hall::at(world, plan.id)
+            .and_then(|site| neighborhood_hall::HallView::new(site, furnishings.school));
+        let training = vocational::at(world, plan.id);
+        let reserve = furnishings
+            .live
+            .then(|| retail_reserve::fit(world, &plan))
+            .flatten();
+        if furnishings.live {
+            let commons = apartment_commons::Commons::new(world, &plan, 0);
+            let mut floors = if let Some(hall) = &hall {
+                hall.floors(&plan, coord)
+            } else if let Some(training) = training {
+                vocational::floors(training, &plan, coord, furnishings.school)
+            } else {
+                room_floors::grade(
+                    &plan,
+                    coord,
+                    furnishings.dressing,
+                    world.tract_shop_kind(plan.id),
+                    reserve.as_ref(),
+                    compound_grocery::fit(world, &plan).as_ref(),
+                    commons.as_ref(),
+                )
+            };
+            floors.prebuild(origin, has_live);
+            pieces.push(BuiltPiece::Floors {
+                building: plan.id,
+                floors,
+            });
+            if let (Some(commons), Some(floor)) = (
+                commons,
+                plan.resolved_storeys.as_ref().and_then(|s| s.floor(0)),
+            ) && commons.intersects(coord)
+            {
+                let mut fittings = Batch::default();
+                commons.dress(&mut fittings, floor, origin, FLOOR, |p| p.chunk() == coord);
+                fittings.prebuild(has_live, origin);
+                pieces.push(BuiltPiece::Commons {
+                    building: plan.id,
+                    fittings,
+                });
+            }
+        }
+        if let Some(address) = work_block::address(world, plan.id)
+            && let Some(mut building) =
+                work_block::assemble(address, &plan, world, coord, lod, furnishings)
+        {
+            building.prebuild(has_live, origin);
+            pieces.push(BuiltPiece::Building {
+                building: plan.id,
+                geometry: Box::new(building),
+                work_address: Some(Box::new(address.clone())),
+                carton_link: None,
+                preserves: None,
+            });
+            continue;
+        }
+        if hall.is_none()
+            && training.is_none()
+            && plan.door.chunk() == coord
+            && (!geom.habitat_trees || commercial_entry::for_world(world, &plan).is_none())
+            && (!geom.habitat_trees || commercial_entry::apartment_side(world, &plan).is_none())
+            && !(geom.habitat_trees
+                && plan.kind == BuildingKind::House
+                && world.attached_bay_at(plan.id).is_none()
+                && estates.building(plan.id).is_none()
+                && commercial_entry::fits_solid_height(
+                    plan.kind,
+                    plan.storeys,
+                    world.generation_version(),
+                )
+                && plan
+                    .resolved_storeys
+                    .as_ref()
+                    .and_then(|plan| plan.floor(0))
+                    .and_then(|floor| commercial_entry::supported_side(floor, plan.door))
+                    .is_some())
+            && retail_front::Front::for_world(&plan, world).is_none()
+            && !worldgen::regional::venue::twin::is_twin(&plan)
+            && !matches!(world.worldgen(), WorldSource::Region(region) if region.urban_cinema_access(plan.id).is_some())
+            && highstreet_facade::compact_lobby_side(
+                tract_trade::compound(world, plan.id),
+                plan.door,
+            )
+            .is_none()
+            && let Some(school) = furnishings.school
+        {
+            let mut entrance = ExteriorLevels::new(1);
+            design::entry(
+                &mut entrance.ground,
+                &plan,
+                origin,
+                kit,
+                school,
+                lod,
+                if civic.site_for_building(plan.id).is_some() {
+                    design::EntranceHead::LibraryPortico
+                } else if plan.kind == BuildingKind::Workshop
+                    && world.generation_version()
+                        >= worldgen::regional::CONNECTED_WORKS_REGION_GENERATOR_VERSION
+                    && world.industrial_site_at(plan.id).is_none()
+                    && plan
+                        .resolved_storeys
+                        .as_ref()
+                        .and_then(|plan| plan.floor(0))
+                        .and_then(|floor| commercial_entry::supported_side(floor, plan.door))
+                        .is_some()
+                {
+                    design::EntranceHead::WorkshopHood
+                } else if plan.kind != BuildingKind::Hotel
+                    && world.generation_version()
+                        >= worldgen::regional::POSTAL_COLLECTION_REGION_GENERATOR_VERSION
+                {
+                    design::EntranceHead::WallMounted
+                } else {
+                    design::EntranceHead::Original
+                },
+            );
+            entrance.prebuild(has_live, origin);
+            pieces.push(BuiltPiece::Entrance {
+                building: plan.id,
+                entrance,
+            });
+        }
+        if let Some(site) = estates.building(plan.id)
+            && let Some(mut building) =
+                estate::assemble(&plan, site, world, coord, lod, furnishings)
+        {
+            building.prebuild(has_live, origin);
+            pieces.push(BuiltPiece::Building {
+                building: plan.id,
+                geometry: Box::new(building),
+                work_address: None,
+                carton_link: None,
+                preserves: None,
+            });
+            continue;
+        }
+        if let Some(site) = civic.site_for_building(plan.id) {
+            let mut building = civic::assemble(&plan, site, world, coord, lod, furnishings);
+            building.prebuild(has_live, origin);
+            pieces.push(BuiltPiece::Building {
+                building: plan.id,
+                geometry: Box::new(building),
+                work_address: None,
+                carton_link: None,
+                preserves: None,
+            });
+            continue;
+        }
+        if plan.kind == BuildingKind::Hotel
+            && let WorldSource::Region(region) = world.worldgen()
+            && let Some(building) = region.hall_hotel_building_on(plan.id, 0)
+        {
+            let mut shell = hotel::lowrise::shell(&plan, building, world, coord, kit, lod);
+            shell.prebuild(has_live, origin);
+            pieces.push(BuiltPiece::Building {
+                building: plan.id,
+                geometry: Box::new(shell),
+                work_address: None,
+                carton_link: None,
+                preserves: None,
+            });
+            continue;
+        }
+        if plan.kind == BuildingKind::Hotel
+            && let WorldSource::Region(region) = world.worldgen()
+            && let Some(building) = region.hotel_building_at(plan.id)
+        {
+            let mut shell = hotel::shell(&plan, building.site, world, coord, kit, lod);
+            shell.prebuild(has_live, origin);
+            pieces.push(BuiltPiece::Building {
+                building: plan.id,
+                geometry: Box::new(shell),
+                work_address: None,
+                carton_link: None,
+                preserves: None,
+            });
+            continue;
+        }
+        if plan.kind == BuildingKind::Motel
+            && motel_parcels.iter().any(|m| m.site.entrance == plan.id)
+        {
+            direct_plans.push(plan);
+            continue;
+        }
+        let site = (plan.kind == BuildingKind::Workshop)
+            .then(|| industrial.site_for_building(plan.id))
+            .flatten();
+        let house = fringe.site_for_building(plan.id);
+        if hall.is_none()
+            && site.is_none()
+            && house.is_none()
+            && tract::parcel(world, plan.id).is_none()
+            && tract_trade::compound(world, plan.id).is_none()
+            && world.attached_bay_at(plan.id).is_none()
+        {
+            frontage::draw(&mut geom, &plan, world, coord, kit, lod);
+        }
+        let mut building = BuildingGeometry::assemble(
+            &plan,
+            world,
+            coord,
+            lod,
+            cfg,
+            (site, house),
+            reserve.as_ref(),
+        );
+        let carton_link = if let WorldSource::Region(region) = world.worldgen()
+            && let Some(link) = region.corrugated_link(plan.id)
+        {
+            carton_works::dress(&mut building, region, &plan, coord, lod);
+            (lod != Lod::Far).then_some(link)
+        } else {
+            None
+        };
+        let preserves = (lod != Lod::Far)
+            .then(|| preserves_market::site(world, plan.id))
+            .flatten();
+        building.prebuild(has_live, origin);
+        pieces.push(BuiltPiece::Building {
+            building: plan.id,
+            geometry: Box::new(building),
+            work_address: None,
+            carton_link: carton_link.cloned(),
+            preserves: preserves.cloned(),
+        });
+    }
+
+    for compound in compounds {
+        let mut frontage = BuildingGeometry::default();
+        tract_trade::sheltered_front(&mut frontage, compound, coord, lod);
+        let has_court = matches!(world.worldgen(), WorldSource::Region(region)
+            if region.grocery_service_court(compound.produce.entrance).is_some());
+        tract_trade::side_receiving_marks(&mut geom.decor, compound, coord, lod, has_court);
+        frontage.prebuild(has_live, origin);
+        pieces.push(BuiltPiece::CompoundFrontage {
+            building: compound.stationery.entrance,
+            frontage: Box::new(frontage),
+        });
+    }
+    if pcg_v2 && let WorldSource::Region(region) = world.worldgen() {
+        draw_surface_rail(&mut geom.decor, region, coord, lod);
+        draw_street_utilities(&mut geom.decor, region, coord, lod);
+    }
+    if let WorldSource::Region(region) = world.worldgen()
+        && region.features().non_grid_towns
+    {
+        draw_non_grid_town_overlay(&mut geom, region, coord, lod, &ng_kept_ids, kit);
+        super::non_grid::emit_non_grid_buildings(&mut geom, region, coord, lod, ng_pinned);
+    }
+    if let WorldSource::Region(region) = world.worldgen()
+        && region.features().megaprojects
+    {
+        super::megaprojects::emit_chunk_megaprojects(&mut geom, region, coord);
+    }
+    if geom.pcg_v2
+        && let Some(relief) = &geom.relief
+    {
+        geom.decor.grade(relief, pre_site_decor);
+    }
+    if geom.pcg_v2
+        && let WorldSource::Region(region) = world.worldgen()
+    {
+        for crossing in std::mem::take(&mut geom.bridge_crossings) {
+            let start_p = Point::new(
+                crossing.span.start[0].round() as i32,
+                crossing.span.start[1].round() as i32,
+            );
+            let end_p = Point::new(
+                crossing.span.end[0].round() as i32,
+                crossing.span.end[1].round() as i32,
+            );
+            let mid_p = Point::new((start_p.x + end_p.x) / 2, (start_p.y + end_p.y) / 2);
+            let end_heights = [
+                f64::from(region.height_cm(start_p)) * 0.01,
+                f64::from(region.height_cm(end_p)) * 0.01,
+            ];
+            let bed_y = f64::from(region.height_cm(mid_p)) * 0.01;
+            bridges::draw_crossing(
+                crossing,
+                origin,
+                &mut geom.foundation,
+                kit.style(Role::Road).color,
+                lod,
+                end_heights,
+                bed_y,
+            );
+        }
+    } else {
+        for span in std::mem::take(&mut geom.bridge_spans) {
+            bridges::draw(
+                span,
+                origin,
+                &mut geom.decor,
+                kit.style(Role::Road).color,
+                lod,
+            );
+        }
+    }
+    if geom.fitted_soils && geom.habitat_trees {
+        geom.ground_surfaces
+            .finish_soils(&mut geom.ground, world.generation_version());
+    }
+    if let Some(relief) = &geom.relief {
+        geom.ground.grade(relief, 0);
+        geom.ground_surfaces.grade(relief);
+        geom.substrate.grade(relief);
+        geom.lamp_bulbs.grade(relief, 0);
+        for anchor in &mut geom.lamp_anchors {
+            anchor.y += super::terrain_surface_y(relief, anchor.x, anchor.z);
+        }
+    }
+    geom.ground.prebuild(has_live, origin);
+    if uses_substrate {
+        geom.substrate.prebuild(origin);
+    }
+    geom.ground_surfaces.prebuild(origin, has_live);
+    geom.cellar_grade.prebuild(origin);
+    geom.foundation.prebuild(has_live, origin);
+    geom.decor.prebuild(has_live, origin);
+    geom.lamp_bulbs.prebuild(has_live, origin);
+    let _ = pre_tile_decor;
+    BuiltChunk {
+        coord,
+        lod,
+        origin,
+        active,
+        geom,
+        pieces,
+        direct_plans,
+        pad_heights,
+        uses_substrate,
+        player_level: world.player_level(),
+    }
+}
+
+pub(crate) fn commit_built_chunk(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    assets: &ViewAssets,
+    world: &Sandbox,
+    built: BuiltChunk,
+) -> Entity {
+    let coord = built.coord;
+    let lod = built.lod;
+    let origin = built.origin;
+    let active = built.active;
+    let root = commands
+        .spawn((
+            Transform::from_translation(ground(origin)),
+            Visibility::Inherited,
+        ))
+        .id();
+
+    let mut pad_roots: std::collections::BTreeMap<Point, Entity> =
+        std::collections::BTreeMap::new();
+    let mut building_root = |commands: &mut Commands, building: Point| -> Entity {
+        let pad_y = built.pad_heights.get(&building).copied().unwrap_or(0.0);
+        if pad_y == 0.0 {
+            return root;
+        }
+        *pad_roots.entry(building).or_insert_with(|| {
+            commands
+                .spawn((
+                    Transform::from_xyz(0.0, pad_y, 0.0),
+                    Visibility::Inherited,
+                    ChildOf(root),
+                ))
+                .id()
+        })
+    };
+
+    if !built.direct_plans.is_empty() {
+        let motel_parcels = motel::within_chunk(world, coord);
+        for plan in built.direct_plans {
+            let parent = building_root(commands, plan.id);
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some(farm) = region.livestock_farm(plan.id)
+            {
+                livestock_farm::attach(
+                    farm,
+                    world,
+                    commands,
+                    meshes,
+                    assets,
+                    (parent, coord),
+                    active,
+                );
+                continue;
+            }
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some(site) = region.feed_mill(plan.id)
+            {
+                feed_mill::attach(
+                    site,
+                    world,
+                    commands,
+                    meshes,
+                    assets,
+                    (parent, coord),
+                    active,
+                );
+                continue;
+            }
+            if let WorldSource::Region(region) = world.worldgen()
+                && let Some(site) = region.oilseed_press(plan.id)
+            {
+                oilseed_press::attach(
+                    site,
+                    world,
+                    commands,
+                    meshes,
+                    assets,
+                    (parent, coord),
+                    active,
+                );
+                continue;
+            }
+            if plan.kind == BuildingKind::Motel
+                && let Some(site) = motel_parcels.iter().find(|m| m.site.entrance == plan.id)
+            {
+                motel::draw(
+                    commands, meshes, assets, parent, world, site, coord, lod, active,
+                );
+            }
+        }
+    }
+
+    for piece in built.pieces {
+        match piece {
+            BuiltPiece::Floors { building, floors } => {
+                let parent = building_root(commands, building);
+                floors.spawn(
+                    commands,
+                    meshes,
+                    assets,
+                    parent,
+                    origin,
+                    |commands, entity, _| {
+                        mark_cutaway(commands, entity, building, true, active);
+                    },
+                );
+            }
+            BuiltPiece::Commons { building, fittings } => {
+                let b_parent = building_root(commands, building);
+                let parent = commands
+                    .spawn((
+                        Transform::IDENTITY,
+                        Visibility::Inherited,
+                        ChildOf(b_parent),
+                    ))
+                    .id();
+                fittings.spawn(commands, meshes, assets, parent);
+                mark_cutaway(commands, parent, building, true, active);
+            }
+            BuiltPiece::Entrance { building, entrance } => {
+                let parent = building_root(commands, building);
+                entrance.attach(
+                    commands,
+                    meshes,
+                    assets,
+                    (parent, origin),
+                    (building, active),
+                );
+            }
+            BuiltPiece::Building {
+                building,
+                geometry,
+                work_address,
+                carton_link,
+                preserves,
+            } => {
+                let parent = building_root(commands, building);
+                if let Some(link) = carton_link {
+                    carton_works::attach(&link, building, commands, (parent, coord), active);
+                }
+                if let Some(market) = preserves {
+                    preserves_market::attach_receiving(&market, commands, parent, coord, active);
+                }
+                geometry.attach(
+                    commands,
+                    meshes,
+                    assets,
+                    (parent, origin),
+                    (building, active),
+                    lod,
+                );
+                if let Some(address) = work_address {
+                    work_block::loading::spawn(
+                        commands,
+                        assets,
+                        world,
+                        &address,
+                        (parent, coord),
+                        active,
+                    );
+                }
+            }
+            BuiltPiece::CompoundFrontage { building, frontage } => {
+                let parent = building_root(commands, building);
+                frontage.attach(
+                    commands,
+                    meshes,
+                    assets,
+                    (parent, origin),
+                    (building, active),
+                    lod,
+                );
+            }
+        }
+    }
+
+    if let WorldSource::Region(region) = world.worldgen() {
+        for (_, yard) in region.construction_in_chunk(coord) {
+            construction_yard::attach(yard, world, commands, meshes, assets, (root, coord), active);
+        }
+    }
+    let mut extra_decor = Batch::default();
+    assets
+        .street_vehicles
+        .draw(world, coord, commands, root, &mut extra_decor);
+    assets
+        .emergency
+        .draw(world, (coord, root), commands, &mut extra_decor);
+    extra_decor.spawn(commands, meshes, assets, root);
+
+    let markets = market_pavilion::ChunkMarkets::new(world, coord);
+    let market_receiving = market_receiving::ChunkReceiving::new(world, coord);
+    markets.attach_roofs(world, (commands, meshes, assets, root), lod);
+    market_receiving.attach(world, (commands, meshes, assets, root), lod);
+
+    built.geom.ground.spawn(commands, meshes, assets, root);
+    if built.uses_substrate
+        && let Some(material) = assets
+            .live
+            .as_ref()
+            .and_then(|live| live.substrate.as_ref())
+    {
+        built
+            .geom
+            .substrate
+            .spawn(origin, material, commands, meshes, root);
+    }
+    built
+        .geom
+        .ground_surfaces
+        .spawn(commands, meshes, assets, root, origin, |_, _, _| {});
+    built.geom.cellar_grade.attach(
+        commands,
+        meshes,
+        assets,
+        root,
+        active,
+        built.player_level,
+        &built.pad_heights,
+    );
+    built.geom.foundation.spawn(commands, meshes, assets, root);
+    built.geom.decor.spawn(commands, meshes, assets, root);
+    if built.geom.lamp_bulbs.has_geometry() {
+        let bulb_mesh = match built.geom.lamp_bulbs.prebuilt {
+            Some((mesh, _)) => mesh,
+            None => built.geom.lamp_bulbs.into_mesh(),
+        };
+        commands.spawn((
+            Mesh3d(meshes.add(bulb_mesh)),
+            MeshMaterial3d(assets.lamp_bulb.clone()),
+            bevy::light::NotShadowCaster,
+            ChildOf(root),
+        ));
+    }
+    let origin_world = ground(origin);
+    for anchor in built.geom.lamp_anchors {
+        commands.spawn((CurbsideLampAnchor(origin_world + anchor), ChildOf(root)));
+    }
+    attach_imports(commands, root, built.geom.outdoor_imports);
+    outdoor_worktop::attach(commands, root, built.geom.outdoor_stock);
+    grain_elevator::attach_trucks(commands, root, world, coord);
+    feed_mill::attach_trucks(commands, root, world, coord);
+    livestock_farm::attach_trucks(commands, root, world, coord);
+    let mut static_props = Batch::default();
+    for mut placement in built.geom.models {
+        if let Some(relief) = &built.geom.relief {
+            placement.origin.y +=
+                super::terrain_surface_y(relief, placement.origin.x, placement.origin.z);
+        }
+        if !super::append_static_fixture(&mut static_props, assets, placement, lod) {
+            spawn_fixture(commands, meshes, assets, root, placement, lod);
+        }
+    }
+    static_props.spawn(commands, meshes, assets, root);
+    root
+}
+
+impl ChunkGeometry {
+    pub(super) fn tile(
+        &mut self,
+        world: &Sandbox,
+        point: Point,
+        tile: Tile,
+        landscape: Option<landscape::Cell<'_>>,
+        detail: Option<Lod>,
+        kit: &Kit,
+    ) {
+        let terrain = if tile.terrain == Terrain::Bridge
+            && self.bridge_spans.iter().any(|span| span.covers_tile(point))
+        {
+            Terrain::Water
+        } else {
+            tile.terrain
+        };
+        if terrain == Terrain::Floor
+            && tile.feature == Some(Feature::Wall)
+            && let WorldSource::Region(region) = world.worldgen()
+            && region
+                .hospital_lift_at(point)
+                .is_some_and(|lift| lift.contains(point))
+        {
+            return;
+        }
+        let origin = point.chunk().origin();
+        let base = ground(point) - ground(origin);
+        let style = kit.style(terrain_role(terrain));
+        let sample = visual_sample(world.seed(), point);
+        let grain = unit(sample >> 5);
+        let regional = landscape.is_some();
+        let top = match terrain {
+            Terrain::Floor => FLOOR,
+            Terrain::Pavement => PAVEMENT_HEIGHT,
+            Terrain::Bridge => BRIDGE_DECK,
+            _ => 0.0,
+        };
+        let center = base + Vec3::Y * top;
+        if terrain == Terrain::Pavement
+            && let WorldSource::Region(region) = world.worldgen()
+            && let Some(court) = region.farm_work_court_at(point)
+        {
+            farm_work_court::draw(
+                self,
+                world,
+                court,
+                point,
+                center,
+                detail.unwrap_or(Lod::Far),
+            );
+            return;
+        }
+        if terrain == Terrain::Field
+            && let WorldSource::Region(region) = world.worldgen()
+            && let Some(cell) = region.farm_garden_cell(point)
+        {
+            farm_garden::draw(self, center, cell, sample, detail.unwrap_or(Lod::Far));
+            return;
+        }
+        let fitted_field = terrain == Terrain::Field && self.fitted_soils;
+        let surface = match terrain {
+            Terrain::Floor => color(style.color, 0.97 + 0.06 * grain),
+            Terrain::Pavement => mix_color(style.accent, [0.53, 0.54, 0.52], 0.77),
+            Terrain::Road | Terrain::Bridge if regional => {
+                mix_color(style.color, [0.31, 0.32, 0.31], 0.79 + 0.09 * grain)
+            }
+            Terrain::Field => {
+                let field = field_pattern(world.seed(), point);
+                let grounded_soil = world.generation_version()
+                    >= worldgen::regional::GROUNDED_NATURE_REGION_GENERATOR_VERSION;
+                let soil = if fitted_field {
+                    match (grounded_soil, field.crop == 0) {
+                        (true, true) => [0.32, 0.285, 0.243],
+                        (true, false) => [0.365, 0.316, 0.269],
+                        (false, true) => [0.39, 0.325, 0.259],
+                        (false, false) => [0.445, 0.367, 0.292],
+                    }
+                } else if field.crop == 0 {
+                    [0.38, 0.30, 0.19]
+                } else {
+                    [0.50, 0.44, 0.29]
+                };
+                color(
+                    soil,
+                    if fitted_field {
+                        1.0
+                    } else {
+                        0.94 + 0.09 * grain
+                    },
+                )
+            }
+            Terrain::Rock => color([0.46, 0.45, 0.43], 0.88 + 0.14 * grain),
+            _ => color(
+                style.color,
+                0.90 + 0.11 * grain + f32::from(tile.elevation) / 2100.0,
+            ),
+        };
+        if terrain == Terrain::Floor
+            && let Some(grade) = self.cellar_grade.batch_at(point)
+        {
+            // Use the ordinary tile finish while separating this slab from
+            // adjacent yards, pavements and other building foundations.
+            grade.horizontal(center, Vec2::ONE, surface);
+            if detail == Some(Lod::Near) {
+                floor_detail(grade, center, style, sample);
+            }
+            return;
+        }
+        let grade_tint = if fitted_field {
+            loam_tint(world.seed(), point, [0, 0], surface)
+        } else {
+            surface
+        };
+        let smooth_water = self.habitat_trees
+            && landscape.is_some_and(|land| {
+                let water_batch = self.ground_surfaces.with(Surface::Water);
+                land.draw_smooth_water_contour(
+                    water_batch,
+                    Some(&mut self.ground),
+                    center,
+                    terrain,
+                    grade_tint,
+                )
+            });
+        let ground_batch = self.ground_surfaces.ground(
+            &mut self.ground,
+            terrain,
+            self.habitat_trees,
+            self.fitted_soils,
+        );
+        let curved = self.relief.is_some()
+            && (matches!(terrain, Terrain::Grass | Terrain::Sand | Terrain::Forest)
+                || (self.pcg_v2
+                    && matches!(
+                        terrain,
+                        Terrain::Rock
+                            | Terrain::Field
+                            | Terrain::Water
+                            | Terrain::Road
+                            | Terrain::Pavement
+                    )));
+        let natural = !smooth_water
+            && landscape
+                .is_some_and(|land| land.draw_substrate(&mut self.substrate, center, tile, curved));
+        let shore = smooth_water
+            || natural
+            || landscape.is_some_and(|land| land.draw(ground_batch, center, terrain, grade_tint));
+        if !shore && fitted_field {
+            let corners = [[-1, -1], [-1, 1], [1, 1], [1, -1]];
+            ground_batch.face_colors(
+                corners.map(|[x, z]| center + Vec3::new(x as f32 * 0.5, 0.0, z as f32 * 0.5)),
+                corners.map(|offset| loam_tint(world.seed(), point, offset, surface)),
+            );
+        } else if !shore {
+            if curved {
+                ground_batch.ground_patch(center, [surface; 9]);
+            } else {
+                ground_batch.horizontal(center, Vec2::ONE, surface);
+            }
+        }
+        // Ground backing for a paved site shares its textures and vertex
+        // weights with the verge. Only the dedicated overlay owns details here.
+        let Some(lod) = detail else { return };
+        let road_paint = self
+            .arterial
+            .as_ref()
+            .map_or_else(arterial::PaintedTile::default, |surface| {
+                surface.draw_tile(&mut self.decor, point, terrain, lod)
+            });
+        let natural_details = self.decor.positions.len();
+        if let Some(land) = landscape
+            && !road_paint.covers_verge
+        {
+            land.details(&mut self.decor, center, terrain, kit, sample, lod);
+        }
+        if terrain == Terrain::Floor {
+            if lod == Lod::Near {
+                floor_detail(&mut self.decor, center, style, sample);
+            }
+            if !regional && tile.feature == Some(Feature::Supply) {
+                supply(&mut self.decor, center, kit.style(Role::Supply), lod);
+            }
+        } else if terrain == Terrain::Pavement {
+            self.pavement(world, point, center, style, lod);
+        } else if terrain == Terrain::Field {
+            if !road_paint.covers_verge && !landscape.is_some_and(|land| land.riparian()) {
+                let pattern = field_pattern(world.seed(), point);
+                let ends = landscape.map_or([-0.5, 0.5], |land| {
+                    land.row_ends(pattern.across_x, |point| world.tile(point).terrain)
+                });
+                if self.fitted_soils {
+                    let batch = if self.habitat_trees {
+                        self.ground_surfaces.with(Surface::FieldLoam)
+                    } else {
+                        &mut self.ground
+                    };
+                    loam_ridges(batch, center, grade_tint, pattern, ends, lod);
+                } else {
+                    field_rows(&mut self.decor, center, style, pattern, ends, lod);
+                }
+            }
+        } else {
+            if regional && is_road(terrain) {
+                if !road_paint.replaces_markings {
+                    self.regional_road(world, point, center, terrain, lod);
+                }
+            } else if !road_paint.covers_verge
+                && (!regional || terrain != Terrain::Water)
+                && !point_inside_rv_pad_world(world, point)
+            {
+                self.landscape(base, kit, terrain, sample, lod);
+            }
+            if tile.feature == Some(Feature::Relay) {
+                self.models.push(ModelPlacement {
+                    role: Role::Relay,
+                    origin: center,
+                    rotation: Quat::IDENTITY,
+                    scale: 1.0,
+                });
+            }
+        }
+        if !self.pcg_v2
+            && curved
+            && let Some(relief) = &self.relief
+        {
+            self.decor.grade(relief, natural_details);
+        }
+    }
+
+    fn regional_road(
+        &mut self,
+        world: &Sandbox,
+        point: Point,
+        center: Vec3,
+        terrain: Terrain,
+        lod: Lod,
+    ) {
+        if terrain == Terrain::Bridge {
+            for (side, (dx, dy)) in SIDES.into_iter().enumerate() {
+                let adjoining = world.tile(Point::new(point.x + dx, point.y + dy)).terrain;
+                if adjoining == Terrain::Bridge {
+                    continue;
+                }
+                let rotation = Quat::from_rotation_y(-FRAC_PI_2 * side as f32);
+                let at = |x, y| center + rotation * Vec3::new(x, y, -0.50);
+                let deck = color([0.53, 0.53, 0.48], 1.0);
+                self.decor.face(
+                    [
+                        at(0.5, -BRIDGE_DECK),
+                        at(-0.5, -BRIDGE_DECK),
+                        at(-0.5, 0.0),
+                        at(0.5, 0.0),
+                    ],
+                    deck,
+                );
+                if adjoining == Terrain::Water {
+                    self.decor.oriented_box(
+                        center + rotation * Vec3::new(0.0, 0.24, -0.43),
+                        Vec3::new(1.0, 0.48, 0.14),
+                        rotation,
+                        deck,
+                    );
+                }
+            }
+        }
+        if lod == Lod::Far || (point.x.rem_euclid(8) >= 3 && point.y.rem_euclid(8) >= 3) {
+            return;
+        }
+        let along_x = point.x.rem_euclid(8) < 3 && lane_center(world, point, true);
+        let along_y = point.y.rem_euclid(8) < 3 && lane_center(world, point, false);
+        if along_x != along_y {
+            self.decor.horizontal(
+                center + Vec3::Y * 0.004,
+                if along_x {
+                    Vec2::new(1.0, 0.085)
+                } else {
+                    Vec2::new(0.085, 1.0)
+                },
+                color([0.71, 0.59, 0.30], 1.0),
+            );
+        }
+    }
+
+    fn pavement(&mut self, world: &Sandbox, point: Point, center: Vec3, style: &Style, lod: Lod) {
+        let seam = color([0.43, 0.43, 0.40], 0.90);
+        if lod == Lod::Near {
+            for (offset, size) in [
+                (Vec3::new(0.0, 0.002, 0.49), Vec2::new(1.0, 0.016)),
+                (Vec3::new(0.49, 0.002, 0.0), Vec2::new(0.016, 1.0)),
+            ] {
+                self.decor.horizontal(center + offset, size, seam);
+            }
+        }
+        let mut road_edge = None;
+        for (side, (dx, dy)) in SIDES.into_iter().enumerate() {
+            let terrain = world.tile(Point::new(point.x + dx, point.y + dy)).terrain;
+            if terrain == Terrain::Pavement {
+                continue;
+            }
+            let rotation = Quat::from_rotation_y(-FRAC_PI_2 * side as f32);
+            let curb = mix_color(style.accent, [0.66, 0.65, 0.59], 0.85);
+            pavement_fascia(&mut self.decor, center, rotation, curb);
+            if is_road(terrain) {
+                road_edge = Some((rotation, if dx == 0 { point.x } else { point.y }));
+                if lod != Lod::Far {
+                    self.decor.horizontal(
+                        center + rotation * Vec3::new(0.0, 0.003, -0.43),
+                        if dx == 0 {
+                            Vec2::new(1.0, 0.14)
+                        } else {
+                            Vec2::new(0.14, 1.0)
+                        },
+                        curb,
+                    );
+                }
+            }
+        }
+        if let Some((rotation, meter)) = road_edge
+            && meter.rem_euclid(18) == 6
+            && lod != Lod::Far
+        {
+            streetlight(
+                &mut self.decor,
+                &mut self.lamp_bulbs,
+                &mut self.lamp_anchors,
+                center,
+                rotation,
+                style,
+            );
+        }
+    }
+
+    fn landscape(&mut self, base: Vec3, kit: &Kit, terrain: Terrain, sample: u64, lod: Lod) {
+        let offset = Vec3::new(unit(sample >> 15) - 0.5, 0.0, unit(sample >> 32) - 0.5) * 0.60;
+        let detail = base + offset;
+        let style = kit.style(terrain_role(terrain));
+        match terrain {
+            Terrain::Forest if sample % 11 < 4 && !self.habitat_trees => {
+                let scale = 0.72 + 0.38 * unit(sample >> 22);
+                let tree_style = kit.style(Role::Tree);
+                let placement = ModelPlacement {
+                    role: Role::Tree,
+                    origin: detail,
+                    rotation: Quat::from_rotation_y(-FRAC_PI_2 * (sample % 4) as f32),
+                    scale,
+                };
+                let shadow = color(style.color, 0.68);
+                self.decor.horizontal(
+                    detail + Vec3::new(0.06, 0.003, -0.06),
+                    Vec2::new(0.64, 0.54) * scale,
+                    shadow,
+                );
+                if tree_style.model.is_some() && lod == Lod::Near {
+                    self.models.push(placement);
+                } else {
+                    tree(&mut self.decor, placement, tree_style, lod);
+                }
+            }
+            Terrain::Rock => {
+                let cliff_tint = color([0.44, 0.43, 0.41], 0.84 + 0.18 * unit(sample >> 30));
+                let size = Vec3::new(
+                    0.82,
+                    if self.pcg_v2 { 0.42 } else { 0.18 } + 0.28 * unit(sample >> 55),
+                    0.78,
+                );
+                self.decor
+                    .tapered(base + offset * 0.25, size, 0.58, cliff_tint);
+                if lod != Lod::Far {
+                    self.decor.tapered(
+                        base + Vec3::new(0.28, 0.0, -0.22),
+                        Vec3::new(0.32, if self.pcg_v2 { 0.26 } else { 0.11 }, 0.34),
+                        0.64,
+                        color(style.color, 0.92),
+                    );
+                }
+            }
+            Terrain::Water if lod == Lod::Near && sample.is_multiple_of(7) => {
+                self.decor.horizontal(
+                    detail + Vec3::Y * 0.006,
+                    Vec2::new(0.21 + 0.24 * unit(sample >> 36), 0.025),
+                    mix_color(style.color, style.accent, 0.32),
+                );
+            }
+            Terrain::Grass | Terrain::Forest if lod == Lod::Near && sample % 7 < 2 => {
+                let blade = color(style.accent, 0.80 + 0.27 * unit(sample >> 24));
+                self.decor
+                    .box_at(detail + Vec3::Y * 0.08, Vec3::new(0.035, 0.16, 0.04), blade);
+                self.decor.oriented_box(
+                    detail + Vec3::new(0.044, 0.053, 0.012),
+                    Vec3::new(0.028, 0.13, 0.03),
+                    Quat::from_rotation_z(-0.42),
+                    blade,
+                );
+            }
+            Terrain::Road | Terrain::Sand if lod == Lod::Near && sample.is_multiple_of(5) => {
+                self.decor.horizontal(
+                    detail + Vec3::Y * 0.005,
+                    Vec2::new(0.13, 0.047),
+                    mix_color(style.color, style.accent, 0.30),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn terrain_role(terrain: Terrain) -> Role {
+    match terrain {
+        Terrain::Water => Role::Water,
+        Terrain::Sand => Role::Sand,
+        Terrain::Grass | Terrain::Field => Role::Grass,
+        Terrain::Forest => Role::Forest,
+        Terrain::Rock => Role::Rock,
+        Terrain::Road | Terrain::Pavement | Terrain::Bridge => Role::Road,
+        Terrain::Floor => Role::Floor,
+    }
+}
+
+fn is_road(terrain: Terrain) -> bool {
+    matches!(terrain, Terrain::Road | Terrain::Bridge)
+}
+
+fn lane_center(world: &Sandbox, point: Point, along_x: bool) -> bool {
+    let road = |along, across| {
+        let (dx, dy) = if along_x {
+            (along, across)
+        } else {
+            (across, along)
+        };
+        is_road(world.tile(Point::new(point.x + dx, point.y + dy)).terrain)
+    };
+    // Mark the centre of straight two-way stretches only. Intersections and
+    // bends receive an unpainted approach, independent of streamed neighbours.
+    if !road(6, 0) || !road(-6, 0) || road(0, -6) || road(0, 6) {
+        return false;
+    }
+    let left = (1..=6).find(|distance| !road(0, -*distance)).unwrap_or(6);
+    let right = (1..=6).find(|distance| !road(0, *distance)).unwrap_or(6);
+    left + right >= 5 && (left == right || left + 1 == right)
+}
+
+fn streetlight(
+    batch: &mut Batch,
+    bulbs: &mut Batch,
+    anchors: &mut Vec<Vec3>,
+    center: Vec3,
+    rotation: Quat,
+    style: &Style,
+) {
+    let post = mix_color(style.color, [0.29, 0.35, 0.34], 0.68);
+    // Keep post base >= 0.28 m behind curb (-0.50), luminaire arm z >= -0.32, and y >= 3.25 m
+    // so passing buses/shuttles clear every curbside fixture cleanly.
+    for (position, size) in [
+        (Vec3::new(0.0, 0.09, 0.02), Vec3::new(0.17, 0.18, 0.17)),
+        (Vec3::new(0.0, 1.70, 0.02), Vec3::new(0.066, 3.40, 0.066)),
+        (Vec3::new(0.0, 3.36, -0.12), Vec3::new(0.066, 0.065, 0.32)),
+    ] {
+        batch.oriented_box(center + rotation * position, size, rotation, post);
+    }
+    let housing = center + rotation * Vec3::new(0.0, 3.31, -0.25);
+    batch.oriented_box(
+        housing,
+        Vec3::new(0.18, 0.10, 0.22),
+        rotation,
+        color([0.45, 0.46, 0.44], 1.0),
+    );
+    let bulb = center + rotation * Vec3::new(0.0, 3.21, -0.25);
+    bulbs.oriented_box(
+        bulb,
+        Vec3::new(0.19, 0.09, 0.23),
+        rotation,
+        color([1.0, 0.91, 0.72], 1.25),
+    );
+    anchors.push(bulb - Vec3::Y * 0.08);
+}
+
+fn point_to_segment_dist_sq(px: f64, pz: f64, ax: f64, az: f64, bx: f64, bz: f64) -> f64 {
+    let dx = bx - ax;
+    let dz = bz - az;
+    let len_sq = dx * dx + dz * dz;
+    let t = if len_sq > 1e-6 {
+        (((px - ax) * dx + (pz - az) * dz) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let qx = ax + dx * t;
+    let qz = az + dz * t;
+    (px - qx).powi(2) + (pz - qz).powi(2)
+}
+
+fn adjacent_grain_vehicle(region: &worldgen::regional::RegionalWorld, point: Point) -> bool {
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            if let Some((_, role)) =
+                region.grain_elevator_at(Point::new(point.x + dx, point.y + dz))
+                && matches!(
+                    role,
+                    worldgen::regional::GrainTile::Vehicle | worldgen::regional::GrainTile::Scale
+                )
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn point_inside_rv_pad_region(
+    region: &worldgen::regional::RegionalWorld,
+    point: Point,
+) -> bool {
+    let base_c = point.chunk();
+    for dz in -1..=1 {
+        for dx in -1..=1 {
+            let c = ChunkCoord::new(base_c.x + dx, base_c.y + dz);
+            for site in region.rv_sites_in_chunk(c) {
+                let rel_x = (point.x - site.center.x) as f32;
+                let rel_z = (point.y - site.center.y) as f32;
+                let fx = site.forward[0] as f32;
+                let fz = site.forward[1] as f32;
+                let rx = fz;
+                let rz = -fx;
+                let along = rel_x * fx + rel_z * fz;
+                let across = rel_x * rx + rel_z * rz;
+                if across.abs() <= 2.9 && along.abs() <= 5.2 {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(super) fn point_inside_rv_pad_world(world: &Sandbox, point: Point) -> bool {
+    match world.worldgen() {
+        WorldSource::Region(region) => point_inside_rv_pad_region(region, point),
+        _ => false,
+    }
+}
+
+pub(super) fn non_grid_mask_bitset_padded(
+    world: &Sandbox,
+    coord: ChunkCoord,
+    extra_road_m: f64,
+    extra_parcel_m: f64,
+) -> Option<[u64; 9]> {
+    const _: () = assert!((CHUNK_SIZE as usize) * (CHUNK_SIZE as usize) == 9 * 64);
+    let WorldSource::Region(region) = world.worldgen() else {
+        return None;
+    };
+    if !region.features().non_grid_towns {
+        return None;
+    }
+    let roads = region.non_grid_road_edges_in_chunk(coord);
+    let parcels = region.non_grid_parcels_in_chunk(coord);
+    if roads.is_empty() && parcels.is_empty() {
+        return Some([0u64; 9]);
+    }
+    let origin = coord.origin();
+    let mut bits = [0u64; 9];
+    for dz in 0..CHUNK_SIZE {
+        for dx in 0..CHUNK_SIZE {
+            let p = Point::new(origin.x + dx, origin.y + dz);
+            if tile_inside_non_grid_footprint_padded(
+                p,
+                &roads,
+                &parcels,
+                extra_road_m,
+                extra_parcel_m,
+            ) {
+                let idx = (dz * CHUNK_SIZE + dx) as usize;
+                bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+        }
+    }
+    Some(bits)
+}
+
+#[inline]
+pub(super) fn chunk_bitset_contains(bits: &[u64; 9], origin: Point, point: Point) -> bool {
+    let dx = point.x - origin.x;
+    let dz = point.y - origin.y;
+    if !(0..CHUNK_SIZE).contains(&dx) || !(0..CHUNK_SIZE).contains(&dz) {
+        return false;
+    }
+    let idx = (dz * CHUNK_SIZE + dx) as usize;
+    (bits[idx >> 6] >> (idx & 63)) & 1 != 0
+}
+
+pub(crate) fn tile_inside_non_grid_footprint(
+    point: Point,
+    roads: &[worldgen::regional::NonGridRoadEdge],
+    parcels: &[worldgen::regional::NonGridParcel],
+) -> bool {
+    tile_inside_non_grid_footprint_padded(point, roads, parcels, 0.0, 0.0)
+}
+
+pub(crate) fn tile_inside_non_grid_footprint_padded(
+    point: Point,
+    roads: &[worldgen::regional::NonGridRoadEdge],
+    parcels: &[worldgen::regional::NonGridParcel],
+    extra_road_m: f64,
+    extra_parcel_m: f64,
+) -> bool {
+    let px = f64::from(point.x);
+    let pz = f64::from(point.y);
+    for edge in roads {
+        let sidewalk_pad = if edge.tier == worldgen::regional::RoadTier::Alley {
+            0.9
+        } else {
+            2.15
+        };
+        let r = f64::from(edge.tier.half_width_m()) + sidewalk_pad + extra_road_m;
+        let r_sq = r * r;
+        for seg in edge.points.windows(2) {
+            if point_to_segment_dist_sq(px, pz, seg[0][0], seg[0][1], seg[1][0], seg[1][1]) <= r_sq
+            {
+                return true;
+            }
+        }
+    }
+    for parcel in parcels {
+        let dx = px - parcel.obb.center[0];
+        let dz = pz - parcel.obb.center[1];
+        let c = parcel.obb.angle_rad.cos();
+        let s = parcel.obb.angle_rad.sin();
+        let lx = dx * c + dz * s;
+        let lz = -dx * s + dz * c;
+        if lx.abs() <= parcel.obb.half_extents[0] + 0.75 + extra_parcel_m
+            && lz.abs() <= parcel.obb.half_extents[1] + 0.75 + extra_parcel_m
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn draw_non_grid_town_overlay(
+    geom: &mut ChunkGeometry,
+    region: &RegionalWorld,
+    coord: ChunkCoord,
+    lod: Lod,
+    kept_ids: &[Point],
+    kit: &Kit,
+) {
+    use worldgen::regional::{ParcelUse, RoadTier};
+
+    let origin = coord.origin();
+    let ox = f64::from(origin.x);
+    let oz = f64::from(origin.y);
+    let asphalt_tint = color([0.44, 0.45, 0.46], 1.0);
+    let alley_tint = color([0.52, 0.49, 0.44], 1.0);
+    let walk_tint = color([0.74, 0.73, 0.69], 1.0);
+    let curb_tint = color([0.82, 0.80, 0.76], 1.0);
+    let stripe_tint = color([0.86, 0.72, 0.34], 1.0);
+    let edges = region.non_grid_road_edges_in_chunk(coord);
+
+    {
+        for parcel in region.non_grid_parcels_in_chunk(coord) {
+            if super::non_grid::parcel_owner_chunk(&parcel) != coord {
+                continue;
+            }
+            let cx = (parcel.obb.center[0] - ox) as f32;
+            let cz = (parcel.obb.center[1] - oz) as f32;
+            let hw = parcel.obb.half_extents[0] as f32;
+            let hd = parcel.obb.half_extents[1] as f32;
+            if hw < 1.0 || hd < 1.0 {
+                continue;
+            }
+            let rot = Quat::from_rotation_y(-(parcel.obb.angle_rad as f32));
+            let pad_pt = Point::new(
+                parcel.obb.center[0].round() as i32,
+                parcel.obb.center[1].round() as i32,
+            );
+            let elev_gain = f32::from(region.tile(pad_pt).elevation) / 2100.0;
+            let grass_rgb = kit.style(Role::Grass).color;
+            let lawn_tint = color(grass_rgb, 0.96 + elev_gain);
+            let park_tint = super::mix_color(grass_rgb, [0.29, 0.49, 0.27], 0.56);
+            let (surface, pad_tint) = match parcel.use_kind {
+                ParcelUse::Residential => (Surface::Grass, lawn_tint),
+                ParcelUse::Commercial => (
+                    Surface::FrontageBroomConcrete,
+                    color([0.78, 0.75, 0.70], 1.0),
+                ),
+                ParcelUse::Civic => (Surface::ParkSetts, color([0.76, 0.78, 0.82], 1.0)),
+                ParcelUse::PocketPark => (Surface::Grass, park_tint),
+            };
+            let center = Vec3::new(cx, 0.022, cz);
+            let pad_batch = if geom.habitat_trees {
+                geom.ground_surfaces.with(surface)
+            } else {
+                &mut geom.decor
+            };
+            pad_batch.oriented_box(
+                center,
+                Vec3::new(hw * 1.94, 0.020, hd * 1.94),
+                rot,
+                pad_tint,
+            );
+            for (off, sz) in [
+                (
+                    Vec3::new(0.0, 0.018, -hd * 0.97),
+                    Vec3::new(hw * 1.94, 0.026, 0.16),
+                ),
+                (
+                    Vec3::new(0.0, 0.018, hd * 0.97),
+                    Vec3::new(hw * 1.94, 0.026, 0.16),
+                ),
+                (
+                    Vec3::new(-hw * 0.97, 0.018, 0.0),
+                    Vec3::new(0.16, 0.026, hd * 1.94),
+                ),
+                (
+                    Vec3::new(hw * 0.97, 0.018, 0.0),
+                    Vec3::new(0.16, 0.026, hd * 1.94),
+                ),
+            ] {
+                geom.decor
+                    .oriented_box(center + rot * off, sz, rot, curb_tint);
+            }
+        }
+    }
+
+    let mut stripes: Vec<(Vec3, f32, Quat)> = Vec::new();
+    let mut sidewalks: Vec<(Vec3, Vec3, Quat)> = Vec::new();
+    let mut curbs: Vec<(Vec3, Vec3, Quat)> = Vec::new();
+    {
+        let road_batch = if geom.habitat_trees {
+            geom.ground_surfaces.with(Surface::Asphalt)
+        } else {
+            &mut geom.decor
+        };
+
+        for edge in &edges {
+            let hw = edge.tier.half_width_m();
+            let tint = if edge.tier == RoadTier::Alley {
+                alley_tint
+            } else {
+                asphalt_tint
+            };
+            let has_walk = edge.tier != RoadTier::Alley;
+            let walk_w = 1.45_f32;
+            for seg in edge.points.windows(2) {
+                let raw_len = (seg[1][0] - seg[0][0]).hypot(seg[1][1] - seg[0][1]);
+                let subs = if raw_len > 2.2 && !kept_ids.is_empty() {
+                    let near_kept = kept_ids.iter().any(|&id| {
+                        let kx = f64::from(id.x);
+                        let kz = f64::from(id.y);
+                        let mx = 0.5 * (seg[0][0] + seg[1][0]);
+                        let mz = 0.5 * (seg[0][1] + seg[1][1]);
+                        (mx - kx).hypot(mz - kz) <= raw_len * 0.5 + f64::from(hw) + 20.0
+                    });
+                    if near_kept {
+                        (raw_len / 2.0).ceil() as usize
+                    } else {
+                        1
+                    }
+                } else {
+                    1
+                };
+                for sub_i in 0..subs {
+                    let t0 = sub_i as f64 / subs as f64;
+                    let t1 = (sub_i + 1) as f64 / subs as f64;
+                    let wx0 = seg[0][0] + (seg[1][0] - seg[0][0]) * t0;
+                    let wz0 = seg[0][1] + (seg[1][1] - seg[0][1]) * t0;
+                    let wx1 = seg[0][0] + (seg[1][0] - seg[0][0]) * t1;
+                    let wz1 = seg[0][1] + (seg[1][1] - seg[0][1]) * t1;
+                    if subs > 1
+                        && super::non_grid::point_in_kept_building(
+                            region,
+                            0.5 * (wx0 + wx1),
+                            0.5 * (wz0 + wz1),
+                            f64::from(hw) * 0.9,
+                            kept_ids,
+                        )
+                    {
+                        continue;
+                    }
+                    let ax = (wx0 - ox) as f32;
+                    let az = (wz0 - oz) as f32;
+                    let bx = (wx1 - ox) as f32;
+                    let bz = (wz1 - oz) as f32;
+                    let dx = bx - ax;
+                    let dz = bz - az;
+                    let len = dx.hypot(dz);
+                    if len < 0.08 {
+                        continue;
+                    }
+                    let cap = if subs > 1 { 0.12 } else { hw * 0.85 };
+                    let walk_cap = if subs > 1 { 0.10 } else { hw * 0.55 };
+                    let mid = Vec3::new((ax + bx) * 0.5, 0.044, (az + bz) * 0.5);
+                    let rot = Quat::from_rotation_y(dx.atan2(dz));
+                    road_batch.oriented_box(mid, Vec3::new(hw * 2.0, 0.026, len + cap), rot, tint);
+                    if has_walk {
+                        for side in [-1.0_f32, 1.0] {
+                            let w_off = rot * Vec3::new(side * (hw + walk_w * 0.5), 0.022, 0.0);
+                            sidewalks.push((
+                                mid + w_off,
+                                Vec3::new(walk_w, 0.042, len + walk_cap),
+                                rot,
+                            ));
+                            let c_off = rot * Vec3::new(side * (hw + 0.08), 0.028, 0.0);
+                            curbs.push((mid + c_off, Vec3::new(0.16, 0.048, len + walk_cap), rot));
+                        }
+                    }
+                    if lod != Lod::Far
+                        && matches!(edge.tier, RoadTier::Arterial | RoadTier::Collector)
+                    {
+                        let dash_len = 2.1_f32;
+                        let stride = 4.6_f32;
+                        let mut s_pos = 1.2_f32;
+                        while s_pos + dash_len * 0.5 < len - 0.8 {
+                            let along = s_pos - len * 0.5;
+                            let pos = mid + rot * Vec3::new(0.0, 0.017, along);
+                            stripes.push((pos, dash_len, rot));
+                            s_pos += stride;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    {
+        let walk_batch = if geom.habitat_trees {
+            geom.ground_surfaces.with(Surface::FrontageBroomConcrete)
+        } else {
+            &mut geom.decor
+        };
+        for (pos, size, rot) in sidewalks {
+            walk_batch.oriented_box(pos, size, rot, walk_tint);
+        }
+    }
+    for (pos, size, rot) in curbs {
+        geom.decor.oriented_box(pos, size, rot, curb_tint);
+    }
+    for (pos, len, rot) in stripes {
+        geom.decor
+            .oriented_box(pos, Vec3::new(0.12, 0.010, len), rot, stripe_tint);
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct FieldPattern {
+    crop: u64,
+    across_x: bool,
+    vigor: f32,
+}
+
+fn field_pattern(seed: u64, point: Point) -> FieldPattern {
+    let parcel = Point::new(point.x.div_euclid(192), point.y.div_euclid(240));
+    let pattern = visual_sample(seed ^ 0x92e2_a1ea_d941_b515, parcel);
+    FieldPattern {
+        crop: pattern % 3,
+        across_x: pattern & 8 == 0,
+        vigor: unit(pattern >> 32),
+    }
+}
+
+fn field_rows(
+    batch: &mut Batch,
+    center: Vec3,
+    style: &Style,
+    pattern: FieldPattern,
+    [start, end]: [f32; 2],
+    lod: Lod,
+) {
+    let crop = match pattern.crop {
+        0 => [0.55, 0.41, 0.22],
+        1 => [0.69, 0.56, 0.29],
+        _ => [0.43, 0.53, 0.27],
+    };
+    let offset = |row, y| {
+        if pattern.across_x {
+            Vec3::new(0.0, y, row)
+        } else {
+            Vec3::new(row, y, 0.0)
+        }
+    };
+    let width = 0.25 + pattern.vigor * 0.09;
+    let along = if pattern.across_x { Vec3::X } else { Vec3::Z };
+    let length = end - start;
+    let size = if pattern.across_x {
+        Vec2::new(length, width)
+    } else {
+        Vec2::new(width, length)
+    };
+    let tint = mix_color(crop, style.accent, 0.17);
+    for row in [-0.25, 0.25] {
+        if lod == Lod::Near && pattern.crop != 0 {
+            let height = 0.13 + 0.12 * pattern.vigor;
+            let at =
+                |distance, across, rise| center + offset(row + across, rise) + along * distance;
+            for (inner, outer) in [(-width * 0.5, 0.0), (0.0, width * 0.5)] {
+                let rise = |side| if side == 0.0 { height } else { 0.008 };
+                let mut face = [
+                    at(start, inner, rise(inner)),
+                    at(start, outer, rise(outer)),
+                    at(end, outer, rise(outer)),
+                    at(end, inner, rise(inner)),
+                ];
+                if !pattern.across_x {
+                    face.reverse();
+                }
+                batch.face(face, tint);
+            }
+        } else {
+            let midpoint = along * ((start + end) * 0.5);
+            batch.horizontal(center + offset(row, 0.004) + midpoint, size, tint);
+        }
+    }
+}
+
+fn loam_ridges(
+    batch: &mut Batch,
+    center: Vec3,
+    soil: Tint,
+    pattern: FieldPattern,
+    [start, end]: [f32; 2],
+    lod: Lod,
+) {
+    if pattern.crop == 0 || lod == Lod::Far {
+        return;
+    }
+    let (along, across) = if pattern.across_x {
+        (Vec3::X, Vec3::Z)
+    } else {
+        (Vec3::Z, Vec3::X)
+    };
+    let width = 0.32 + 0.06 * pattern.vigor;
+    let height = 0.045 + 0.022 * pattern.vigor;
+    let cross_section: &[(f32, f32)] = if lod == Lod::Near {
+        &[
+            (-0.5, 0.002),
+            (-0.23, 0.76 * height),
+            (0.0, height),
+            (0.23, 0.82 * height),
+            (0.5, 0.002),
+        ]
+    } else {
+        &[(-0.5, 0.002), (0.0, height), (0.5, 0.002)]
+    };
+    let lift = |distance: f32| if distance.abs() < 0.49 { 0.25 } else { 1.0 };
+    let tint = [soil[0] * 0.93, soil[1] * 0.93, soil[2] * 0.93, soil[3]];
+    for ridge in [-0.25, 0.25] {
+        let at = |distance: f32, lateral, rise| {
+            center
+                + along * distance
+                + across * (ridge + lateral * width)
+                + Vec3::Y * (0.002 + rise * lift(distance))
+        };
+        for pair in cross_section.windows(2) {
+            let [(left, low), (right, high)] = [pair[0], pair[1]];
+            let mut face = [
+                at(start, left, low),
+                at(start, right, high),
+                at(end, right, high),
+                at(end, left, low),
+            ];
+            if !pattern.across_x {
+                face.reverse();
+            }
+            batch.face(face, tint);
+        }
+    }
+}
+
+/// Vary the clod colour over whole patches while keeping shared tile vertices identical.
+pub(in crate::assembly_view) fn loam_tint(
+    seed: u64,
+    point: Point,
+    [dx, dz]: [i32; 2],
+    tint: Tint,
+) -> Tint {
+    let [x, z] = [2 * point.x + dx, 2 * point.y + dz];
+    let field = |period, salt| {
+        let cell = Point::new(x.div_euclid(period), z.div_euclid(period));
+        let ease = |offset: i32| {
+            let t = offset.rem_euclid(period) as f32 / period as f32;
+            t * t * (3.0 - 2.0 * t)
+        };
+        let blend = |a, b, t| a + (b - a) * t;
+        let at = |i, j| {
+            unit(visual_sample(
+                seed ^ salt,
+                Point::new(cell.x + i, cell.y + j),
+            ))
+        };
+        let a = blend(at(0, 0), at(1, 0), ease(x));
+        let b = blend(at(0, 1), at(1, 1), ease(x));
+        blend(a, b, ease(z))
+    };
+    let light = 0.75 + 0.37 * field(29, 0x8bf2_be36) + 0.10 * field(11, 0x51f4_7a81);
+    [tint[0] * light, tint[1] * light, tint[2] * light, tint[3]]
+}
+
+fn draw_surface_rail(decor: &mut Batch, region: &RegionalWorld, coord: ChunkCoord, lod: Lod) {
+    let origin = coord.origin();
+    let ox = f64::from(origin.x);
+    let oz = f64::from(origin.y);
+    let lo = -0.5_f64;
+    let hi = f64::from(CHUNK_SIZE) - 0.5;
+
+    let ballast_tint = color([0.42, 0.40, 0.37], 1.0);
+    let tie_tint = color([0.33, 0.24, 0.17], 1.0);
+    let rail_tint = color([0.52, 0.54, 0.57], 1.0);
+    let platform_tint = color([0.58, 0.57, 0.53], 1.0);
+    let canopy_tint = color([0.32, 0.37, 0.40], 1.0);
+
+    for station in region.rail_stations() {
+        let min_x = station.platform_min.x.max(origin.x);
+        let max_x = station.platform_max.x.min(origin.x + CHUNK_SIZE);
+        let min_y = station.platform_min.y.max(origin.y);
+        let max_y = station.platform_max.y.min(origin.y + CHUNK_SIZE);
+        if min_x < max_x && min_y < max_y {
+            for py in min_y..max_y {
+                if py == station.id.y {
+                    continue;
+                }
+                for px in min_x..max_x {
+                    let center = ground(Point::new(px, py)) - ground(origin);
+                    decor.box_at(
+                        center + Vec3::Y * 0.18,
+                        Vec3::new(0.98, 0.36, 0.98),
+                        platform_tint,
+                    );
+                }
+            }
+            if station.id.chunk() == coord && lod != Lod::Far {
+                let c = ground(station.id) - ground(origin);
+                decor.box_at(
+                    c + Vec3::new(0.0, 1.35, -2.0),
+                    Vec3::new(0.14, 2.7, 0.14),
+                    rail_tint,
+                );
+                decor.box_at(
+                    c + Vec3::new(4.0, 1.35, -2.0),
+                    Vec3::new(0.14, 2.7, 0.14),
+                    rail_tint,
+                );
+                decor.box_at(
+                    c + Vec3::new(2.0, 2.75, -2.0),
+                    Vec3::new(5.4, 0.14, 2.2),
+                    canopy_tint,
+                );
+            }
+        }
+    }
+
+    for seg in region.rail_segments_in_chunk(coord) {
+        let ax = f64::from(seg.from.x) - ox;
+        let az = f64::from(seg.from.y) - oz;
+        let bx = f64::from(seg.to.x) - ox;
+        let bz = f64::from(seg.to.y) - oz;
+        let dx = bx - ax;
+        let dz = bz - az;
+        let len = dx.hypot(dz);
+        if len < 0.1 {
+            continue;
+        }
+        let dir_x = dx / len;
+        let dir_z = dz / len;
+        let perp_x = -dir_z;
+        let perp_z = dir_x;
+
+        // Intersect segment [0..len] with expanded chunk AABB [lo-2..hi+2]
+        let mut t0 = 0.0_f64;
+        let mut t1 = len;
+        let margin = 2.0_f64;
+        for (o, d, min_v, max_v) in [
+            (ax, dir_x, lo - margin, hi + margin),
+            (az, dir_z, lo - margin, hi + margin),
+        ] {
+            if d.abs() < 1e-9 {
+                if o < min_v || o > max_v {
+                    t1 = -1.0;
+                    break;
+                }
+            } else {
+                let a = (min_v - o) / d;
+                let b = (max_v - o) / d;
+                t0 = t0.max(a.min(b));
+                t1 = t1.min(a.max(b));
+            }
+        }
+        if t1 <= t0 + 0.05 {
+            continue;
+        }
+
+        let emit_strip =
+            |decor: &mut Batch, s0: f64, s1: f64, lat: f64, hw: f64, y0: f64, y1: f64, tint| {
+                let pt = |s: f64, l: f64, y: f64| {
+                    Vec3::new(
+                        (ax + dir_x * s + perp_x * l) as f32,
+                        y as f32,
+                        (az + dir_z * s + perp_z * l) as f32,
+                    )
+                };
+                let lower = [
+                    pt(s0, lat - hw, y0),
+                    pt(s0, lat + hw, y0),
+                    pt(s1, lat + hw, y0),
+                    pt(s1, lat - hw, y0),
+                ];
+                let upper = [
+                    pt(s0, lat - hw, y1),
+                    pt(s0, lat + hw, y1),
+                    pt(s1, lat + hw, y1),
+                    pt(s1, lat - hw, y1),
+                ];
+                decor.prism(lower, upper, tint);
+            };
+
+        let is_main = seg.kind == worldgen::RailLineKind::Mainline;
+        emit_strip(
+            decor,
+            t0,
+            t1,
+            0.0,
+            if is_main { 1.45 } else { 1.25 },
+            0.0,
+            0.07,
+            ballast_tint,
+        );
+        for rail_lat in [-0.7175_f64, 0.7175_f64] {
+            emit_strip(decor, t0, t1, rail_lat, 0.045, 0.11, 0.21, rail_tint);
+        }
+        let tie_step = if lod == Lod::Far { 1.5 } else { 0.75 };
+        let first_tie = (t0 / tie_step).ceil() as i64;
+        let last_tie = (t1 / tie_step).floor() as i64;
+        for idx in first_tie..=last_tie {
+            let s = idx as f64 * tie_step;
+            emit_strip(decor, s - 0.10, s + 0.10, 0.0, 1.05, 0.07, 0.12, tie_tint);
+        }
+    }
+}
+
+fn draw_street_utilities(decor: &mut Batch, region: &RegionalWorld, coord: ChunkCoord, lod: Lod) {
+    use worldgen::UtilityKind;
+
+    let origin = coord.origin();
+    let pole_tint = color([0.36, 0.28, 0.20], 1.0);
+    let metal_tint = color([0.45, 0.48, 0.50], 1.0);
+    let wire_tint = color([0.16, 0.17, 0.19], 1.0);
+    let hydrant_tint = color([0.74, 0.18, 0.16], 1.0);
+    let iron_tint = color([0.24, 0.25, 0.27], 1.0);
+    let concrete_tint = color([0.56, 0.55, 0.51], 1.0);
+    let sign_tint = color([0.76, 0.62, 0.18], 1.0);
+
+    for util in region.utilities_in_chunk(coord) {
+        let base = ground(util.point) - ground(origin);
+        let rot = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(util.facing % 4));
+        match util.kind {
+            UtilityKind::PowerPole | UtilityKind::Transformer => {
+                decor.box_at(base + Vec3::Y * 2.9, Vec3::new(0.18, 5.8, 0.18), pole_tint);
+                decor.oriented_box(
+                    base + Vec3::Y * 5.45,
+                    Vec3::new(1.35, 0.12, 0.12),
+                    rot,
+                    pole_tint,
+                );
+                if util.kind == UtilityKind::Transformer {
+                    decor.oriented_box(
+                        base + rot * Vec3::new(0.0, 4.45, 0.28),
+                        Vec3::new(0.42, 0.68, 0.42),
+                        rot,
+                        metal_tint,
+                    );
+                }
+                if lod != Lod::Far
+                    && let Some(target) = util.connected_to
+                {
+                    let to = ground(target) - ground(origin);
+                    let delta = to - base;
+                    let len = delta.xz().length();
+                    if len > 0.5 && len <= 48.0 {
+                        let mid = base + delta * 0.5 + Vec3::Y * 5.52;
+                        let wire_rot = Quat::from_rotation_y(-delta.z.atan2(delta.x));
+                        decor.oriented_box(mid, Vec3::new(len, 0.03, 0.03), wire_rot, wire_tint);
+                    }
+                }
+            }
+            UtilityKind::FireHydrant => {
+                decor.box_at(
+                    base + Vec3::Y * 0.34,
+                    Vec3::new(0.22, 0.68, 0.22),
+                    hydrant_tint,
+                );
+                decor.box_at(
+                    base + Vec3::Y * 0.70,
+                    Vec3::new(0.16, 0.10, 0.16),
+                    metal_tint,
+                );
+                if lod == Lod::Near {
+                    decor.oriented_box(
+                        base + Vec3::Y * 0.50,
+                        Vec3::new(0.36, 0.10, 0.10),
+                        rot,
+                        metal_tint,
+                    );
+                }
+            }
+            UtilityKind::StormGrate => {
+                decor.box_at(
+                    base + Vec3::Y * 0.012,
+                    Vec3::new(0.62, 0.02, 0.42),
+                    iron_tint,
+                );
+            }
+            UtilityKind::Manhole => {
+                decor.box_at(
+                    base + Vec3::Y * 0.012,
+                    Vec3::new(0.64, 0.02, 0.64),
+                    iron_tint,
+                );
+            }
+            UtilityKind::Culvert => {
+                decor.box_at(
+                    base + Vec3::Y * 0.22,
+                    Vec3::new(0.92, 0.44, 0.34),
+                    concrete_tint,
+                );
+                decor.box_at(
+                    base + Vec3::Y * 0.16,
+                    Vec3::new(0.42, 0.28, 0.38),
+                    iron_tint,
+                );
+            }
+            UtilityKind::RoadSign => {
+                decor.box_at(
+                    base + Vec3::Y * 1.05,
+                    Vec3::new(0.07, 2.1, 0.07),
+                    metal_tint,
+                );
+                decor.oriented_box(
+                    base + Vec3::Y * 1.95,
+                    Vec3::new(0.54, 0.54, 0.04),
+                    rot,
+                    sign_tint,
+                );
+            }
+            UtilityKind::PowerLine => {}
+        }
+    }
+}
+
+fn floor_detail(batch: &mut Batch, center: Vec3, style: &Style, sample: u64) {
+    let detail = mix_color(style.color, style.accent, 0.25);
+    let (length, spacing) = match style.variant {
+        Variant::Planked => (0.99, 0.29),
+        Variant::Ribbed => (0.95, 0.42),
+        Variant::Plain => return,
+    };
+    let stagger = if sample & 1 == 0 { 0.045 } else { -0.045 };
+    for row in [-spacing, spacing] {
+        batch.horizontal(
+            center + Vec3::new(0.0, 0.003, row + stagger),
+            Vec2::new(length, 0.016),
+            detail,
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loam_ridges_fit_the_tile_and_end_below_the_continuous_crest() {
+        let color = [0.22, 0.18, 0.12, 1.0];
+        for across_x in [true, false] {
+            let mut pattern = FieldPattern {
+                crop: 0,
+                across_x,
+                vigor: 1.0,
+            };
+            let mut batch = Batch::default();
+            loam_ridges(
+                &mut batch,
+                Vec3::ZERO,
+                color,
+                pattern,
+                [-0.30, 0.5],
+                Lod::Near,
+            );
+            assert!(batch.positions.is_empty());
+            pattern.crop = 1;
+            loam_ridges(
+                &mut batch,
+                Vec3::ZERO,
+                color,
+                pattern,
+                [-0.30, 0.5],
+                Lod::Near,
+            );
+            assert_eq!(batch.positions.len(), 32);
+            assert!(batch.normals.iter().all(|normal| normal[1] > 0.0));
+            for [x, y, z] in batch.positions {
+                let (along, lateral) = if across_x { (x, z) } else { (z, x) };
+                assert!(lateral.abs() < 0.5 && (0.0..0.07).contains(&y));
+                if along < 0.0 {
+                    assert!(y < 0.02);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn loam_ground_tint_is_continuous_at_signed_chunk_edges() {
+        let base = [0.22, 0.18, 0.12, 1.0];
+        for edge in [-49, -1, 23, 47] {
+            assert_eq!(
+                loam_tint(76423, Point::new(edge, -25), [1, 1], base),
+                loam_tint(76423, Point::new(edge + 1, -24), [-1, -1], base),
+            );
+        }
+        assert_ne!(
+            loam_tint(76423, Point::new(-1, -25), [1, 1], base),
+            loam_tint(76423, Point::new(44, -9), [1, 1], base),
+        );
+    }
+}

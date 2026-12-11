@@ -1,0 +1,72 @@
+# Terrain, biomes, and climate
+
+## Current regional landscape
+
+Survival Lab generates a 240 × 600 km inland region. The atlas constructs a lake and a south-draining river network, settles dry land, and lays out trunk roads. Its countryside classification combines a 19 km moisture field and 2.4 km cover field with position, elevation, and floodplain membership. These produce land uses such as woodland, pasture, and cropland. The atlas also exposes long-run climate through a lazily built, interpolated lattice. Tile composition applies signed roads, bridges, farms, and building sites. Ground cover and wildlife consume the resulting terrain and climate. [Atlas sampling](../crates/worldgen/src/region.rs) · [Regional composition](../crates/worldgen/src/regional.rs) · [Ecology](../crates/worldgen/src/ecology.rs)
+
+At v133, 144,000 equal-area atlas sample centers per seed gave the following baseline. The landscape already varies in woodland extent across seeds. Regional coverage measures how much land receives the woodland label. It does not measure canopy closure, stem density, or understory inside a stand.
+
+| Seed | Sampled elevation | Cropland | Pasture | Woodland | Wetland | Water | Settlements |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 42 | 91–260 m | 59.1% | 21.1% | 14.0% | 1.7% | 1.4% | 2.6% |
+| 731 | 89–266 m | 58.0% | 19.9% | 16.3% | 1.7% | 1.5% | 2.6% |
+| 20261117 | 85–258 m | 61.0% | 23.0% | 10.5% | 1.5% | 1.5% | 2.5% |
+
+A separate sample drew one seeded point per 3 km cell and read the fully composed v133 world. Forest covered 2,253 of 16,000 sample points at seed 42, 2,593 at seed 731, and 1,677 at seed 20261117. No sample hit rock or a bridge. Narrow ground features need a dedicated transect in addition to regional sampling. The terrain range in the table is from the atlas and preserves its elevations above 255 m. The v133 ground mesh used a flat plane. The current `Tile::elevation` remains capped at 255. Targeted tests for regional connectivity, connected lake grade, and signed ecology ownership passed on the same baseline. [Survey implementation](../crates/worldgen/examples/region_survey.rs) · [Ground projection](..\crates\bevy_client\src\assembly_view\mod.rs) · [Atlas tests](..\crates\worldgen\tests\regional\region_atlas.rs) · [Lake tests](..\crates\worldgen\tests\ecology\regional_lakes.rs)
+
+## What the research contributes
+
+| Research | Observed implementation | Application to Survival Lab |
+| --- | --- | --- |
+| Watershed Atlas, `geography::climate`, `geography::route_runoff`, and `watersheds::Watersheds::from_world` | A west-to-east vapor sweep models uplift and rain shadow. A stable, outlet-seeded priority flood produces flow links even on flat ground. Reverse accumulation conserves runoff. A fresh build matched all 15 hashes in the three-case manifest. Independent parsing of `saltwind` found 47,952 runoff units across 699 outlets and 159 links that rise in raw terrain elevation. | Use the separation of climate, runoff routing, and playable channel grade. The island generator uses unitless indices and ocean outlets and has no inland lake storage model. Survival Lab has a graded inland lake and explicit river corridors. |
+| Watershed Atlas, `region::generate` and `region::sample` | Local samples interpolate coarse cell centers in world coordinates, add finer detail, and read a halo for shading. The local sampler carries no channel direction. | Use shared coordinates and halos for smooth fields. Resolve water from the signed lake and channel geometry wherever land and water meet. |
+| PCG World Lab’s original Procedural Atlas, `src/atlas/region/channels.rs` | Coarse drain links provide shared stream gates and their upstream discharge. The finer projection routes between the gates using local relief. Tests cover adjacent independent crops, tributaries, and the longitude wrap. | Use signed border gates if a future scenario refines the river network or routes roads around stronger terrain. Keep drainage topology and visible water depth as separate contracts. |
+| PCG World Lab’s original Procedural Atlas, `src/atlas/site/ecology.rs` | A planted tile passes ground and reservation checks, then separate draws choose occupancy and species. Separate understory, canopy shelter, and phenology derive from habitat. The site code reports eligible area, coverage, and species. | Tune coverage separately from species mix. Layer litter, flowers, moss, and ferns under existing canopy where the committed surface allows them. Feed both detail levels from the same signed placement. |
+
+The PCG World Lab workspace also contains a separate differential study of an installed game. The plan uses the original Procedural Atlas as the implementation reference and describes independent rules for the Survival Lab region. The two research workspaces were inspected locally.
+
+## Implementation sequence
+
+The soil and shoreline pass shipped in v134. The first habitat layer shipped in v135 with climate-suited bunchgrass, woodland floor cover and bank plants. The native comparisons and signed site census provide baselines for canopy density and seasonal appearance. [v134 ground finishes](evidence/terrain-climate-v134.md) · [v135 habitat cover](evidence/habitat-cover-v135.md)
+
+1. **Regional climate and readable soil.** Prototype a 2 km lattice over the current extent (120 × 300 cells). Use latitude and atlas elevation for broad warmth, the existing moisture field for continuity with the region, and a bounded prevailing-wind contribution for windward and leeward exposure. Start with relative indices. Interpolate climate in signed world coordinates and expose moisture, warmth, and existing bank or floodplain influence separately. On eligible finished ground, map those inputs to dry grass and mineral soil, mesic woodland litter, and damp bank sediment. Sample color and material weights at shared vertices. Bring the same surface classification to both terrain detail levels. Use the existing shoreline halo and both sides of a curved road as rendering controls. Give the visual pass a generator version and replay an older save at the same address.
+2. **Habitat layers and seasonal appearance.** Leave the first pass’s signed tree stems and animal tracks fixed. Use substrate, flooded ground, canopy shelter, and temperature to drive a separate ground-cover budget. Report eligible area, occupancy, and species mix for woodland interior, canopy gaps, pasture, parks, and banks. Give designed beds and road clearances priority, then use signed coordinates for wild placement. Later, vary canopy density and species within measured clearance envelopes. Seasonal previews can change ground and plant appearance while holding movement time fixed. Couple weather, plant growth, and harvests to the simulation after the seasonal inputs and save replay are measured.
+3. **Stronger relief and additional regions.** Study an independent coarse catchment raster with explicit boundary outlets and the lake network represented as a connected reach. Record raw elevation, spill level, and graded channel elevation separately. Before projecting physically higher or lower ground, prove that footpaths, road grades, bridge decks, parcel thresholds, and collision agree over shared edges. The current inland region can support degrees of mesic woodland, open upland, and riparian habitat. Broader climate families such as boreal or arid terrain belong in separately calibrated regional scenarios with suitable geology, plants, crops, road costs, and construction programs. Siting can adopt new suitability fields once those scenarios have their own version and survey targets.
+
+## Graded roads, hills, and mountain regions
+
+The v206 playable lake apron uses a continuous surface up to 6 m above its pool. The first fit fixed the road and developed surfaces to the flat datum. The seed 731 survey near `(118529, -239246)` found 693 flat half-metre vertices on 77 road tiles, with a natural bank rising 0.90 m within 12 m of a road. [Playable lake evidence](evidence/playable-lake-grades-v206.md)
+
+The v209 county fitter grades eligible dry runs before splitting them into chunks. It uses the final road ownership, fits to the raw bank profile at up to 5%, and ties back to the existing surface at junctions, driveways, bridges, drainage limits, and parcel approaches. Road paint, shoulders, and actor contact share that surface. The two signed witnesses each climb 3.60 m over about 72 m and verify the chunk seams and pool level. The next terrain fit can use this contract for local streets and paths that meet sloped parcel pads. [County grade evidence](evidence/coastal-county-road-grades-v209.md) · [Illinois vertical alignment reference](https://idot.illinois.gov/content/dam/soi/en/web/idot/documents/doing-business/manuals-split/local-roads-and-streets/chapter-30.pdf#page=4)
+
+Use this common grade contract for a regional sequence of glacial hills, lake bluffs, sheltered ravines, floodplains, and rocky uplands. The Illinois Shawnee Hills provide a reference for sandstone escarpments, valleys, and the transition from plateau to floodplain. A separate mountain scenario can set greater relief, snowline, rock exposure, and drainage. Its generator should route between passes and valley floors, fit terraces and building pads to the terrain, and use distinct vegetation by elevation, moisture, and exposure. Survey dry/wet seams and usable settlement-to-settlement routes on ordinary seeds before extending its range. [Illinois State Geological Survey Shawnee Hills guide](https://library.isgs.illinois.edu/Pubs/pdfs/ftgb/ftgb2009B-gardenofthegods.pdf#page=17)
+
+The v205 broader cover uses the original vertex budget, and the v207 planting pass extends signed street and park canopy and batches static woodland cards. Denser natural habitat should use separate targets for tree crowns, tall vegetation, and low cover per unit of suitable ground. Keep authored forms near the walker and budget the simpler forms at distance. Compare native frame intervals and chunk work on matched street, woodland, pasture, and lake routes alongside occupied area, triangles, and draw submissions. [Ground-cover evidence](evidence/broader-ground-cover-v205.md) · [Street, park and woodland workload](evidence/district-canopy-v207.md)
+
+The v210 woodland pass increased crown and low-cover area. The v211 material reads the same natural canopy shelter at shared substrate samples, giving damp shade a darker organic floor and openings more exposed loam. The authored floor combines humus, overlapping leaves, and moss pockets at the playable camera scale. [v210 vegetation](evidence/mature-woodland-cover-v210.md) · [v211 forest floor](evidence/woodland-floor-v211.md)
+
+In v212, signed inland ridges use the same half-metre terrain projection as the lake. The broader flank and shorter flank share a curved crest, while shorter local slopes join roads, fields, and reserved ground at the earlier datum. The ridge fitter uses the existing six-metre height range. Steeper and higher regional terrain requires a separate grade contract for transport, water, and foundations. [Inland terrain and vegetation evidence](evidence/inland-relief-v212.md)
+
+### Larger elevation ranges and lake basins
+
+1. Give a mountain region its own versioned atlas profile. Resolve elevation, longitudinal valley slopes, passes, and cold or exposed zones before the atlas places settlements. Keep an explicit physical height datum and serialize the selected profile with the seed. Steep slopes need a walkability rule and rock contacts that use the same triangles as player movement, camera picking, and vegetation.
+2. Fit additional lake basins before laying roads. Route reverse accumulation from stable outlets, then distinguish raw floor elevation, spill elevation, pool stage, and channel grade. Use a connected spill point as the normal outlet. Give permanent lakes and seasonal pools separate area and storage thresholds. Survey the flat pool surface, river stage continuity, and exposed shore across neighboring crops.
+3. Fit road profiles along valleys and through passes before their final lots. Retain the measured road-to-verge and road-to-drive limits. Set bridge deck, cut, fill, and terrace elevations explicitly. Underlay each building and public path with the signed grade anchors it actually uses.
+4. Allow a coarse projected surface outside the walking radius, with the same world-signed corner samples at shared seams. Track terrain triangles, vegetation draw batches, height-cache bytes, and streaming CPU at the ordinary zooms before increasing generation radius or height range. Adapt vegetation by habitat, slope, and exposure after the ground is fitted.
+
+## Acceptance for the first landscape pass
+
+- Compare v133 and candidate tile and chunk outputs across the three baseline seeds and seed 0 as a held-out control. Sample signed seams, region edges, lake banks, bridge approaches, farmland, public beds, and existing paths and thresholds. Load neighboring chunks in opposite orders and check shared material weights and vertex colors.
+- Verify a matched native woodland walk across a chunk boundary, a wet bank approach with a bridge, and a dry pasture or field margin. The established seed 42 woodland route from `(51668, −229694)` to `(51708, −229694)` is a starting witness. Test close and overview views from the same committed ground. Record atlas climate and substrate sample ranges with the captures and verify the active RTX 4090 from the renderer log.
+- Compare saves, routes, placement addresses, and decoded audio for the same timed actions. Compare historical screenshots on the same renderer. Candidate comparisons should show whether soil distinctions are visible at the playable camera and where vegetation still needs work.
+
+## Reproduce the baseline
+
+Run the existing survey example for each of `42`, `731`, and `20261117`. The first command emits the center-sampled atlas cover grid. The second includes the composed terrain tally and its generator version. Run the second against v133 to reproduce the counts above. The atlas tool can also generate a PNG and JSON by seed.
+
+```powershell
+cargo run --locked -p worldgen --example region_survey -- 42 1000
+cargo run --release --locked -p worldgen --example region_survey -- 42 3000 --projected
+py tools/region_survey.py --seed 42 --step-metres 1000
+cargo test --locked -p worldgen --test region_atlas --test regional_lakes --test ecology
+```

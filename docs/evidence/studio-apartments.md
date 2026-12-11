@@ -1,0 +1,131 @@
+# How a studio building gains fourteen homes
+
+The installed 52- and 66-suite buildings share a floor plan. Turn one building a quarter-turn and the entire ordinary upper floor aligns, down to the 46 labeled room footprints and 30 door edges. The residents' beds can still move between two floors with identical walls. This gives the educational generator three decisions with different lifetimes. Fit a building to its street once, repeat a circulation and apartment plan for several storeys, then furnish each dwelling at its own address. [Original-game visit](../../local/evidence/v27-original-studio/two-studios-and-the-headhouse.mp4) · [Playable Bevy visit](../../local/evidence/v27-studio-final-66-survey/visit.mp4) · [Original Rust building compiler](../../crates/worldgen/src/studio.rs)
+
+![Generated ground floor, ordinary upper floor, and the same 49-square-metre studio with its bed in two different positions](studio-floors-v27.png)
+
+## What the shipped map and executable establish
+
+The map study starts with 9,545 building records. Of the four records with at least fifty named kitchens, this comparison selects the two with 52 and 66 kitchens. Each accepted studio has one kitchen, a bathroom and a living room containing a bed. Closing its sole private threshold isolates the whole apartment. The staircase and the floor outside the apartment remain reachable. Counting kitchens alone would miss that distinction. The packed map stores room rectangles and placed tiles. Its loader and resulting geometry can be observed directly. The original editor workflow, the identity of its authors and the algorithm that produced those placements remain unknown. [Building selection and door-cut method](compact-rows.md#how-a-shared-stair-serves-fifty-or-more-homes) · [Floor comparison implementation](../../tools/studio_floor_reuse.py)
+
+One of eight planar rotations and reflections gave a unique best match on the ground floor. We then applied that same transformation to every upper floor without refitting it. A room matches only if its name and every occupied coordinate agree. The barrier column counts blocking edges with ordinary swing doors recorded separately. [Full measurements](../../local/reports/studio-floor-reuse-v27.json)
+
+| Shipped floor, after alignment | Matching labeled rooms | Matching solid-floor squares | Matching barrier edges | Matching door edges |
+|---|---:|---:|---:|---:|
+| Ground | 39 of 39 | 852 of 852 | 405 of 405 | 30 of 30 |
+| First ordinary upper | 46 of 46 | 845 of 845 | 431 of 431 | 30 of 30 |
+| Stair headhouse | 1 of 1 | 7 of 7 | 13 of 13 in the smaller building and 13 of 16 in the larger | 1 of 1 |
+
+Both ground floors have ten studios. Each ordinary upper has fourteen. Three such floors give 52 homes and four give 66. On a typical upper floor, 686 supported squares belong to apartments and 159 to common or other space. Three more squares carry stair treads without the ordinary solid-floor flag. All five adjacent ordinary-floor pairs across these two buildings have identical room geometry, walls and doors. In the taller building the bed footprint changes in respectively four, four and nine of the fourteen apartments on successive pairs. In the smaller building the first pair retains exactly 785 of 852 literal ordered tile stacks. Orientation-sensitive tile names are compared as stored. [Area and circulation study](compact-rows.md) · [Bed and tile-stack measurements](../../local/reports/studio-floor-reuse-v27.json)
+
+**A visit confirmed that the repeated geometry is visible in play.** The original game walked a character from the sidewalk past a common hall into kitchens and living rooms on levels one and two, then up the shared stair to the headhouse. At the same living-room coordinates on the two levels the camera shows a different bed and seating arrangement. Native sprite queries agreed with the packed map about all four bed squares that changed in those two rooms. The run reached all 28 waypoints. It used a fresh noon sandbox with zombies disabled, invincibility and five research unlocks. The 95-second capture uses the game's OpenGL framebuffer and mixer, with a stereo downmix for playback. [Original film](../../local/evidence/v27-original-studio/two-studios-and-the-headhouse.mp4) · [Eleven original views](../../local/evidence/v27-original-studio/contact.jpg) · [Positions, rooms, doors and bed observations](../../local/evidence/v27-original-studio/route.json)
+
+**The compiled Java distinguishes room geometry from walkable connections.** Calling the installed `RoomDef` on synthetic rectangles showed that `isInside` uses half-open bounds and checks the storey. `isAdjacent` accepts overlap and one-square contact, including corners, in the horizontal plane across the tested storeys. `overlaps` checks shared horizontal area. `getAreaOverlapping` divides the sum of clipped rectangle areas by the sum of their original areas. A square covered by two supplied rectangles counts twice in both sums where applicable. All 2,304 probes, including overlapping and disconnected rectangles, reproduced the individual JVM results and the raw fractional float bits on a second run. A door connection in the generator therefore requires a physical edge and reachable floor on its sides. [Java harness](../../tools/reference_harness/StudioRoomProbe.java) · [Installed JVM values](../../local/reports/studio-room-java-v27.csv)
+
+## How the original Rust generator works
+
+1. **Find an address on a real street.** The regional generator reserves 52- or 66-home projects in one-kilometre neighborhoods around settlement belts. It fits a level, vacant 28 × 32 m envelope with genuine road and sidewalk access, checks old footprints and routes, and records the entrance direction. An occupied corner and a recessed corner can belong to different terrain on the same chunk. A sparse catalogue stores the address and capacity. The game builds the complete floor plan when a chunk or player actually needs it. [Regional site selection and streaming](../../crates/worldgen/src/regional/studios.rs)
+2. **Fit the gallery and the apartments together.** Reserve a three-square-wide shared hall and its stair. Divide each wing into seven bays, with a reserved end for common or service space. Exchange integer lengths between bays within bounds and allow neighboring boundaries to jog toward the outer wall. Evaluate up to 24 seeded fits against the private-area distribution. At grade choose two bays from each wing for shared uses and rank the choices against a target of 480 private squares. A different entrance can produce different borders and grade rooms on the same envelope. [Bay geometry and scoring](../../crates/worldgen/src/studio.rs)
+3. **Assign ownership and room use before placing objects.** Give each studio a living and sleeping area, a six-square kitchen and a six-square bath. The apartment owns cells up to its threshold. Place walls, windows and swing doors between adjacent cells. An early trial with whole-cell internal walls left just 485 private squares upstairs and a median suite of 34. Moving those boundaries to edges recovered all 686 private squares. Each of the fourteen apartments now has its own entrance and bath access, and residents can use the stair with all private doors closed. [Whole-cell baseline](../../local/reports/studio-cellwall-v27.json) · [Furnished reachability checks](../../tools/studio_plan_audit.py)
+4. **Repeat the floor at stable addresses and furnish it independently.** Give the 52- and 66-unit versions the same lower floors when they share a site and seed. Insert the extra fourteen homes below the headhouse. Rank dwelling addresses by a separate per-floor seed and carry the previous bed forward in the other apartments. Furniture can move only to eligible cells with free approaches. Doors and their saved state use coordinates and storey. Bevy draws the local floor, props and facade using the selected art kit. [Storey compiler](../../crates/worldgen/src/studio.rs) · [Movement and save regression](..\..\crates\sandbox_world\tests\save\studio_edge_save.rs) · [Bevy studio rendering](../../crates/bevy_client/src/assembly_view/studio.rs) · [Bevy engine](https://bevy.org/)
+
+At the filmed seed-42 address, grade has exactly 480 private and 372 other supported squares. Upstairs it has 686 and 159. The conventional median suite area is 48.5 m² there and 48 m² in the seed-101 building. The original study uses the lower middle observation and reports 48. The 90th percentiles are 57, 56 and 56 respectively. The filmed buildings each have 30 ordinary upper doors, but 465 and 466 other barrier edges versus 431 in the installed family. They have one main street entrance and 25 grade door edges versus four measured grade entry squares and 30 doors in the shipped examples. The generated headhouse has seven supported squares and no exterior door. The originals have one headhouse door. A generated bed has one solid anchor while the installed sprite can occupy several squares. These are concrete fidelity targets for later work. [66-home graph](../../local/reports/studio-frozen66-v27.json) · [52-home graph](../../local/reports/studio-frozen52-v27.json)
+
+### Why a matching floor area still produces the wrong apartment shape
+
+The filmed 66-home building has the right private area, suite count and distribution of door roles. Its apartments are too long and narrow. The median long-to-short bounding-box ratio on the shipped upper floor is **1.33**, against **2.60** in the seed-42 building and **3.00** on seed 101. The median private perimeter grows from 28 edges to 34. Breaking down each metre of wall explains where the difference arises. [Independent boundary audit](../../tools/studio_boundary_mix.py) · [Measured edge counts and aspect ratios](../../local/reports/studio-boundaries-v27.json)
+
+| Non-door barrier on the ordinary upper floor | Installed 52 and 66 | Bevy seed 42, 66 homes | Bevy seed 101, 52 homes |
+|---|---:|---:|---:|
+| Between different apartments | 70 | 150 | 151 |
+| Between apartments and common or other space | 110 | 62 | 62 |
+| Within an apartment | 88 | 126 | 126 |
+| Within common or other space | 21 | 7 | 7 |
+| Along the edge of the labeled floor plan | 142 | 120 | 120 |
+| **Total** | **431** | **465** | **466** |
+
+In all three cases, fourteen doors connect apartments to shared space, fourteen are inside apartments, and two are between shared spaces. The hallway shapes differ. The original upper floor has 146 hall-labeled cells, including a two-wide, twenty-square continuous spine and transverse runs of 8, 12, 17 and 22 squares. The Bevy floor has 93 circulation-labeled cells. Its straight gallery has two full-length 32-square lines and no perpendicular run of eight or more. Reaching the same apartment density with shorter party walls calls for a hall with branches and apartments that face those branches.
+
+### How much variation survives repetition
+
+Seven actual regional catalogues contain 2,083 studio buildings and 122,526 homes. We normalized each floor to its entrance and treated left–right reflections as equal. The first comparison uses only the private floor footprint and the edges separating households from each other and from common space. Window positions, door openings, room names and furnishings contribute nothing to that count. All 2,083 buildings have different ordinary-floor apartment divisions. All 2,083 ground-floor divisions also differ, even though every ground floor fits the same exterior mask. Separate counts retain typed private rooms, detailed partitions, and fixture roles, positions and facings. [Exact census and reflection test](../../crates/worldgen/examples/studio_families.rs) · [Seven-seed counts](../../local/reports/studio-families-geometry-v27.json)
+
+| Compared geometry | Ground | Ordinary uppers | Headhouses |
+|---|---:|---:|---:|
+| Floors inspected | 2,083 | 7,264 | 2,083 |
+| Distinct supported footprints, including stair cuts | 1 | 18 | 36 |
+| Distinct private apartment divisions | 2,083 | 2,083 | 1 empty |
+| Distinct private divisions including room use | 2,083 | 2,083 | 1 empty |
+| Distinct furnished arrangements | 2,083 | 7,264 | 1 empty |
+
+Across all 5,181 neighboring ordinary-floor pairs the private divisions and room types repeat and the furnishings change. Individual kitchens and baths recur frequently across the sample. The count measures complete floor arrangements. The private area stays at precisely 686 squares on every ordinary upper. The ten ground apartments occupy 476–483 squares depending on the site. [CSV summarizer](../../tools/studio_family_counts.py) · [Per-floor census](../../local/evidence/studio-families-geometry-v27.csv)
+
+### Native playback and saves
+
+The Bevy tours start on a public sidewalk. The player opens a private threshold, enters living and kitchen space, opens a bathroom, crosses the gallery to another apartment several storeys above, saves and reloads there, then walks to the headhouse and back to the street. The run checks crossings from both sides of a door and records each visited level and address. The seed-42 street entrance is at (51921, −212423), the seed-101 entrance at (42404, −205908). The original film, Bevy movies and machine-readable observations are private evidence under `local/`. The diagram above is generated from the educational project's own floor export. [66-home Bevy film](../../local/evidence/v27-studio-final-66-survey/visit.mp4) · [52-home Bevy film](../../local/evidence/v27-studio-final-52-coastal/visit.mp4) · [Playable route](../../crates/bevy_client/src/housing_demo/studio.rs)
+
+On seed 42 the player took 118 steps and ten stair transitions, saving on level four and reaching the level-five headhouse. The 584-byte checkpoint and the full route report matched across independent processes and across Survey and Coastal kits. All seven 1440 × 900 stills matched every RGBA pixel in the recorded-versus-unrecorded Survey comparison. All seven changed when the kit changed. A second recorded Survey run matched six images exactly, with four differing pixels in the last street view. The staged capture holds the player and camera at an exact pose and uses single-sample rasterization. Seed 101 took 148 steps, restored its own 585-byte save on level three and reached the level-four headhouse. Each lossless recording reproduces its own running action mixer sample for sample. The two seed-42 recordings both emitted 132 sound actions. Their 24 kHz PCM streams were 798,400 and 796,800 samples long and first differed at sample 32,317 (1.347 seconds). These comparisons cover Bevy-to-Bevy repeatability. Original-game save compatibility, matching original framebuffer pixels and matching original mixer samples remain open. [Frame, route, checkpoint and PCM comparisons](../../local/reports/studio-native-final-v27.json)
+
+## What the Illinois housing budget still needs
+
+Across seven seeds the current regional rule adds 280–316 large studio buildings, or 16,394–18,490 homes per world, with zero pre-existing units displaced. The studio additions are counted exactly. The denominator combines the existing regional housing survey with the new catalogue. Only **0.307–0.425%** of generated dwellings are in buildings with 50 or more units. The Illinois 2020–2024 ACS estimate is **7.853%**, or 428,553 homes, with a 90% margin of approximately 0.091 percentage points. On seed 42 specifically, 41 of 96 metropolitan reservations fit, compared with 254 of 256 in regional centers. Higher reservation caps alone leave the metropolitan frontage constraint in place. [Seven-seed census and uncertainty](../../local/reports/studio-stock-v27.json) · [Illinois tract study and land areas](housing-mix.md) · [U.S. Census Bureau table B25024](https://www2.census.gov/programs-surveys/acs/replicate_estimates/2024/data/5-year/140/B25024_17.csv.zip)
+
+A fixed-stock feasibility test follows actual roads from whole 5–9-home buildings to vacant, disjoint 28 × 32 m receiving sites. Each selected donor appears once, each receiver fills exactly, and both ends stay in the measured window. The target uses the Illinois tract group with comparable dwelling density. These transfers are measured proposals. The live v27 map still contains the donors. [Acquisition algorithm](../../crates/worldgen/examples/studio_conversion.rs) · [Per-project donors and walking distances](../../local/evidence/studio-conversion-v27/transfers.csv)
+
+| One-kilometre window | Total homes held fixed | Homes in 50+ buildings, current → proposed | Density-group target | Whole donors / new buildings | 5–9 homes after transfer / target |
+|---|---:|---:|---:|---:|---:|
+| Seed 42 metropolitan | 1,789 | 66 → 170 | 167 | 14 / 2 | 570 / 188 |
+| Seed 101 metropolitan | 1,628 | 0 → 156 | 152 | 19 / 3 | 425 / 171 |
+| Seed 101 regional | 2,178 | 118 → 222 | 204 | 13 / 2 | 1,270 / 229 |
+
+## When one wing and one stair end
+
+The shipped 51-suite building supplies a different rule for storeys. Its six occupied floors have 11, 11, 10, 11, 4 and 4 suites. The first three ascents serve two fixed stair shafts. The last two use only the southern shaft. That shaft keeps its lower and upper endpoint coordinates all the way from the ground to the top occupied floor. Each intermediate arrival is four horizontal squares from its next departure. On levels one and two the actual route between those endpoints is six steps around the tread opening. The two shafts' arrival points are 23 hall steps apart on each of those floors. [Stair, room and door analysis](../../tools/dual_core_apartment.py) · [Installed six-storey walk](../../local/evidence/v26-original-large-plate/two-apartments-six-storeys.mp4)
+
+On the level-three to level-four setback, 1,348 of 2,032 labeled indoor coordinates disappear and none are added. All four apartments that continue upward keep the same hall-side threshold, private footprint and complete set of typed room shapes on both upper storeys. All 51 private entrances in the building lead directly from a hall into a kitchen. With every interior swing door shut, each private threshold remains reachable from the inside of a street entrance. Every stair endpoint on a floor can reach every private threshold on that floor using only hall cells. Distances here are cardinal steps on supported floor. They exclude furnishings, door locks and moving occupants. The data supports a simple compiler operation for this family. End the northern wing and its stair, retain the four surviving apartment plans and their doors, and continue the southern hall and stair. [Private per-storey observations](../../local/reports/dual-core-v27.json)
+
+## Implementation sequence from here
+
+| Step | Implement | Evidence required before moving on |
+|---|---|---|
+| 1. Allocate households before choosing buildings | Make whole-building transfers a versioned production rule. Use a deterministic neighborhood budget shared by both donor and receiver sites. Maintain door-to-door public access and protect old versioned saves. | Replay the three windows above, reconcile every unit once, then run fresh held-out seeds and a paired statewide census. Publish residuals for every size category. |
+| 2. Fit broader studios around a branching hall | Choose the stair and two-wide hall spine, grow transverse arms, then fit private regions against both sides of those arms. Score median suite aspect, party-wall length, private-to-common edges and floor area together. This geometry work can proceed alongside the regional budgeting step. | Move the median aspect toward 1.33, party walls toward 70 and private-to-common barriers toward 110. Retain 14 independently closable suites, 686 private squares, 30 doors, repeatable addressing and furnished public access. |
+| 3. Broaden the building family | Compile the measured 51-suite named-bedroom program. It requires two stairs on the lower storeys, one on the last occupied storeys, and two 20 × 36 upper setbacks with four suites each. Vary facade, entrances and roof egress across sites. | Audit furnished access from street to every private entrance, both cores and each supported setback cell. Follow two households through the installed and generated buildings with native captures. |
+| 4. Add room and furnishing families | Keep door, kitchen and bath access fixed while varying room proportions and large multi-square furnishings. Admit assets through semantic roles with occupied cells, interaction sides, facing and sounds. | Collect per-room size, aspect, clearance and bed-footprint distributions. Swap two kits, repeat identical inputs, compare authoritative state and save bytes, and record per-camera and audio residuals. |
+| 5. Scale to districts | Combine studios with rows, walk-ups, shops, institutions and open space under density-specific stock targets. Keep exact neighborhood counts and use seeded, sparse regional placement. | Check mixed districts alongside held-out regions. Record a continuous street-to-home visit, original-versus-generated observations, load cost and visible repetition. |
+
+The 51-suite section and its installed-game walk already provide the reference for step three. The 5–9 category remains well above its comparator in all three proposals, even where the 50+ target is met. Moving every excess household into another studio building would reproduce the wrong local housing mix. [Measured section and native visit](compact-rows.md) · [Verified conversion windows](../../local/evidence/studio-conversion-v27/windows.csv)
+
+For an educational release, the reproducible starting point is the original Rust generator, its synthetic tests, the two replaceable art kits and the diagram exporter. A learner can generate, play, save and inspect the same addresses without the purchased installation. The separate JVM reader accepts a locally supplied copy. The checked-in study uses aggregate measurements. The actual original recordings, maps, saves and raw traces stay private. Choosing a project license and recording the provenance of each distributed art and audio asset remain publication decisions. [Repository contributor contract](../../AGENTS.md) · [Art-kit specification](../../assets/kits/README.md)
+
+## Reproduce the study
+
+Workspace formatting and strict Clippy passed, followed by 224 passing workspace tests. The separately invoked release road audit traversed 45,077,223 road or bridge positions across 1,308 links. The private-geometry reflection test passed independently. The separate historical compatibility runner matched 6,353 installed Java/Lua vectors across 20 families in both debug and release and detected its intentionally corrupted record. These checks complement the room probes, native tours and floor-shape measurements above. [Workspace verification](../../local/evidence/verify-studio-final-v27.log) · [Release road audit](../../local/evidence/studio-road-audit-v27.log) · [Reflection test](../../local/evidence/studio-family-metric-test-v27.log) · [Debug differential](../../local/reports/differential-debug-v27.json) · [Release differential](../../local/reports/differential-release-v27.json)
+
+Run these in PowerShell from the repository root. The first two commands launch native Bevy tours using the committed generator and original assets. The compiler examples write private measurement files under `local/`. The Python drawing environment supplies Matplotlib. The private-install reader uses Shapely, the installed tile definitions, a JDK for `javac` and the game's bundled JVM. The measured JAR has SHA-256 `3c4a7c5f149d784758c6fb5f8fa85f3a21d572e38bc081400e89035f8120d287`.
+
+```powershell
+./tools/dev.ps1 -Action StudioDemo -Seed 42 -Kit survey -RecordVideo local/evidence/studio-42-survey/visit.mp4
+./tools/dev.ps1 -Action StudioDemo -Seed 101 -Kit coastal -RecordVideo local/evidence/studio-101-coastal/visit.mp4
+cargo run --release --locked -p worldgen --example studio_floor_plan -- local/evidence/studio-plan-review 42 51921 -212423
+py -3 tools/studio_plan_audit.py local/evidence/studio-plan-review
+./local/frontage-analysis-env/Scripts/python.exe tools/draw_studio_floors.py local/evidence/studio-plan-review local/evidence/studio-plan-review/floors.png
+cargo run --release --locked -p worldgen --example studio_families -- 42 731 20261117 101 271828 806573 260319 > local/evidence/studio-family-review.csv
+py -3 tools/studio_family_counts.py local/evidence/studio-family-review.csv
+cargo run --release --locked -p worldgen --example studio_conversion -- local/evidence/studio-conversion-review
+cargo run --release --locked -p worldgen --example regional_density -- --structure --studio-pair --cells 144 42 731 20261117 101 271828 806573 260319
+./local/frontage-analysis-env/Scripts/python.exe tools/studio_floor_reuse.py ../Project.Zomboid.v42.22.2 --private-walk-data local/reference/studio-walk-review.json
+py -3 tools/studio_boundary_mix.py local/reference/studio-walk-review.json local/evidence/studio-plan-review
+./local/frontage-analysis-env/Scripts/python.exe tools/dual_core_apartment.py ../Project.Zomboid.v42.22.2 --output local/reports/dual-core-review.json
+$pzInstall = (Resolve-Path ../Project.Zomboid.v42.22.2).Path
+$studioClasses = New-Item -Force -ItemType Directory local/reference/studio-room-review
+javac -Xlint:all -Werror -d $studioClasses.FullName tools/reference_harness/StudioRoomProbe.java
+& "$pzInstall/jre64/bin/java.exe" -cp "$($studioClasses.FullName);$pzInstall/projectzomboid.jar" StudioRoomProbe
+```
+
+To recheck the archived native trials in this workspace, these commands compare every decoded pixel and verify the lossless game mix against the engine log. The `visit.mp4` files linked above are convenient AAC playback copies. The `walkthrough.mp4` files contain the lossless audio used for comparison.
+
+```powershell
+./local/frontage-analysis-env/Scripts/python.exe tools/capture/compare_native_stills.py --manifest studio-survey.json --frame-list views local/evidence/v27-studio-final-66-survey local/evidence/v27-studio-final-66-repeat local/evidence/v27-studio-final-66-repeat/recorded
+py -3 tools/capture/verify_action_sound.py local/evidence/v27-studio-final-66-survey/walkthrough.mp4 local/evidence/v27-studio-final-66-survey/engine.log
+```

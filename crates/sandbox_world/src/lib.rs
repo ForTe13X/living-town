@@ -1,0 +1,2394 @@
+//! Streaming, exploration, and sparse state for a procedurally generated world.
+
+pub mod actions;
+pub mod agents;
+pub mod ai;
+mod airport;
+mod airport_coach_service;
+mod airport_link;
+pub use airport::{AirportAction, AirportContactKind, AirportTrip, AirportTripPhase};
+pub use airport_coach_service::AirportCoachRide;
+pub use airport_link::{AirportLinkRide, AirportLinkTraveler, AirportLinkTravelerActivity};
+mod ferry;
+pub use ferry::{FerryAction, FerryPose, FerryRide};
+mod surface_rail;
+pub use surface_rail::{SurfaceRailAction, SurfaceRailPose, SurfaceRailRide};
+mod clinical_sound;
+pub mod clock;
+pub mod commonsense;
+pub mod compat_math;
+mod habitat_cover;
+mod hall_discovery;
+pub mod home_activity;
+pub mod hospital_lift;
+mod hotel_escalator;
+pub use hotel_escalator::EscalatorRide;
+pub mod hotel_reception;
+mod hotel_sound;
+mod mill_sound;
+pub mod needs;
+pub mod needs_simd;
+pub use needs_simd::NeedsSoaBatch;
+mod outdoor_visit;
+pub use outdoor_visit::OutdoorSite;
+mod player_bed;
+pub use player_bed::BedRest;
+pub mod radio;
+pub mod routines;
+mod shop_sound;
+pub use shop_sound::ShopSoundFields;
+pub mod bank;
+pub mod cinema;
+pub mod construction;
+pub mod corrugated;
+pub mod dialogue;
+pub mod economy;
+pub mod fauna;
+pub mod households;
+pub mod houseplants;
+pub mod inhabitants;
+pub mod laundry;
+pub mod library_print;
+pub mod memory;
+pub mod names;
+pub mod nav;
+pub mod oilseed;
+pub mod ontology;
+pub mod ownership;
+pub mod perception;
+pub mod postal;
+pub mod pottery;
+pub mod preserves_market;
+pub mod relations;
+mod save;
+mod save_binary;
+pub use save_binary::{BINARY_SAVE_MAGIC, LazyChunkBlock};
+mod site_visit;
+pub mod stock;
+mod storey;
+mod stretcher;
+pub use stretcher::{StretcherMove, StretcherPose};
+pub mod subway_lift;
+pub mod subway_transfer;
+pub mod television;
+pub mod tiers;
+mod transit;
+pub use transit::{BusAction, BusCommuter, BusCommuterActivity, BusPose, BusRide};
+mod rail;
+pub mod utilities_sim;
+pub use rail::{TrainAction, TrainPose, TrainRide};
+mod walkability;
+mod works_sound;
+pub use walkability::MAX_WALKABLE_GRADE_CM;
+mod weather;
+pub use weather::{
+    DAYS_PER_YEAR, PrecipitationState, Season, TICKS_PER_WEATHER_DAY, WeatherKind, WeatherState,
+};
+mod world_time;
+pub use world_time::{MAX_INTERACTIVE_TICKS, WORLD_TICK};
+#[cfg(test)]
+mod m3_tests;
+#[cfg(test)]
+mod p0_tests;
+#[cfg(test)]
+mod tests;
+
+pub use save::{SAVE_SCHEMA_VERSION, SaveError};
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::Instant;
+pub use worldgen::WORLD_LIMIT;
+use worldgen::{
+    BuildingKind, BuildingPlan, CHUNK_SIZE, Chunk, ChunkCoord, CivicSite, Feature, FringeSite,
+    GENERATOR_VERSION, IndustrialSite, Point, PublicCourt, Terrain, Tile, WorldGen,
+    region::{REGION_HEIGHT, REGION_MIN_X, REGION_MIN_Y, REGION_WIDTH, RegionAtlas},
+    regional::{
+        AttachedBay, COMPACT_ATTACHED_REGION_GENERATOR_VERSION, EmploymentEstate, EstateTile,
+        RegionalJourney, RegionalWorld, SettlementTract, ShopAccess, SurveyRoute, TractTile,
+        UrbanDistrict,
+    },
+    storeys::{BuildingStoreys, FloorEdge, FloorEdgeKind, StoreyPosition},
+};
+
+pub const STREAM_RADIUS: i32 = 2;
+pub const MAX_RESIDENT_CHUNKS: usize = ((2 * STREAM_RADIUS + 1) * (2 * STREAM_RADIUS + 1)) as usize;
+pub const MAX_DRIVE_CHUNKS: usize = MAX_RESIDENT_CHUNKS + 6;
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct StreamDelta {
+    /// Newly generated chunks, in load priority order.
+    pub loaded: Vec<ChunkCoord>,
+    /// Evicted chunks, in coordinate order.
+    pub removals: Vec<ChunkCoord>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionResult {
+    DoorOpened,
+    DoorClosed,
+    DoorOccupied,
+    DoorLocked,
+    HotelCheckIn(hotel_reception::CheckIn),
+    SupplyCollected,
+    EmptyCache,
+    RelayActivated,
+    NeedsSupply,
+    AlreadyActive,
+    NoFeature,
+    OutOfReach,
+}
+
+pub type StretcherId = Point;
+pub type LiftRider = Point;
+pub type BusRider = BusRide;
+pub type AirportLinkRider = AirportLinkRide;
+pub type AirportCoachRider = AirportCoachRide;
+pub type VehicleId = u32;
+
+/// Canonical 7-vehicle cutaway targets for `R3` interior visibility and `--visit <vehicle>-cutaway`.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum VehicleCutawayKind {
+    Bus,
+    SurfaceRail,
+    Subway,
+    Airplane,
+    Car,
+    Rv,
+    Ferry,
+}
+
+impl VehicleCutawayKind {
+    pub const ALL: [Self; 7] = [
+        Self::Bus,
+        Self::SurfaceRail,
+        Self::Subway,
+        Self::Airplane,
+        Self::Car,
+        Self::Rv,
+        Self::Ferry,
+    ];
+
+    pub const fn to_vehicle_mode(self) -> actions::VehicleMode {
+        match self {
+            Self::Bus => actions::VehicleMode::Bus,
+            Self::SurfaceRail => actions::VehicleMode::SurfaceRail,
+            Self::Subway => actions::VehicleMode::Subway,
+            Self::Airplane => actions::VehicleMode::Airplane,
+            Self::Car => actions::VehicleMode::Car,
+            Self::Rv => actions::VehicleMode::Rv,
+            Self::Ferry => actions::VehicleMode::Ferry,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum PlayerActivity {
+    #[default]
+    Free,
+    BedRest(BedRest),
+    HomeActivity(home_activity::HomeActivityUse),
+    CarryingStretcher(StretcherId),
+    HospitalLift(LiftRider),
+    SubwayLift(LiftRider),
+    Escalator(EscalatorRide),
+    Bus(BusRider),
+    Train(TrainRide),
+    SurfaceRail(SurfaceRailRide),
+    Ferry(FerryRide),
+    AirportLink(AirportLinkRider),
+    AirportCoach(AirportCoachRider),
+    Flying,
+}
+
+impl PlayerActivity {
+    pub fn is_free(self) -> bool {
+        matches!(self, Self::Free)
+    }
+
+    pub fn can_step(self) -> bool {
+        matches!(
+            self,
+            Self::Free | Self::BedRest(_) | Self::HomeActivity(_) | Self::CarryingStretcher(_)
+        )
+    }
+
+    pub fn can_interact_with_world(self) -> bool {
+        matches!(self, Self::Free | Self::CarryingStretcher(_))
+    }
+}
+
+pub struct Sandbox {
+    generator: std::sync::Arc<WorldSource>,
+    player: Point,
+    player_level: i8,
+    activity: PlayerActivity,
+    stretchers: stretcher::Stretchers,
+    hospital_lifts: BTreeMap<Point, hospital_lift::LiftState>,
+    subway_lifts: BTreeMap<Point, hospital_lift::LiftState>,
+    transit: transit::Transit,
+    airport_trip: Option<AirportTrip>,
+    airport_link: airport_link::AirportLinkService,
+    airport_coach_service: airport_coach_service::AirportCoachService,
+    postal: postal::PostalState,
+    laundry: laundry::LaundryState,
+    library_print: library_print::LibraryPrintState,
+    desk_documents: BTreeMap<StoreyPosition, home_activity::DeskDocument>,
+    interior: Option<storey::Interior>,
+    resident: BTreeMap<ChunkCoord, Chunk>,
+    opened_doors: BTreeSet<Point>,
+    opened_storey_doors: BTreeSet<StoreyPosition>,
+    changed_door_locks: BTreeSet<StoreyPosition>,
+    hotel_stays: BTreeMap<Point, StoreyPosition>,
+    closed_curtains: BTreeSet<StoreyPosition>,
+    televisions: BTreeMap<StoreyPosition, television::TelevisionState>,
+    radios: BTreeMap<StoreyPosition, radio::RadioState>,
+    clock_start_minute: u16,
+    clock_time_scale: clock::TimeScale,
+    seen_hall_rooms: BTreeMap<StoreyPosition, u32>,
+    current_hall_sight: Option<(StoreyPosition, u32)>,
+    emptied_caches: BTreeSet<Point>,
+    relay_active: bool,
+    stock: stock::Stock,
+    plants: houseplants::PlantLedger,
+    life: inhabitants::LifeState,
+    weather: weather::WeatherTracker,
+    tick_phase: world_time::TickPhase,
+    pub agents: agents::AgentStore,
+    pub nav_grid: nav::NavGrid,
+    pub parking: nav::ParkingLedger,
+    pub tiers: tiers::TierSim,
+    pub(crate) npc_custody: actions::NpcSubsystemCustody,
+    pub(crate) ai_state: ai::AiWorldState,
+    pub(crate) routines: routines::RoutineWorldState,
+    pub(crate) perception: perception::PerceptionState,
+    pub(crate) households: households::HouseholdLedger,
+    pub(crate) social: relations::SocialLedger,
+    pub(crate) economy: economy::EconomyState,
+    pub(crate) utilities_sim: utilities_sim::UtilitiesSimState,
+    pub(crate) ownership: ownership::OwnershipState,
+    pub(crate) fauna: fauna::FaunaState,
+    pub(crate) pasture_yields: BTreeMap<Point, stock::PastureYieldTotals>,
+    pub(crate) interior_lru: nav::BoundedLru<Point, storey::Interior>,
+    pub(crate) lazy_chunks: rustc_hash::FxHashMap<(i32, i32), save_binary::LazyChunkBlock>,
+    pub(crate) inspect_vehicle_cutaway: Option<VehicleCutawayKind>,
+    /// Legacy grid building ID pinned for the life of a `--non-grid-towns` session when the player
+    /// enters indoors (`from_region_at` / `enter_generated_site`). Always `None` on versions with
+    /// `non_grid_towns == false`.
+    pub(crate) pinned_legacy_building: Option<Point>,
+    pub(crate) ontology: ontology::OntologyState,
+}
+
+pub enum WorldSource {
+    Expedition(WorldGen),
+    Region(Box<RegionalWorld>),
+}
+
+impl WorldSource {
+    pub fn seed(&self) -> u64 {
+        match self {
+            Self::Expedition(world) => world.seed(),
+            Self::Region(world) => world.seed(),
+        }
+    }
+
+    pub fn spawn(&self) -> Point {
+        match self {
+            Self::Expedition(world) => world.spawn(),
+            Self::Region(world) => world.spawn(),
+        }
+    }
+
+    pub fn first_outpost(&self) -> Point {
+        match self {
+            Self::Expedition(world) => world.first_outpost(),
+            Self::Region(world) => world.first_outpost(),
+        }
+    }
+
+    pub fn supply(&self) -> Point {
+        match self {
+            Self::Expedition(world) => world.supply(),
+            Self::Region(world) => world.supply(),
+        }
+    }
+
+    pub fn relay(&self) -> Point {
+        match self {
+            Self::Expedition(world) => world.relay(),
+            Self::Region(world) => world.relay(),
+        }
+    }
+
+    pub fn tile(&self, point: Point) -> Tile {
+        match self {
+            Self::Expedition(world) => world.tile(point),
+            Self::Region(world) => world.tile(point),
+        }
+    }
+
+    pub fn chunk(&self, coord: ChunkCoord) -> Chunk {
+        match self {
+            Self::Expedition(world) => world.chunk(coord),
+            Self::Region(world) => world.chunk(coord),
+        }
+    }
+
+    pub fn building_id_at(&self, point: Point) -> Option<Point> {
+        match self {
+            Self::Expedition(world) => world.building_id_at(point),
+            Self::Region(world) => world.building_id_at(point),
+        }
+    }
+
+    pub fn buildings_in_chunk(&self, coord: ChunkCoord) -> Vec<BuildingPlan> {
+        match self {
+            Self::Expedition(world) => world.buildings_in_chunk(coord),
+            Self::Region(world) => world.buildings_in_chunk(coord),
+        }
+    }
+
+    fn contains_chunk(&self, origin: Point) -> bool {
+        match self {
+            Self::Expedition(_) => intersects_world(origin),
+            Self::Region(_) => {
+                origin.x < REGION_MIN_X + REGION_WIDTH
+                    && origin.y < REGION_MIN_Y + REGION_HEIGHT
+                    && origin.x + CHUNK_SIZE > REGION_MIN_X
+                    && origin.y + CHUNK_SIZE > REGION_MIN_Y
+            }
+        }
+    }
+}
+
+fn forward_to_facing(forward: [i32; 2]) -> u8 {
+    match forward {
+        [0, -1] => 0,
+        [1, 0] => 1,
+        [0, 1] => 2,
+        [-1, 0] => 3,
+        _ => 0,
+    }
+}
+
+impl Sandbox {
+    pub fn new(seed: u64) -> Self {
+        Self::from_source(WorldSource::Expedition(WorldGen::new(seed)))
+    }
+
+    pub fn new_region(seed: u64) -> Option<Self> {
+        Some(Self::from_source(WorldSource::Region(Box::new(
+            RegionalWorld::new(seed)?,
+        ))))
+    }
+
+    /// Start a PCG v2 (`v300`) regional world with continuous DEM, county bridges, and climate.
+    pub fn new_region_v2(seed: u64) -> Option<Self> {
+        Some(Self::from_source(WorldSource::Region(Box::new(
+            RegionalWorld::new_v2(seed)?,
+        ))))
+    }
+
+    pub(crate) fn new_region_version(seed: u64, version: u32) -> Option<Self> {
+        Some(Self::from_source(WorldSource::Region(Box::new(
+            RegionalWorld::with_version(seed, version)?,
+        ))))
+    }
+
+    pub(crate) fn new_region_with_features(
+        seed: u64,
+        version: u32,
+        features: worldgen::regional::WorldFeatures,
+    ) -> Option<Self> {
+        Some(Self::from_source(WorldSource::Region(Box::new(
+            RegionalWorld::with_features(seed, version, features)?,
+        ))))
+    }
+
+    /// Cheap shared handle to the immutable regional/expedition world source for background & LOD builders.
+    pub fn shared_worldgen(&self) -> std::sync::Arc<WorldSource> {
+        std::sync::Arc::clone(&self.generator)
+    }
+
+    pub(crate) fn saved_world_features(&self) -> Option<crate::save::SavedWorldFeatures> {
+        let WorldSource::Region(region) = self.worldgen() else {
+            return None;
+        };
+        let actual = region.features();
+        let default = worldgen::regional::WorldFeatures::for_version(self.generation_version());
+        (actual != default).then_some(crate::save::SavedWorldFeatures {
+            pcg_v2: actual.pcg_v2,
+            venues_v2: actual.venues_v2,
+            non_grid_towns: actual.non_grid_towns,
+            megaprojects: actual.megaprojects,
+            nts_micro: actual.nts_micro,
+        })
+    }
+
+    /// Start a regional expedition at a selected walkable ground tile.
+    pub fn new_region_at(
+        seed: u64,
+        select: impl FnOnce(&RegionalWorld) -> Option<Point>,
+    ) -> Option<Self> {
+        let region = RegionalWorld::new(seed)?;
+        let point = select(&region)?;
+        Self::from_region_at(region, point)
+    }
+
+    /// Start on a selected ground tile under a recorded region generator version.
+    pub fn new_region_at_version(seed: u64, version: u32, start: Point) -> Option<Self> {
+        Self::from_region_at(RegionalWorld::with_version(seed, version)?, start)
+    }
+
+    /// Start on a walkable tile discovered while inspecting this exact region.
+    pub fn from_region_at(region: RegionalWorld, point: Point) -> Option<Self> {
+        let pinned = region
+            .features()
+            .non_grid_towns
+            .then(|| region.building_id_at(point))
+            .flatten();
+        let mut world = Self::from_source(WorldSource::Region(Box::new(region)));
+        world.pinned_legacy_building = pinned;
+        if !world.restore_position(StoreyPosition { point, level: 0 }) {
+            return None;
+        }
+        world.update_hall_sight(true);
+        Some(world)
+    }
+
+    /// Session-pinned legacy grid building kept intact under `--non-grid-towns` (always `None`
+    /// when `non_grid_towns` is disabled or started outdoors). Shared with rendering so visual
+    /// suppression stays locked to simulation collision/navigation across the session.
+    #[inline]
+    pub fn pinned_legacy_building(&self) -> Option<Point> {
+        self.pinned_legacy_building
+    }
+
+    #[inline]
+    pub(crate) fn is_suppressed_legacy_building_id(&self, id: Point) -> bool {
+        matches!(self.worldgen(), WorldSource::Region(region)
+            if region.is_legacy_building_suppressed(id, self.pinned_legacy_building))
+    }
+
+    /// Building ID at `point` after filtering out legacy grid buildings suppressed by an active
+    /// `--non-grid-towns` layout.
+    #[inline]
+    pub fn effective_building_id_at(&self, point: Point) -> Option<Point> {
+        self.generator
+            .building_id_at(point)
+            .filter(|&id| !self.is_suppressed_legacy_building_id(id))
+    }
+
+    #[inline]
+    pub(crate) fn is_blocked_by_non_grid_building(&self, point: Point) -> bool {
+        matches!(self.worldgen(), WorldSource::Region(region)
+            if region.point_blocked_by_non_grid_building(point, self.pinned_legacy_building))
+    }
+
+    #[inline]
+    pub(crate) fn in_non_grid_cleared_area(&self, point: Point) -> bool {
+        let WorldSource::Region(region) = self.worldgen() else {
+            return false;
+        };
+        if !region.features().non_grid_towns {
+            return false;
+        }
+        match region.building_id_at(point) {
+            Some(id) => self.is_suppressed_legacy_building_id(id),
+            None => region.point_inside_non_grid_town_core(point),
+        }
+    }
+
+    /// Start on the nearest walkable outdoor ground tile within `max_radius` tiles of `target`.
+    pub fn from_region_near_outdoor(
+        region: RegionalWorld,
+        target: Point,
+        max_radius: i32,
+    ) -> Option<Self> {
+        let mut world = Self::from_source(WorldSource::Region(Box::new(region)));
+        world.move_near_outdoor(target, max_radius).then_some(world)
+    }
+
+    /// Relocate the player to the nearest walkable outdoor ground tile within `max_radius` of `target`.
+    pub fn move_near_outdoor(&mut self, target: Point, max_radius: i32) -> bool {
+        for r in 0..=max_radius.max(0) {
+            for dx in -r..=r {
+                for dy in -r..=r {
+                    if dx.abs().max(dy.abs()) != r {
+                        continue;
+                    }
+                    let point = Point::new(target.x + dx, target.y + dy);
+                    if self.generator.building_id_at(point).is_none()
+                        && self.restore_position(StoreyPosition { point, level: 0 })
+                    {
+                        self.update_hall_sight(true);
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Start at the gateway survey's first road tile. All movement afterward
+    /// uses the same generated terrain, collision and streaming as play.
+    pub fn new_road_survey(seed: u64) -> Option<(Self, SurveyRoute)> {
+        Self::new_survey(seed, RegionalWorld::survey_route)
+    }
+
+    pub fn new_metro_survey(seed: u64) -> Option<(Self, SurveyRoute)> {
+        Self::new_survey(seed, RegionalWorld::metro_survey_route)
+    }
+
+    pub fn new_downtown_survey(seed: u64) -> Option<(Self, SurveyRoute)> {
+        Self::new_survey(seed, RegionalWorld::downtown_survey_route)
+    }
+
+    pub fn new_regional_journey(seed: u64) -> Option<(Self, RegionalJourney)> {
+        let region = RegionalWorld::new(seed)?;
+        let journey = region.regional_journey()?;
+        let world = Self::at_regional_start(region, journey.route.start);
+        Some((world, journey))
+    }
+
+    fn new_survey(
+        seed: u64,
+        select: impl FnOnce(&RegionalWorld) -> Option<SurveyRoute>,
+    ) -> Option<(Self, SurveyRoute)> {
+        let region = RegionalWorld::new(seed)?;
+        let route = select(&region)?;
+        let world = Self::at_regional_start(region, route.start);
+        Some((world, route))
+    }
+
+    fn at_regional_start(region: RegionalWorld, start: Point) -> Self {
+        let mut world = Self::from_source(WorldSource::Region(Box::new(region)));
+        world.player = start;
+        world
+    }
+
+    fn from_source(generator: WorldSource) -> Self {
+        Self::from_shared_source(std::sync::Arc::new(generator))
+    }
+
+    pub(crate) fn from_shared_source(generator: std::sync::Arc<WorldSource>) -> Self {
+        let stock = stock::Stock::for_generator(&generator);
+        Self {
+            player: generator.spawn(),
+            player_level: 0,
+            activity: PlayerActivity::Free,
+            stretchers: Default::default(),
+            hospital_lifts: Default::default(),
+            subway_lifts: Default::default(),
+            transit: transit::Transit::default(),
+            airport_trip: None,
+            airport_link: Default::default(),
+            airport_coach_service: Default::default(),
+            postal: Default::default(),
+            laundry: Default::default(),
+            library_print: Default::default(),
+            desk_documents: BTreeMap::new(),
+            interior: None,
+            generator,
+            resident: BTreeMap::new(),
+            opened_doors: BTreeSet::new(),
+            opened_storey_doors: BTreeSet::new(),
+            changed_door_locks: BTreeSet::new(),
+            hotel_stays: BTreeMap::new(),
+            closed_curtains: BTreeSet::new(),
+            televisions: BTreeMap::new(),
+            radios: BTreeMap::new(),
+            clock_start_minute: clock::DEFAULT_WAKE_MINUTE,
+            clock_time_scale: clock::TimeScale::X1,
+            seen_hall_rooms: BTreeMap::new(),
+            current_hall_sight: None,
+            emptied_caches: BTreeSet::new(),
+            relay_active: false,
+            stock,
+            life: Default::default(),
+            plants: Default::default(),
+            weather: Default::default(),
+            tick_phase: Default::default(),
+            agents: agents::AgentStore::new(),
+            nav_grid: nav::NavGrid::new(),
+            parking: nav::ParkingLedger::default(),
+            tiers: tiers::TierSim::new(),
+            npc_custody: actions::NpcSubsystemCustody::default(),
+            ai_state: ai::AiWorldState::default(),
+            routines: routines::RoutineWorldState::default(),
+            perception: perception::PerceptionState::default(),
+            households: households::HouseholdLedger::default(),
+            social: relations::SocialLedger::default(),
+            economy: economy::EconomyState::default(),
+            utilities_sim: utilities_sim::UtilitiesSimState::default(),
+            ownership: ownership::OwnershipState::default(),
+            fauna: fauna::FaunaState::default(),
+            pasture_yields: BTreeMap::new(),
+            interior_lru: nav::BoundedLru::new(tiers::INTERIOR_LRU_CAP),
+            lazy_chunks: Default::default(),
+            inspect_vehicle_cutaway: None,
+            pinned_legacy_building: None,
+            ontology: ontology::OntologyState::default(),
+        }
+    }
+
+    /// Opt this world into `RecipeVersion::DailyLife` (R2 kitchen/bathroom/media stock)
+    /// while keeping default `v215` / `ClinicalStores` baseline worlds unchanged.
+    pub fn enable_daily_life_recipe(&mut self) {
+        self.stock.recipe = stock::RecipeVersion::DailyLife;
+        if let Some(interior) = self.interior.as_mut() {
+            interior.stock_floors.take();
+        }
+        self.interior_lru.clear();
+    }
+
+    pub fn agent_needs(&self, agent: agents::AgentId) -> needs::NeedsPacked {
+        self.agents.needs_of(agent)
+    }
+
+    pub fn agent_conditions(&self, agent: agents::AgentId) -> needs::ConditionFlags {
+        self.agents.conditions_of(agent)
+    }
+
+    pub fn worldgen(&self) -> &WorldSource {
+        &self.generator
+    }
+
+    pub fn generation_version(&self) -> u32 {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => GENERATOR_VERSION,
+            WorldSource::Region(world) => world.version(),
+        }
+    }
+
+    pub fn atlas(&self) -> Option<&RegionAtlas> {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => None,
+            WorldSource::Region(world) => Some(world.atlas()),
+        }
+    }
+
+    pub fn buildings_in_chunk(&self, coord: ChunkCoord) -> Vec<BuildingPlan> {
+        self.generator.buildings_in_chunk(coord)
+    }
+
+    pub fn courts_in_chunk(&self, coord: ChunkCoord) -> Vec<PublicCourt> {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => Vec::new(),
+            WorldSource::Region(world) => world.courts_in_chunk(coord),
+        }
+    }
+
+    /// A cacheable ground-level projection for the current generator. Animate its
+    /// wildlife with the persisted world tick returned by `inhabitant_tick`.
+    pub fn ecology_chunk(&self, coord: ChunkCoord) -> worldgen::ecology::EcologyChunk {
+        let mut habitat = worldgen::ecology::EcologyChunk::generate_with_fringe(
+            self.seed(),
+            coord,
+            |p| self.habitat_tile(p),
+            |p| self.accepts_woodland_fringe(p),
+        );
+        self.clear_log_yards(coord, &mut habitat.canopy);
+        if let WorldSource::Region(region) = self.worldgen() {
+            let commons = region.corner_commons_in_chunk(coord);
+            let outside = |point| commons.iter().all(|site| site.tile(point).is_none());
+            habitat.vegetation.retain(|plant| outside(plant.at));
+            habitat.canopy.retain(|stem| outside(stem.at));
+        }
+        habitat
+    }
+
+    pub fn canopy_in_chunk(&self, coord: ChunkCoord) -> Vec<worldgen::ecology::CanopyStem> {
+        let origin = coord.origin();
+        let last = Point::new(
+            origin.x.saturating_add(CHUNK_SIZE - 1),
+            origin.y.saturating_add(CHUNK_SIZE - 1),
+        );
+        self.canopy_in_rect(coord, origin, last)
+    }
+
+    fn canopy_in_rect(
+        &self,
+        coord: ChunkCoord,
+        min: Point,
+        max: Point,
+    ) -> Vec<worldgen::ecology::CanopyStem> {
+        let stems = worldgen::ecology::canopy_with_fringe_in_chunk_rect(
+            self.seed(),
+            coord,
+            min,
+            max,
+            |p| self.habitat_tile(p),
+            |p| self.accepts_woodland_fringe(p),
+        );
+        self.retain_available_canopy(coord, stems)
+    }
+
+    fn accepts_woodland_fringe(&self, at: Point) -> bool {
+        matches!(self.worldgen(), WorldSource::Region(region) if region.accepts_woodland_fringe(at))
+    }
+
+    fn retain_available_canopy(
+        &self,
+        coord: ChunkCoord,
+        mut stems: Vec<worldgen::ecology::CanopyStem>,
+    ) -> Vec<worldgen::ecology::CanopyStem> {
+        self.clear_log_yards(coord, &mut stems);
+        if !stems.is_empty()
+            && let WorldSource::Region(region) = self.worldgen()
+        {
+            let commons = region.corner_commons_in_chunk(coord);
+            stems.retain(|stem| commons.iter().all(|site| site.tile(stem.at).is_none()));
+        }
+        stems
+    }
+
+    fn clear_log_yards(&self, coord: ChunkCoord, stems: &mut Vec<worldgen::ecology::CanopyStem>) {
+        if stems.is_empty() || !self.harvest_backed() {
+            return;
+        }
+        for plot in self
+            .nearby_plots(coord.origin(), (CHUNK_SIZE + 7) as u16)
+            .into_iter()
+            .filter(|p| p.crop == worldgen::regional::PrimaryCrop::Woodlot)
+        {
+            // A working log landing needs a clear apron for cutting and loading.
+            stems.retain(|s| !habitat_cover::on_log_landing(plot.anchor, s.at));
+        }
+    }
+
+    fn habitat_tile(&self, p: Point) -> Option<Tile> {
+        if matches!(self.worldgen(), WorldSource::Region(_))
+            && !((REGION_MIN_X..REGION_MIN_X + REGION_WIDTH).contains(&p.x)
+                && (REGION_MIN_Y..REGION_MIN_Y + REGION_HEIGHT).contains(&p.y))
+        {
+            return None;
+        }
+        Some(self.raw_base_tile(p))
+    }
+
+    pub fn civic_sites(&self) -> &[CivicSite] {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => &[],
+            WorldSource::Region(world) => world.civic_sites(),
+        }
+    }
+
+    pub fn fringe_sites(&self) -> &[FringeSite] {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => &[],
+            WorldSource::Region(world) => world.fringe_sites(),
+        }
+    }
+
+    pub fn fringe_sites_in_chunk(&self, coord: ChunkCoord) -> Vec<FringeSite> {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => Vec::new(),
+            WorldSource::Region(world) => world.fringe_sites_in_chunk(coord),
+        }
+    }
+
+    /// The attached dwelling identified by this street door, in the loaded generator version.
+    pub fn attached_bay_at(&self, door: Point) -> Option<AttachedBay> {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.attached_bay_at(door),
+            WorldSource::Expedition(_) => None,
+        }
+    }
+
+    /// Stable street address owning a compact house cell on the specified storey.
+    pub fn compact_owner_at(&self, point: Point, level: i8) -> Option<Point> {
+        match self.worldgen() {
+            WorldSource::Region(region) => region.compact_owner_at(point, level),
+            WorldSource::Expedition(_) => None,
+        }
+    }
+
+    pub fn fringe_site_at(&self, point: Point) -> Option<FringeSite> {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => None,
+            WorldSource::Region(world) => world.fringe_site_at(point),
+        }
+    }
+
+    pub fn shop_access_at(&self, building_door: Point) -> Option<ShopAccess> {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.shop_access_at(building_door),
+            WorldSource::Expedition(_) => None,
+        }
+    }
+
+    pub fn employment_estates(&self) -> &[EmploymentEstate] {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.employment_estates(),
+            WorldSource::Expedition(_) => &[],
+        }
+    }
+
+    pub fn employment_estates_in_chunk(&self, coord: ChunkCoord) -> Vec<EmploymentEstate> {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.employment_estates_in_chunk(coord),
+            WorldSource::Expedition(_) => Vec::new(),
+        }
+    }
+
+    pub fn employment_estate_at(&self, point: Point) -> Option<EmploymentEstate> {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.employment_estate_at(point),
+            WorldSource::Expedition(_) => None,
+        }
+    }
+
+    pub fn employment_estate_tile_at(&self, point: Point) -> Option<EstateTile> {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.employment_estate_tile_at(point),
+            WorldSource::Expedition(_) => None,
+        }
+    }
+
+    pub fn settlement_tracts(&self) -> &[SettlementTract] {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.settlement_tracts(),
+            WorldSource::Expedition(_) => &[],
+        }
+    }
+
+    pub fn settlement_tract_at(&self, point: Point) -> Option<&SettlementTract> {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.settlement_tract_at(point),
+            WorldSource::Expedition(_) => None,
+        }
+    }
+
+    pub fn settlement_tract_tile_at(&self, point: Point) -> Option<TractTile> {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.settlement_tract_tile_at(point),
+            WorldSource::Expedition(_) => None,
+        }
+    }
+
+    pub fn settlement_tracts_in_chunk(&self, coord: ChunkCoord) -> Vec<&SettlementTract> {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.settlement_tracts_in_chunk(coord),
+            WorldSource::Expedition(_) => Vec::new(),
+        }
+    }
+
+    pub fn tract_donor_at(&self, point: Point) -> Option<Point> {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.tract_donor_at(point),
+            WorldSource::Expedition(_) => None,
+        }
+    }
+
+    pub fn urban_districts(&self) -> &[UrbanDistrict] {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.urban_districts(),
+            WorldSource::Expedition(_) => &[],
+        }
+    }
+
+    pub fn urban_district_at(&self, point: Point) -> Option<&UrbanDistrict> {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.urban_district_at(point),
+            WorldSource::Expedition(_) => None,
+        }
+    }
+
+    pub fn urban_district_tile_at(&self, point: Point) -> Option<TractTile> {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.urban_district_tile_at(point),
+            WorldSource::Expedition(_) => None,
+        }
+    }
+
+    pub fn urban_districts_in_chunk(&self, coord: ChunkCoord) -> Vec<&UrbanDistrict> {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.urban_districts_in_chunk(coord),
+            WorldSource::Expedition(_) => Vec::new(),
+        }
+    }
+
+    pub fn urban_donor_at(&self, point: Point) -> Option<Point> {
+        match self.worldgen() {
+            WorldSource::Region(world) => world.urban_donor_at(point),
+            WorldSource::Expedition(_) => None,
+        }
+    }
+
+    pub fn civic_sites_in_chunk(&self, coord: ChunkCoord) -> Vec<CivicSite> {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => Vec::new(),
+            WorldSource::Region(world) => world.civic_sites_in_chunk(coord),
+        }
+    }
+
+    pub fn civic_site_at(&self, point: Point) -> Option<CivicSite> {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => None,
+            WorldSource::Region(world) => world.civic_site_at(point),
+        }
+    }
+
+    pub fn industrial_sites_in_chunk(&self, coord: ChunkCoord) -> Vec<IndustrialSite> {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => Vec::new(),
+            WorldSource::Region(world) => world.industrial_sites_in_chunk(coord),
+        }
+    }
+
+    pub fn industrial_site_at(&self, point: Point) -> Option<IndustrialSite> {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => None,
+            WorldSource::Region(world) => world.industrial_site_at(point),
+        }
+    }
+
+    pub fn seed(&self) -> u64 {
+        self.generator.seed()
+    }
+
+    pub fn activity(&self) -> PlayerActivity {
+        self.activity
+    }
+
+    pub fn active_rv(&self) -> Option<VehicleId> {
+        let vid = self.npc_custody.player_vehicle?;
+        let v = self.parking.vehicles.get(&vid)?;
+        (v.kind == nav::VehicleKind::Rv).then_some(vid)
+    }
+
+    pub fn active_car(&self) -> Option<VehicleId> {
+        let vid = self.npc_custody.player_vehicle?;
+        let v = self.parking.vehicles.get(&vid)?;
+        (v.kind == nav::VehicleKind::Car).then_some(vid)
+    }
+
+    pub fn active_bicycle(&self) -> Option<VehicleId> {
+        let vid = self.npc_custody.player_vehicle?;
+        let v = self.parking.vehicles.get(&vid)?;
+        (v.kind == nav::VehicleKind::Bicycle).then_some(vid)
+    }
+
+    pub fn active_vehicle_kind(&self) -> Option<nav::VehicleKind> {
+        let vid = self.npc_custody.player_vehicle?;
+        self.parking.vehicles.get(&vid).map(|v| v.kind)
+    }
+
+    pub fn set_inspect_vehicle_cutaway(&mut self, target: Option<VehicleCutawayKind>) {
+        self.inspect_vehicle_cutaway = target;
+    }
+
+    pub fn inspect_vehicle_cutaway(&self) -> Option<VehicleCutawayKind> {
+        self.inspect_vehicle_cutaway
+    }
+
+    pub fn vehicle_cutaway_target(&self) -> Option<VehicleCutawayKind> {
+        if let Some(vid) = self.npc_custody.player_vehicle
+            && let Some(v) = self.parking.vehicles.get(&vid)
+        {
+            match v.kind {
+                nav::VehicleKind::Car => return Some(VehicleCutawayKind::Car),
+                nav::VehicleKind::Rv => return Some(VehicleCutawayKind::Rv),
+                nav::VehicleKind::Ferry => return Some(VehicleCutawayKind::Ferry),
+                nav::VehicleKind::Bicycle => {}
+            }
+        }
+        match self.activity {
+            PlayerActivity::Bus(_)
+            | PlayerActivity::AirportLink(_)
+            | PlayerActivity::AirportCoach(_) => Some(VehicleCutawayKind::Bus),
+            PlayerActivity::SurfaceRail(_) => Some(VehicleCutawayKind::SurfaceRail),
+            PlayerActivity::Train(_) => Some(VehicleCutawayKind::Subway),
+            PlayerActivity::Flying => Some(VehicleCutawayKind::Airplane),
+            PlayerActivity::Ferry(_) => Some(VehicleCutawayKind::Ferry),
+            _ => self.inspect_vehicle_cutaway,
+        }
+    }
+
+    /// Deterministically locate or register a showcase vehicle bay/anchor for `kind` near `self.player`.
+    pub fn ensure_showcase_vehicle(&mut self, kind: VehicleCutawayKind) -> Point {
+        match kind {
+            VehicleCutawayKind::Bus => {
+                if let WorldSource::Region(region) = self.worldgen()
+                    && let Some(bus) = region.bus_loops().next()
+                {
+                    return bus.id;
+                }
+                self.player
+            }
+            VehicleCutawayKind::Subway => {
+                if let WorldSource::Region(region) = self.worldgen()
+                    && let Some(line) = region.subway_rail_lines().next()
+                {
+                    return line.id;
+                }
+                self.player
+            }
+            VehicleCutawayKind::SurfaceRail => {
+                surface_rail::default_surface_rail_anchor(self.worldgen(), self.player)
+            }
+            VehicleCutawayKind::Airplane => {
+                if let WorldSource::Region(region) = self.worldgen()
+                    && let Some(ap) = region.airports().first()
+                {
+                    return ap.id;
+                }
+                self.player
+            }
+            VehicleCutawayKind::Car => {
+                if let Some(v) = self
+                    .parking
+                    .vehicles
+                    .values()
+                    .find(|v| v.kind == nav::VehicleKind::Car && v.in_use_by.is_none())
+                {
+                    let pt = v.parked_at;
+                    self.player_level = 0;
+                    self.player = pt;
+                    self.refresh_ground_interior();
+                    self.sync_player_to_agent();
+                    return pt;
+                }
+                let (car_pt, car_facing) = self.find_clear_car_showcase_spot();
+                self.player_level = 0;
+                self.player = car_pt;
+                self.refresh_ground_interior();
+                self.sync_player_to_agent();
+                let bay = self
+                    .parking
+                    .register_bay(car_pt, car_facing, nav::VehicleKind::Car);
+                self.parking
+                    .spawn_vehicle(nav::VehicleKind::Car, None, Some(bay), car_pt);
+                car_pt
+            }
+            VehicleCutawayKind::Rv => {
+                if let Some(v) = self
+                    .parking
+                    .vehicles
+                    .values()
+                    .find(|v| v.kind == nav::VehicleKind::Rv && v.in_use_by.is_none())
+                {
+                    return v.parked_at;
+                }
+                let (rv_pt, rv_facing) = if let WorldSource::Region(region) = self.worldgen()
+                    && let Some(site) = region.rv_sites().first()
+                {
+                    (site.center, forward_to_facing(site.forward))
+                } else {
+                    (self.player, 0)
+                };
+                let bay = self
+                    .parking
+                    .register_bay(rv_pt, rv_facing, nav::VehicleKind::Rv);
+                self.parking
+                    .spawn_vehicle(nav::VehicleKind::Rv, None, Some(bay), rv_pt);
+                rv_pt
+            }
+            VehicleCutawayKind::Ferry => {
+                if let WorldSource::Region(region) = self.worldgen()
+                    && let Some(route) = region.ferry_routes().first()
+                {
+                    return route.id;
+                }
+                self.player
+            }
+        }
+    }
+
+    /// Deterministically start/board or inspect a vehicle cutaway for any of the 7 vehicle types.
+    pub fn board_showcase_vehicle(&mut self, kind: VehicleCutawayKind) -> bool {
+        self.ensure_player_agent();
+        if self.npc_custody.player_vehicle.is_some() {
+            let _ = self.alight_vehicle_for(agents::AgentId(0), None);
+        }
+        if !self.activity.is_free() {
+            self.activity = PlayerActivity::Free;
+        }
+        self.inspect_vehicle_cutaway = Some(kind);
+        match kind {
+            VehicleCutawayKind::SurfaceRail => {
+                let line = self.ensure_showcase_vehicle(kind);
+                self.board_surface_rail_at(line, 0, true) == SurfaceRailAction::Boarded
+            }
+            VehicleCutawayKind::Ferry => {
+                let route = self.ensure_showcase_vehicle(kind);
+                self.board_ferry_at(route, 0, true) == FerryAction::Boarded
+            }
+            VehicleCutawayKind::Car => {
+                let anchor = self.ensure_showcase_vehicle(kind);
+                self.player_level = 0;
+                self.player = anchor;
+                if let Some(vid) = self
+                    .parking
+                    .vehicles
+                    .values()
+                    .find(|v| v.kind == nav::VehicleKind::Car && v.in_use_by.is_none())
+                    .map(|v| v.id)
+                {
+                    self.board_vehicle_for(agents::AgentId(0), vid)
+                } else {
+                    false
+                }
+            }
+            VehicleCutawayKind::Rv => {
+                let anchor = self.ensure_showcase_vehicle(kind);
+                self.player_level = 0;
+                self.player = anchor;
+                if let Some(vid) = self
+                    .parking
+                    .vehicles
+                    .values()
+                    .find(|v| v.kind == nav::VehicleKind::Rv && v.in_use_by.is_none())
+                    .map(|v| v.id)
+                {
+                    self.board_vehicle_for(agents::AgentId(0), vid)
+                } else {
+                    false
+                }
+            }
+            VehicleCutawayKind::Airplane => {
+                let stand = if let WorldSource::Region(region) = self.worldgen() {
+                    region
+                        .airports()
+                        .first()
+                        .map(|ap| ap.stands.first().copied().unwrap_or(ap.id))
+                } else {
+                    None
+                };
+                if let Some(stand) = stand
+                    && let Some(open_pt) = (0..=48_i32)
+                        .flat_map(|r| {
+                            (-r..=r).flat_map(move |dy| {
+                                (-r..=r).filter_map(move |dx| {
+                                    (dx.abs() == r || dy.abs() == r)
+                                        .then_some(Point::new(stand.x + dx, stand.y + dy))
+                                })
+                            })
+                        })
+                        .find(|&p| {
+                            self.player_level = 0;
+                            self.is_walkable(p) && self.worldgen().building_id_at(p).is_none()
+                        })
+                {
+                    self.player = open_pt;
+                }
+                self.activity = PlayerActivity::Flying;
+                self.sync_player_to_agent();
+                true
+            }
+            VehicleCutawayKind::Bus | VehicleCutawayKind::Subway => {
+                // Uses inspect_vehicle_cutaway when not physically at a stop berth, or boards if at stop.
+                self.vehicle_cutaway_target() == Some(kind)
+            }
+        }
+    }
+
+    pub fn exit_showcase_vehicle(&mut self) {
+        self.inspect_vehicle_cutaway = None;
+        if self.npc_custody.player_vehicle.is_some() {
+            let _ = self.alight_vehicle_for(agents::AgentId(0), None);
+        }
+        match self.activity {
+            PlayerActivity::SurfaceRail(_) => {
+                let _ = self.alight_surface_rail();
+            }
+            PlayerActivity::Ferry(_) => {
+                let _ = self.alight_ferry();
+            }
+            PlayerActivity::Bus(_) => {
+                let _ = self.alight_bus();
+            }
+            PlayerActivity::Train(_) => {
+                let _ = self.alight_train();
+            }
+            PlayerActivity::AirportLink(_) => {
+                let _ = self.alight_airport_link();
+            }
+            PlayerActivity::AirportCoach(_) => {
+                let _ = self.alight_airport_coach();
+            }
+            PlayerActivity::Flying => {
+                self.activity = PlayerActivity::Free;
+            }
+            _ => {}
+        }
+        self.sync_player_to_agent();
+    }
+
+    fn is_clear_car_footprint(&self, center: Point, facing: u8) -> bool {
+        let center_tile = self.base_tile(center);
+        if !matches!(center_tile.terrain, Terrain::Road | Terrain::Pavement)
+            || !self.ground_is_walkable_without_stretcher(center)
+        {
+            return false;
+        }
+        let fwd = match facing % 4 {
+            0 => [0, -1],
+            1 => [1, 0],
+            2 => [0, 1],
+            _ => [-1, 0],
+        };
+        let side = [-fwd[1], fwd[0]];
+        let door_tile_inner = Point::new(center.x + side[0], center.y + side[1]);
+        let door_tile_outer = Point::new(center.x + side[0] * 2, center.y + side[1] * 2);
+        if !self.ground_is_walkable_without_stretcher(door_tile_inner)
+            && !self.ground_is_walkable_without_stretcher(door_tile_outer)
+        {
+            return false;
+        }
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let p = Point::new(center.x + dx, center.y + dy);
+                if !p.in_bounds() {
+                    return false;
+                }
+                let tile = self.base_tile(p);
+                if matches!(
+                    tile.terrain,
+                    Terrain::Floor | Terrain::Water | Terrain::Rock | Terrain::Forest
+                ) {
+                    return false;
+                }
+                if matches!(
+                    tile.feature,
+                    Some(
+                        Feature::Wall
+                            | Feature::Door
+                            | Feature::ParkedVehicle
+                            | Feature::Supply
+                            | Feature::Relay
+                    )
+                ) {
+                    return false;
+                }
+                if !self.ground_is_walkable_without_stretcher(p) {
+                    return false;
+                }
+                if let WorldSource::Region(region) = self.worldgen()
+                    && (region.building_id_at(p).is_some()
+                        || region.utility_at(p).is_some_and(|u| u.kind.blocks_ground()))
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn road_facing_at(&self, center: Point) -> u8 {
+        let ew = self.base_tile(Point::new(center.x + 1, center.y)).terrain == Terrain::Road
+            || self.base_tile(Point::new(center.x - 1, center.y)).terrain == Terrain::Road;
+        if ew { 1 } else { 0 }
+    }
+
+    fn find_clear_car_showcase_spot(&self) -> (Point, u8) {
+        let origin = self.player;
+        if let WorldSource::Region(region) = self.worldgen() {
+            let center_chunk = origin.chunk();
+            let mut bays: Vec<(u32, Point, u8)> = (-2..=2)
+                .flat_map(|dy| {
+                    (-2..=2)
+                        .map(move |dx| ChunkCoord::new(center_chunk.x + dx, center_chunk.y + dy))
+                })
+                .flat_map(|coord| region.parking_bays_in_chunk(coord))
+                .filter(|bay| bay.vehicle.is_none())
+                .map(|bay| {
+                    let dist = bay.center.x.abs_diff(origin.x) + bay.center.y.abs_diff(origin.y);
+                    (dist, bay.center, forward_to_facing(bay.forward))
+                })
+                .collect();
+            bays.sort_unstable_by_key(|&(dist, pt, _)| (dist, pt));
+            for (_, center, facing) in bays {
+                if self.is_clear_car_footprint(center, facing) {
+                    return (center, facing);
+                }
+            }
+        }
+
+        for want_road in [true, false] {
+            for r in 0..=64i32 {
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        if dx.abs().max(dy.abs()) != r {
+                            continue;
+                        }
+                        let p = Point::new(origin.x + dx, origin.y + dy);
+                        if !p.in_bounds() {
+                            continue;
+                        }
+                        let terrain = self.base_tile(p).terrain;
+                        let matches_surface = if want_road {
+                            terrain == Terrain::Road
+                        } else {
+                            terrain == Terrain::Pavement
+                        };
+                        if !matches_surface {
+                            continue;
+                        }
+                        let facing = if terrain == Terrain::Road {
+                            self.road_facing_at(p)
+                        } else {
+                            0
+                        };
+                        if self.is_clear_car_footprint(p, facing) {
+                            return (p, facing);
+                        }
+                    }
+                }
+            }
+        }
+
+        (origin, 0)
+    }
+
+    fn at_service_fixture(&self) -> bool {
+        self.activity.is_free()
+    }
+
+    pub fn player(&self) -> Point {
+        self.player
+    }
+
+    pub fn first_outpost(&self) -> Point {
+        self.generator.first_outpost()
+    }
+
+    pub fn supply(&self) -> Point {
+        self.generator.supply()
+    }
+
+    pub fn relay(&self) -> Point {
+        self.generator.relay()
+    }
+
+    pub fn supplies(&self) -> u32 {
+        // Each looted cache contributes one supply. Activating the relay spends one.
+        u32::try_from(self.emptied_caches.len() - usize::from(self.relay_active))
+            .expect("the playable world contains fewer than u32::MAX supply caches")
+    }
+
+    pub fn relay_active(&self) -> bool {
+        self.relay_active
+    }
+
+    fn loading_bay_at(&self, point: Point) -> Option<&worldgen::regional::WorksLoadingBay> {
+        let WorldSource::Region(region) = self.worldgen() else {
+            return None;
+        };
+        region.works_loading_bay_at(point)
+    }
+
+    fn reachable_loading_control(
+        &self,
+        point: Point,
+    ) -> Option<&worldgen::regional::WorksLoadingBay> {
+        let WorldSource::Region(region) = self.worldgen() else {
+            return None;
+        };
+        let bay = region.works_loading_control_at(point)?;
+        let [dx, dy] = bay.inward;
+        (self.player_level == 0 && self.player == Point::new(point.x - dx, point.y - dy))
+            .then_some(bay)
+    }
+
+    pub fn works_loading_control_in_reach(&self) -> Option<Point> {
+        if self.player_level != 0 {
+            return None;
+        }
+        [(0, -1), (1, 0), (0, 1), (-1, 0)]
+            .into_iter()
+            .map(|(dx, dy)| Point::new(self.player.x + dx, self.player.y + dy))
+            .find(|&point| self.reachable_loading_control(point).is_some())
+    }
+
+    pub fn is_works_loading_action(&self, point: Point) -> bool {
+        self.player_level == 0
+            && (self.loading_bay_at(point).is_some()
+                || self.reachable_loading_control(point).is_some())
+    }
+
+    fn ground_door_anchor(&self, point: Point) -> Point {
+        self.loading_bay_at(point).map_or(point, |bay| bay.anchor)
+    }
+
+    pub fn door_open(&self, point: Point) -> bool {
+        self.opened_doors.contains(&self.ground_door_anchor(point))
+    }
+
+    pub fn door_open_at(&self, position: StoreyPosition) -> bool {
+        if position.level == 0 {
+            self.door_open(position.point)
+        } else {
+            self.opened_storey_doors.contains(&position)
+        }
+    }
+
+    pub fn open_storey_doors(&self) -> &BTreeSet<StoreyPosition> {
+        &self.opened_storey_doors
+    }
+
+    fn floor_edge(&self, from: Point, to: Point, level: i8) -> Option<FloorEdge> {
+        let WorldSource::Region(region) = self.worldgen() else {
+            return None;
+        };
+        if region.version() < COMPACT_ATTACHED_REGION_GENERATOR_VERSION
+            || !cardinal_neighbors(from, to)
+        {
+            return None;
+        }
+        // An occupied building supplies both its interior partitions and its exterior boundaries.
+        if let Some(floor) = self.active_interior().and_then(|p| p.floor(level))
+            && !floor.edges.is_empty()
+            && (floor.cell(from).is_some() || floor.cell(to).is_some())
+        {
+            return floor.edge_between(from, to).copied();
+        }
+        let station = region
+            .subway_station_on(StoreyPosition { point: from, level })
+            .or_else(|| region.subway_station_on(StoreyPosition { point: to, level }));
+        if let Some(station) = station {
+            return station
+                .building
+                .resolved_storeys
+                .as_deref()?
+                .floor(level)?
+                .edge_between(from, to)
+                .copied();
+        }
+        if level == 0
+            && self.base_tile(to).terrain != Terrain::Floor
+            && self.base_tile(from).terrain != Terrain::Floor
+        {
+            return None;
+        }
+        region
+            .hall_hotel_edge_between(from, to, level)
+            .or_else(|| region.hotel_edge_between(from, to, level))
+            .or_else(|| region.motel_edge_between(from, to, level))
+            .or_else(|| region.studio_edge_between(from, to, level))
+            .or_else(|| region.compact_edge_between(from, to, level))
+    }
+
+    fn generated_private_lock(&self, at: StoreyPosition) -> Option<(Point, bool)> {
+        if !at.point.in_bounds() {
+            return None;
+        }
+        let WorldSource::Region(region) = self.worldgen() else {
+            return None;
+        };
+        if let Some(b) = region.hall_hotel_building_on(at.point, at.level) {
+            return b.site.private_latch(self.seed(), at);
+        }
+        if let Some(b) = region.motel_building_on(at.point, at.level) {
+            return Some((b.private_side_for_lock(at)?, b.initially_locked(at)));
+        }
+        if at.level == 1
+            && region.version() >= worldgen::regional::SHARED_SHOP_GALLERY_REGION_GENERATOR_VERSION
+        {
+            if let Some(side) = self
+                .active_shop_access()
+                .and_then(|s| s.gallery_latch_side(at))
+            {
+                return Some((side, false));
+            }
+            // Loading a slot validates remote door edits before restoring the player's interior.
+            if let Some(side) = region
+                .building_id_at(at.point)
+                .and_then(|id| region.shop_access_at(id))
+                .and_then(|access| access.gallery_latch_side(at))
+            {
+                return Some((side, false));
+            }
+        }
+        if at.level > 0
+            && region.version() >= worldgen::regional::UPPER_FRONTAGE_REGION_GENERATOR_VERSION
+        {
+            use worldgen::furnishing::upper_home::private_latch;
+            let inside = if let Some(b) = self.active_building_plan().filter(|b| {
+                b.resolved_storeys
+                    .as_ref()
+                    .and_then(|s| s.floor(at.level))
+                    .is_some_and(|f| f.cell(at.point).is_some())
+            }) {
+                private_latch(b, at)
+            } else {
+                region
+                    .buildings_in_chunk(at.point.chunk())
+                    .iter()
+                    .find_map(|building| private_latch(building, at))
+            };
+            if let Some(inside) = inside {
+                return Some((inside, false));
+            }
+        }
+        if at.level != 0 {
+            return region
+                .hotel_building_on(at.point, at.level)?
+                .site
+                .private_latch(self.seed(), at);
+        }
+        None
+    }
+
+    /// Current state of a private latch, including edits restored from a save.
+    pub fn door_locked_at(&self, at: StoreyPosition) -> bool {
+        self.generated_private_lock(at)
+            .is_some_and(|(_, locked)| locked ^ self.changed_door_locks.contains(&at))
+    }
+
+    /// Operate a closed private latch from the square on its interior side.
+    pub fn toggle_door_lock(&mut self, target: Point) -> Option<bool> {
+        if !self.activity.is_free() || !cardinal_neighbors(self.player, target) {
+            return None;
+        }
+        let anchor = match self
+            .floor_edge(self.player, target, self.player_level)
+            .map(|edge| edge.kind)
+        {
+            Some(FloorEdgeKind::Door { anchor }) => anchor,
+            None if (self.player_level == 1
+                && self
+                    .active_shop_access()
+                    .is_some_and(|s| s.has_shared_gallery()))
+                || self.active_building_plan().is_some_and(|b| {
+                    worldgen::furnishing::upper_home::private_latch(
+                        b,
+                        StoreyPosition {
+                            point: target,
+                            level: self.player_level,
+                        },
+                    )
+                    .is_some()
+                }) =>
+            {
+                target
+            }
+            _ => return None,
+        };
+        let at = StoreyPosition {
+            point: anchor,
+            level: self.player_level,
+        };
+        let (inside, initial) = self.generated_private_lock(at)?;
+        if self.player != inside || self.door_open_at(at) {
+            return None;
+        }
+        let changed = self.changed_door_locks.insert(at);
+        if !changed {
+            self.changed_door_locks.remove(&at);
+        }
+        Some(initial ^ changed)
+    }
+
+    pub fn edge_door_open(&self, from: Point, to: Point, level: i8) -> bool {
+        matches!(self.floor_edge(from, to, level).map(|e| e.kind),
+            Some(FloorEdgeKind::Door {anchor}) if self.door_open_at(StoreyPosition {point: anchor, level}))
+    }
+
+    /// Feature on a cardinal boundary, or the legacy tile feature at its destination.
+    pub fn interaction_feature_between(&self, from: Point, to: Point) -> Option<Feature> {
+        if !cardinal_neighbors(from, to) {
+            return None;
+        }
+        match self
+            .floor_edge(from, to, self.player_level)
+            .map(|edge| edge.kind)
+        {
+            Some(FloorEdgeKind::Door { .. }) => Some(Feature::Door),
+            Some(FloorEdgeKind::Wall | FloorEdgeKind::Window) => Some(Feature::Wall),
+            None => self.tile_interaction_feature(to),
+        }
+    }
+
+    /// For an adjacent target, include the boundary the player is facing.
+    pub fn interaction_feature(&self, point: Point) -> Option<Feature> {
+        if cardinal_neighbors(self.player, point) {
+            self.interaction_feature_between(self.player, point)
+        } else {
+            self.tile_interaction_feature(point)
+        }
+    }
+
+    fn tile_interaction_feature(&self, point: Point) -> Option<Feature> {
+        if self.player_level == 0 {
+            return self.tile(point).feature;
+        }
+        self.storey_door(
+            self.active_storeys()?,
+            StoreyPosition {
+                point,
+                level: self.player_level,
+            },
+        )
+        .then_some(Feature::Door)
+    }
+
+    pub fn cache_empty(&self, point: Point) -> bool {
+        self.emptied_caches.contains(&point)
+    }
+
+    /// The generated chunks currently kept in memory. Runtime edits live in the
+    /// sandbox and can be queried with `tile`, `door_open` and `cache_empty`.
+    pub fn resident(&self) -> &BTreeMap<ChunkCoord, Chunk> {
+        &self.resident
+    }
+
+    fn raw_base_tile(&self, point: Point) -> Tile {
+        self.resident
+            .get(&point.chunk())
+            .and_then(|chunk| chunk.tile(point))
+            .unwrap_or_else(|| self.generator.tile(point))
+    }
+
+    fn base_tile(&self, point: Point) -> Tile {
+        let tile = self.raw_base_tile(point);
+        if let WorldSource::Region(region) = self.worldgen()
+            && region.features().non_grid_towns
+            && region
+                .building_id_at(point)
+                .is_some_and(|id| self.is_suppressed_legacy_building_id(id))
+        {
+            return Tile {
+                terrain: Terrain::Grass,
+                feature: None,
+                elevation: tile.elevation,
+            };
+        }
+        tile
+    }
+
+    /// Read the ground tile at any world coordinate, even when its chunk is unloaded.
+    /// Legacy doors retain their tile feature for rendering. Use `can_step_between`
+    /// to include physical boundaries on the player's current floor.
+    pub fn tile(&self, point: Point) -> Tile {
+        let mut tile = self.base_tile(point);
+        if tile.feature == Some(Feature::Supply) && self.cache_empty(point) {
+            tile.feature = None;
+        }
+        tile
+    }
+
+    /// Whether the player can occupy this tile. A door or wall may block a particular approach.
+    pub fn is_walkable(&self, point: Point) -> bool {
+        if self.player_level != 0 {
+            return self.active_storeys().is_some_and(|plan| {
+                self.storey_is_walkable(
+                    plan,
+                    StoreyPosition {
+                        point,
+                        level: self.player_level,
+                    },
+                )
+            });
+        }
+        self.ground_is_walkable(point)
+    }
+
+    fn ground_is_walkable(&self, point: Point) -> bool {
+        self.ground_is_walkable_without_stretcher(point)
+            && !self.stretcher_blocks_ground(point)
+            && !self.market_cart_blocks_ground(point)
+            && !self.grocery_handler_blocks_ground(point)
+            && !self.preserves_market_blocks_ground(point)
+    }
+
+    fn ground_is_walkable_without_stretcher(&self, point: Point) -> bool {
+        if !point.in_bounds()
+            || self.airport_blocks_ground(point)
+            || self.subway_blocks_walk(StoreyPosition { point, level: 0 })
+            || self.is_blocked_by_non_grid_building(point)
+        {
+            return false;
+        }
+        let tile = self.tile(point);
+        if tile.feature == Some(Feature::Door) && self.door_open(point) {
+            return Tile {
+                feature: None,
+                ..tile
+            }
+            .walkable();
+        }
+        let bridged = self.is_bridge_tile(point);
+        if matches!(self.worldgen(), WorldSource::Region(region)
+            if region.features().pcg_v2 && !bridged && region.water_table_depth_cm(point) <= 0)
+        {
+            return false;
+        }
+        let ng_cleared = self.in_non_grid_cleared_area(point);
+        let base_walkable = if bridged && tile.terrain == Terrain::Water {
+            !matches!(
+                tile.feature,
+                Some(Feature::Wall | Feature::Door | Feature::ParkedVehicle)
+            )
+        } else if ng_cleared && tile.feature == Some(Feature::ParkedVehicle) {
+            Tile {
+                feature: None,
+                ..tile
+            }
+            .walkable()
+        } else {
+            tile.walkable()
+        };
+        base_walkable
+            && match tile.terrain {
+                Terrain::Floor => !self.ground_detail_blocks(point),
+                Terrain::Grass => {
+                    !self.outdoor_fixture_blocks(point)
+                        && (ng_cleared
+                            || !matches!(self.worldgen(), WorldSource::Region(region)
+                                if region.public_tree_at(point).is_some()))
+                }
+                _ => !self.outdoor_fixture_blocks(point),
+            }
+    }
+
+    /// Passage across the specified boundary and occupancy of the destination on the current floor.
+    pub fn can_step_between(&self, from: Point, to: Point) -> bool {
+        self.activity.can_step()
+            && (self.player_level != 0
+                || (!self.bus_blocks_ground(to)
+                    && !self.airport_link_blocks_ground(to)
+                    && !self.airport_coach_blocks_ground(to)))
+            && self.terrain_step_between(from, to)
+            && !self.resident_at(StoreyPosition {
+                point: to,
+                level: self.player_level,
+            })
+    }
+
+    pub(crate) fn terrain_step_between(&self, from: Point, to: Point) -> bool {
+        (self.player_level != 0
+            || (!self.stretcher_blocks_ground(to)
+                && !self.market_cart_blocks_ground(to)
+                && !self.grocery_handler_blocks_ground(to)
+                && !self.preserves_market_blocks_ground(to)))
+            && self.terrain_step_without_stretcher(from, to)
+    }
+
+    fn terrain_step_without_stretcher(&self, from: Point, to: Point) -> bool {
+        if !cardinal_neighbors(from, to)
+            || self.mill_guard_between(from, to)
+            || self.bank_queue_blocks(from, to)
+            || self.stair_side_blocks(from, to)
+        {
+            return false;
+        }
+        let seat_passage = if self.player_level == 0 {
+            self.chair_passage(from, to)
+        } else {
+            None
+        };
+        if !seat_passage.unwrap_or_else(|| {
+            if self.player_level == 0 {
+                self.ground_is_walkable_without_stretcher(to)
+            } else {
+                self.is_walkable(to)
+            }
+        }) {
+            return false;
+        }
+        if self.player_level == 0 && !self.terrain_grade_allows_step(from, to) {
+            return false;
+        }
+        match self
+            .floor_edge(from, to, self.player_level)
+            .map(|edge| edge.kind)
+        {
+            None => true,
+            Some(FloorEdgeKind::Door { anchor }) => self.door_open_at(StoreyPosition {
+                point: anchor,
+                level: self.player_level,
+            }),
+            Some(FloorEdgeKind::Wall | FloorEdgeKind::Window) => false,
+        }
+    }
+
+    /// Move by one cardinal step. Failed or noncardinal input leaves the player in place.
+    pub fn step(&mut self, dx: i32, dy: i32) -> bool {
+        if !matches!((dx, dy), (1, 0) | (-1, 0) | (0, 1) | (0, -1)) {
+            return false;
+        }
+        let target = Point::new(self.player.x + dx, self.player.y + dy);
+        if !self.can_step_between(self.player, target) {
+            return false;
+        }
+        self.release_stretcher();
+        self.move_player_to(target);
+        true
+    }
+
+    fn move_player_to(&mut self, target: Point) {
+        self.player = target;
+        if matches!(
+            self.activity,
+            PlayerActivity::BedRest(_) | PlayerActivity::HomeActivity(_)
+        ) {
+            self.activity = PlayerActivity::Free;
+        }
+        if self.player_level == 0 {
+            self.refresh_ground_interior();
+        }
+        self.update_hall_sight(true);
+        self.sync_player_to_agent();
+    }
+
+    pub fn drive_step(&mut self, target: Point) -> bool {
+        self.player_level == 0
+            && self
+                .player
+                .x
+                .abs_diff(target.x)
+                .saturating_add(self.player.y.abs_diff(target.y))
+                == 1
+            && (matches!(
+                self.base_tile(target).terrain,
+                Terrain::Road | Terrain::Bridge
+            ) || self.is_bridge_tile(target))
+            && self.step(target.x - self.player.x, target.y - self.player.y)
+    }
+
+    /// Operate a feature under the player or on an orthogonally adjacent tile.
+    /// Invalid or repeated actions leave existing state intact.
+    pub fn interact(&mut self, target: Point) -> ActionResult {
+        if !self.activity.can_interact_with_world()
+            || !target.in_bounds()
+            || u64::from(self.player.x.abs_diff(target.x))
+                + u64::from(self.player.y.abs_diff(target.y))
+                > 1
+        {
+            return ActionResult::OutOfReach;
+        }
+
+        if let Some(anchor) = self.reachable_loading_control(target).map(|bay| bay.anchor) {
+            return self.toggle_door(anchor, true);
+        }
+        if let Some(result) = self.check_in_at(target) {
+            return ActionResult::HotelCheckIn(result);
+        }
+
+        if target != self.player
+            && let Some(edge) = self.floor_edge(self.player, target, self.player_level)
+        {
+            return match edge.kind {
+                FloorEdgeKind::Door { anchor } => self.toggle_door(anchor, false),
+                FloorEdgeKind::Wall | FloorEdgeKind::Window => ActionResult::NoFeature,
+            };
+        }
+        let feature = if self.player_level == 0 {
+            self.base_tile(target).feature
+        } else {
+            self.tile_interaction_feature(target)
+        };
+        if self.player_level != 0 && feature != Some(Feature::Door) {
+            return ActionResult::OutOfReach;
+        }
+        match feature {
+            Some(Feature::Door) => self.toggle_door(target, true),
+            Some(Feature::Supply) => {
+                if self.emptied_caches.insert(target) {
+                    ActionResult::SupplyCollected
+                } else {
+                    ActionResult::EmptyCache
+                }
+            }
+            Some(Feature::Relay) => {
+                if self.relay_active {
+                    ActionResult::AlreadyActive
+                } else if self.supplies() == 0 {
+                    ActionResult::NeedsSupply
+                } else {
+                    self.relay_active = true;
+                    ActionResult::RelayActivated
+                }
+            }
+            Some(Feature::Wall | Feature::ParkedVehicle) | None => ActionResult::NoFeature,
+        }
+    }
+
+    fn toggle_door(&mut self, target: Point, occupies_tile: bool) -> ActionResult {
+        self.toggle_door_at(
+            StoreyPosition {
+                point: target,
+                level: self.player_level,
+            },
+            occupies_tile,
+        )
+    }
+
+    fn door_tile_obstructed(&self, position: StoreyPosition, include_actors: bool) -> bool {
+        let ground_blocker = position.level == 0
+            && (self.stretcher_blocks_ground(position.point)
+                || self.grocery_handler_blocks_ground(position.point)
+                || self.preserves_market_blocks_ground(position.point)
+                || self.market_cart_blocks_ground(position.point));
+        let actor_blocker = include_actors
+            && ((self.player_level == position.level && position.point == self.player)
+                || self.resident_at(position));
+        ground_blocker || actor_blocker
+    }
+
+    fn toggle_door_at(&mut self, position: StoreyPosition, occupies_tile: bool) -> ActionResult {
+        let target = position.point;
+        let open = self.door_open_at(position);
+        if !open && self.door_locked_at(position) && !self.unlock_hotel_suite(position) {
+            return ActionResult::DoorLocked;
+        }
+        let bay = (position.level == 0)
+            .then(|| self.loading_bay_at(target))
+            .flatten();
+        if open {
+            let blocked = bay.map_or_else(
+                || self.door_tile_obstructed(position, occupies_tile),
+                |bay| {
+                    bay.leaves.into_iter().any(|point| {
+                        self.door_tile_obstructed(
+                            StoreyPosition {
+                                point,
+                                level: position.level,
+                            },
+                            occupies_tile,
+                        )
+                    }) || self.loading_bay_freight_busy(bay.anchor)
+                },
+            );
+            if blocked {
+                return ActionResult::DoorOccupied;
+            }
+        }
+        let ground = bay.map_or(target, |bay| bay.anchor);
+        match (position.level, open) {
+            (0, false) => self.opened_doors.insert(ground),
+            (0, true) => self.opened_doors.remove(&ground),
+            (_, false) => self.opened_storey_doors.insert(position),
+            (_, true) => self.opened_storey_doors.remove(&position),
+        };
+        self.update_hall_sight(true);
+        self.nav_grid.bump_epoch();
+        if open {
+            ActionResult::DoorClosed
+        } else {
+            ActionResult::DoorOpened
+        }
+    }
+
+    /// Keep chunks inside a square around the player's chunk. Eviction is immediate,
+    /// and generation is limited to the supplied number of chunks in this call.
+    pub fn update_stream(&mut self, budget: usize) -> StreamDelta {
+        self.update_stream_ahead(budget, None, None)
+    }
+
+    /// Retain the normal visual window plus at most two lead columns of three
+    /// chunks. The lead point is a route lookahead, so individual tile turns
+    /// on a diagonal road do not continually invert the prefetch direction.
+    pub fn update_stream_ahead(
+        &mut self,
+        budget: usize,
+        ahead: Option<Point>,
+        deadline: Option<Instant>,
+    ) -> StreamDelta {
+        let center = self.player.chunk();
+        let lead = ahead.map_or((0, 0), |point| {
+            let dx = i64::from(point.x) - i64::from(self.player.x);
+            let dy = i64::from(point.y) - i64::from(self.player.y);
+            if dx.abs() >= dy.abs() {
+                (dx.signum() as i32, 0)
+            } else {
+                (0, dy.signum() as i32)
+            }
+        });
+        let mut delta = StreamDelta::default();
+        self.resident.retain(|coord, _| {
+            let keep = stream_range(coord.x - center.x, coord.y - center.y, lead).is_some();
+            if !keep {
+                delta.removals.push(*coord);
+            }
+            keep
+        });
+
+        if budget == 0 {
+            return delta;
+        }
+        let mut pending = Vec::with_capacity(MAX_DRIVE_CHUNKS);
+        let min_x = -STREAM_RADIUS + lead.0.min(0) * 2;
+        let max_x = STREAM_RADIUS + lead.0.max(0) * 2;
+        let min_y = -STREAM_RADIUS + lead.1.min(0) * 2;
+        let max_y = STREAM_RADIUS + lead.1.max(0) * 2;
+        for dy in min_y..=max_y {
+            for dx in min_x..=max_x {
+                let Some(range) = stream_range(dx, dy, lead) else {
+                    continue;
+                };
+                let coord = ChunkCoord::new(center.x + dx, center.y + dy);
+                let origin = coord.origin();
+                if !self.generator.contains_chunk(origin) || self.resident.contains_key(&coord) {
+                    continue;
+                }
+                pending.push((range, dx.abs() + dy.abs(), coord));
+            }
+        }
+        pending.sort_unstable();
+        for (_, _, coord) in pending.into_iter().take(budget) {
+            if !delta.loaded.is_empty() && deadline.is_some_and(|limit| Instant::now() >= limit) {
+                break;
+            }
+            self.resident.insert(coord, self.generator.chunk(coord));
+            delta.loaded.push(coord);
+        }
+        delta
+    }
+
+    pub fn cached_interior_count(&self) -> usize {
+        self.interior_lru.len() + usize::from(self.interior.is_some())
+    }
+
+    pub fn cached_nav_chunk_count(&self) -> usize {
+        self.nav_grid.cached_chunk_count()
+    }
+
+    /// Build or fetch a 576 B/chunk bitset `NavGridChunk` at `(coord, level)` and store it in the 512-cap LRU.
+    pub fn build_nav_chunk(&mut self, coord: ChunkCoord, level: i8) -> nav::NavGridChunk {
+        if let Some(cached) = self.nav_grid.get_chunk(coord, level) {
+            return cached.clone();
+        }
+        let mut chunk = nav::NavGridChunk::default();
+        let origin = coord.origin();
+        let saved_level = self.player_level;
+        self.player_level = level;
+        for ly in 0..CHUNK_SIZE as usize {
+            for lx in 0..CHUNK_SIZE as usize {
+                let pt = Point::new(origin.x + lx as i32, origin.y + ly as i32);
+                if !pt.in_bounds() {
+                    continue;
+                }
+                let mut bits = 0u8;
+                let tile = self.tile(pt);
+                if level == 0 {
+                    if matches!(tile.terrain, Terrain::Road | Terrain::Bridge) {
+                        bits |= nav::TILE_ROAD;
+                    }
+                    if tile.terrain == Terrain::Floor {
+                        bits |= nav::TILE_INDOOR;
+                    }
+                    if tile.feature == Some(Feature::Door) {
+                        bits |= nav::TILE_DOORWAY;
+                    }
+                } else {
+                    bits |= nav::TILE_INDOOR;
+                }
+                if self.is_walkable(pt) {
+                    bits |= nav::TILE_WALKABLE;
+                }
+                for (dx, dy, edge_bit) in nav::DIRS {
+                    let nb = Point::new(pt.x + dx, pt.y + dy);
+                    if self.terrain_step_between(pt, nb) {
+                        bits |= edge_bit;
+                    }
+                }
+                chunk.set_bits(lx, ly, bits);
+            }
+        }
+        self.player_level = saved_level;
+        self.nav_grid.insert_chunk(coord, level, chunk.clone());
+        chunk
+    }
+
+    /// Step all 3 simulation tiers (`Tier0` / `Tier1` / `Tier2`) for `self.agents` around `self.player`.
+    pub fn step_crowd_tiers(&mut self, parallel_tier1: bool) -> tiers::TierTickSummary {
+        let focus = self.player;
+        let _ = self.promote_lazy_chunks_near(focus, tiers::TIER1_DEMOTE_M + 32);
+        let tick = self.inhabitant_tick();
+        let vehicle_tiles: Vec<Point> = self
+            .parking
+            .vehicles
+            .values()
+            .filter(|v| v.in_use_by.is_none())
+            .map(|v| v.parked_at)
+            .collect();
+        let mut tiers = std::mem::take(&mut self.tiers);
+        let mut agents = std::mem::take(&mut self.agents);
+        let can_step_t1 = |from: Point, level: i8, dir_idx: usize| -> bool {
+            let Some(chunk) = self.nav_grid.peek_chunk(from.chunk(), level) else {
+                if level == 0
+                    && let Some(&(ox, oy, _)) = nav::grid::DIRS.get(dir_idx)
+                {
+                    return !self
+                        .is_blocked_by_non_grid_building(Point::new(from.x + ox, from.y + oy));
+                }
+                return true;
+            };
+            let lx = from.x.rem_euclid(worldgen::CHUNK_SIZE) as usize;
+            let ly = from.y.rem_euclid(worldgen::CHUNK_SIZE) as usize;
+            chunk.can_step_dir(lx, ly, dir_idx)
+        };
+        let summary = tiers.step_tick_with_nav(
+            &mut agents,
+            focus,
+            tick,
+            parallel_tier1,
+            &vehicle_tiles,
+            |from, to| {
+                if from.level != to.level || !cardinal_neighbors(from.point, to.point) {
+                    return false;
+                }
+                if from.level == 0 && self.is_blocked_by_non_grid_building(to.point) {
+                    return false;
+                }
+                if from.level == 0
+                    && self.effective_building_id_at(from.point).is_none()
+                    && self.effective_building_id_at(to.point).is_none()
+                {
+                    let t = self.tile(to.point);
+                    let feat_ok = t.feature.is_none()
+                        || (t.feature == Some(Feature::ParkedVehicle)
+                            && self.in_non_grid_cleared_area(to.point));
+                    !matches!(
+                        t.terrain,
+                        worldgen::Terrain::Water | worldgen::Terrain::Floor
+                    ) && feat_ok
+                        && !self.outdoor_fixture_blocks(to.point)
+                } else if from.level == self.player_level {
+                    self.can_step_between(from.point, to.point)
+                } else {
+                    !matches!(self.tile(to.point).terrain, worldgen::Terrain::Water)
+                }
+            },
+            &can_step_t1,
+        );
+        self.agents = agents;
+        self.tiers = tiers;
+        summary
+    }
+
+    pub fn households(&self) -> &[households::Household] {
+        &self.households.households
+    }
+
+    pub fn household_ledger(&self) -> &households::HouseholdLedger {
+        &self.households
+    }
+
+    pub fn household_of(&self, agent: agents::AgentId) -> Option<&households::Household> {
+        let idx = *self.households.agent_to_household.get(&agent)?;
+        self.households.households.get(idx)
+    }
+
+    pub fn social_ledger(&self) -> &relations::SocialLedger {
+        &self.social
+    }
+
+    /// Populate a regional living world with multi-person households (`>= target_agents`),
+    /// off-site factories, grocery retailers, `LitterBin`s, closed-loop `i64` accounts,
+    /// and wildlife for regional simulation and soak testing.
+    pub fn populate_regional_living_world(&mut self, target_agents: usize) {
+        self.ensure_player_agent();
+        let seed = self.seed();
+        let mut dwellings: Vec<(Point, StoreyPosition, Point, u8)> = Vec::new();
+        let mut workplaces: Vec<Point> = Vec::new();
+        let mut groceries: Vec<Point> = Vec::new();
+
+        if let WorldSource::Region(region) = self.worldgen() {
+            for d in region.urban_districts() {
+                workplaces.push(d.id);
+                groceries.push(d.id);
+                for b in region.buildings_in_chunk(d.id.chunk()) {
+                    if households::is_residential_kind(b.kind) {
+                        let beds = households::estimate_bedrooms_in_plan(&b);
+                        dwellings.push((
+                            b.id,
+                            StoreyPosition {
+                                point: b.door,
+                                level: 0,
+                            },
+                            d.id,
+                            beds,
+                        ));
+                    } else if matches!(
+                        b.kind,
+                        BuildingKind::Workshop | BuildingKind::Civic | BuildingKind::Hospital
+                    ) {
+                        workplaces.push(b.id);
+                    } else if b.kind == BuildingKind::Shop {
+                        groceries.push(b.id);
+                    }
+                }
+            }
+            for t in region.settlement_tracts() {
+                workplaces.push(t.id);
+                if groceries.is_empty() {
+                    groceries.push(t.id);
+                }
+                for b in region.buildings_in_chunk(t.id.chunk()) {
+                    if households::is_residential_kind(b.kind) {
+                        let beds = households::estimate_bedrooms_in_plan(&b);
+                        dwellings.push((
+                            b.id,
+                            StoreyPosition {
+                                point: b.door,
+                                level: 0,
+                            },
+                            t.id,
+                            beds,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if workplaces.is_empty() {
+            workplaces.push(self.player);
+        }
+        if groceries.is_empty() {
+            groceries.push(self.player);
+        }
+
+        // Fill remaining residential lots deterministically across districts/tracts until `target_agents` reached.
+        let mut lot_seq = 0i32;
+        while self.agents.len() < target_agents {
+            let (b_pt, home_pos, dist_pt, beds) = if (lot_seq as usize) < dwellings.len() {
+                dwellings[lot_seq as usize]
+            } else {
+                let anchor = workplaces[(lot_seq as usize) % workplaces.len()];
+                let dx = (lot_seq % 128) * 8 - 512;
+                let dy = ((lot_seq / 128) % 128) * 8 - 512;
+                let lvl = ((lot_seq / (128 * 128)) % 4) as i8;
+                let pt = Point::new(
+                    (anchor.x + dx).clamp(-WORLD_LIMIT + 16, WORLD_LIMIT - 16),
+                    (anchor.y + dy).clamp(-WORLD_LIMIT + 16, WORLD_LIMIT - 16),
+                );
+                let beds = 1 + ((lot_seq as u64 + seed) % 3) as u8;
+                (
+                    pt,
+                    StoreyPosition {
+                        point: pt,
+                        level: lvl,
+                    },
+                    self.district_anchor_at(pt),
+                    beds,
+                )
+            };
+            lot_seq += 1;
+
+            self.households.generate_household(
+                seed,
+                b_pt,
+                home_pos,
+                dist_pt,
+                beds,
+                &workplaces,
+                &mut self.agents,
+                &mut self.social,
+            );
+            if lot_seq > 50_000 {
+                break;
+            }
+        }
+
+        for &shop in &groceries {
+            if !self.economy.grocery_sites.contains(&shop) {
+                self.economy.grocery_sites.push(shop);
+                self.economy
+                    .accounts
+                    .seed_account(economy::accounts::AccountId::Business(shop), 500_000);
+                self.economy
+                    .spoilage
+                    .seed_site_item(shop, stock::ItemKind::Bread, 200, false);
+                self.economy
+                    .spoilage
+                    .seed_site_item(shop, stock::ItemKind::Milk, 150, true);
+                self.economy
+                    .spoilage
+                    .seed_site_item(shop, stock::ItemKind::Apple, 150, false);
+            }
+        }
+        for &wp in &workplaces {
+            self.economy
+                .accounts
+                .seed_account(economy::accounts::AccountId::Business(wp), 1_000_000);
+            let dest = groceries.first().copied();
+            self.economy
+                .production
+                .register_factory(wp, stock::ItemKind::Bread, 48, 1_200, dest);
+        }
+
+        for h in &self.households.households {
+            self.economy.waste.register_bin(h.home, h.building, 24);
+            // Seed 2 days of food in household pantry so grocery shopping triggers within 7 days.
+            self.economy
+                .spoilage
+                .seed_site_item(h.home.point, stock::ItemKind::Bread, 2, false);
+            self.economy
+                .spoilage
+                .seed_site_item(h.home.point, stock::ItemKind::Milk, 1, true);
+            for m in &h.members {
+                if let Some(wp) = m.workplace {
+                    self.economy
+                        .production
+                        .assign_worker(wp, m.agent, Some(h.id));
+                }
+            }
+        }
+        self.seed_economy_baseline(25_000);
+        self.seed_wildlife_around(self.player);
+    }
+
+    /// Advance the integrated living world simulation (`WorldClock`, `TierSim`, economy,
+    /// households, cross-address social, wildlife, livestock pastures, and perception).
+    pub fn step_living_world(&mut self, ticks: u64) {
+        if ticks == 0 {
+            return;
+        }
+        self.advance_time_budgeted(WORLD_TICK.saturating_mul(ticks.min(4_096) as u32), ticks);
+        let clock = self.world_clock();
+        let tick = clock.total_ticks;
+        let day = (tick / economy::spoilage::TICKS_PER_DAY) as u32;
+
+        self.step_crowd_tiers(true);
+        self.step_economy_ticks(ticks);
+        self.households.step_family_dinners(
+            day,
+            clock.minute_of_day,
+            tick,
+            &mut self.agents,
+            &mut self.social,
+        );
+        if tick.is_multiple_of(360) {
+            self.households
+                .step_coworker_meetings(tick, &mut self.agents, &mut self.social);
+        }
+        self.step_fauna_ticks(ticks.min(4));
+        if tick.is_multiple_of(360) {
+            let farms: Vec<Point> = match self.worldgen() {
+                WorldSource::Region(r) => r.livestock_farms().iter().map(|f| f.id).collect(),
+                WorldSource::Expedition(_) => Vec::new(),
+            };
+            for fid in farms {
+                self.step_pasture_yields(fid, 1);
+            }
+        }
+        self.step_perception_tick();
+    }
+}
+
+fn cardinal_neighbors(a: Point, b: Point) -> bool {
+    a.in_bounds() && b.in_bounds() && a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y)) == 1
+}
+
+fn stream_range(dx: i32, dy: i32, (forward_x, forward_y): (i32, i32)) -> Option<i32> {
+    let range = dx.abs().max(dy.abs());
+    if range <= STREAM_RADIUS {
+        return Some(range);
+    }
+    let forward = dx * forward_x + dy * forward_y;
+    let lateral = dx * forward_y - dy * forward_x;
+    (forward > STREAM_RADIUS && forward <= STREAM_RADIUS + 2 && lateral.abs() <= 1)
+        .then_some(forward)
+}
+
+fn intersects_world(chunk_origin: Point) -> bool {
+    chunk_origin.x <= WORLD_LIMIT
+        && chunk_origin.y <= WORLD_LIMIT
+        && chunk_origin.x + CHUNK_SIZE > -WORLD_LIMIT
+        && chunk_origin.y + CHUNK_SIZE > -WORLD_LIMIT
+}

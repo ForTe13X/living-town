@@ -1,0 +1,1199 @@
+//! Meter-scale deciduous trees for ordinary streamed habitat. Branches and
+//! generated leaf sprays share the same attachment points at each level of detail.
+use super::{Batch, Lod, color, ground, terrain_y, weathering};
+use crate::Expedition;
+use bevy::{
+    asset::RenderAssetUsages,
+    image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
+    mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
+    prelude::*,
+};
+use sandbox_world::Sandbox;
+use std::f32::consts::{FRAC_PI_2, TAU};
+use worldgen::{
+    CHUNK_SIZE, ChunkCoord, Point, Terrain,
+    ecology::{CanopyKind, CanopyStem},
+    regional::{
+        DENSE_HABITAT_COVER_REGION_GENERATOR_VERSION, GROUNDED_NATURE_REGION_GENERATOR_VERSION,
+        ParkPlant, ParkPlantKind, REFINED_GARDEN_REGION_GENERATOR_VERSION,
+    },
+};
+
+#[path = "canopy/refined.rs"]
+mod refined;
+
+const FORMS: usize = 3;
+const CROWN_HALO: i32 = 5;
+const CROWN_TILE_SIDE: usize = (CHUNK_SIZE + 2 * CROWN_HALO) as usize;
+
+struct TreeModel {
+    trunk: Handle<Mesh>,
+    crown: Handle<Mesh>,
+}
+
+pub(super) struct TreeAssets {
+    classic: Catalog,
+    refined: Catalog,
+    grounded: Catalog,
+    woodland: Catalog,
+    compact_birches: [[TreeModel; FORMS]; 3],
+    compact_extents: [Vec2; FORMS],
+    street_elms: [[TreeModel; FORMS]; 3],
+    elm_extents: [(Vec2, f32); FORMS],
+    elm_surface: TreeSurface,
+    elm_fade: [Handle<StandardMaterial>; 3],
+}
+
+pub(super) struct Catalog {
+    models: Vec<TreeModel>,
+    extents: [[Vec2; FORMS]; 2],
+    surfaces: [TreeSurface; 2],
+    fades: [[Handle<StandardMaterial>; 3]; 2],
+}
+
+#[derive(Clone)]
+pub(crate) struct TreeSurface {
+    pub(crate) bark: Handle<StandardMaterial>,
+    pub(crate) foliage: Handle<StandardMaterial>,
+}
+
+pub(crate) struct OrchardTree {
+    pub(crate) trunk: Handle<Mesh>,
+    pub(crate) crown: Handle<Mesh>,
+    pub(crate) fruit: [Vec3; refined::ORCHARD_FRUIT_SOCKETS],
+}
+
+pub(crate) struct OrchardTrees {
+    pub(crate) forms: [OrchardTree; FORMS],
+    pub(crate) surface: TreeSurface,
+}
+
+impl OrchardTrees {
+    pub(crate) fn load(
+        server: &AssetServer,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+    ) -> Self {
+        let forms = std::array::from_fn(|variant| {
+            let (bark, canopy, fruit) = refined::orchard(variant);
+            OrchardTree {
+                trunk: meshes.add(bark),
+                crown: meshes.add(canopy),
+                fruit,
+            }
+        });
+        Self {
+            forms,
+            surface: tree_surface(server, materials, "oak", 0.94),
+        }
+    }
+}
+
+fn tree_surface(
+    server: &AssetServer,
+    materials: &mut Assets<StandardMaterial>,
+    species: &str,
+    roughness: f32,
+) -> TreeSurface {
+    let image = |name: &str, is_srgb: bool, address_mode: ImageAddressMode| {
+        server
+            .load_builder()
+            .with_settings(move |settings: &mut ImageLoaderSettings| {
+                settings.is_srgb = is_srgb;
+                settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                    address_mode_u: address_mode,
+                    address_mode_v: address_mode,
+                    anisotropy_clamp: 8,
+                    ..ImageSamplerDescriptor::linear()
+                });
+            })
+            .load(format!("kits/vegetation/{species}-{name}.ktx2"))
+    };
+    let asset_root = std::path::Path::new("assets");
+    let has_bark_arm =
+        weathering::asset_file_exists(asset_root, &format!("kits/vegetation/{species}-arm.ktx2"));
+    let bark_arm = has_bark_arm.then(|| image("arm", false, ImageAddressMode::Repeat));
+    let bark = materials.add(StandardMaterial {
+        base_color_texture: Some(image("bark", true, ImageAddressMode::Repeat)),
+        normal_map_texture: Some(image("normal", false, ImageAddressMode::Repeat)),
+        metallic_roughness_texture: bark_arm.clone(),
+        occlusion_texture: bark_arm,
+        metallic: 0.0,
+        perceptual_roughness: if has_bark_arm { 1.0 } else { roughness },
+        reflectance: 0.28,
+        ..default()
+    });
+    let has_spray_norm = weathering::asset_file_exists(
+        asset_root,
+        &format!("kits/vegetation/{species}-spray-nor_gl.ktx2"),
+    );
+    let has_spray_arm = weathering::asset_file_exists(
+        asset_root,
+        &format!("kits/vegetation/{species}-spray-arm.ktx2"),
+    );
+    let spray_arm = has_spray_arm.then(|| image("spray-arm", false, ImageAddressMode::ClampToEdge));
+    let foliage = materials.add(StandardMaterial {
+        base_color: Color::linear_rgb(1.18, 1.25, 1.08),
+        base_color_texture: Some(image("spray", true, ImageAddressMode::ClampToEdge)),
+        normal_map_texture: has_spray_norm
+            .then(|| image("spray-nor_gl", false, ImageAddressMode::ClampToEdge)),
+        metallic_roughness_texture: spray_arm.clone(),
+        occlusion_texture: spray_arm,
+        alpha_mode: AlphaMode::Mask(0.36),
+        cull_mode: None,
+        double_sided: true,
+        metallic: 0.0,
+        perceptual_roughness: if has_spray_arm { 1.0 } else { 0.72 },
+        reflectance: 0.26,
+        diffuse_transmission: 0.46,
+        thickness: 0.28,
+        ..default()
+    });
+    TreeSurface { bark, foliage }
+}
+
+impl TreeAssets {
+    pub fn load(
+        server: &AssetServer,
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+    ) -> Self {
+        let classic = TreeSurface {
+            bark: materials.add(StandardMaterial {
+                perceptual_roughness: 0.99,
+                ..default()
+            }),
+            foliage: materials.add(StandardMaterial {
+                base_color_texture: Some(server.load(weathering::prefer_ktx2(
+                    "kits/vegetation/woodland-bough-Diffuse.ktx2",
+                    "kits/models/woodland-bough.png",
+                ))),
+                alpha_mode: AlphaMode::Mask(0.38),
+                cull_mode: None,
+                double_sided: true,
+                perceptual_roughness: 0.85,
+                diffuse_transmission: 0.30,
+                thickness: 0.30,
+                ..default()
+            }),
+        };
+        let oak = tree_surface(server, materials, "oak", 0.94);
+        let birch = tree_surface(server, materials, "birch", 0.84);
+        let classic = Catalog::load(meshes, materials, [classic.clone(), classic], model);
+        let refined = Catalog::load(
+            meshes,
+            materials,
+            [oak.clone(), birch.clone()],
+            refined::model,
+        );
+        let elm_surface = oak.clone();
+        let elm_fade = build_fade_steps(materials, &elm_surface.foliage);
+        let grounded = Catalog::load(
+            meshes,
+            materials,
+            [oak.clone(), birch.clone()],
+            refined::grounded_model,
+        );
+        let woodland = Catalog::load(meshes, materials, [oak, birch], refined::woodland_model);
+        let mut compact_extents = [Vec2::ZERO; FORMS];
+        let compact_birches = [Lod::Near, Lod::Mid, Lod::Far].map(|lod| {
+            std::array::from_fn(|variant| {
+                let (trunk, crown) = refined::compact_birch(variant, lod);
+                compact_extents[variant] = compact_extents[variant]
+                    .max(projected_extent(&trunk))
+                    .max(projected_extent(&crown));
+                TreeModel {
+                    trunk: meshes.add(trunk),
+                    crown: meshes.add(crown),
+                }
+            })
+        });
+        let mut elm_extents = [(Vec2::ZERO, f32::INFINITY); FORMS];
+        let street_elms = [Lod::Near, Lod::Mid, Lod::Far].map(|lod| {
+            std::array::from_fn(|variant| {
+                let (trunk, crown, crown_floor) = refined::street_elm(variant, lod);
+                let (extent, lowest_crown) = &mut elm_extents[variant];
+                *extent = extent
+                    .max(projected_extent(&trunk))
+                    .max(projected_extent(&crown));
+                *lowest_crown = lowest_crown.min(crown_floor);
+                TreeModel {
+                    trunk: meshes.add(trunk),
+                    crown: meshes.add(crown),
+                }
+            })
+        });
+        Self {
+            classic,
+            refined,
+            grounded,
+            woodland,
+            compact_birches,
+            compact_extents,
+            street_elms,
+            elm_extents,
+            elm_surface,
+            elm_fade,
+        }
+    }
+
+    pub fn catalog(&self, generator: u32) -> &Catalog {
+        if generator >= GROUNDED_NATURE_REGION_GENERATOR_VERSION {
+            &self.grounded
+        } else if generator >= REFINED_GARDEN_REGION_GENERATOR_VERSION {
+            &self.refined
+        } else {
+            &self.classic
+        }
+    }
+
+    pub(super) fn plant_compact_birch(
+        &self,
+        commands: &mut Commands,
+        plant: &ParkPlant,
+        coord: ChunkCoord,
+        parent: Entity,
+        lod: Lod,
+    ) {
+        let variant = usize::from(plant.variant) % FORMS;
+        plant_signed(
+            commands,
+            plant,
+            (coord, parent),
+            lod,
+            (
+                &self.compact_birches[detail_index(lod)][variant],
+                &self.grounded.surfaces[1],
+                self.compact_extents[variant],
+            ),
+            0.34,
+            Some(&self.grounded.fades[1]),
+        );
+    }
+
+    pub(super) fn plant_street_elm(
+        &self,
+        commands: &mut Commands,
+        plant: &ParkPlant,
+        coord: ChunkCoord,
+        parent: Entity,
+        lod: Lod,
+    ) {
+        let variant = usize::from(plant.variant) % FORMS;
+        let (bound, crown_floor) = self.elm_extents[variant];
+        plant_signed(
+            commands,
+            plant,
+            (coord, parent),
+            lod,
+            (
+                &self.street_elms[detail_index(lod)][variant],
+                &self.elm_surface,
+                bound,
+            ),
+            crown_floor / bound.y,
+            Some(&self.elm_fade),
+        );
+    }
+}
+
+fn detail_index(lod: Lod) -> usize {
+    match lod {
+        Lod::Near => 0,
+        Lod::Mid => 1,
+        Lod::Far => 2,
+    }
+}
+
+fn plant_signed(
+    commands: &mut Commands,
+    plant: &ParkPlant,
+    (coord, parent): (ChunkCoord, Entity),
+    lod: Lod,
+    (mesh, surface, bound): (&TreeModel, &TreeSurface, Vec2),
+    crown_base_ratio: f32,
+    faded: Option<&[Handle<StandardMaterial>; 3]>,
+) {
+    let radius = f32::from(plant.radius_dm) * 0.1;
+    let height = f32::from(plant.height_dm) * 0.1;
+    let width_scale = radius / bound.x;
+    let pose = Transform::from_translation(ground(plant.at) - ground(coord.origin()))
+        .with_rotation(Quat::from_rotation_y(f32::from(plant.yaw) * TAU / 256.))
+        .with_scale(Vec3::new(width_scale, height / bound.y, width_scale));
+    commands.spawn((
+        Mesh3d(mesh.trunk.clone()),
+        MeshMaterial3d(surface.bark.clone()),
+        pose,
+        ChildOf(parent),
+    ));
+    let mut crown = commands.spawn((
+        Mesh3d(mesh.crown.clone()),
+        MeshMaterial3d(surface.foliage.clone()),
+        pose,
+        ChildOf(parent),
+    ));
+    if lod != Lod::Far {
+        crown.insert(Crown {
+            at: plant.at,
+            offset: Vec2::ZERO,
+            sway: None,
+            radius,
+            bottom: height * crown_base_ratio,
+            top: height,
+            fade: faded.map(|steps| CrownFade {
+                solid: surface.foliage.clone(),
+                steps: steps.clone(),
+            }),
+        });
+    }
+}
+
+impl Catalog {
+    fn load(
+        meshes: &mut Assets<Mesh>,
+        materials: &mut Assets<StandardMaterial>,
+        surfaces: [TreeSurface; 2],
+        geometry: fn(CanopyKind, usize, Lod) -> (Mesh, Mesh),
+    ) -> Self {
+        let fades = [
+            build_fade_steps(materials, &surfaces[0].foliage),
+            build_fade_steps(materials, &surfaces[1].foliage),
+        ];
+        let mut models = Vec::with_capacity(2 * 3 * FORMS);
+        let mut extents = [[Vec2::ZERO; FORMS]; 2];
+        for (species, kind) in [CanopyKind::Oak, CanopyKind::Birch].into_iter().enumerate() {
+            for lod in [Lod::Near, Lod::Mid, Lod::Far] {
+                for (variant, extent) in extents[species].iter_mut().enumerate() {
+                    let (bark, leaves) = geometry(kind, variant, lod);
+                    *extent = extent
+                        .max(projected_extent(&bark))
+                        .max(projected_extent(&leaves));
+                    models.push(TreeModel {
+                        trunk: meshes.add(bark),
+                        crown: meshes.add(leaves),
+                    });
+                }
+            }
+        }
+        Self {
+            models,
+            extents,
+            surfaces,
+            fades,
+        }
+    }
+
+    fn model(&self, species: usize, variant: usize, lod: Lod) -> &TreeModel {
+        let detail = detail_index(lod);
+        &self.models[(species * 3 + detail) * FORMS + variant]
+    }
+
+    pub fn plant_managed(
+        &self,
+        commands: &mut Commands,
+        plant: &ParkPlant,
+        coord: ChunkCoord,
+        parent: Entity,
+        lod: Lod,
+    ) {
+        let species = usize::from(plant.kind == ParkPlantKind::Birch);
+        let variant = usize::from(plant.variant) % FORMS;
+        plant_signed(
+            commands,
+            plant,
+            (coord, parent),
+            lod,
+            (
+                self.model(species, variant, lod),
+                &self.surfaces[species],
+                self.extents[species][variant],
+            ),
+            0.34,
+            Some(&self.fades[species]),
+        );
+    }
+}
+
+impl TreeAssets {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plant_natural(
+        &self,
+        commands: &mut Commands,
+        world: &Sandbox,
+        stems: &[CanopyStem],
+        (coord, parent): (ChunkCoord, Entity),
+        lod: Lod,
+        terrain_height: impl Fn(f32, f32) -> f32,
+        blocked: impl Fn(Point) -> bool,
+    ) {
+        let normal = self.catalog(world.generation_version());
+        let use_mature_canopy =
+            world.generation_version() >= DENSE_HABITAT_COVER_REGION_GENERATOR_VERSION;
+        let mut forest = [[None; CROWN_TILE_SIDE]; CROWN_TILE_SIDE];
+        let origin = coord.origin();
+        let extra = supplemental_canopy_stems(world, coord, stems, &blocked);
+        for stem in stems.iter().chain(extra.iter()) {
+            let v = usize::from(stem.variant);
+            let form = usize::from(stem.kind == CanopyKind::Birch);
+            let variant = v % FORMS;
+            let mut pose = placement(stem, coord);
+            pose.translation.y = terrain_height(pose.translation.x, pose.translation.z);
+            let scale = pose.scale.x;
+            let yaw = f32::from(stem.variant) * TAU / 256.;
+            let corner = pose.translation - (ground(stem.at) - ground(origin));
+            let woodland_radius = self.woodland.extents[form][variant].x * scale;
+            let mature = use_mature_canopy
+                && forest_supports_crown(stem.at, corner.xz(), woodland_radius, |point| {
+                    let x = (point.x - origin.x + CROWN_HALO) as usize;
+                    let y = (point.y - origin.y + CROWN_HALO) as usize;
+                    *forest[y][x].get_or_insert_with(|| {
+                        let tile = world.tile(point);
+                        tile.terrain == Terrain::Forest && tile.feature.is_none()
+                    })
+                });
+            let catalog = if mature { &self.woodland } else { normal };
+            let mesh = catalog.model(form, variant, lod);
+            let surface = &catalog.surfaces[form];
+            commands.spawn((
+                Mesh3d(mesh.trunk.clone()),
+                MeshMaterial3d(surface.bark.clone()),
+                pose,
+                ChildOf(parent),
+            ));
+            let mut crown = commands.spawn((
+                Mesh3d(mesh.crown.clone()),
+                MeshMaterial3d(surface.foliage.clone()),
+                pose,
+                ChildOf(parent),
+            ));
+            if lod != Lod::Far {
+                crown.insert(Crown {
+                    at: stem.at,
+                    offset: corner.xz(),
+                    sway: (lod == Lod::Near).then_some(yaw),
+                    radius: if mature {
+                        woodland_radius
+                    } else if form == 0 {
+                        2.05 * scale
+                    } else {
+                        1.48 * scale
+                    },
+                    bottom: if form == 0 { 1.72 * scale } else { 2.1 * scale },
+                    top: if form == 0 { 5.1 * scale } else { 6.0 * scale },
+                    fade: Some(CrownFade {
+                        solid: surface.foliage.clone(),
+                        steps: catalog.fades[form].clone(),
+                    }),
+                });
+            }
+        }
+    }
+}
+
+fn forest_supports_crown(
+    at: Point,
+    offset: Vec2,
+    radius: f32,
+    mut forest: impl FnMut(Point) -> bool,
+) -> bool {
+    let limit = (radius + offset.abs().max_element() + 0.5).ceil() as i32;
+    let radius_squared = radius * radius;
+    for y in -limit..=limit {
+        for x in -limit..=limit {
+            // The crown may reach a tile corner even when its center is clear.
+            let nearest = ((Vec2::new(x as f32, y as f32) - offset).abs() - 0.5).max(Vec2::ZERO);
+            if nearest.length_squared() <= radius_squared && !forest(Point::new(at.x + x, at.y + y))
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn projected_extent(mesh: &Mesh) -> Vec2 {
+    let Some(VertexAttributeValues::Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        unreachable!("tree models use three dimensional positions");
+    };
+    points.iter().fold(Vec2::ZERO, |max, &[x, y, z]| {
+        max.max(Vec2::new(x.hypot(z), y))
+    })
+}
+
+fn supplemental_canopy_stems(
+    world: &Sandbox,
+    coord: ChunkCoord,
+    existing: &[CanopyStem],
+    blocked: &impl Fn(Point) -> bool,
+) -> Vec<CanopyStem> {
+    let origin = coord.origin();
+    let seed = world.seed() ^ 0x72EE_CA40;
+    let mut added: Vec<CanopyStem> = Vec::new();
+    let far_from_trees = |p: Point, min_sq: i32, added: &[CanopyStem]| {
+        existing.iter().chain(added.iter()).all(|s| {
+            let dx = s.at.x - p.x;
+            let dy = s.at.y - p.y;
+            dx * dx + dy * dy >= min_sq
+        })
+    };
+    for lz in (1..CHUNK_SIZE - 1).step_by(2) {
+        for lx in (1..CHUNK_SIZE - 1).step_by(2) {
+            let p = Point::new(origin.x + lx, origin.y + lz);
+            if blocked(p) {
+                continue;
+            }
+            let tile = world.tile(p);
+            if tile.feature.is_some() {
+                continue;
+            }
+            let h = super::visual_sample(seed, p);
+            match tile.terrain {
+                Terrain::Forest => {
+                    // Fill woodland mid-story gaps with smaller oak/birch saplings while keeping
+                    // clear walking paths and zero overlap with existing trunks.
+                    if !h.is_multiple_of(5) || !far_from_trees(p, 9, &added) {
+                        continue;
+                    }
+                    let clear_3x3 = (-1..=1).all(|dz| {
+                        (-1..=1).all(|dx| {
+                            let np = Point::new(p.x + dx, p.y + dz);
+                            let n = world.tile(np);
+                            !blocked(np)
+                                && n.feature.is_none()
+                                && matches!(n.terrain, Terrain::Forest | Terrain::Grass)
+                        })
+                    });
+                    if !clear_3x3 {
+                        continue;
+                    }
+                    added.push(CanopyStem {
+                        at: p,
+                        kind: if (h >> 8).is_multiple_of(3) {
+                            CanopyKind::Birch
+                        } else {
+                            CanopyKind::Oak
+                        },
+                        variant: ((h >> 16) & 0xff) as u8,
+                        maturity: 70 + ((h >> 24) % 120) as u8,
+                    });
+                }
+                Terrain::Grass => {
+                    // Organic shade-tree groves on wide open grass / park / rural stretches only
+                    // (strict 5x5 clearance from roads, sidewalks, buildings, water, and doors).
+                    let grove = (p.x as f32 * 0.085 + p.y as f32 * 0.062).sin()
+                        + (p.x as f32 * 0.048 - p.y as f32 * 0.091).cos();
+                    if grove < 0.25 || !h.is_multiple_of(11) || !far_from_trees(p, 25, &added) {
+                        continue;
+                    }
+                    let clear_5x5 = (-2..=2).all(|dz| {
+                        (-2..=2).all(|dx| {
+                            let np = Point::new(p.x + dx, p.y + dz);
+                            let n = world.tile(np);
+                            !blocked(np)
+                                && n.feature.is_none()
+                                && matches!(n.terrain, Terrain::Grass | Terrain::Forest)
+                        })
+                    });
+                    if !clear_5x5 {
+                        continue;
+                    }
+                    added.push(CanopyStem {
+                        at: p,
+                        kind: if (h >> 8) & 1 == 0 {
+                            CanopyKind::Oak
+                        } else {
+                            CanopyKind::Birch
+                        },
+                        variant: ((h >> 16) & 0xff) as u8,
+                        maturity: 110 + ((h >> 24) % 130) as u8,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    added
+}
+
+pub(super) fn placement(stem: &CanopyStem, coord: ChunkCoord) -> Transform {
+    let v = stem.variant;
+    let corner = Vec3::new(
+        if v & 1 == 0 { 0.29 } else { -0.29 },
+        0.,
+        if v & 2 == 0 { 0.29 } else { -0.29 },
+    );
+    Transform::from_translation(ground(stem.at) - ground(coord.origin()) + corner)
+        .with_rotation(Quat::from_rotation_y(f32::from(v) * TAU / 256.))
+        .with_scale(Vec3::splat(0.84 + 0.56 * f32::from(stem.maturity) / 255.))
+}
+
+#[derive(Component)]
+struct Crown {
+    at: Point,
+    offset: Vec2,
+    sway: Option<f32>,
+    radius: f32,
+    bottom: f32,
+    top: f32,
+    fade: Option<CrownFade>,
+}
+
+fn build_fade_steps(
+    materials: &mut Assets<StandardMaterial>,
+    solid: &Handle<StandardMaterial>,
+) -> [Handle<StandardMaterial>; 3] {
+    let base = materials
+        .get(solid)
+        .expect("crown foliage material")
+        .clone();
+    // Three translucent steps (inner core -> soft halo) keep the explorer legible without
+    // stripping nearby woodland trees down to bare dead snag trunks.
+    [0.12_f32, 0.34, 0.66].map(|alpha| {
+        let mut mat = base.clone();
+        let lin = mat.base_color.to_linear();
+        mat.base_color = Color::linear_rgba(lin.red, lin.green, lin.blue, alpha);
+        mat.alpha_mode = AlphaMode::Blend;
+        mat.depth_bias = -0.002;
+        materials.add(mat)
+    })
+}
+
+struct CrownFade {
+    solid: Handle<StandardMaterial>,
+    steps: [Handle<StandardMaterial>; 3],
+}
+
+pub(super) fn install(app: &mut App) {
+    app.add_systems(
+        PostUpdate,
+        clear_sight
+            .before(bevy::transform::TransformSystems::Propagate)
+            .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
+            .run_if(resource_exists::<Expedition>),
+    );
+}
+
+fn clear_sight(
+    expedition: Res<Expedition>,
+    camera: Query<(&GlobalTransform, &Projection), With<Camera3d>>,
+    explorer: Query<&Transform, (With<crate::ExplorerView>, Without<Crown>)>,
+    mut crowns: Query<(
+        &Crown,
+        &mut Visibility,
+        &mut Transform,
+        &mut MeshMaterial3d<StandardMaterial>,
+    )>,
+) {
+    let Ok((camera, projection)) = camera.single() else {
+        return;
+    };
+    let world = &expedition.world;
+    let origin_w = ground(expedition.render_origin);
+    let player = world.player();
+    let eye = if let Ok(tf) = explorer.single() {
+        tf.translation + Vec3::Y * 1.15
+    } else {
+        let mut p = ground(player) - origin_w + Vec3::Y * (1.35 + crate::explorer_elevation(world));
+        p.y += terrain_y(world, player, 0.0, 0.0);
+        p
+    };
+    // Orthographic cameras project parallel rays along `camera.back()`, not perspective rays to `translation`.
+    let ray = if matches!(projection, Projection::Orthographic(_)) {
+        camera.back().as_vec3() * 96.0
+    } else {
+        camera.translation() - eye
+    };
+    let length = ray.xz().length().max(0.01);
+    let heading = ray.xz() / length;
+    let eye_world_xz = Vec2::new(eye.x + origin_w.x, eye.z + origin_w.z);
+    let time =
+        (expedition.world.inhabitant_tick() % 4096) as f32 + expedition.world.tick_fraction();
+    for (c, mut visible, mut pose, mut material) in &mut crowns {
+        let crown_xz = ground(c.at).xz() + c.offset;
+        let delta = crown_xz - eye_world_xz;
+        let along = delta.dot(heading);
+        let altitude = eye.y + along * ray.y / length - pose.translation.y;
+        let cone_expand = (along.max(0.0) * 0.045).min(1.25);
+        let clear_r = c.radius + 1.35 + cone_expand;
+        let feather_band = 2.6_f32;
+        let perp = delta.perp_dot(heading).abs();
+        let in_span = along > -1.35 && along < length;
+        let in_alt = altitude > c.bottom - 1.15 && altitude < c.top + 1.10;
+        let radial_t = if in_span && in_alt && perp < clear_r + feather_band {
+            ((perp - (clear_r * 0.55)) / (clear_r * 0.45 + feather_band)).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let target = if let Some(fade) = &c.fade {
+            let wanted = if radial_t < 0.34 {
+                &fade.steps[0]
+            } else if radial_t < 0.66 {
+                &fade.steps[1]
+            } else if radial_t < 0.96 {
+                &fade.steps[2]
+            } else {
+                &fade.solid
+            };
+            if material.0 != *wanted {
+                material.0 = wanted.clone();
+            }
+            Visibility::Inherited
+        } else if radial_t < 0.5 {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+        if *visible != target {
+            *visible = target;
+        }
+        if let Some(yaw) = c.sway {
+            let wind = 0.005 * (time * 0.72 + yaw).sin() + 0.002 * (time * 1.19 + yaw * 0.64).sin();
+            pose.rotation = Quat::from_rotation_z(wind) * Quat::from_rotation_y(yaw);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mature_woodland_adds_crown_area_at_the_existing_tree_budget() {
+        for kind in [CanopyKind::Oak, CanopyKind::Birch] {
+            for variant in 0..FORMS {
+                let mut legacy_radius = 0.0_f32;
+                let mut mature_radius = 0.0_f32;
+                for lod in [Lod::Near, Lod::Mid, Lod::Far] {
+                    let (old_bark, old_crown) = refined::grounded_model(kind, variant, lod);
+                    let (new_bark, new_crown) = refined::woodland_model(kind, variant, lod);
+                    let extent = |bark, crown| projected_extent(bark).max(projected_extent(crown));
+                    let earlier = extent(&old_bark, &old_crown);
+                    let grown = extent(&new_bark, &new_crown);
+                    legacy_radius = legacy_radius.max(earlier.x);
+                    mature_radius = mature_radius.max(grown.x);
+                    for (old, new) in [(&old_bark, &new_bark), (&old_crown, &new_crown)] {
+                        assert_eq!(old.indices().unwrap().len(), new.indices().unwrap().len());
+                        assert_eq!(old.count_vertices(), new.count_vertices());
+                    }
+                    let positions = |bark: &Mesh| {
+                        let Some(VertexAttributeValues::Float32x3(vertices)) =
+                            bark.attribute(Mesh::ATTRIBUTE_POSITION)
+                        else {
+                            panic!("bark has no positions");
+                        };
+                        vertices
+                            .iter()
+                            .copied()
+                            .filter(|p| p[1] < 0.80)
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(positions(&old_bark), positions(&new_bark));
+                }
+                assert!(mature_radius >= 1.12 * legacy_radius);
+                assert!(mature_radius * 1.23 + 0.29 + 0.5 <= CROWN_HALO as f32);
+                println!(
+                    "{kind:?} form {variant} crown radius {legacy_radius:.5} -> {mature_radius:.5}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn woodland_crown_checks_intersected_tiles_across_signed_chunk_boundaries() {
+        let at = Point::new(-24, -24);
+        let forest = |point: Point| point.x >= -24;
+        assert!(!forest_supports_crown(at, Vec2::splat(0.29), 2.4, forest));
+        let at = Point::new(-20, -24);
+        assert!(forest_supports_crown(at, Vec2::splat(-0.29), 2.4, forest));
+    }
+
+    #[test]
+    fn street_elms_keep_clear_trunks_and_a_shared_vase_crown() {
+        for variant in 0..FORMS {
+            let mut previous_triangles = usize::MAX;
+            let mut reference: Option<Vec2> = None;
+            for (lod, budget) in [(Lod::Near, 1550), (Lod::Mid, 850), (Lod::Far, 300)] {
+                let (bark, crown, crown_floor) = refined::street_elm(variant, lod);
+                let extent = projected_extent(&bark).max(projected_extent(&crown));
+                assert!((2.64..=2.681).contains(&extent.x));
+                assert!((7.15..=7.201).contains(&extent.y));
+                assert!(crown_floor / extent.y > 0.39);
+                assert!(6.8 * crown_floor / extent.y >= 2.6);
+                if let Some(near) = reference {
+                    assert!(near.distance(extent) < 0.05);
+                } else {
+                    reference = Some(extent);
+                }
+                let Some(VertexAttributeValues::Float32x3(vertices)) =
+                    bark.attribute(Mesh::ATTRIBUTE_POSITION)
+                else {
+                    panic!("missing elm bark");
+                };
+                assert!(vertices.iter().any(|p| p[1] == 0.0));
+                assert!(
+                    vertices
+                        .iter()
+                        .filter(|p| p[1] < 0.39 * extent.y)
+                        .all(|p| p[0].hypot(p[2]) < 0.29)
+                );
+                assert!(bark.attribute(Mesh::ATTRIBUTE_TANGENT).is_some());
+                let triangles =
+                    (bark.indices().unwrap().len() + crown.indices().unwrap().len()) / 3;
+                assert!(
+                    triangles <= budget && triangles < previous_triangles,
+                    "{lod:?}: {triangles}"
+                );
+                previous_triangles = triangles;
+            }
+        }
+    }
+
+    #[test]
+    fn compact_birch_meshes_fit_the_same_planted_envelope_at_every_detail() {
+        for variant in 0..FORMS {
+            let mut previous = usize::MAX;
+            for lod in [Lod::Near, Lod::Mid, Lod::Far] {
+                let (trunk, crown) = refined::compact_birch(variant, lod);
+                let extent = projected_extent(&trunk).max(projected_extent(&crown));
+                assert!((1.16..=1.401).contains(&extent.x));
+                assert!((3.96..=4.201).contains(&extent.y));
+                assert!(trunk.attribute(Mesh::ATTRIBUTE_TANGENT).is_some());
+                let mut mikkt = trunk.clone();
+                mikkt.generate_tangents().unwrap();
+                let Some(VertexAttributeValues::Float32x4(actual)) =
+                    trunk.attribute(Mesh::ATTRIBUTE_TANGENT)
+                else {
+                    panic!("missing bark tangents");
+                };
+                let Some(VertexAttributeValues::Float32x4(expected)) =
+                    mikkt.attribute(Mesh::ATTRIBUTE_TANGENT)
+                else {
+                    panic!("missing mikkt bark tangents");
+                };
+                assert_eq!(actual.len(), expected.len());
+                for (a, e) in actual.iter().zip(expected) {
+                    // Handedness (w) must match Bevy MikkTSpace (-1 for +uv.y upward) so
+                    // OpenGL +G = up normal maps tilt bumps toward -dP/dv consistently.
+                    assert_eq!(a[3], e[3]);
+                }
+                let triangles =
+                    (trunk.indices().unwrap().len() + crown.indices().unwrap().len()) / 3;
+                assert!(triangles < previous && triangles <= 1100);
+                previous = triangles;
+            }
+        }
+    }
+
+    #[test]
+    fn refined_canopies_keep_their_species_envelopes_and_lod_budgets() {
+        for (kind, radius, height, budget) in [
+            (CanopyKind::Oak, 2.05, 5.10, [1200, 500, 270]),
+            (CanopyKind::Birch, 1.48, 6.00, [1350, 580, 310]),
+        ] {
+            for variant in 0..FORMS {
+                for (lod, limit) in [Lod::Near, Lod::Mid, Lod::Far].into_iter().zip(budget) {
+                    let (bark, crown) = refined::model(kind, variant, lod);
+                    let extent = projected_extent(&bark).max(projected_extent(&crown));
+                    assert!(extent.x <= radius + 0.001 && extent.x > 0.85 * radius);
+                    assert!(extent.y <= height + 0.001 && extent.y > 0.85 * height);
+                    assert!(bark.attribute(Mesh::ATTRIBUTE_TANGENT).is_some());
+                    let triangles =
+                        (bark.indices().unwrap().len() + crown.indices().unwrap().len()) / 3;
+                    assert!(
+                        triangles <= limit,
+                        "{kind:?} {lod:?} uses {triangles} triangles"
+                    );
+                }
+            }
+        }
+        for variant in 0..FORMS {
+            let (bark, crown, fruit) = refined::orchard(variant);
+            let extent = projected_extent(&bark).max(projected_extent(&crown));
+            assert!(extent.x <= 0.701 && extent.y <= 2.101);
+            assert_eq!(fruit.len(), 7);
+            for (i, socket) in fruit.iter().enumerate() {
+                assert!(socket.xz().length() < 0.55 && (1.1..1.6).contains(&socket.y));
+                assert!(
+                    fruit[..i]
+                        .iter()
+                        .all(|other| other.distance(*socket) > 0.20)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mature_trees_have_lit_branch_geometry_and_lighter_distant_foliage() {
+        for kind in [CanopyKind::Oak, CanopyKind::Birch] {
+            for variant in 0..FORMS {
+                let mut totals = Vec::new();
+                for lod in [Lod::Near, Lod::Mid, Lod::Far] {
+                    let (bark, canopy) = model(kind, variant, lod);
+                    let Some(VertexAttributeValues::Float32x3(vertices)) =
+                        bark.attribute(Mesh::ATTRIBUTE_POSITION)
+                    else {
+                        panic!("missing trunk vertices")
+                    };
+                    let height = vertices.iter().map(|p| p[1]).fold(0., f32::max);
+                    assert!(height > 4. && height < 6.);
+                    let Some(VertexAttributeValues::Float32x2(uv)) =
+                        canopy.attribute(Mesh::ATTRIBUTE_UV_0)
+                    else {
+                        panic!("missing spray UVs")
+                    };
+                    assert!(uv.iter().flatten().all(|v| (0.0..=1.0).contains(v)));
+                    assert!(canopy.attribute(Mesh::ATTRIBUTE_COLOR).is_some());
+                    let branches = bark.indices().unwrap().len() / 3;
+                    let leaves = canopy.indices().unwrap().len() / 3;
+                    if variant == 0 {
+                        eprintln!(
+                            "{kind:?} {lod:?} trunk/branch triangles={branches}, bough triangles={leaves}"
+                        );
+                    }
+                    totals.push(branches + leaves);
+                }
+                assert!(totals[0] < 1200 && totals[1] * 2 < totals[0] && totals[2] < totals[1]);
+            }
+        }
+    }
+}
+
+fn direction(angle: f32) -> Vec3 {
+    Vec3::new(angle.cos(), 0., angle.sin())
+}
+
+fn limb(mesh: &mut Batch, a: Vec3, b: Vec3, r1: f32, r2: f32, shade: [f32; 3], sides: usize) {
+    let axis = (b - a).normalize();
+    let u = axis
+        .cross(if axis.z.abs() < 0.9 { Vec3::Z } else { Vec3::X })
+        .normalize();
+    let v = axis.cross(u);
+    let radial = |i: usize| {
+        let angle = i as f32 * TAU / sides as f32;
+        u * angle.cos() + v * angle.sin()
+    };
+    for i in 0..sides {
+        let f = radial(i);
+        let g = radial(i + 1);
+        mesh.face(
+            [a + f * r1, a + g * r1, b + g * r2, b + f * r2],
+            color(shade, 0.82 + 0.20 * ((i * 3 % 7) as f32 / 6.)),
+        );
+    }
+}
+
+#[derive(Default)]
+struct Sprays {
+    positions: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    uv: Vec<[f32; 2]>,
+    tints: Vec<[f32; 4]>,
+    indices: Vec<u32>,
+}
+
+impl Sprays {
+    // A cupped blade, with its cutout stem attached to the branch at UV (0.5,1).
+    fn spray(&mut self, base: Vec3, yaw: f32, size: Vec2, lift: f32, shade: [f32; 3]) {
+        let outward = direction(yaw);
+        let across = direction(yaw + FRAC_PI_2);
+        let first = self.positions.len() as u32;
+        for (row, s) in [0.0, 0.52, 1.0].into_iter().enumerate() {
+            let along = base
+                + outward * (size.y * (0.54 * s + 0.17 * s * s))
+                + Vec3::Y * size.y * (lift * s + 0.23 * (s * std::f32::consts::PI).sin());
+            for side in [-1., 1.] {
+                let edge =
+                    along + across * (0.5 * size.x * side) + Vec3::Y * (size.y * 0.035 * side);
+                let n = (Vec3::Y * (0.83 + 0.10 * s) + outward * 0.34 + across * (0.24 * side))
+                    .normalize();
+                self.positions.push(edge.to_array());
+                self.normals.push(n.to_array());
+                self.uv.push([(side + 1.) * 0.5, 1. - s]);
+                self.tints.push(color(shade, 0.86 + 0.11 * row as f32));
+            }
+        }
+        self.indices
+            .extend([0, 3, 2, 0, 1, 3, 2, 5, 4, 2, 3, 5].map(|i| i + first));
+    }
+    fn mesh(mut self) -> Mesh {
+        if !self.positions.is_empty() {
+            let (mut min_p, mut max_p) =
+                (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+            for &p in &self.positions {
+                let v = Vec3::from_array(p);
+                min_p = min_p.min(v);
+                max_p = max_p.max(v);
+            }
+            let dome_center = (min_p + max_p) * 0.5 - Vec3::Y * ((max_p.y - min_p.y) * 0.12);
+            for (pos, norm) in self.positions.iter().zip(&mut self.normals) {
+                let outward = (Vec3::from_array(*pos) - dome_center).normalize_or(Vec3::Y);
+                let blended = Vec3::from_array(*norm)
+                    .lerp(outward, 0.45)
+                    .normalize_or(Vec3::Y);
+                *norm = blended.to_array();
+            }
+        }
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.positions);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uv);
+        mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, self.tints);
+        mesh.insert_indices(Indices::U32(self.indices));
+        let _ = mesh.generate_tangents();
+        mesh
+    }
+}
+
+pub(crate) fn orchard_model(variant: usize) -> (Mesh, Mesh) {
+    model(CanopyKind::Oak, variant, Lod::Near)
+}
+
+fn model(kind: CanopyKind, variant: usize, lod: Lod) -> (Mesh, Mesh) {
+    let near = lod == Lod::Near;
+    let oak = kind == CanopyKind::Oak;
+    let mut bark = Batch::default();
+    let mut leaves = Sprays::default();
+    let phase = variant as f32 * 1.87;
+    let h = if oak { 4.45 } else { 5.36 };
+    let spread = if oak { 1.52 } else { 0.96 };
+    let radius = if oak { 0.145 } else { 0.106 };
+    let wood = if oak {
+        [0.34, 0.285, 0.228]
+    } else {
+        [0.69, 0.695, 0.62]
+    };
+    let twigs = if oak {
+        [0.40, 0.32, 0.235]
+    } else {
+        [0.40, 0.358, 0.30]
+    };
+    let green = if oak {
+        [0.95, 0.98, 0.82]
+    } else {
+        [0.97, 1.0, 0.84]
+    };
+    let spine = |t: f32| Vec3::Y * (h * t) + direction(phase + 0.6 + t * 1.8) * (t * t * 0.32);
+    let sides = match lod {
+        Lod::Near => 8,
+        Lod::Mid => 5,
+        Lod::Far => 3,
+    };
+    let radii = [
+        radius * 1.55,
+        radius,
+        radius * 0.79,
+        radius * 0.48,
+        radius * 0.14,
+    ];
+    for (i, t) in [0., 0.10, 0.46, 0.71].into_iter().enumerate() {
+        let next = [0.10, 0.46, 0.71, 0.94][i];
+        limb(
+            &mut bark,
+            spine(t),
+            spine(next),
+            radii[i],
+            radii[i + 1],
+            wood,
+            sides,
+        );
+    }
+    if near {
+        let roots = if oak { 5 } else { 3 };
+        for i in 0..roots {
+            let d = direction(phase + i as f32 * TAU / roots as f32);
+            limb(
+                &mut bark,
+                spine(0.068) + d * radius * 0.42,
+                d * radius * 2.75 + Vec3::Y * 0.018,
+                radius * 0.55,
+                0.023,
+                wood,
+                5,
+            );
+        }
+        if !oak {
+            // Birch lenticels follow short arcs on the actual tapered shaft.
+            for i in 0..18 {
+                let t = 0.07 + i as f32 * 0.021;
+                let r = if t < 0.10 {
+                    radius * (1.55 - 5.5 * t)
+                } else {
+                    radius * (1. - 0.21 * (t - 0.10) / 0.36)
+                };
+                let a = phase + i as f32 * 2.40;
+                let b = a + 0.44 + (i % 3) as f32 * 0.22;
+                let p = spine(t);
+                bark.face(
+                    [
+                        p + direction(a) * r,
+                        p + direction(b) * r,
+                        p + Vec3::Y * 0.014 + direction(b) * r,
+                        p + Vec3::Y * 0.023 + direction(a) * r,
+                    ],
+                    color([0.33, 0.32, 0.28], 0.90),
+                );
+            }
+        }
+    }
+    let levels = match lod {
+        Lod::Near => 11,
+        Lod::Mid => 7,
+        Lod::Far => 5,
+    };
+    for i in 0..levels {
+        let t = i as f32 / (levels - 1) as f32;
+        let yaw = phase + i as f32 * 2.39996;
+        let out = direction(yaw);
+        let side = direction(yaw + FRAC_PI_2);
+        let start = spine(0.34 + 0.49 * t);
+        let width = spread * (0.62 + 0.44 * (t * std::f32::consts::PI).sin()) * (1. - 0.32 * t);
+        let elbow = start + out * (0.55 * width) + Vec3::Y * (0.27 + 0.23 * t);
+        let tip = elbow
+            + out * (0.40 * width)
+            + side * (width * 0.15 * (yaw + 1.).sin())
+            + Vec3::Y * (0.35 + 0.24 * t);
+        limb(
+            &mut bark,
+            start,
+            if lod == Lod::Far { tip } else { elbow },
+            radius * (0.36 - 0.17 * t),
+            radius * (0.23 - 0.1 * t),
+            wood,
+            sides,
+        );
+        if lod != Lod::Far {
+            limb(&mut bark, elbow, tip, radius * 0.23, 0.019, twigs, 5);
+        }
+        for (j, sign) in [-1., 1.].into_iter().enumerate() {
+            let fork = if lod == Lod::Far {
+                tip
+            } else {
+                tip + side * (sign * width * 0.34) + out * 0.10 + Vec3::Y * 0.18
+            };
+            if near {
+                limb(&mut bark, tip, fork, 0.019, 0.008, twigs, 4);
+            }
+            let leaf = (if oak { 1.20 } else { 0.96 }) * if lod == Lod::Far { 1.22 } else { 1. };
+            let width = leaf * (1. + 0.10 * (yaw + j as f32).cos());
+            let size = Vec2::new(width, leaf * 1.10);
+            leaves.spray(fork, yaw + sign * 0.94, size, 0.47 + 0.12 * t, green);
+            if near {
+                leaves.spray(tip, yaw + sign * 0.26, size * 0.89, 0.72, green);
+            }
+        }
+    }
+    for i in 0..5 {
+        leaves.spray(
+            spine(0.88),
+            phase + i as f32 * TAU / 5.,
+            Vec2::new(1.14, 1.18),
+            0.83,
+            green,
+        );
+    }
+    (bark.into_mesh(), leaves.mesh())
+}

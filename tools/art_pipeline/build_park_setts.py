@@ -1,0 +1,42 @@
+"""Bake a seamless fine-grained stone finish for the fitted park setts."""
+
+from argparse import ArgumentParser
+from math import cos, sin, tau
+from pathlib import Path
+from random import Random
+
+from PIL import Image
+
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def stone(size):
+    rng = Random(126038)
+    fields = [(7, 11, 6.5), (11, -13, 4.0), (27, 19, 2.9), (43, -37, 1.8)]
+    texture = Image.new("RGB", (size, size))
+    pixels = texture.load()
+    for y in range(size):
+        v = tau * (y + 0.5) / size
+        for x in range(size):
+            u = tau * (x + 0.5) / size
+            grain = sum(weight * sin(a * u + b * v) for a, b, weight in fields)
+            seam = cos(3 * u - 2 * v + 0.7 * sin(4 * v))
+            flake = rng.uniform(-10, 10)
+            if seam > 0.94:
+                grain += 4.0 * (seam - 0.94) / 0.06
+            value = round(213 + grain + flake)
+            pixels[x, y] = (value, value - 3, value - 9)
+    return texture
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=ROOT / "assets/kits/surfaces/park-setts.png")
+    path = parser.parse_args().output
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stone(512).save(path, optimize=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,42 @@
+{
+  "schema_version": 1,
+  "name": "Weathered Coast",
+  "washable_ward_walls": true,
+  "apartment_floors": {
+    "circulation": [0.35, 0.45, 0.42],
+    "wet": [0.71, 0.68, 0.57],
+    "living": [0.63, 0.46, 0.29],
+    "sleeping": [0.51, 0.48, 0.40]
+  },
+  "styles": {
+    "ward_bed": { "color": [0.60, 0.70, 0.79], "accent": [0.73, 0.76, 0.72], "size": [1.80, 0.98, 0.83], "model": "kits/models/hospital-ward-bed.glb" },
+    "open_ward_bed": { "color": [0.60, 0.70, 0.79], "accent": [0.73, 0.76, 0.72], "size": [1.80, 0.98, 0.83], "model": "kits/models/open-ward-bed.glb" },
+    "exam_table": { "color": [0.32, 0.53, 0.51], "accent": [0.76, 0.75, 0.68], "size": [1.61, 0.96, 0.72], "model": "kits/models/clinical-exam-table.glb" },
+    "medical_stool": { "color": [0.17, 0.20, 0.20], "accent": [0.64, 0.67, 0.67], "size": [0.49, 0.61, 0.49], "model": "kits/models/clinical-rolling-stool.glb" },
+    "bedside_table": { "color": [0.72, 0.70, 0.61], "accent": [0.58, 0.63, 0.63], "size": [0.72, 0.881, 0.45], "model": "kits/models/mobile-bedside-table.glb" },
+    "ward_divider": { "color": [0.37, 0.58, 0.73], "accent": [0.63, 0.68, 0.68], "size": [1.67, 2.18, 0.10], "model": "kits/models/shared-ward-divider.glb" },
+    "privacy_track": { "color": [0.37, 0.58, 0.73], "accent": [0.63, 0.68, 0.68], "size": [1.67, 2.18, 0.10], "model": "kits/models/ward-privacy-track.glb" },
+    "dining_chair": { "color": [0.42, 0.32, 0.22], "accent": [0.59, 0.48, 0.36], "size": [0.64, 1.264, 0.66], "model": "kits/models/painted-spindle-chair.glb" },
+    "armchair": { "color": [0.29, 0.25, 0.22], "accent": [0.55, 0.41, 0.29], "size": [0.8203, 1.0229, 0.9866], "model": "kits/models/living-armchair.glb" },
+    "end_table": { "color": [0.49, 0.36, 0.25], "accent": [0.65, 0.51, 0.36], "size": [0.55, 0.5507, 0.45], "model": "kits/models/oak-side-table.glb" },
+    "water":   { "color": [0.19, 0.40, 0.44], "accent": [0.34, 0.60, 0.56], "size": [1.0, 0.07, 1.0] },
+    "sand":    { "color": [0.67, 0.58, 0.39], "accent": [0.77, 0.69, 0.52], "size": [1.0, 0.08, 1.0] },
+    "grass":   { "color": [0.38, 0.50, 0.32], "accent": [0.52, 0.60, 0.38], "size": [1.0, 0.12, 1.0] },
+    "forest":  { "color": [0.29, 0.40, 0.27], "accent": [0.41, 0.52, 0.31], "size": [1.0, 0.15, 1.0] },
+    "rock":    { "color": [0.47, 0.50, 0.48], "accent": [0.57, 0.61, 0.57], "size": [1.0, 0.33, 1.0] },
+    "road":    { "color": [0.46, 0.43, 0.37], "accent": [0.64, 0.58, 0.47], "size": [1.0, 0.10, 1.0] },
+    "floor":   { "color": [0.60, 0.46, 0.29], "accent": [0.72, 0.58, 0.41], "size": [1.0, 0.12, 1.0], "variant": "planked" },
+    "wall":    { "color": [0.63, 0.51, 0.37], "accent": [0.38, 0.30, 0.22], "size": [1.0, 1.35, 0.10], "variant": "planked" },
+    "door":    { "color": [0.30, 0.46, 0.40], "accent": [0.73, 0.68, 0.47], "size": [0.86, 1.26, 0.09], "variant": "planked" },
+    "supply":  { "color": [0.77, 0.58, 0.31], "accent": [0.33, 0.28, 0.20], "size": [0.62, 0.42, 0.50], "variant": "planked" },
+    "relay":   { "color": [0.42, 0.48, 0.49], "accent": [0.76, 0.72, 0.41], "size": [0.52, 2.32, 0.52] },
+    "roof":    { "color": [0.38, 0.49, 0.44], "accent": [0.26, 0.35, 0.33], "size": [1.0, 0.12, 1.0], "variant": "planked" },
+    "tree":    { "color": [0.23, 0.43, 0.32], "accent": [0.42, 0.32, 0.22], "size": [1.06, 2.28, 1.04] },
+    "cot":     { "color": [0.79, 0.74, 0.60], "accent": [0.30, 0.46, 0.44], "size": [0.86, 0.36, 0.48], "variant": "planked" },
+    "table":   { "color": [0.60, 0.45, 0.29], "accent": [0.42, 0.33, 0.24], "size": [0.77, 0.56, 0.66], "variant": "planked" },
+    "chair":   { "color": [0.57, 0.44, 0.30], "accent": [0.72, 0.58, 0.39], "size": [0.40, 0.62, 0.43], "variant": "planked" },
+    "shelf":   { "color": [0.59, 0.44, 0.27], "accent": [0.68, 0.61, 0.43], "size": [0.79, 1.07, 0.32], "variant": "planked" },
+    "counter": { "color": [0.63, 0.48, 0.30], "accent": [0.46, 0.39, 0.30], "size": [0.84, 0.56, 0.52], "variant": "planked" },
+    "lamp":    { "color": [0.84, 0.77, 0.47], "accent": [0.39, 0.43, 0.35], "size": [0.26, 0.50, 0.24] }
+  }
+}

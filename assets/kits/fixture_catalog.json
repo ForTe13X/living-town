@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "families": {
+    "exam_prep": {
+      "bounds": {"min": [-0.394, 0.0, -0.323], "max": [0.394, 1.101, 0.295]},
+      "supports": {
+        "stock": {"center": [0.0, 0.912, -0.021], "size": [0.704, 0.508]},
+        "left_seam": {"center": [-0.39375, 0.912, -0.021], "size": [0.0005, 0.508]},
+        "right_seam": {"center": [0.39375, 0.912, -0.021], "size": [0.0005, 0.508]}
+      },
+      "tiers": {
+        "base": {"model": "kits/models/fixture-base-exam-prep.glb", "max_triangles": 150},
+        "detailed": {"model": "kits/models/exam86-prep-counter.glb", "max_triangles": 550}
+      }
+    },
+    "exam_records": {
+      "bounds": {"min": [-0.394, 0.0, -0.328], "max": [0.394, 1.014, 0.2995]},
+      "supports": {
+        "stock": {"center": [0.090, 0.912, -0.078], "size": [0.404, 0.342]}
+      },
+      "tiers": {
+        "base": {"model": "kits/models/fixture-base-exam-records.glb", "max_triangles": 150},
+        "detailed": {"model": "kits/models/exam86-records.glb", "max_triangles": 260}
+      }
+    },
+    "works_receiving_skid": {
+      "bounds": {"min": [-0.370, 0.000, -0.440], "max": [0.370, 0.144, 0.440]},
+      "supports": {
+        "outer_left": {"center": [-0.310, 0.144, 0.0], "size": [0.100, 0.820]},
+        "inner_left": {"center": [-0.155, 0.144, 0.0], "size": [0.100, 0.820]},
+        "centre": {"center": [0.000, 0.144, 0.0], "size": [0.100, 0.820]},
+        "inner_right": {"center": [0.155, 0.144, 0.0], "size": [0.100, 0.820]},
+        "outer_right": {"center": [0.310, 0.144, 0.0], "size": [0.100, 0.820]}
+      },
+      "tiers": {
+        "base": {"model": "kits/models/receiving-skid-base.glb", "max_triangles": 250},
+        "detailed": {"model": "kits/models/receiving-skid-detailed.glb", "max_triangles": 450}
+      }
+    }
+  }
+}

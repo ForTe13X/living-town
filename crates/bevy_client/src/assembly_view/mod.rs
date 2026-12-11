@@ -1,0 +1,1157 @@
+//! Chunk-local visual assemblies built from semantic terrain and building plans.
+use bevy::{
+    asset::RenderAssetUsages,
+    camera::primitives::Aabb,
+    gltf::GltfAssetLabel,
+    light::NotShadowCaster,
+    math::Affine3A,
+    mesh::{Indices, PrimitiveTopology},
+    picking::mesh_picking::ray_cast::{Backfaces, ray_aabb_intersection_3d, ray_mesh_intersection},
+    prelude::*,
+    world_serialization::{WorldAsset, WorldInstanceReady},
+};
+use sandbox_world::{Sandbox, WorldSource};
+pub(in crate::assembly_view) use std::f32::consts::FRAC_PI_2;
+use std::{collections::HashSet, sync::Arc};
+pub(in crate::assembly_view) use worldgen::Point;
+use worldgen::regional::{RegionalWorld, TerrainSurface};
+use worldgen::{
+    BuildingKind, BuildingPlan, CHUNK_SIZE, ChunkCoord, Feature, FringeSite, IndustrialSite,
+    PropRole, RoomKind, Terrain, Tile,
+    regional::{BridgeSpan, ShopAccess},
+    storeys::{FloorCellKind, FloorPlan, StoreyPosition},
+};
+
+use super::scene_kit::{Kit, Role, Style, Variant};
+
+mod admissions;
+pub(crate) mod airport;
+pub(crate) mod airport_coach;
+pub(crate) mod airport_link;
+pub(crate) mod airport_passenger_hall;
+pub(crate) mod airport_traveler;
+mod apartment_commons;
+mod apartment_setback;
+mod approach_curve;
+mod arterial;
+mod assets;
+mod attached;
+mod batch;
+mod bridges;
+mod campus_shell;
+mod canopy;
+pub(crate) mod carton_works;
+mod cellar;
+mod chunk;
+mod civic;
+mod civic_interiors;
+pub(crate) mod cladding;
+pub(crate) mod clinical;
+mod commercial_entry;
+mod compact;
+mod compound_grocery;
+mod construction_yard;
+mod corner_commons;
+mod county_edges;
+mod courts;
+pub mod crowd;
+pub use inhabited::{CharacterAssetPool, MAX_CHARACTER_ARCHETYPES};
+pub(crate) mod curtains;
+mod design;
+mod detached;
+pub mod distant_lod;
+pub(crate) mod dressing;
+mod emergency;
+mod estate;
+mod facade;
+mod farm_garden;
+mod farm_work_court;
+pub(crate) mod feed_mill;
+mod fenestration;
+pub(crate) mod ferry;
+mod foreground;
+mod fringe;
+mod frontage;
+mod frontage_operations;
+mod gallery_house;
+pub(crate) mod grain_elevator;
+pub(crate) mod grocery_section;
+mod highstreet_entry;
+mod highstreet_facade;
+pub(crate) mod hospital_lift;
+pub(crate) mod hotel;
+pub(crate) mod hotel_escalator;
+mod house_finish;
+mod industrial_racks;
+mod industry;
+pub(crate) mod inhabited;
+pub(crate) mod interior_light;
+mod landscape;
+pub(crate) mod laundry;
+pub(crate) mod library_print;
+pub mod livestock_farm;
+pub(crate) mod market_pavilion;
+mod market_porter;
+pub(crate) mod market_receiving;
+mod megaprojects;
+mod mesh_lod;
+mod motel;
+mod neighborhood_hall;
+pub(crate) mod non_grid;
+mod nts_micro;
+mod occlusion;
+pub(crate) mod oilseed_press;
+pub(crate) mod outdoor_worktop;
+pub(crate) mod outdoors;
+pub(crate) mod parking;
+pub(crate) mod postal;
+mod pottery;
+pub(crate) mod preserves_market;
+pub(crate) mod public_venue;
+pub mod quality;
+mod r2_props;
+pub(crate) mod rail;
+mod residential_front_gardens;
+pub(crate) mod residential_suite;
+mod residential_walk;
+mod retail_front;
+mod retail_reserve;
+mod retail_sales;
+mod river_street_ends;
+mod roof;
+mod roof_service;
+mod room_floors;
+mod row_edges;
+mod shop_merchandise;
+pub(crate) mod shop_service;
+#[cfg(feature = "solari")]
+pub mod solari;
+mod storefront;
+mod storeys;
+mod studio;
+pub(crate) mod substrate;
+pub mod subway;
+pub(crate) mod subway_transfer;
+pub(crate) mod surface_rail;
+pub(crate) mod surfaces;
+mod tower;
+mod tract;
+mod tract_trade;
+pub(crate) mod transit;
+mod twin_cinema_front;
+pub(crate) mod upper_windows;
+mod vocational;
+pub(crate) mod weathering;
+mod wildlife_models;
+mod work_block;
+mod workshop_equipment;
+mod workshop_front;
+pub(crate) mod workshop_section;
+
+pub(crate) use assets::ChunkBuildConfig;
+#[allow(unused_imports)]
+pub(in crate::assembly_view) use assets::{
+    ImportedFixture, ModelPlacement, append_static_fixture, attach_imports, fixture, fixture_mesh,
+    fixture_role, spawn_fixture, tree,
+};
+pub use assets::{ImportedProp, ProceduralProp, ViewAssets};
+pub(in crate::assembly_view) use batch::{Batch, Tint, color, mix_color, unit, visual_sample};
+pub(crate) use canopy::{OrchardTrees, orchard_model};
+pub(crate) use cellar::CellarGrade;
+pub use chunk::draw_chunk;
+pub(crate) use chunk::{BuiltChunk, CurbsideLampAnchor, build_chunk_cpu, commit_built_chunk};
+pub(in crate::assembly_view) use chunk::{ChunkGeometry, loam_tint, pavement_fascia};
+pub(crate) use chunk::{
+    point_inside_rv_pad_region as point_inside_rv_pad,
+    tile_inside_non_grid_footprint as point_inside_non_grid,
+};
+pub(crate) use compound_grocery::delivery::sync as sync_grocery_delivery;
+pub(crate) use design::school as design_school;
+pub(crate) use dressing::upper_home::wall_shelf_grip;
+pub(crate) use emergency::sync_roof as sync_emergency_roof;
+pub(crate) use facade::face_exterior_detail;
+#[allow(unused_imports)]
+pub(in crate::assembly_view) use facade::{
+    BuildingGeometry, Entry, ExteriorDetailFacing, ExteriorLevels, FacadeFace, FacadeOutput,
+    FacadeShape, RegionalFacade, cutaway_partition, exterior_faces, fitted_apartment_facade,
+    mark_cutaway, partition_door_face, supply, tile_foundation, wall_tile,
+};
+pub(in crate::assembly_view) use fenestration::{Opening, Sash};
+pub(crate) use foreground::{ForegroundCutaway, solve_foreground};
+#[cfg_attr(not(feature = "demos"), allow(unused_imports))]
+pub(crate) use hotel::perception::HallSight;
+#[cfg_attr(not(feature = "demos"), allow(unused_imports))]
+pub(crate) use hotel::windows::{HallPane, sync as sync_hall_windows};
+pub(crate) use hotel::{HotelCutaway, HotelLayout};
+pub(in crate::assembly_view) use inhabited::stock::Furnishings;
+#[cfg_attr(not(feature = "demos"), allow(unused_imports))]
+pub(crate) use motel::{active_section as motel_section, shadows as motel_shadows};
+pub(in crate::assembly_view) use occlusion::exterior_blocks_actor;
+#[cfg(test)]
+pub(in crate::assembly_view) use occlusion::orthographic_occlusion_view;
+pub use occlusion::{
+    Cutaway, CutawayEpoch, OcclusionCue, OcclusionViewer, PartyWall, RegionalOccluder,
+};
+pub(crate) use occlusion::{spawn_occlusion_cue, update_occlusion_cue};
+pub(crate) use retail_front::sight::{Sight as RetailSight, sync as sync_retail_sight};
+pub(in crate::assembly_view) use roof::{RoofProfile, chimney_stack, chimney_tile, low_wall};
+pub(crate) use storeys::{StoreyView, draw_active_storey, storey_elevation};
+pub(crate) use studio::StudioDoors;
+pub(in crate::assembly_view) use surfaces::Surface;
+pub(crate) use work_block::cart::sync as sync_works_carts;
+pub(crate) use work_block::loading::sync as sync_works_loading;
+pub(crate) use worldgen::regional::ShopGoods;
+
+pub(crate) const FLOOR: f32 = 0.045;
+pub(crate) const PAVEMENT_HEIGHT: f32 = 0.065;
+const BRIDGE_DECK: f32 = 0.15;
+pub(in crate::assembly_view) const SIDES: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+pub enum Lod {
+    Near,
+    Mid,
+    Far,
+}
+
+pub(crate) fn shelf_grip(
+    world: &Sandbox,
+    before: &sandbox_world::stock::StockContainer,
+    item: sandbox_world::stock::ItemKind,
+) -> Option<Vec3> {
+    preserves_market::grip(world, before, item)
+        .or_else(|| dressing::home_worktop_grip(world, before, item))
+        .or_else(|| dressing::bedroom::grip(world, before, item))
+        .or_else(|| compound_grocery::grip(world, before, item))
+        .or_else(|| tract_trade::shelf_grip(world, before, item))
+        .or_else(|| pottery::shelf_grip(world, before, item))
+        .or_else(|| outdoor_worktop::grip(world, before, item))
+}
+
+pub fn ground(point: Point) -> Vec3 {
+    Vec3::new(point.x as f32, 0.0, point.y as f32)
+}
+
+pub(crate) const MAX_COASTAL_RELIEF: f32 = RegionalWorld::MAX_COASTAL_RELIEF;
+
+#[inline]
+pub(crate) fn terrain_surface_y(surface: &TerrainSurface, x: f32, z: f32) -> f32 {
+    let base_cm = surface.base_cm();
+    if base_cm == 0 {
+        surface.height(x, z)
+    } else {
+        ((f64::from(base_cm) + f64::from(surface.height(x, z)) * 100.0) * 0.01) as f32
+    }
+}
+
+pub fn terrain_active(world: &Sandbox, at: Point) -> bool {
+    matches!(world.worldgen(), WorldSource::Region(region)
+        if region.features().pcg_v2
+            || region.may_have_coastal_relief(at, CHUNK_SIZE + 2)
+            || region.may_have_inland_relief(at.chunk()))
+}
+
+pub fn terrain_y(world: &Sandbox, origin: Point, x: f32, z: f32) -> f32 {
+    let WorldSource::Region(region) = world.worldgen() else {
+        return 0.0;
+    };
+    // Offset in signed integral metres first. The fractional part survives
+    // even near the atlas limits and is independent of render-origin shifts.
+    let dx = (x + 0.5).floor() as i32;
+    let dz = (z + 0.5).floor() as i32;
+    let coord = Point::new(origin.x + dx, origin.y + dz).chunk();
+    let base = coord.origin();
+    region.terrain_surface(coord).map_or(0.0, |surface| {
+        terrain_surface_y(
+            &surface,
+            x + (origin.x - base.x) as f32,
+            z + (origin.y - base.y) as f32,
+        )
+    })
+}
+
+#[derive(Resource, Default)]
+pub struct ActiveStoreyView {
+    pub scene: Option<(StoreySceneKey, Entity)>,
+    pub render_origin: Option<Point>,
+    pub opened: std::collections::BTreeSet<StoreyPosition>,
+    pub pad_y: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct StoreySceneKey {
+    pub view_sign: Point,
+    pub seed: u64,
+    pub version: u32,
+    pub building: Point,
+    pub level: i8,
+    pub hotel_light_restore_epoch: u64,
+    pub fringe_doors: [bool; 2],
+    pub shop_doors: [bool; 2],
+    pub apartment_grade_door_open: bool,
+    pub flat_room: Option<(RoomKind, Point)>,
+    pub gallery_unit: Option<Point>,
+    pub clinical_view: Option<(Point, Point)>,
+    pub open_door_from_hall: Option<Point>,
+    pub estate_doors: [bool; 2],
+    pub tract_door_open: bool,
+    pub attached_doors: [bool; 2],
+    pub(crate) hotel: Option<(HotelLayout, HotelCutaway)>,
+}
+
+pub(crate) fn on_open_shop_stair(world: &Sandbox) -> bool {
+    world.player_level() > 0
+        && world
+            .active_shop_access()
+            .is_some_and(|a| a.is_exterior_stair_cell(world.player(), world.player_level()))
+}
+
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VehicleCutawayRoof(pub sandbox_world::VehicleCutawayKind);
+
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VehicleCutawayLight(pub sandbox_world::VehicleCutawayKind);
+
+pub(crate) fn update_vehicle_cutaways(
+    expedition: Res<crate::Expedition>,
+    mut roofs: Query<(&VehicleCutawayRoof, &mut Visibility)>,
+    mut lights: Query<(&VehicleCutawayLight, &mut PointLight), Without<VehicleCutawayRoof>>,
+) {
+    let target = expedition.world.vehicle_cutaway_target();
+    let transferring = expedition.door_transfer.is_some();
+    for (roof, mut vis) in &mut roofs {
+        let hide = target == Some(roof.0) && !transferring;
+        vis.set_if_neq(if hide {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        });
+    }
+    for (light_tag, mut light) in &mut lights {
+        let active = target == Some(light_tag.0);
+        let desired = if active {
+            match light_tag.0 {
+                sandbox_world::VehicleCutawayKind::Car => 2_200.0,
+                sandbox_world::VehicleCutawayKind::Rv => 5_500.0,
+                sandbox_world::VehicleCutawayKind::Bus => 8_500.0,
+                sandbox_world::VehicleCutawayKind::Subway => 4_500.0,
+                sandbox_world::VehicleCutawayKind::SurfaceRail => 8_000.0,
+                sandbox_world::VehicleCutawayKind::Airplane => 7_500.0,
+                sandbox_world::VehicleCutawayKind::Ferry => 7_000.0,
+            }
+        } else {
+            0.0
+        };
+        if (light.intensity - desired).abs() > 1.0 {
+            light.intensity = desired;
+        }
+    }
+}
+
+pub(crate) fn update_cutaway(
+    expedition: Res<crate::Expedition>,
+    foreground: Res<ForegroundCutaway>,
+    mut cutaway_epoch: Option<ResMut<CutawayEpoch>>,
+    mut grocery_section: Local<grocery_section::Selection>,
+    mut pieces: Query<(
+        &Cutaway,
+        Option<&RegionalOccluder>,
+        Option<&PartyWall>,
+        &mut Visibility,
+    )>,
+    mut cellar_grades: Query<(&CellarGrade, &mut Visibility), Without<Cutaway>>,
+) {
+    let active = crate::streaming::active_building(&expedition.world);
+    let level = expedition.world.player_level();
+    let grocery = grocery_section.update(&expedition.world, active);
+    let above = active
+        .filter(|_| level == 0)
+        .and_then(|_| {
+            expedition
+                .world
+                .compact_owner_at(expedition.world.player(), 1)
+        })
+        .filter(|&owner| Some(owner) != active);
+    let in_hotel = expedition.world.active_building_kind() == Some(BuildingKind::Hotel);
+    let mut changed = false;
+    for (cutaway, layer, party, mut visibility) in &mut pieces {
+        let next = if (above == Some(cutaway.building)
+            && layer.is_some_and(|layer| layer.level > level))
+            || grocery
+                .zip(layer)
+                .is_some_and(|(section, layer)| section.hides(cutaway.building, layer.level))
+            || party.is_some_and(|p| {
+                active == Some(p.0) || above == Some(p.0) && layer.is_some_and(|l| l.level > level)
+            })
+            || layer.is_some_and(|layer| foreground.hidden(cutaway.building, layer.level))
+        {
+            Visibility::Hidden
+        } else if in_hotel
+            && active == Some(cutaway.building)
+            && layer.is_some_and(|l| l.level < level)
+        {
+            Visibility::Inherited
+        } else {
+            cutaway.visibility_at(active, level)
+        };
+        if visibility.set_if_neq(next) {
+            changed = true;
+        }
+    }
+    for (grade, mut visibility) in &mut cellar_grades {
+        if visibility.set_if_neq(grade.visibility_at(active, level)) {
+            changed = true;
+        }
+    }
+    if changed && let Some(epoch) = cutaway_epoch.as_deref_mut() {
+        epoch.bump();
+    }
+}
+
+pub fn sync_storey_view(
+    mut commands: Commands,
+    expedition: Res<crate::Expedition>,
+    mut view: ResMut<ActiveStoreyView>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    assets: Res<ViewAssets>,
+) {
+    let hotel = if expedition.world.active_building_kind() == Some(BuildingKind::Hotel) {
+        match expedition.world.worldgen() {
+            WorldSource::Region(r) => r
+                .hall_hotel_building_on(expedition.world.player(), expedition.world.player_level())
+                .map(|h| HotelLayout::Hall(h.site))
+                .or_else(|| {
+                    r.hotel_building_on(expedition.world.player(), expedition.world.player_level())
+                        .map(|h| HotelLayout::City(h.site))
+                }),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let storeys = expedition.world.active_storeys().filter(|_| {
+        !on_open_shop_stair(&expedition.world)
+            && !expedition.world.on_service_roof()
+            && expedition.world.active_subway_station().is_none()
+            && airport::active(&expedition.world).is_none()
+    });
+    let fringe = storeys.and_then(|plan| {
+        expedition
+            .world
+            .fringe_site_at(plan.id)
+            .filter(|site| site.id == plan.id)
+    });
+    let shop_access = storeys
+        .filter(|_| expedition.world.player_level() > 0)
+        .and_then(|_| expedition.world.active_shop_access());
+    let estate_building = storeys
+        .filter(|_| expedition.world.player_level() > 0)
+        .and_then(|plan| {
+            expedition
+                .world
+                .employment_estate_at(plan.id)?
+                .building_at(plan.id)
+        });
+    let tract_parcel = storeys
+        .filter(|_| expedition.world.player_level() > 0)
+        .and_then(|plan| tract::parcel(&expedition.world, plan.id));
+    let attached = storeys
+        .filter(|_| expedition.world.player_level() > 0)
+        .and_then(|plan| expedition.world.attached_bay_at(plan.id));
+    let fitted_grade_lighting = hotel.is_some()
+        && expedition.world.player_level() == 0
+        && expedition.world.generation_version()
+            >= worldgen::regional::HOTEL_LIGHTING_REGION_GENERATOR_VERSION;
+    let eye = expedition.view_offset().unwrap_or(crate::CAMERA_OFFSET);
+    let active_building = expedition.world.active_building_plan();
+    let key = storeys.map(|plan| StoreySceneKey {
+        view_sign: Point::new(eye.x.signum() as i32, eye.z.signum() as i32),
+        hotel_light_restore_epoch: if fitted_grade_lighting {
+            expedition.view_restore_epoch
+        } else {
+            0
+        },
+        clinical_view: active_building
+            .filter(|b| b.kind == BuildingKind::Hospital && expedition.world.player_level() > 0)
+            .and_then(|b| {
+                clinical::clinical_sightline(
+                    &expedition.world,
+                    b,
+                    expedition.view_offset().unwrap_or(crate::CAMERA_OFFSET),
+                )
+            }),
+        hotel: hotel.map(|site| {
+            (
+                site,
+                HotelCutaway::new(
+                    site,
+                    &expedition.world,
+                    expedition.view_offset().unwrap_or(crate::CAMERA_OFFSET),
+                ),
+            )
+        }),
+        seed: expedition.world.seed(),
+        version: expedition.world.generation_version(),
+        building: plan.id,
+        level: expedition.world.player_level(),
+        fringe_doors: fringe
+            .filter(|site| site.compact_family().is_some())
+            .map_or([false; 2], |site| {
+                [
+                    expedition.world.door_open(site.id),
+                    site.kitchen_yard_door()
+                        .is_some_and(|door| expedition.world.door_open(door)),
+                ]
+            }),
+        shop_doors: shop_access.map_or([false; 2], |access| {
+            [access.shop_entrance, access.resident_entrance]
+                .map(|door| expedition.world.door_open(door))
+        }),
+        apartment_grade_door_open: expedition.world.player_level() > 0
+            && expedition.world.generation_version()
+                >= worldgen::regional::RESIDENTIAL_FRONT_WALK_REGION_GENERATOR_VERSION
+            && active_building
+                .filter(|building| building.kind == BuildingKind::Apartment)
+                .is_some_and(|building| expedition.world.door_open(building.door)),
+        open_door_from_hall: shop_access
+            .filter(|a| {
+                a.is_gallery_hall_cell(expedition.world.player(), expedition.world.player_level())
+            })
+            .and_then(|a| {
+                a.dwelling_doors()
+                    .find(|&door| {
+                        crate::manhattan(door.point, expedition.world.player()) == 1
+                            && expedition.world.door_open_at(door)
+                    })
+                    .map(|d| d.point)
+            }),
+        gallery_unit: shop_access
+            .filter(|s| s.has_shared_gallery())
+            .and_then(|_| expedition.world.occupied_dwelling())
+            .or_else(|| expedition.world.occupied_patient_room())
+            .map(|u| u.entrance.point),
+        flat_room: shop_access
+            .filter(|a| {
+                matches!(
+                    a.kind,
+                    worldgen::regional::ShopAccessKind::ExteriorStair
+                        | worldgen::regional::ShopAccessKind::ThroughSales
+                )
+            })
+            .and_then(|_| {
+                expedition
+                    .world
+                    .active_interior()?
+                    .floor(expedition.world.player_level())?
+                    .cell(expedition.world.player())
+            })
+            .and_then(|c| match c {
+                FloorCellKind::Room(r) => {
+                    let eye = expedition.view_offset().unwrap_or(crate::CAMERA_OFFSET);
+                    Some((r, Point::new(eye.x.signum() as i32, eye.z.signum() as i32)))
+                }
+                _ => None,
+            }),
+        estate_doors: estate_building.map_or([false; 2], |building| {
+            [
+                expedition.world.door_open(building.id),
+                building
+                    .loading_door
+                    .is_some_and(|door| expedition.world.door_open(door)),
+            ]
+        }),
+        attached_doors: attached.map_or([false; 2], |bay| {
+            [
+                expedition.world.door_open(bay.door),
+                expedition.world.door_open(bay.rear_door),
+            ]
+        }),
+        tract_door_open: tract_parcel.is_some_and(|parcel| expedition.world.door_open(parcel.id)),
+    });
+    let grade_doors;
+    let opened = if expedition.world.player_level() == 0
+        && hotel.is_some_and(|hotel| fitted_grade_lighting || matches!(hotel, HotelLayout::Hall(_)))
+    {
+        grade_doors = expedition
+            .world
+            .active_interior()
+            .and_then(|s| s.floor(0))
+            .into_iter()
+            .flat_map(|f| &f.edges)
+            .filter_map(|e| match e.kind {
+                worldgen::storeys::FloorEdgeKind::Door { anchor }
+                    if expedition.world.door_open(anchor) =>
+                {
+                    Some(StoreyPosition {
+                        point: anchor,
+                        level: 0,
+                    })
+                }
+                _ => None,
+            })
+            .collect();
+        &grade_doors
+    } else {
+        expedition.world.open_storey_doors()
+    };
+    if view.scene.map(|(key, _)| key) != key || view.opened != *opened {
+        view.opened.clone_from(opened);
+        if let Some((_, entity)) = view.scene.take() {
+            commands.entity(entity).despawn();
+        }
+        if let (Some(key), Some(storeys)) = (key, storeys)
+            && let Some(building) = active_building
+        {
+            let industry = expedition
+                .world
+                .industrial_site_at(key.building)
+                .filter(|site| site.id == key.building);
+            let pad_y = cellar::parcel_pad_y(&expedition.world, building.id);
+            let entity = draw_active_storey(
+                &mut commands,
+                &mut meshes,
+                &assets,
+                &expedition.world,
+                StoreyView {
+                    building,
+                    room_focus: expedition.world.player(),
+                    view_sign: key.view_sign,
+                    hotel: key.hotel,
+                    studio: StudioDoors::for_building(&expedition.world, building),
+                    fringe,
+                    attached: attached.map(|bay| (bay, key.attached_doors)),
+                    fringe_doors: key.fringe_doors,
+                    shop_access,
+                    shop_doors: key.shop_doors,
+                    flat_room: key.flat_room,
+                    gallery_unit: key.gallery_unit,
+                    clinical_view: key.clinical_view,
+                    estate: estate_building.map(|building| (building, key.estate_doors)),
+                    tract: tract_parcel.map(|parcel| (parcel, key.tract_door_open)),
+                    industry,
+                    industry_doors: industry.map_or([false; 2], |site| {
+                        [site.id, site.loading_door].map(|door| expedition.world.door_open(door))
+                    }),
+                    storeys,
+                    level: key.level,
+                    render_origin: expedition.render_origin,
+                    seed: key.seed,
+                    opened,
+                    pad_y,
+                },
+            );
+            view.scene = Some((key, entity));
+            view.pad_y = pad_y;
+        }
+    }
+    if view.render_origin != Some(expedition.render_origin) {
+        if let Some((key, entity)) = view.scene {
+            commands.entity(entity).insert(Transform::from_translation(
+                ground(key.building) - ground(expedition.render_origin) + Vec3::Y * view.pad_y,
+            ));
+        }
+        view.render_origin = Some(expedition.render_origin);
+    }
+}
+
+pub(crate) fn install_room_view(app: &mut App) {
+    interior_light::install(app);
+    inhabited::install_palette_material(app);
+    if !app.is_plugin_added::<MaterialPlugin<substrate::NaturalSoil>>() {
+        app.add_plugins(MaterialPlugin::<substrate::NaturalSoil>::default());
+    }
+    if !app.is_plugin_added::<MaterialPlugin<surfaces::WaterMaterial>>() {
+        app.add_plugins(MaterialPlugin::<surfaces::WaterMaterial>::default());
+    }
+    app.add_systems(
+        PostStartup,
+        inhabited::enable.run_if(resource_exists::<crate::Expedition>),
+    )
+    .add_systems(
+        Update,
+        substrate::prepare
+            .in_set(crate::SimSet::Stream)
+            .before(crate::streaming::stream_view)
+            .run_if(crate::native_movie::fixed::gameplay_step),
+    )
+    .add_systems(
+        PostUpdate,
+        (
+            interior_light::update,
+            curtains::update,
+            upper_windows::update,
+            inhabited::sync,
+            dressing::update,
+        )
+            .before(bevy::transform::TransformSystems::Propagate)
+            .run_if(resource_exists::<crate::Expedition>),
+    );
+}
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+struct SyncExplorerChain;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct SyncParallelViews;
+
+#[derive(Default)]
+pub struct AssemblyViewPlugin;
+
+impl Plugin for AssemblyViewPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_plugins((
+            quality::QualityPlugin,
+            weathering::WeatheringPlugin,
+            distant_lod::DistantLodPlugin,
+            crowd::CrowdPlugin,
+        ));
+        #[cfg(feature = "solari")]
+        app.add_plugins(solari::SolariQualityPlugin);
+        outdoors::install(app);
+        public_venue::install(app);
+        install_room_view(app);
+        app.init_resource::<ActiveStoreyView>()
+            .init_resource::<ForegroundCutaway>()
+            .init_resource::<RetailSight>()
+            .init_resource::<CutawayEpoch>()
+            .init_resource::<occlusion::OcclusionCache>()
+            .init_resource::<inhabited::CharacterAssetPool>()
+            .init_resource::<livestock_farm::FaunaPool>()
+            .allow_ambiguous_resource::<inhabited::CharacterAssetPool>()
+            .allow_ambiguous_resource::<Assets<Mesh>>()
+            .allow_ambiguous_resource::<Assets<StandardMaterial>>()
+            .allow_ambiguous_resource::<Assets<inhabited::CharacterPaletteMaterial>>()
+            .allow_ambiguous_resource::<Assets<Image>>()
+            .allow_ambiguous_resource::<Messages<crate::SoundCueMessage>>()
+            .allow_ambiguous_component::<Transform>()
+            .allow_ambiguous_component::<Visibility>()
+            .allow_ambiguous_component::<Mesh3d>()
+            .allow_ambiguous_component::<MeshMaterial3d<StandardMaterial>>()
+            .allow_ambiguous_component::<MeshMaterial3d<inhabited::CharacterPaletteMaterial>>()
+            .allow_ambiguous_component::<PointLight>()
+            .allow_ambiguous_component::<bevy::light::RectLight>()
+            .allow_ambiguous_component::<bevy::light::LightProbe>()
+            .configure_sets(
+                Update,
+                SyncExplorerChain
+                    .in_set(crate::SimSet::SyncViews)
+                    .before(SyncParallelViews),
+            )
+            .configure_sets(Update, SyncParallelViews.in_set(crate::SimSet::SyncViews))
+            .add_systems(
+                PostUpdate,
+                (
+                    clinical::show_walls,
+                    public_venue::project,
+                    public_venue::project_twin,
+                    public_venue::enclosure,
+                    public_venue::enclose_twin,
+                    update_vehicle_cutaways,
+                )
+                    .before(bevy::transform::TransformSystems::Propagate)
+                    .run_if(resource_exists::<crate::Expedition>),
+            )
+            .add_systems(
+                Update,
+                (
+                    crate::follow_explorer,
+                    crate::explorer_figure::animate,
+                    crate::explorer_figure::sync_skin,
+                    crate::houseplants::carry_model,
+                    crate::postal::sync,
+                    crate::laundry::carry_model,
+                    carton_works::carry_model,
+                    mesh_lod::attach_import_lods,
+                )
+                    .chain()
+                    .in_set(SyncExplorerChain)
+                    .run_if(crate::native_movie::fixed::gameplay_step),
+            )
+            .add_systems(
+                Update,
+                (
+                    sync_storey_view,
+                    sync_hall_windows,
+                    sync_retail_sight.before(workshop_section::update),
+                    workshop_section::update,
+                    crate::shop_lighting::sync,
+                    sync_works_carts,
+                    sync_works_loading,
+                    outdoor_worktop::sync,
+                    grain_elevator::sync,
+                    feed_mill::sync,
+                    oilseed_press::sync,
+                    construction_yard::sync,
+                    carton_works::sync,
+                    cladding::sync_finishes,
+                    livestock_farm::sync_hogs,
+                    livestock_farm::sync_fauna,
+                    livestock_farm::sync_trucks,
+                )
+                    .in_set(SyncParallelViews)
+                    .run_if(crate::native_movie::fixed::gameplay_step),
+            )
+            .add_systems(
+                Update,
+                (
+                    hospital_lift::sync,
+                    hotel_escalator::sync,
+                    residential_suite::sync,
+                    sync_emergency_roof,
+                    market_pavilion::sync_roofs,
+                    market_receiving::sync,
+                    sync_grocery_delivery,
+                    preserves_market::sync,
+                    transit::sync,
+                    subway::sync,
+                    rail::sync,
+                    surface_rail::sync,
+                    ferry::sync,
+                    parking::sync,
+                )
+                    .in_set(SyncParallelViews)
+                    .run_if(crate::native_movie::fixed::gameplay_step),
+            )
+            .add_systems(
+                Update,
+                (
+                    airport::sync,
+                    airport_link::sync,
+                    airport_traveler::sync,
+                    airport_passenger_hall::sync,
+                    airport_coach::sync,
+                    subway_transfer::sync,
+                    laundry::sync_room
+                        .after(sync_storey_view)
+                        .before(laundry::animate),
+                    laundry::animate,
+                    library_print::sync.before(library_print::animate),
+                    library_print::animate,
+                    crate::stretcher::sync,
+                )
+                    .in_set(SyncParallelViews)
+                    .run_if(crate::native_movie::fixed::gameplay_step),
+            )
+            .add_systems(
+                Update,
+                (
+                    crate::room_probes::prepare,
+                    solve_foreground,
+                    update_cutaway,
+                    motel_shadows,
+                    face_exterior_detail,
+                    update_occlusion_cue,
+                )
+                    .chain()
+                    .in_set(crate::SimSet::Cutaway)
+                    .run_if(crate::native_movie::fixed::gameplay_step),
+            );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facade_visibility_tracks_rebased_coordinates_and_cutaway() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>();
+        app.add_systems(Update, update_occlusion_cue);
+        let world = app.world_mut();
+        let camera_transform = Transform::from_xyz(0.0, 0.54, 12.0);
+        let viewer = world.spawn((OcclusionViewer, Transform::IDENTITY)).id();
+        let camera = world.spawn((Camera3d::default(), camera_transform)).id();
+        let cue = world
+            .spawn((OcclusionCue, Visibility::Hidden, Transform::IDENTITY))
+            .id();
+        let chunk = world.spawn(Transform::from_xyz(0.0, 0.0, 3.0)).id();
+        let mut batch = Batch::default();
+        batch.box_at(Vec3::Y, Vec3::splat(2.0), [1.0; 4]);
+        let bounds =
+            Aabb::enclosing(batch.positions.iter().copied().map(Vec3::from_array)).unwrap();
+        let wall = world.resource_mut::<Assets<Mesh>>().add(batch.into_mesh());
+        let exterior = world
+            .spawn((
+                RegionalOccluder {
+                    level: 0,
+                    storeys: 1,
+                },
+                bounds,
+                Mesh3d(wall),
+                ChildOf(chunk),
+                Visibility::Inherited,
+            ))
+            .id();
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(cue).unwrap(),
+            Visibility::Visible
+        );
+        let initial = *app.world().get::<Transform>(cue).unwrap();
+        assert!(
+            initial
+                .translation
+                .abs_diff_eq(Vec3::new(0.0, 0.54, 10.0), 0.0001)
+        );
+        let rebase = Vec3::new(-24.0, 0.0, 48.0);
+        for entity in [viewer, camera, chunk] {
+            app.world_mut()
+                .get_mut::<Transform>(entity)
+                .unwrap()
+                .translation += rebase;
+        }
+        app.update();
+        let shifted = app.world().get::<Transform>(cue).unwrap();
+        assert!(
+            shifted
+                .translation
+                .abs_diff_eq(initial.translation + rebase, 0.0001)
+        );
+        assert_eq!(
+            *app.world().get::<Visibility>(cue).unwrap(),
+            Visibility::Visible
+        );
+        *app.world_mut().get_mut::<Visibility>(exterior).unwrap() = Visibility::Hidden;
+        app.update();
+        assert_eq!(
+            *app.world().get::<Visibility>(cue).unwrap(),
+            Visibility::Hidden
+        );
+    }
+
+    #[test]
+    fn visibility_ray_passes_through_facade_gaps_and_stops_at_the_actor() {
+        let camera = Transform::from_xyz(0.0, 0.54, 12.0);
+        let (ray, distance, _) = orthographic_occlusion_view(Vec3::ZERO, &camera);
+        let mut batch = Batch::default();
+        for center in [Vec3::new(-1.0, 1.0, 3.0), Vec3::new(1.0, 1.0, 3.0)] {
+            batch.box_at(center, Vec3::splat(1.0), [1.0; 4]);
+        }
+        batch.box_at(Vec3::new(0.0, 1.0, -2.0), Vec3::splat(1.0), [1.0; 4]);
+        let bounds =
+            Aabb::enclosing(batch.positions.iter().copied().map(Vec3::from_array)).unwrap();
+        assert!(ray_aabb_intersection_3d(ray, &bounds.into(), &Affine3A::IDENTITY).is_some());
+        assert!(!exterior_blocks_actor(
+            &batch.into_mesh(),
+            &Affine3A::IDENTITY,
+            ray,
+            distance
+        ));
+    }
+
+    #[test]
+    fn multi_storey_roofs_match_across_signed_chunk_and_lod_edges() {
+        let kit = Kit::default();
+        let tiles = (-1..=1)
+            .flat_map(|y| (-2..=1).map(move |x| Point::new(x, y)))
+            .collect::<Vec<_>>();
+        let footprint = tiles.iter().copied().collect();
+        let door = Point::new(0, -1);
+        for kind in [
+            BuildingKind::House,
+            BuildingKind::Apartment,
+            BuildingKind::Shop,
+        ] {
+            let plan = BuildingPlan {
+                id: door,
+                kind,
+                storeys: 3,
+                door,
+                supply: Point::new(0, 0),
+                tiles: tiles.clone(),
+                room_tiles: Vec::new(),
+                props: Vec::new(),
+                resolved_storeys: None,
+                dwellings: Vec::new(),
+                detached_family: None,
+                storefront: None,
+            };
+            let facade = RegionalFacade::new(
+                &plan,
+                &footprint,
+                kit.style(Role::Wall),
+                kit.style(Role::Door),
+                731,
+            )
+            .unwrap();
+            let roof = RoofProfile::from_plan(&plan, &kit, Some(&facade));
+            if roof.pitch == 0.0 {
+                let mut perimeter = Batch::default();
+                roof.flat_tile_at(&mut perimeter, door, Vec3::ZERO, [true; 4], Lod::Near);
+                // Coplanar parapet and wall faces compete for the same depth.
+                assert!(perimeter.positions.iter().all(|p| p[1] >= 0.0));
+                assert!(perimeter.positions.iter().any(|p| p[1] == 0.25));
+            }
+            let edge = |point: Point, lod| {
+                let origin = ground(point.chunk().origin());
+                let mut exterior = ExteriorLevels::new(plan.storeys);
+                let batch = exterior.at(plan.storeys);
+                roof.tile(
+                    batch,
+                    point,
+                    ground(point) - origin,
+                    exterior_faces(&footprint, point),
+                    lod,
+                );
+                let mut samples = batch
+                    .positions
+                    .iter()
+                    .map(|&vertex| Vec3::from_array(vertex) + origin)
+                    .filter(|v| v.x == -0.5)
+                    .map(|v| v.to_array())
+                    .collect::<Vec<_>>();
+                samples.sort_by(|a, b| a[2].total_cmp(&b[2]));
+                samples.dedup();
+                samples
+            };
+            let left = edge(Point::new(-1, 0), Lod::Near);
+            assert_eq!(left.len(), 2);
+            assert!(left.iter().all(|p| p[1] >= facade.wall_top()));
+            assert_eq!(left, edge(Point::new(0, 0), Lod::Far));
+
+            let wall = |point: Point, lod, level| {
+                let origin = ground(point.chunk().origin());
+                let mut exterior = ExteriorLevels::new(plan.storeys);
+                facade.exterior_tile(
+                    &mut exterior,
+                    point,
+                    ground(point) - origin,
+                    exterior_faces(&footprint, point),
+                    lod,
+                    false,
+                );
+                let mut edge: Vec<f32> = exterior.at(level).positions[..4]
+                    .iter()
+                    .map(|&vertex| Vec3::from_array(vertex) + origin)
+                    .filter(|vertex| vertex.x == -0.5)
+                    .map(|vertex| vertex.y)
+                    .collect();
+                edge.sort_by(f32::total_cmp);
+                edge
+            };
+            for level in 0..plan.storeys {
+                let near = wall(Point::new(-1, -2), Lod::Near, level);
+                assert_eq!(
+                    near,
+                    [
+                        f32::from(level) * facade.storey_height,
+                        f32::from(level + 1) * facade.storey_height
+                    ],
+                );
+                assert_eq!(near, wall(Point::new(0, -2), Lod::Far, level));
+            }
+        }
+    }
+
+    #[test]
+    fn regional_exterior_pieces_keep_level_bounds_and_ownership_across_chunks() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>();
+        app.add_systems(
+            Startup,
+            |mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>| {
+                let assets = ViewAssets {
+                    prints: default(),
+                    dressing_index: default(),
+                    street_vehicles: Default::default(),
+                    emergency: Default::default(),
+                    tract_trade: Default::default(),
+                    highstreet: Default::default(),
+                    works_loading: Default::default(),
+                    market_receiving: market_receiving::Models::test_assets(),
+                    preserves: Default::default(),
+                    gallery_exteriors: Default::default(),
+                    panes: Default::default(),
+                    hotel_diffuser: Handle::default(),
+                    lamp_bulb: Handle::default(),
+                    kit: Kit::default(),
+                    material: Handle::default(),
+                    live: None,
+                    models: Vec::new(),
+                };
+                let id = Point::new(-1, -2);
+                for point in [Point::new(-1, -2), Point::new(0, -2)] {
+                    let origin = ground(point.chunk().origin());
+                    let root = commands.spawn(Transform::from_translation(origin)).id();
+                    let mut levels = ExteriorLevels::new(2);
+                    for level in 0..=2 {
+                        let at = ground(point) - origin + Vec3::Y * f32::from(level);
+                        levels.at(level).horizontal(at, Vec2::ONE, [1.0; 4]);
+                    }
+                    levels.attach(
+                        &mut commands,
+                        &mut meshes,
+                        &assets,
+                        (root, point.chunk().origin()),
+                        (id, None),
+                    );
+                }
+                let root = commands.spawn(Transform::IDENTITY).id();
+                let mut legacy = ExteriorLevels::default();
+                legacy.at(0).horizontal(Vec3::ZERO, Vec2::ONE, [1.0; 4]);
+                legacy.attach(
+                    &mut commands,
+                    &mut meshes,
+                    &assets,
+                    (root, Point::new(0, 0)),
+                    (Point::new(10, -2), None),
+                );
+            },
+        );
+        app.update();
+        let world = app.world_mut();
+        let mut pieces =
+            world.query::<(&Cutaway, Option<&RegionalOccluder>, Option<&Aabb>, &ChildOf)>();
+        let mut counts = [0; 3];
+        let mut legacy = 0;
+        for (owner, piece, bounds, chunk) in pieces.iter(world) {
+            assert!(!owner.inside);
+            if let Some(piece) = piece {
+                let bounds = bounds.unwrap();
+                let base = world.get::<Transform>(chunk.parent()).unwrap().translation;
+                assert_eq!(owner.building, Point::new(-1, -2));
+                assert_eq!(bounds.center.y, f32::from(piece.level));
+                assert_eq!(bounds.half_extents.y, 0.0);
+                assert!([-1.0, 0.0].contains(&(base.x + bounds.center.x)));
+                counts[piece.level as usize] += 1;
+            } else {
+                assert_eq!(owner.building, Point::new(10, -2));
+                assert!(bounds.is_none());
+                legacy += 1;
+            }
+        }
+        assert_eq!(counts, [2, 2, 2]);
+        assert_eq!(legacy, 1);
+    }
+
+    #[test]
+    fn adjoining_tiles_share_position_across_lod() {
+        let world = Sandbox::new(731);
+        let kit = Kit::default();
+        let mut near = ChunkGeometry::default();
+        let mut far = ChunkGeometry::default();
+        let left = Point::new(-1, 0);
+        let right = Point::new(0, 0);
+
+        near.tile(&world, left, world.tile(left), None, Some(Lod::Near), &kit);
+        far.tile(&world, right, world.tile(right), None, Some(Lod::Far), &kit);
+        let edge = |geometry: ChunkGeometry, point: Point| {
+            let origin = ground(point.chunk().origin());
+            let mut edge: Vec<_> = geometry
+                .ground
+                .positions
+                .into_iter()
+                .map(|p| Vec3::from_array(p) + origin)
+                .filter(|p| p.x == -0.5)
+                .map(|point| point.to_array())
+                .collect();
+            edge.sort_by(|a, b| a[2].total_cmp(&b[2]));
+            edge
+        };
+
+        let left_edge = edge(near, left);
+        assert_eq!(left_edge.len(), 2);
+        assert_eq!(left_edge, edge(far, right));
+    }
+}

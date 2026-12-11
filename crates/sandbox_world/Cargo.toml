@@ -1,0 +1,19 @@
+[package]
+name = "sandbox_world"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+worldgen.workspace = true
+rustc-hash.workspace = true
+rayon.workspace = true
+parking_lot.workspace = true
+flate2.workspace = true
+blake3.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+worldgen = { workspace = true, features = ["legacy-worldgen"] }

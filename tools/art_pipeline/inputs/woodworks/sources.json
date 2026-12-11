@@ -1,0 +1,28 @@
+[
+  {
+    "asset": "bark_brown_02",
+    "authors": {
+      "Rob Tuytel": "All"
+    },
+    "source": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/bark_brown_02/bark_brown_02_diff_1k.jpg",
+    "source_md5": "6669cca520594bdca19f94084984ab72",
+    "dimensions_mm": [
+      999.9990463256836,
+      999.998927116394
+    ],
+    "license": "CC0-1.0"
+  },
+  {
+    "asset": "wood_table",
+    "authors": {
+      "Dimitrios Savva": "All"
+    },
+    "source": "https://dl.polyhaven.org/file/ph-assets/Textures/jpg/1k/wood_table/wood_table_diff_1k.jpg",
+    "source_md5": "45af5766b300f7e940ee8984c5fabd4f",
+    "dimensions_mm": [
+      1000,
+      1000
+    ],
+    "license": "CC0-1.0"
+  }
+]

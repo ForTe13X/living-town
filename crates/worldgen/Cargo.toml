@@ -1,0 +1,18 @@
+[package]
+name = "worldgen"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[features]
+default = []
+legacy-worldgen = []
+
+[dependencies]
+serde.workspace = true
+rustc-hash.workspace = true
+rayon.workspace = true
+parking_lot.workspace = true
+flate2.workspace = true
+blake3.workspace = true
+ron.workspace = true

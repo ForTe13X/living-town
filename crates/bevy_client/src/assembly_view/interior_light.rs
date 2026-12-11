@@ -1,0 +1,1082 @@
+//! A cutaway removes roof pixels from the camera, but the roof still intercepts sunlight.
+//! Local light sources follow the fitted floor and its open thresholds.
+use super::*;
+#[path = "interior_light/clinical_sight.rs"]
+pub(super) mod clinical_sight;
+#[path = "interior_light/envelope.rs"]
+mod envelope;
+#[path = "interior_light/exterior.rs"]
+mod exterior;
+#[path = "interior_light/fittings.rs"]
+mod fittings;
+#[path = "interior_light/visibility.rs"]
+mod visibility;
+use visibility::{Mask, RoomShade};
+pub(crate) fn install(app: &mut App) {
+    super::storeys::install_mill_sight(app);
+    app.add_plugins((
+        MaterialPlugin::<RoomShade>::default(),
+        MaterialPlugin::<exterior::ExteriorShade>::default(),
+    ));
+}
+
+use bevy::camera::visibility::RenderLayers;
+use std::collections::{BTreeSet, VecDeque};
+use worldgen::{regional::CivicVenue, storeys::FloorEdgeKind};
+
+// The normal camera sees layer zero. The sun also sees this
+// shadow-caster layer, which keeps roofs out of the player's sightline.
+const ENVELOPE_LAYER: usize = 12;
+pub(super) fn caster_layer() -> RenderLayers {
+    RenderLayers::layer(ENVELOPE_LAYER)
+}
+pub(crate) fn light_layers() -> RenderLayers {
+    RenderLayers::from_layers(&[0, ENVELOPE_LAYER])
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Address {
+    id: Point,
+    seed: u64,
+    version: u32,
+    level: i8,
+    origin: Point,
+}
+
+struct Luminaire {
+    point: Point,
+    entity: Entity,
+    rect_entity: Option<Entity>,
+    rect_lumens: f32,
+    gain: f32,
+    lumens: f32,
+    base_shadow: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Interior {
+    restore_epoch: u64,
+    address: Option<Address>,
+    root: Option<Entity>,
+    doors: Vec<(Point, Entity, bool)>,
+    eye: Option<Point>,
+    lamps: Vec<Luminaire>,
+    mask: Option<Mask>,
+    exterior: Option<exterior::Exterior>,
+    grocery_sales: Option<BTreeSet<Point>>,
+    probe: Option<Entity>,
+    sleeping: bool,
+}
+
+pub(crate) const MAX_CEILING_LAMP_LUMENS: f32 = 60_000.0;
+
+impl Interior {
+    fn add_lamp(
+        &mut self,
+        commands: &mut Commands,
+        root: Entity,
+        point: Point,
+        position: Vec3,
+        lamp: PointLight,
+        rect_strip: Option<(f32, f32)>,
+    ) -> Entity {
+        let base_shadow = lamp.shadow_maps_enabled;
+        let capped_intensity = lamp.intensity.min(MAX_CEILING_LAMP_LUMENS);
+        let entity = commands
+            .spawn((
+                PointLight {
+                    intensity: 0.,
+                    ..lamp
+                },
+                Transform::from_translation(position),
+                ChildOf(root),
+            ))
+            .id();
+        // A shadowed lamp sees the physical envelope even when the camera cuts it away.
+        if base_shadow {
+            commands.entity(entity).insert(light_layers());
+        }
+        let (rect_entity, rect_lumens) = if let Some((width, height)) = rect_strip {
+            let lumens = capped_intensity * 0.42;
+            let rect = commands
+                .spawn((
+                    bevy::light::RectLight {
+                        color: lamp.color,
+                        intensity: 0.,
+                        range: lamp.range,
+                        width,
+                        height,
+                    },
+                    Transform::IDENTITY.looking_at(Vec3::NEG_Y, Vec3::Z),
+                    ChildOf(entity),
+                ))
+                .id();
+            (Some(rect), lumens)
+        } else {
+            (None, 0.)
+        };
+        self.lamps.push(Luminaire {
+            point,
+            entity,
+            rect_entity,
+            rect_lumens,
+            gain: 0.,
+            lumens: capped_intensity,
+            base_shadow,
+        });
+        entity
+    }
+}
+
+fn neighbours(p: Point) -> [Point; 4] {
+    [
+        Point::new(p.x + 1, p.y),
+        Point::new(p.x - 1, p.y),
+        Point::new(p.x, p.y + 1),
+        Point::new(p.x, p.y - 1),
+    ]
+}
+
+fn components(f: &FloorPlan, exterior: impl Fn(Point) -> bool) -> Vec<(RoomKind, Vec<Point>)> {
+    let mut rooms = vec![];
+    let mut assigned = BTreeSet::new();
+    for cell in &f.cells {
+        let FloorCellKind::Room(kind) = cell.kind else {
+            continue;
+        };
+        if exterior(cell.point) || assigned.contains(&cell.point) {
+            continue;
+        }
+        let points = f.room_region(cell.point, |p| !exterior(p));
+        assigned.extend(points.iter().copied());
+        rooms.push((kind, points.into_iter().collect()));
+    }
+    rooms
+}
+
+pub(super) fn lit_cells(
+    f: &FloorPlan,
+    eye: Point,
+    open: impl Fn(Point) -> bool,
+) -> BTreeSet<Point> {
+    lit_cells_through(f, eye, open, |_| false)
+}
+
+fn lit_cells_through(
+    f: &FloorPlan,
+    eye: Point,
+    open: impl Fn(Point) -> bool,
+    rail: impl Fn(Point) -> bool,
+) -> BTreeSet<Point> {
+    let mut seen = BTreeSet::from([eye]);
+    let mut queue = VecDeque::from([eye]);
+    while let Some(p) = queue.pop_front() {
+        for q in neighbours(p) {
+            if seen.contains(&q) {
+                continue;
+            }
+            let clear = match f.cell(q) {
+                Some(FloorCellKind::Room(_)) => true,
+                Some(FloorCellKind::Door) => open(q) || rail(q),
+                Some(FloorCellKind::Wall) => rail(q),
+                _ => false,
+            } && match f.edge_between(p, q).map(|e| e.kind) {
+                Some(FloorEdgeKind::Wall) => false,
+                Some(FloorEdgeKind::Door { anchor }) => open(anchor),
+                _ => true,
+            };
+            if clear {
+                seen.insert(q);
+                queue.push_back(q);
+            }
+        }
+    }
+    seen
+}
+
+fn lamp_positions(points: &[Point], spacing: i32) -> Vec<Point> {
+    let count = points.len() as i64;
+    let cx = points.iter().map(|p| i64::from(p.x)).sum::<i64>() / count;
+    let cy = points.iter().map(|p| i64::from(p.y)).sum::<i64>() / count;
+    let mut candidates = points.to_vec();
+    candidates.sort_unstable_by_key(|p| {
+        (
+            (i64::from(p.x) - cx).pow(2) + (i64::from(p.y) - cy).pow(2),
+            *p,
+        )
+    });
+    let mut lamps: Vec<Point> = vec![];
+    for p in candidates {
+        if lamps
+            .iter()
+            .all(|q| (q.x - p.x).pow(2) + (q.y - p.y).pow(2) >= spacing * spacing)
+        {
+            lamps.push(p);
+        }
+    }
+    lamps
+}
+
+fn room_lamp(building: BuildingKind, kind: RoomKind, cinema: bool) -> (PointLight, bool) {
+    let strip = matches!(
+        kind,
+        RoomKind::Workshop
+            | RoomKind::Examination
+            | RoomKind::Nursing
+            | RoomKind::Reception
+            | RoomKind::Retail
+            | RoomKind::Service
+    );
+    let theatre = cinema && kind == RoomKind::Meeting;
+    let ward = building == BuildingKind::Hospital && kind == RoomKind::Ward;
+    let (color, intensity) = if theatre {
+        (Color::srgb(0.90, 0.93, 1.), 175_000.)
+    } else if ward {
+        (Color::srgb(1., 0.90, 0.83), 390_000.)
+    } else if strip {
+        (Color::srgb(1., 0.85, 0.67), 105_000.)
+    } else {
+        (Color::srgb(1., 0.82, 0.63), 42_000.)
+    };
+    (
+        PointLight {
+            color,
+            intensity,
+            range: if theatre { 8.0 } else { 6.5 },
+            radius: 0.15,
+            shadow_maps_enabled: ward,
+            ..default()
+        },
+        strip,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn update(
+    mut commands: Commands,
+    expedition: Res<crate::Expedition>,
+    view: Res<ViewAssets>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut state: Local<Interior>,
+    time: Res<Time>,
+    mut live: Query<&mut PointLight>,
+    mut live_rects: Query<&mut bevy::light::RectLight>,
+    mut live_probes: Query<&mut bevy::light::EnvironmentMapLight>,
+    mut shades: ResMut<Assets<RoomShade>>,
+    mut exterior_shades: ResMut<Assets<exterior::ExteriorShade>>,
+    mut images: ResMut<Assets<Image>>,
+    server: Res<AssetServer>,
+    camera: Single<Entity, With<Camera3d>>,
+    quality: Option<Res<super::quality::QualityTier>>,
+) {
+    let world = &expedition.world;
+    let origin = expedition.render_origin;
+    let occupied = world.active_building_plan().zip(
+        world
+            .active_interior()
+            .and_then(|p| p.floor(world.player_level())),
+    );
+    let rail = |point| {
+        use worldgen::regional::LivestockTile::{Fence, Gate};
+        matches!(world.worldgen(), WorldSource::Region(region)
+            if region.livestock_farm_at(point).is_some_and(|(farm, role)|
+                occupied.is_some_and(|(b, f)| farm.id == b.id && f.level == 0)
+                    && matches!(role, Fence | Gate)))
+    };
+    let gallery = occupied.and_then(|(b, _)| {
+        if b.kind != BuildingKind::Motel {
+            return None;
+        }
+        let WorldSource::Region(region) = world.worldgen() else {
+            return None;
+        };
+        let motel = region.motel_building_on(b.id, 0)?;
+        Some((motel, motel.gallery()?))
+    });
+    let access = world.active_shop_access();
+    let outdoors = |p, level| {
+        access.is_some_and(|a| a.is_exterior_stair_cell(p, level))
+            || gallery.is_some_and(|(m, g)| match level {
+                0 => m.site.space_at(world.seed(), p).is_none(),
+                1 => matches!(g.room_at(p), None | Some(RoomKind::Circulation)),
+                _ => false,
+            })
+    };
+    let address = occupied.map(|(b, f)| Address {
+        id: b.id,
+        seed: world.seed(),
+        version: world.generation_version(),
+        origin,
+        level: f.level,
+    });
+    let restored = state.restore_epoch != expedition.view_restore_epoch
+        && world.generation_version() >= worldgen::regional::HOUSEPLANT_REGION_GENERATOR_VERSION;
+    if state.address != address {
+        let had_mask = state.mask.is_some();
+        if let Some(e) = state.root.take() {
+            commands.entity(e).despawn();
+        }
+        *state = Interior {
+            address,
+            ..default()
+        };
+        if let Some((b, f)) = occupied {
+            let is_open_venue = matches!(
+                world.worldgen(),
+                WorldSource::Region(r)
+                    if r.building_r2_venue(b.id).is_some()
+                        || r.building_civic_archetype(b.id)
+                            == Some(worldgen::config::CivicArchetypeKind::Supermarket)
+                        || r.nts_micro_at_building(b.id).is_some()
+            );
+            state.grocery_sales = if is_open_venue {
+                Some(
+                    f.cells
+                        .iter()
+                        .filter(|c| matches!(c.kind, FloorCellKind::Room(_) | FloorCellKind::Door))
+                        .map(|c| c.point)
+                        .collect(),
+                )
+            } else {
+                super::grocery_section::public_sales(world, b, f)
+            };
+            let root = commands
+                .spawn((Transform::default(), Visibility::Inherited))
+                .id();
+            state.root = Some(root);
+            let y = FLOOR
+                + storey_elevation(b.kind, f.level)
+                + super::cellar::parcel_pad_y(world, b.id);
+            let height = (storey_elevation(b.kind, f.level + 1)
+                - storey_elevation(b.kind, f.level))
+            .clamp(2.36, 3.85);
+            // Hall hotels have a saved distinction between a never-seen room and a
+            // remembered room behind a shut door. Their own renderer grades that floor.
+            let hall = b.kind == BuildingKind::Hotel
+                && matches!(world.worldgen(),WorldSource::Region(r) if r.hall_hotel_building_on(b.id,0).is_some());
+            if !hall {
+                let mask_height = if f.level == 0
+                    && world
+                        .civic_site_at(b.id)
+                        .is_some_and(|site| site.id == b.id && site.recreation().is_some())
+                {
+                    height + super::civic::RECREATION_HIGH_BAY
+                } else {
+                    height
+                };
+                state.mask = Mask::spawn(
+                    f,
+                    origin,
+                    y,
+                    mask_height,
+                    root,
+                    &mut commands,
+                    &mut meshes,
+                    &mut images,
+                    &mut shades,
+                );
+            }
+            if clinical_sight::applies(world.generation_version(), Some(b.kind)) {
+                state.exterior = exterior::Exterior::spawn(
+                    f,
+                    world.generation_version(),
+                    origin,
+                    y,
+                    root,
+                    &mut commands,
+                    &mut meshes,
+                    &mut images,
+                    &mut exterior_shades,
+                );
+            }
+            let center = |p: Point| Vec3::new((p.x - origin.x) as f32, y, (p.y - origin.y) as f32);
+            let exterior = |p| outdoors(p, f.level);
+            let screens = match world.worldgen() {
+                WorldSource::Region(region) if b.kind == BuildingKind::Hospital => {
+                    region.medical_exam_privacy_edges(b.id, f.level).collect()
+                }
+                WorldSource::Region(region) if b.kind == BuildingKind::Workshop => region
+                    .works_tenant_at(b.id)
+                    .filter(|site| site.tenant.door == b.id)
+                    .and_then(|site| site.warehouse_layout())
+                    .map(|fit| fit.partition.iter().copied().collect())
+                    .unwrap_or_default(),
+                _ => BTreeSet::new(),
+            };
+            let envelope = envelope::build(
+                b,
+                f,
+                world.seed(),
+                height,
+                center,
+                (exterior, rail),
+                &screens,
+            );
+            let mut shadow_mesh = |batch: Batch| {
+                let e = batch.spawn(&mut commands, &mut meshes, &view, root)?;
+                commands
+                    .entity(e)
+                    .insert(RenderLayers::layer(ENVELOPE_LAYER));
+                Some(e)
+            };
+            shadow_mesh(envelope.shell);
+            for (p, door) in envelope.doors {
+                if let Some(e) = shadow_mesh(door) {
+                    state.doors.push((p, e, false));
+                }
+            }
+            let cinema = b.civic_venue() == Some(CivicVenue::Cinema) && !is_open_venue;
+            let fitted_office =
+                super::work_block::address(world, b.id).is_some_and(|a| a.tenant.fitted_office);
+            let bank = super::dressing::bank_branch(world, b);
+            let pottery = super::pottery::shop(world, b);
+            let generic_fittings = !fitted_office
+                && bank.is_none()
+                && pottery.is_none()
+                && super::vocational::at(world, b.id).is_none();
+            let grounded = world.generation_version()
+                >= worldgen::regional::SUPPORTED_LIGHT_REGION_GENERATOR_VERSION;
+            let marks = if grounded && generic_fittings {
+                super::dressing::Binding::new(&view, world, b).map(|mut binding| {
+                    binding.level = f.level;
+                    binding.marks()
+                })
+            } else {
+                None
+            };
+            let fitted_hotel = super::hotel::fitted_lights(world, b, f.level);
+            let landing_sconce = match world.worldgen() {
+                WorldSource::Region(region) if view.live.is_some() => {
+                    region.domestic_landing_display(b, f).and_then(|display| {
+                        super::dressing::landing::emitter(&display, f, center(display.inside))
+                            .map(|emitter| (display.inside, emitter))
+                    })
+                }
+                _ => None,
+            };
+            let commons = view
+                .live
+                .is_some()
+                .then(|| super::apartment_commons::Commons::new(world, b, f.level))
+                .flatten();
+            let common_lamps = commons
+                .as_ref()
+                .map_or_else(Vec::new, |fit| fit.lamps(f, center));
+            for &(point, emitter, lamp) in &common_lamps {
+                state.add_lamp(&mut commands, root, point, emitter, lamp, None);
+            }
+            let strip = (!grounded).then(|| {
+                materials.add(StandardMaterial {
+                    base_color: Color::srgb(0.84, 0.85, 0.78),
+                    emissive: LinearRgba::rgb(1.8, 1.65, 1.41),
+                    ..default()
+                })
+            });
+            for (kind, points) in components(f, exterior) {
+                let (mut lamp, has_strip) = room_lamp(b.kind, kind, cinema);
+                if let Some(shop) = pottery {
+                    if f.level == shop.level && points.contains(&shop.wheels[0][0].point) {
+                        lamp.color = Color::srgb(1.0, 0.96, 0.91);
+                        lamp.intensity = 365_000.;
+                        lamp.range = 8.5;
+                        lamp.radius = 0.62;
+                    } else if kind == RoomKind::Retail && f.level == 0 {
+                        lamp.color = Color::srgb(1.0, 0.93, 0.83);
+                        lamp.intensity = 275_000.;
+                        lamp.range = 8.;
+                        lamp.radius = 0.53;
+                    }
+                }
+                if let Some(branch) = bank {
+                    if kind == RoomKind::Staff && branch.office.is_some() {
+                        lamp.color = Color::srgb(1., 0.95, 0.88);
+                        lamp.intensity = 285_000.;
+                        lamp.range = 8.;
+                        lamp.radius = 0.53;
+                    } else if kind == RoomKind::Service {
+                        lamp.color = Color::srgb(1., 0.97, 0.92);
+                        lamp.intensity = 205_000.;
+                        lamp.range = 7.6;
+                        lamp.radius = 0.50;
+                    }
+                }
+                if super::clinical::alcoves(world, b).iter().any(|room| {
+                    room.level == f.level
+                        && (points.contains(&room.work_cart.point)
+                            || points.contains(&room.store_cart.point))
+                }) {
+                    lamp.color = Color::srgb(1., 0.97, 0.91);
+                    lamp.radius = 0.46;
+                    lamp.range = 7.;
+                    lamp.intensity = 300_000.;
+                }
+                if f.level == 0 && kind == RoomKind::Meeting && gallery.is_some() {
+                    // A working check-in counter and its shelving need even light on the staff side.
+                    lamp.color = Color::srgb(1., 0.94, 0.84);
+                    lamp.intensity = 260_000.;
+                    lamp.radius = 0.42;
+                    lamp.range = 8.;
+                }
+                let guest_rooms = worldgen::furnishing::lodging::guest_rooms(b, f.level);
+                if matches!(kind, RoomKind::Rest | RoomKind::Bath)
+                    && guest_rooms.iter().any(|room| {
+                        room.beds
+                            .first()
+                            .is_some_and(|bed| points.contains(&bed.head))
+                            || room
+                                .bath
+                                .first()
+                                .is_some_and(|fixture| points.contains(&fixture.slot.point))
+                    })
+                {
+                    lamp.color = if kind == RoomKind::Bath {
+                        Color::srgb(0.96, 0.98, 1.)
+                    } else {
+                        Color::srgb(1., 0.93, 0.84)
+                    };
+                    lamp.intensity = if kind == RoomKind::Bath {
+                        122_000.
+                    } else {
+                        285_000.
+                    };
+                    lamp.radius = 0.44;
+                    lamp.range = 8.;
+                }
+                if b.domestic_rooms(f.level)
+                    .iter()
+                    .any(|room| points.contains(&room.anchor))
+                {
+                    (lamp.color, lamp.intensity) = if kind == RoomKind::Bath {
+                        (Color::srgb(0.95, 0.98, 1.0), 110_000.)
+                    } else {
+                        (Color::srgb(1.0, 0.92, 0.81), 88_000.)
+                    };
+                    lamp.radius = 0.30;
+                }
+                if let Some(halls) = world.cinema_auditoriums() {
+                    if kind == RoomKind::Meeting && f.level == 0 {
+                        lamp.color = Color::srgb(1., 0.94, 0.88);
+                    } else if halls.iter().any(|h| {
+                        h.projector.level == f.level && points.contains(&h.projector.point)
+                    }) {
+                        // The upper workbench and stock can be inspected under a broad warm work light.
+                        lamp.color = Color::srgb(1., 0.91, 0.72);
+                        lamp.intensity = 705_000.;
+                        lamp.radius = 0.64;
+                        lamp.range = 11.;
+                    }
+                }
+                let mut lights = lamp_positions(&points, if has_strip { 6 } else { 5 });
+                if commons
+                    .as_ref()
+                    .is_some_and(|fit| points.iter().any(|&point| fit.contains(point)))
+                {
+                    // Keep overhead light along the gaps between the fitted wall lamps.
+                    lamp.intensity = lamp.intensity.max(96_000.);
+                    lamp.color = Color::srgb(1.0, 0.94, 0.83);
+                    lamp.range = 6.2;
+                    lights.retain(|p| {
+                        common_lamps.iter().all(|(anchor, _, _)| {
+                            !points.contains(anchor)
+                                || p.x.abs_diff(anchor.x) + p.y.abs_diff(anchor.y) > 2
+                        })
+                    });
+                }
+                for fixture in &fitted_hotel {
+                    if points.contains(&fixture.tile) {
+                        lights.retain(|p| {
+                            p.x.abs_diff(fixture.tile.x) + p.y.abs_diff(fixture.tile.y) > 3
+                        });
+                    }
+                }
+                let reading = super::clinical::alcoves(world, b)
+                    .iter()
+                    .filter(|a| a.level == f.level && kind == RoomKind::Circulation)
+                    .filter_map(|a| a.waiting.as_ref())
+                    .find(|w| points.contains(&w.sofa[0].point))
+                    .map(|w| {
+                        let seat = w.sofa[0];
+                        let (dx, dz) = SIDES[usize::from(seat.facing)];
+                        w.low_table
+                            .map_or(Point::new(seat.point.x + dx, seat.point.y + dz), |s| {
+                                s.point
+                            })
+                    });
+                if let Some(reading) = reading
+                    && let Some(nearest) = lights
+                        .iter_mut()
+                        .min_by_key(|p| p.x.abs_diff(reading.x) + p.y.abs_diff(reading.y))
+                {
+                    // Centre the nearest existing ceiling fixture on the reading surface.
+                    *nearest = reading;
+                }
+                let mount = if grounded && generic_fittings && view.live.is_some() {
+                    lights.first().and_then(|&focal| {
+                        fittings::Mount::fit(
+                            f,
+                            (b.kind, kind),
+                            focal,
+                            marks.as_deref().unwrap_or_default(),
+                            center,
+                        )
+                    })
+                } else {
+                    None
+                };
+                let lamp_near = |target: Point| {
+                    lights
+                        .iter()
+                        .min_by_key(|p| p.x.abs_diff(target.x) + p.y.abs_diff(target.y))
+                        .copied()
+                        .filter(|&p| Some(p) != reading)
+                };
+                let supply = mount.as_ref().and_then(|mount| lamp_near(mount.point));
+                let sconce_supply = landing_sconce
+                    .filter(|(anchor, _)| points.contains(anchor))
+                    .and_then(|(anchor, emitter)| {
+                        lamp_near(anchor).map(|ceiling| (ceiling, anchor, emitter))
+                    });
+                for p in lights {
+                    let mut lamp = lamp;
+                    if Some(p) == reading {
+                        lamp.color = Color::srgb(1., 0.94, 0.86);
+                        lamp.intensity = 260_000.;
+                        lamp.radius = 0.56;
+                        lamp.range = 7.;
+                    }
+                    if let Some(mount) = mount.as_ref().filter(|_| supply == Some(p)) {
+                        let task_lumens = (lamp.intensity * 0.16).min(24_000.);
+                        lamp.intensity -= task_lumens;
+                        let task = state.add_lamp(
+                            &mut commands,
+                            root,
+                            mount.point,
+                            mount.emitter(),
+                            mount.lamp(task_lumens),
+                            None,
+                        );
+                        mount.spawn(task, &mut commands, &mut meshes, &view, &server);
+                    }
+                    if let Some((_, anchor, emitter)) =
+                        sconce_supply.filter(|(ceiling, _, _)| *ceiling == p)
+                    {
+                        // Shift part of this hall's ceiling output to the
+                        // display. The stair and hall keep their general light.
+                        let lumens = (lamp.intensity * 0.22).min(20_000.);
+                        lamp.intensity -= lumens;
+                        state.add_lamp(
+                            &mut commands,
+                            root,
+                            anchor,
+                            emitter,
+                            PointLight {
+                                color: Color::srgb(1.0, 0.91, 0.77),
+                                intensity: lumens,
+                                range: 3.4,
+                                radius: 0.16,
+                                ..default()
+                            },
+                            None,
+                        );
+                    }
+                    let pos = center(p) + Vec3::Y * (height - 0.29);
+                    let rect_strip = (has_strip
+                        || (b.kind == BuildingKind::Hospital && kind == RoomKind::Ward)
+                        || matches!(
+                            kind,
+                            RoomKind::Retail | RoomKind::Service | RoomKind::Workshop
+                        ))
+                    .then_some((0.86, 0.18));
+                    let entity = state.add_lamp(&mut commands, root, p, pos, lamp, rect_strip);
+                    // Keep the earlier projection for archived worlds.
+                    if has_strip
+                        && generic_fittings
+                        && let Some(strip) = &strip
+                    {
+                        let dims = Vec3::new(0.76, 0.042, 0.11);
+                        commands.spawn((
+                            Mesh3d(meshes.add(Cuboid::from_size(dims))),
+                            MeshMaterial3d(strip.clone()),
+                            Transform::from_translation(Vec3::Y * 0.11),
+                            bevy::light::NotShadowCaster,
+                            ChildOf(entity),
+                        ));
+                    }
+                }
+            }
+            for light in fitted_hotel {
+                use super::hotel::lighting;
+                state.add_lamp(
+                    &mut commands,
+                    root,
+                    light.tile,
+                    lighting::emitter(center(light.tile), light.facing, light.kind),
+                    lighting::lamp(light.kind),
+                    None,
+                );
+            }
+            // Parallax-corrected interior reflection probe bounding the active floor.
+            if let Some(first) = f.cells.first() {
+                let (min_p, max_p) =
+                    f.cells
+                        .iter()
+                        .fold((first.point, first.point), |(lo, hi), cell| {
+                            (
+                                Point::new(lo.x.min(cell.point.x), lo.y.min(cell.point.y)),
+                                Point::new(hi.x.max(cell.point.x), hi.y.max(cell.point.y)),
+                            )
+                        });
+                let cx = ((min_p.x + max_p.x) as f32 * 0.5) - origin.x as f32;
+                let cz = ((min_p.y + max_p.y) as f32 * 0.5) - origin.y as f32;
+                let sx = ((max_p.x - min_p.x + 1) as f32).max(4.0);
+                let sz = ((max_p.y - min_p.y + 1) as f32).max(4.0);
+                let probe_map = bevy::light::EnvironmentMapLight::hemispherical_gradient(
+                    &mut images,
+                    Color::srgb(0.86, 0.84, 0.79),
+                    Color::srgb(0.62, 0.59, 0.53),
+                    Color::srgb(0.32, 0.29, 0.25),
+                );
+                let probe_entity = commands
+                    .spawn((
+                        bevy::light::LightProbe::default(),
+                        bevy::camera::primitives::Aabb {
+                            center: bevy::math::Vec3A::ZERO,
+                            half_extents: bevy::math::Vec3A::splat(0.5),
+                        },
+                        bevy::light::ParallaxCorrection::Auto,
+                        bevy::light::EnvironmentMapLight {
+                            intensity: 420.0,
+                            ..probe_map
+                        },
+                        Transform::from_xyz(cx, y + height * 0.5, cz)
+                            .with_scale(Vec3::new(sx, height, sz)),
+                        ChildOf(root),
+                    ))
+                    .id();
+                state.probe = Some(probe_entity);
+            }
+        }
+        if had_mask != state.mask.is_some() && state.mask.is_some() {
+            commands
+                .entity(*camera)
+                .insert(bevy::core_pipeline::prepass::DepthPrepass);
+        }
+    }
+    // An outdoor restore consumes the epoch too, so a later doorway still fades normally.
+    state.restore_epoch = expedition.view_restore_epoch;
+    let Some((building, floor)) = occupied else {
+        return;
+    };
+    let eye = world.player();
+    let open = |p| {
+        world.door_open_at(StoreyPosition {
+            level: floor.level,
+            point: p,
+        })
+    };
+    let sleeping = world.player_bed_rest().is_some()
+        || matches!(
+            world
+                .agent_routine(sandbox_world::agents::AgentId(0))
+                .and_then(|r| r.active_atomic.as_ref().map(|a| a.kind)),
+            Some(sandbox_world::routines::atomic::AtomicKind::Sleep)
+        );
+    let mut changed = restored || state.eye != Some(eye) || state.sleeping != sleeping;
+    for (p, e, was) in &mut state.doors {
+        let now = open(*p);
+        if now != *was {
+            changed = true;
+            commands.entity(*e).insert(if now {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            });
+        }
+        *was = now;
+    }
+    if changed {
+        state.eye = Some(eye);
+        state.sleeping = sleeping;
+        let mut seen = lit_cells_through(floor, eye, open, rail);
+        if let Some(exterior) = &state.exterior {
+            exterior.update(
+                clinical_sight::FloorSight {
+                    floor,
+                    door: building.door,
+                    cadence: worldgen::windows::window_cadence(world.seed(), building.id),
+                    wall_height: storey_elevation(building.kind, 1) - 0.10,
+                },
+                eye,
+                origin,
+                open,
+                &mut images,
+                &mut exterior_shades,
+            );
+        }
+        let state = &mut *state;
+        for lamp in &mut state.lamps {
+            let in_range = lamp.point.x.abs_diff(eye.x) + lamp.point.y.abs_diff(eye.y) <= 24;
+            let grocery_fill = state
+                .grocery_sales
+                .as_ref()
+                .is_some_and(|sales| sales.contains(&lamp.point));
+            let base_gain = if in_range {
+                super::grocery_section::lamp_gain(seen.contains(&lamp.point), grocery_fill)
+            } else {
+                0.
+            };
+            // Dim residential/lodging overhead lighting to a cozy nightlight level while sleeping.
+            let domestic_rest = matches!(
+                building.kind,
+                BuildingKind::House
+                    | BuildingKind::Apartment
+                    | BuildingKind::Hotel
+                    | BuildingKind::Motel
+            );
+            lamp.gain = if sleeping && domestic_rest {
+                base_gain * 0.02
+            } else {
+                base_gain
+            };
+            commands.entity(lamp.entity).insert(if lamp.gain > 0. {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            });
+        }
+        // Enable shadow maps on the top N closest active primary interior lamps so interior
+        // illumination stops bleeding through partition walls.
+        let tier = quality.as_deref().copied().unwrap_or_default();
+        let shadow_budget = tier.max_shadowed_interior_lamps();
+        let mut ranked: Vec<(bool, u32, usize)> = state
+            .lamps
+            .iter()
+            .enumerate()
+            .filter(|(_, lamp)| lamp.gain > 0.)
+            .map(|(idx, lamp)| {
+                let dist = lamp.point.x.abs_diff(eye.x) + lamp.point.y.abs_diff(eye.y);
+                (!lamp.base_shadow, dist, idx)
+            })
+            .collect();
+        ranked.sort_unstable();
+        let mut shadowed = vec![false; state.lamps.len()];
+        for &(_, _, idx) in ranked.iter().take(shadow_budget) {
+            shadowed[idx] = true;
+        }
+        for (idx, lamp) in state.lamps.iter().enumerate() {
+            let cast = shadowed[idx] || lamp.base_shadow;
+            if let Ok(mut light) = live.get_mut(lamp.entity) {
+                light.shadow_maps_enabled = cast;
+                light.contact_shadows_enabled = lamp.gain > 0.;
+                light.soft_shadows_enabled = cast && tier.uses_pcss();
+            }
+            if cast {
+                commands.entity(lamp.entity).insert(light_layers());
+            } else {
+                commands.entity(lamp.entity).remove::<RenderLayers>();
+            }
+        }
+        if let Some(mask) = state.mask.as_mut() {
+            seen.extend(state.grocery_sales.iter().flatten().copied());
+            mask.update(
+                floor,
+                &seen,
+                |p| outdoors(p, floor.level),
+                restored,
+                &mut images,
+                &mut shades,
+            );
+        }
+    }
+    if let Some(mask) = state.mask.as_mut() {
+        mask.fade(time.delta_secs(), &mut shades);
+    }
+    let blend = 1. - (-time.delta_secs() * 8.).exp();
+    for lamp in &state.lamps {
+        if let Ok(mut light) = live.get_mut(lamp.entity) {
+            let target = lamp.lumens * lamp.gain;
+            if (light.intensity - target).abs() > 0.2 {
+                let old = light.intensity;
+                light.intensity = old + (target - old) * blend;
+            }
+        }
+        if let Some(rect_entity) = lamp.rect_entity
+            && let Ok(mut rect) = live_rects.get_mut(rect_entity)
+        {
+            let target = lamp.rect_lumens * lamp.gain;
+            if (rect.intensity - target).abs() > 0.2 {
+                rect.intensity += (target - rect.intensity) * blend;
+            }
+        }
+    }
+    if let Some(probe_entity) = state.probe
+        && let Ok(mut probe) = live_probes.get_mut(probe_entity)
+    {
+        let domestic_rest = matches!(
+            building.kind,
+            BuildingKind::House
+                | BuildingKind::Apartment
+                | BuildingKind::Hotel
+                | BuildingKind::Motel
+        );
+        let target_probe = if state.sleeping && domestic_rest {
+            65.0
+        } else {
+            340.0
+        };
+        if (probe.intensity - target_probe).abs() > 0.5 {
+            probe.intensity += (target_probe - probe.intensity) * blend;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use worldgen::storeys::{FloorCell, FloorEdge};
+
+    #[test]
+    fn only_hospital_patient_rooms_get_the_shadowed_bedside_lamps() {
+        for (building, kind, cinema, lumens, strip, shadow) in [
+            (
+                BuildingKind::Hospital,
+                RoomKind::Ward,
+                false,
+                390_000.,
+                false,
+                true,
+            ),
+            (
+                BuildingKind::Hospital,
+                RoomKind::Examination,
+                false,
+                105_000.,
+                true,
+                false,
+            ),
+            (
+                BuildingKind::Hospital,
+                RoomKind::Nursing,
+                false,
+                105_000.,
+                true,
+                false,
+            ),
+            (
+                BuildingKind::Hospital,
+                RoomKind::Circulation,
+                false,
+                42_000.,
+                false,
+                false,
+            ),
+            (
+                BuildingKind::Civic,
+                RoomKind::Meeting,
+                true,
+                175_000.,
+                false,
+                false,
+            ),
+            (
+                BuildingKind::Civic,
+                RoomKind::Reception,
+                false,
+                105_000.,
+                true,
+                false,
+            ),
+            (
+                BuildingKind::House,
+                RoomKind::Ward,
+                false,
+                42_000.,
+                false,
+                false,
+            ),
+        ] {
+            let (lamp, has_strip) = room_lamp(building, kind, cinema);
+            assert_eq!(
+                (lamp.intensity, has_strip, lamp.shadow_maps_enabled),
+                (lumens, strip, shadow)
+            );
+        }
+    }
+
+    fn hallway(cells: &[FloorCellKind], edges: &[(i32, FloorEdgeKind)]) -> FloorPlan {
+        FloorPlan {
+            level: 0,
+            cells: cells
+                .iter()
+                .enumerate()
+                .map(|(x, &kind)| FloorCell {
+                    point: Point::new(x as i32, 0),
+                    kind,
+                })
+                .collect(),
+            edges: edges
+                .iter()
+                .map(|&(x, kind)| FloorEdge {
+                    a: Point::new(x, 0),
+                    b: Point::new(x + 1, 0),
+                    kind,
+                })
+                .collect(),
+            props: vec![],
+        }
+    }
+
+    #[test]
+    fn windows_and_both_door_representations_obey_the_floor() {
+        let room = FloorCellKind::Room(RoomKind::Living);
+        let anchor = Point::new(3, 0);
+        let floor = hallway(
+            &[room, FloorCellKind::Door, room, room, room, room],
+            &[
+                (2, FloorEdgeKind::Window),
+                (3, FloorEdgeKind::Door { anchor }),
+                (4, FloorEdgeKind::Wall),
+            ],
+        );
+        let eye = Point::new(0, 0);
+        let reach = |cell, edge| {
+            lit_cells(&floor, eye, |p| match p.x {
+                1 => cell,
+                3 => edge,
+                _ => false,
+            })
+        };
+        assert_eq!(reach(false, true), BTreeSet::from([eye]));
+        assert_eq!(
+            reach(true, false),
+            (0..4).map(|x| Point::new(x, 0)).collect()
+        );
+        assert_eq!(
+            reach(true, true),
+            (0..5).map(|x| Point::new(x, 0)).collect()
+        );
+        // A reclosed threshold shades the room again.
+        assert_eq!(reach(false, false), BTreeSet::from([eye]));
+    }
+
+    #[test]
+    fn fixture_spacing_covers_a_long_room_and_excludes_the_gallery() {
+        let room = FloorCellKind::Room(RoomKind::Retail);
+        let floor = hallway(&[room; 17], &[(12, FloorEdgeKind::Wall)]);
+        let regions = components(&floor, |p| p.x == 14);
+        assert_eq!(
+            regions.iter().map(|(_, p)| p.len()).collect::<Vec<_>>(),
+            [13, 1, 2]
+        );
+        let cells = &regions[0].1;
+        let fixtures = lamp_positions(cells, 5);
+        assert!(fixtures.len() > 1);
+        assert!(fixtures.iter().all(|&p| cells.contains(&p)));
+        assert!(
+            cells
+                .iter()
+                .all(|p| fixtures.iter().any(|q| p.x.abs_diff(q.x) < 5))
+        );
+    }
+}

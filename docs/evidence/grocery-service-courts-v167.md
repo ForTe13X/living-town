@@ -1,0 +1,25 @@
+# Fitted grocery service courts
+
+The side receiving connector now gives eligible high-street grocers a van approach and a short worker route from the sill to the existing rear door. The street, both sidewalk rows, parking stalls, buildings and public entrances retain their positions. The engine fits the turn from the actual pavement at each parcel and records the sidewalk cells shared by the van and pedestrians.
+
+## Plans and finishes
+
+Darien's 2016 grocery site-review exhibit distinguishes the concrete truck dock, asphalt drive and concrete sidewalk. Chicago Market's proposed site layout distinguishes customer access from loading. Glenview's grocery staff report describes a separate rear service approach through the adjoining shopping parcel. The generated courts use the same differences in use to assign warm broom concrete to unloading, asphalt to the private drive, and concrete to the continuous pedestrian route. A row of flush white yield teeth sits on the driver side of the shared walk. The existing amber van outline identifies the standing bay. [Darien paving sheet, p. 21](https://darien.muniweb.com/media/cpppmgew/8222016-_municipal-services-committee-meeting-august-22-2016.pdf#page=21) · [Chicago Market proposal](https://www.chicagomarket.coop/big_news_chicago_market_store_design) · [Glenview staff report, p. 4](https://glenview.granicus.com/MetaViewer.php?clip_id=1004&meta_id=42898&view_id=8#page=4)
+
+The fitter considers a turn that starts 3 m inside the signed side street marker and uses the same compact van and 4.2 m rear-axle radius as v166. Adding the outer sidewalk row to the swept-path check admits the turn without creating new pavement. An admitted court uses six or seven shared sidewalk cells in a two-row band, with the extra metre on the street side where necessary. Both ends of the sweep protect marked parking and features at grade. The original front-lane routes keep priority where they already fit.
+
+The paired survey admits 21 new courts on seed 42 and 27 on seed 731, with 34 compact and 14 extended groceries. The four v166 routes remain available, for 52 usable van approaches among 140 fitted grocers. The other 88 continue to use timed delivery. Court finishes cover 20–33 m² of concrete apron and 15–43 m² of private drive. The compact proof site has a 20.071 m van path and a 6 m walk to the bench. The extended site fits a 19.071 m van path and a 7 m walk. [Generated blueprints](../media/grocery-service-courts-v167-plans.png) · [Previous delivery survey](grocery-delivery-v166.md)
+
+## Shared crossing and stock
+
+A player already in the next van sweep can hold the vehicle. The hold preserves the route pose and cargo until passage clears. The inbound wait extends the due time. The outbound wait leaves the posted bench receipt intact. An occupied road entry keeps the van off-screen until its first pose fits. The rear sill, signed worker route, original door and receiving fixture still handle the same finite orchard lot. The regional leg before the site remains timed.
+
+The two-seed generation test samples the moving envelope and compares the court tiles against the archived generator in streamed chunks. Simulation tests cover an occupied road entry, holds on the shared sidewalk in both directions, a blocked private bay, warm and cold reloads and unloader custody. The renderer test checks that the yield teeth face the driver and stay flush within the signed tile. Formatting and strict workspace Clippy passed.
+
+## Native gameplay
+
+The compact visit shows a four-tick hold with eight apples still in the van. The player takes one step out of the sweep and the loaded van continues through the turn. The extended visit shows the crate on the lit sill, its pickup and carry, and eight apples on the bench as the empty van leaves. The player's route around the occupied doorway reaches the bench after the handoff. A second, earlier visit from inside the room records the set-down itself. All 11 checkpoints reopen byte-for-byte. The visits use the docked RTX 4090 with DirectX 12 at 1440 × 900 and 15 FPS. [Native gameplay](../../local/verification/grocery-service-courts-v167/gameplay-final/grocery-service-courts-gameplay.mp4) · [Lossless-audio master](../../local/verification/grocery-service-courts-v167/gameplay-final/grocery-service-courts-lossless-audio.mp4) · [Gameplay receipts](../../local/verification/grocery-service-courts-v167/video-final-receipt.json)
+
+## Archive replay
+
+The v166 native replay matches the signed route and seven route and save files byte-for-byte, along with all 198,400 decoded audio samples. All three stop images are byte-identical. The raw video matches 106 of 124 frames exactly. The decoded videos average 0.998551 structural similarity. Another archive check restores 11 native checkpoints across the compact visit, extended visit and turn, with exact vehicle and stock readings. [Native comparison](../../local/verification/grocery-service-courts-v167/archive-receipt.json) · [Archive custody](../../local/verification/grocery-service-courts-v167/stock-archive/v166-stock-archive-regression.json)

@@ -1,0 +1,54 @@
+[package]
+name = "bevy_client"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+default-run = "sandbox"
+
+[features]
+default = []
+demos = []
+alloc-metrics = []
+compat-inspector = ["dep:java_compat", "dep:compat_core", "dep:pz_formats"]
+solari = ["bevy/bevy_solari"]
+
+[[bin]]
+name = "sandbox"
+path = "src/bin/sandbox.rs"
+
+[[bin]]
+name = "bevy_client"
+path = "src/main.rs"
+required-features = ["compat-inspector"]
+
+[dependencies]
+blake3.workspace = true
+rustc-hash.workspace = true
+parking_lot.workspace = true
+bevy = { version = "=0.20.1", default-features = false, features = [
+    "2d",
+    "3d",
+    "ui",
+    "audio",
+    "wav",
+    "jpeg",
+    "pbr_clustered_decals",
+    "area_light_luts",
+    "experimental_pbr_pcss",
+    "pbr_multi_layer_material_textures",
+    "pbr_anisotropy_texture",
+    "pbr_specular_textures",
+    "pbr_transmission_textures",
+    "pbr_light_textures",
+    "bluenoise_texture",
+] }
+serde.workspace = true
+serde_json.workspace = true
+java_compat = { workspace = true, optional = true }
+compat_core = { workspace = true, optional = true }
+pz_formats = { workspace = true, optional = true }
+worldgen.workspace = true
+sandbox_world.workspace = true
+
+[dev-dependencies]
+worldgen = { workspace = true, features = ["legacy-worldgen"] }

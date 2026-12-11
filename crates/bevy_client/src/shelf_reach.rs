@@ -1,0 +1,213 @@
+use super::{Joint, Quat, Transform, Vec3};
+use sandbox_world::{Sandbox, stock::StockContainer};
+use worldgen::storeys::StoreyPosition;
+
+/// A transient reach toward the specific unit that changed custody.
+pub(crate) struct ShelfReach {
+    stand: StoreyPosition,
+    tick: u64,
+    phase: f32,
+    grip: Vec3,
+    before: StockContainer,
+    revision: u64,
+    contact_ticks: Option<f32>,
+}
+
+impl ShelfReach {
+    pub(crate) fn new(world: &Sandbox, grip: Vec3, before: &StockContainer) -> Self {
+        Self {
+            stand: StoreyPosition {
+                point: world.player(),
+                level: world.player_level(),
+            },
+            tick: world.inhabitant_tick(),
+            phase: world.tick_fraction(),
+            grip,
+            before: before.clone(),
+            revision: world.stock_revision(),
+            contact_ticks: None,
+        }
+    }
+
+    pub(crate) fn mounted(
+        world: &Sandbox,
+        grip: Vec3,
+        before: &StockContainer,
+        contact_ticks: f32,
+    ) -> Self {
+        Self {
+            contact_ticks: Some(contact_ticks),
+            ..Self::new(world, grip, before)
+        }
+    }
+
+    fn fraction(&self, world: &Sandbox) -> Option<f32> {
+        let ticks = world.inhabitant_tick().checked_sub(self.tick)?;
+        let duration = self.contact_ticks.map_or(0.87, |until| until + 0.36);
+        if ticks > duration.ceil() as u64
+            || self.stand.point != world.player()
+            || self.stand.level != world.player_level()
+        {
+            return None;
+        }
+        let t = (ticks as f32 + world.tick_fraction() - self.phase) / duration;
+        (0.0..1.0).contains(&t).then_some(t)
+    }
+
+    /// Show the previous display until the hand reaches its grip. A second
+    /// stock mutation or movement immediately releases the short presentation hold.
+    pub(crate) fn before_contact(&self, world: &Sandbox) -> Option<&StockContainer> {
+        (self.contact_ticks.is_none()
+            && self.revision == world.stock_revision()
+            && self.fraction(world)? < 0.44)
+            .then_some(&self.before)
+    }
+
+    pub(super) fn pose(&self, world: &Sandbox) -> Option<Pose> {
+        let t = self.fraction(world)?;
+        if let Some(until) = self.contact_ticks {
+            let contact = until / (until + 0.36);
+            let amount = if t < contact {
+                t / contact
+            } else {
+                (1. - t) / (1. - contact)
+            };
+            let blend = amount * amount * (3. - 2. * amount);
+            return Some(Pose::mounted(self.grip, blend));
+        }
+        let blend = (t * std::f32::consts::PI).sin().powi(2);
+        Some(Pose::at(self.grip, blend))
+    }
+}
+
+pub(super) struct Pose {
+    blend: f32,
+    body: Quat,
+    offset: Vec3,
+    shoulder: Quat,
+    elbow: Quat,
+    lean: f32,
+    crouch: f32,
+    shrug: f32,
+    heel: f32,
+}
+
+impl Pose {
+    fn at(grip: Vec3, blend: f32) -> Self {
+        let heading = Quat::from_rotation_y(grip.x.atan2(grip.z));
+        let crouch = ((1.06 - grip.y) / 0.9).clamp(0., 1.);
+        let lean = 0.23 + 0.45 * crouch;
+        let body = heading * Quat::from_rotation_x(lean);
+        let forward = (grip.x.hypot(grip.z) - 1.201 * lean.sin() - 0.34).clamp(0., 0.46);
+        let offset = heading * Vec3::new(0., -0.46 * crouch, forward);
+        let goal = body.inverse() * (grip - offset) - Vec3::new(0.204, 1.201, 0.);
+        let (shoulder, elbow) = arm(goal);
+        Self {
+            blend,
+            body,
+            offset,
+            shoulder,
+            elbow,
+            lean,
+            crouch,
+            shrug: 0.,
+            heel: 0.,
+        }
+    }
+
+    fn mounted(grip: Vec3, blend: f32) -> Self {
+        let heading = Quat::from_rotation_y(grip.x.atan2(grip.z));
+        let extension = ((grip.y - 1.48) / 0.28).clamp(0., 1.);
+        let heel = extension * 0.35;
+        let lift = 0.16 * heel.sin();
+        let shrug = extension * 0.102;
+        // Step beneath the projecting shelf, raising the right shoulder to the upper tier.
+        let distance = grip.x.hypot(grip.z);
+        let offset = heading * Vec3::new(-0.15, lift, (distance - 0.19).max(0.));
+        let goal = heading.inverse() * (grip - offset) - Vec3::new(0.204, 1.201 + shrug, 0.);
+        let (shoulder, elbow) = arm(goal);
+        Self {
+            blend,
+            body: heading,
+            offset,
+            shoulder,
+            elbow,
+            lean: 0.,
+            crouch: 0.,
+            shrug,
+            heel,
+        }
+    }
+
+    pub(super) fn apply(&self, joint: &Joint, t: &mut Transform) {
+        let rotation = match *joint {
+            Joint::Body => {
+                t.translation = t.translation.lerp(self.offset, self.blend);
+                self.body
+            }
+            Joint::Shoulder(s) if s > 0. => {
+                t.translation.y += self.shrug * self.blend;
+                self.shoulder
+            }
+            Joint::Ankle(_) if self.heel > 0. => Quat::from_rotation_x(self.heel),
+            Joint::Elbow(s) if s > 0. => self.elbow,
+            Joint::Head => Quat::from_rotation_x(0.10 * self.crouch - 0.08),
+            Joint::Hip(_) => Quat::from_rotation_x(-self.lean - 0.77 * self.crouch),
+            Joint::Knee(_) => Quat::from_rotation_x(0.10 + 1.40 * self.crouch),
+            _ => return,
+        };
+        t.rotation = t.rotation.slerp(rotation, self.blend);
+    }
+}
+
+// Solve the actual explorer sleeve and forearm. Bias the elbow down and slightly
+// outward and limit extension when a unit sits deep on a high shelf.
+fn arm(goal: Vec3) -> (Quat, Quat) {
+    arm_on_side(goal, 1.)
+}
+
+pub(super) fn arm_on_side(goal: Vec3, side: f32) -> (Quat, Quat) {
+    let (upper, lower) = (0.247_f32, 0.223_f32);
+    let axis = goal.normalize_or(Vec3::Z);
+    let length = goal
+        .length()
+        .clamp(upper - lower + 0.003, upper + lower - 0.003);
+    let along = (upper * upper - lower * lower + length * length) / (2. * length);
+    let bend = Vec3::new(0.32 * side, -1., -0.12);
+    let normal = (bend - axis * bend.dot(axis)).normalize_or(Vec3::X);
+    let joint = along * axis + (upper * upper - along * along).max(0.).sqrt() * normal;
+    let shoulder = Quat::from_rotation_arc(Vec3::NEG_Y, joint.normalize());
+    let forearm = Quat::from_rotation_arc(Vec3::NEG_Y, (axis * length - joint).normalize());
+    (shoulder, shoulder.inverse() * forearm)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn upper_ledge_contact_raises_the_shoulder_and_keeps_the_toe_grounded() {
+        for y in [1.08, 1.26, 1.77] {
+            let grip = Vec3::new(0.14, y, 1.19);
+            let pose = Pose::mounted(grip, 1.);
+            let wrist = pose.offset
+                + pose.body
+                    * (Vec3::new(0.204, 1.201 + pose.shrug, 0.)
+                        + pose.shoulder * Vec3::NEG_Y * 0.247
+                        + (pose.shoulder * pose.elbow) * Vec3::NEG_Y * 0.223);
+            assert!(wrist.distance(grip) < 0.001);
+            assert!((pose.offset.y - 0.16 * pose.heel.sin()).abs() < 0.001);
+        }
+    }
+    #[test]
+    fn wrist_meets_reachable_grips_and_stops_at_full_extension() {
+        for grip in [
+            Vec3::new(-0.12, -0.24, 0.28),
+            Vec3::new(0.05, 0.19, 0.31),
+            Vec3::new(0., 0.04, 0.88),
+        ] {
+            let (shoulder, elbow) = arm(grip);
+            let end = shoulder * (Vec3::NEG_Y * 0.247) + (shoulder * elbow) * (Vec3::NEG_Y * 0.223);
+            assert!(end.distance(grip.clamp_length_max(0.467)) < 0.0001);
+        }
+    }
+}

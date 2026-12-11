@@ -1,0 +1,41 @@
+(
+    schema_version: 1,
+    eras: [
+        (
+            era: Historic1920,
+            label: "Historic 1920",
+            default_school: ArtsAndCrafts,
+            min_roof_pitch_pct: 36,
+            max_roof_pitch_pct: 58,
+            overhang_cm: 55,
+            porch_probability_pct: 75,
+        ),
+        (
+            era: Postwar1955,
+            label: "Postwar 1955",
+            default_school: ArtDeco,
+            min_roof_pitch_pct: 28,
+            max_roof_pitch_pct: 46,
+            overhang_cm: 45,
+            porch_probability_pct: 55,
+        ),
+        (
+            era: Modern1995,
+            label: "Modern 1995",
+            default_school: Bauhaus,
+            min_roof_pitch_pct: 18,
+            max_roof_pitch_pct: 38,
+            overhang_cm: 35,
+            porch_probability_pct: 35,
+        ),
+        (
+            era: Worn,
+            label: "Worn Vernacular",
+            default_school: ArtsAndCrafts,
+            min_roof_pitch_pct: 32,
+            max_roof_pitch_pct: 52,
+            overhang_cm: 40,
+            porch_probability_pct: 60,
+        ),
+    ],
+)

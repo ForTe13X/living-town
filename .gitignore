@@ -1,0 +1,7 @@
+/target/
+/target-compat/
+/local/
+/.worktrees/
+*.class
+__pycache__/
+/.cargo/config.toml

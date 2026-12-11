@@ -1,0 +1,1870 @@
+//! Streaming chunked compressed binary save (`SLSAVE01`) with `flate2` deflate
+//! over dirty-only `16x16` chunk blocks, BLAKE3 integrity checksums, atomic
+//! write-temp-rename, and lazy per-chunk validation on Tier 2 -> Tier 1 promotion.
+
+#![warn(clippy::unwrap_used)]
+
+use crate::actions::{AgentInventoryProfile, NpcSubsystemCustody};
+use crate::agents::{
+    AgentColdPath, AgentId, AgentKinematic, AgentMemory, AgentStore, AgentWarm, FLAG_ALIVE,
+    WorkOrder, item_from_u16, item_to_u16,
+};
+use crate::ai::AiBrainState;
+use crate::ai::affordances::AdvertisedAffordance;
+use crate::ai::blackboard::JobTicket;
+use crate::economy::accounts::AccountId;
+use crate::economy::production::{ClinicAdmission, OffsiteFactoryState};
+use crate::economy::spoilage::PerishableBatch;
+use crate::economy::waste::LitterBinState;
+use crate::fauna::AnimalAgent;
+use crate::households::Household;
+use crate::memory::{DEFAULT_MEMORY_CAP, MemoryRing};
+use crate::nav::ParkingLedger;
+use crate::needs::{ConditionFlags, NeedsPacked};
+use crate::ownership::{CrimeReport, OwnershipZone, UnseenTheft};
+use crate::perception::SoundEvent;
+use crate::relations::RichRelationMap;
+use crate::routines::{AgentRoutineState, UtilityDistrictState};
+use crate::save::{SAVE_SCHEMA_VERSION, SaveError, Snapshot};
+use crate::stock::{ItemKind, ItemStack, PastureYieldTotals, StockSnapshot};
+use crate::tiers::{TIER1_DEMOTE_M, TierSim};
+use crate::utilities_sim::{DistrictUtilityOverride, UtilityOutageReason};
+use flate2::{
+    Compress, Compression, FlushCompress, Status, read::DeflateDecoder, write::DeflateEncoder,
+};
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{BufWriter, Read, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use worldgen::{Point, storeys::StoreyPosition};
+
+pub const BINARY_SAVE_MAGIC: [u8; 8] = *b"SLSAVE01";
+pub const BINARY_FORMAT_VERSION: u32 = 1;
+pub const SAVE_BLOCK_SIZE: i32 = 16;
+pub const MAX_BINARY_SAVE_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_BINARY_CHUNKS: usize = 250_000;
+pub const MAX_BLOCK_UNCOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
+static SAVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Debug)]
+pub struct LazyChunkBlock {
+    pub block: (i32, i32),
+    pub agent_count: u32,
+    pub uncompressed_len: u32,
+    pub chunk_blake3: [u8; 32],
+    pub compressed_bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct DirtyTileBlock {
+    opened_doors: Vec<Point>,
+    opened_storey_doors: Vec<StoreyPosition>,
+    changed_door_locks: Vec<StoreyPosition>,
+    closed_curtains: Vec<StoreyPosition>,
+    emptied_caches: Vec<Point>,
+}
+
+#[derive(Serialize)]
+struct GlobalBinarySnapshot<'a> {
+    snapshot: GlobalSnapshotBody<'a>,
+    parking: &'a ParkingLedger,
+    tiers: &'a TierSim,
+    #[serde(default)]
+    total_agent_slots: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    living_world: Option<LivingWorldBinarySnapshot>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct GlobalBinarySnapshotOwned {
+    snapshot: Snapshot,
+    parking: ParkingLedger,
+    tiers: TierSim,
+    #[serde(default)]
+    total_agent_slots: u32,
+    #[serde(default)]
+    living_world: Option<LivingWorldBinarySnapshot>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct NpcCustodySnapshot {
+    hospital_lifts: Vec<(AgentId, Point)>,
+    subway_lifts: Vec<(AgentId, Point)>,
+    escalators: Vec<(AgentId, crate::hotel_escalator::EscalatorRide)>,
+    trains: Vec<(AgentId, crate::rail::TrainRide)>,
+    #[serde(default)]
+    surface_rails: Vec<(AgentId, crate::surface_rail::SurfaceRailRide)>,
+    #[serde(default)]
+    ferries: Vec<(AgentId, crate::ferry::FerryRide)>,
+    buses: Vec<(AgentId, crate::transit::BusRide)>,
+    airport_links: Vec<(AgentId, crate::AirportLinkRide)>,
+    airport_coaches: Vec<(AgentId, crate::AirportCoachRide)>,
+    airport_trips: Vec<(AgentId, crate::airport::AirportTrip)>,
+    stretchers: Vec<(AgentId, Point)>,
+    laundry_carried: Vec<(AgentId, crate::laundry::LaundryLoad)>,
+    postal_carried: Vec<(AgentId, crate::postal::PostalParcel)>,
+    boarded_vehicles: Vec<(AgentId, u32)>,
+    inventories: Vec<(AgentId, AgentInventoryProfile)>,
+    player_vehicle: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct LivingWorldBinarySnapshot {
+    npc_custody: NpcCustodySnapshot,
+    aff_next_id: u64,
+    affordances: Vec<AdvertisedAffordance>,
+    bb_next_id: u64,
+    blackboard_tickets: Vec<JobTicket>,
+    brains: Vec<(AgentId, AiBrainState)>,
+    utilities: UtilityDistrictState,
+    routine_agents: Vec<(AgentId, AgentRoutineState)>,
+    sound_events: Vec<SoundEvent>,
+    sound_total_emitted: u64,
+    sound_dropped_overflow: u64,
+    memories: Vec<(AgentId, MemoryRing<DEFAULT_MEMORY_CAP>)>,
+    households: Vec<Household>,
+    agent_to_household: Vec<(AgentId, usize)>,
+    home_to_household: Vec<(StoreyPosition, usize)>,
+    workplace_rosters: Vec<(Point, Vec<AgentId>)>,
+    social_relations: Vec<(u64, RichRelationMap)>,
+    reputation_global: i16,
+    reputation_district: Vec<(Point, i16)>,
+    reputation_npc: Vec<(u64, i16)>,
+    accounts_balances: Vec<(AccountId, i64)>,
+    total_cents_issued: i64,
+    total_transfers: u64,
+    bank_deposits: Vec<((Point, AccountId), i64)>,
+    prices: Vec<((Point, ItemKind), u16)>,
+    spoilage_batches: Vec<PerishableBatch>,
+    spoilage_site_stocks: Vec<(Point, Vec<(ItemKind, u16)>)>,
+    spoilage_initial: Vec<(ItemKind, u64)>,
+    spoilage_produced: Vec<(ItemKind, u64)>,
+    spoilage_consumed: Vec<(ItemKind, u64)>,
+    spoilage_spoiled: Vec<(ItemKind, u64)>,
+    waste_bins: Vec<(StoreyPosition, LitterBinState)>,
+    waste_collected: u64,
+    factories: Vec<(Point, OffsiteFactoryState)>,
+    admissions: Vec<(AgentId, ClinicAdmission)>,
+    total_discharged: u64,
+    grocery_sites: Vec<Point>,
+    blocked_grocery_trucks: Vec<Point>,
+    last_economy_tick: u64,
+    utility_districts: Vec<(Point, DistrictUtilityOverride)>,
+    utility_global_reason: Option<UtilityOutageReason>,
+    zone_overrides: Vec<(StoreyPosition, OwnershipZone)>,
+    offense_counts: Vec<(AgentId, u16)>,
+    crime_reports: Vec<CrimeReport>,
+    unseen_thefts: Vec<UnseenTheft>,
+    blockage_ticks: Vec<((AgentId, AgentId), u16)>,
+    animals: Vec<AnimalAgent>,
+    fauna_next_id: u32,
+    pasture_yields: Vec<(Point, PastureYieldTotals)>,
+    #[serde(default)]
+    assemblage_events: Vec<crate::ontology::ActorObjectAssemblage>,
+    #[serde(default)]
+    icatus_minutes: Vec<((AgentId, crate::ontology::IcatusDivision), u64)>,
+    #[serde(default)]
+    isic_value_cents: Vec<(crate::ontology::IsicSection, i64)>,
+}
+
+impl LivingWorldBinarySnapshot {
+    fn from_sandbox(s: &crate::Sandbox) -> Option<Self> {
+        let is_empty = s.npc_custody.hospital_lifts.is_empty()
+            && s.npc_custody.subway_lifts.is_empty()
+            && s.npc_custody.escalators.is_empty()
+            && s.npc_custody.trains.is_empty()
+            && s.npc_custody.surface_rails.is_empty()
+            && s.npc_custody.ferries.is_empty()
+            && s.npc_custody.buses.is_empty()
+            && s.npc_custody.airport_links.is_empty()
+            && s.npc_custody.airport_coaches.is_empty()
+            && s.npc_custody.airport_trips.is_empty()
+            && s.npc_custody.stretchers.is_empty()
+            && s.npc_custody.laundry_carried.is_empty()
+            && s.npc_custody.postal_carried.is_empty()
+            && s.npc_custody.boarded_vehicles.is_empty()
+            && s.npc_custody.inventories.is_empty()
+            && s.npc_custody.player_vehicle.is_none()
+            && s.ai_state.affordances.is_empty()
+            && s.ai_state.blackboard.open_count() == 0
+            && s.ai_state.blackboard.snapshot_parts().1.is_empty()
+            && s.ai_state.brains.is_empty()
+            && s.routines.utilities == UtilityDistrictState::default()
+            && s.routines.agents.is_empty()
+            && s.perception.sound_queue.events().is_empty()
+            && s.perception.sound_queue.total_emitted == 0
+            && s.perception.memories.rings.is_empty()
+            && s.households.households.is_empty()
+            && s.households.agent_to_household.is_empty()
+            && s.households.home_to_household.is_empty()
+            && s.households.workplace_rosters.is_empty()
+            && s.social.relations.is_empty()
+            && s.social.player_reputation.global_score == 0
+            && s.social.player_reputation.per_district.is_empty()
+            && s.social.player_reputation.per_npc.is_empty()
+            && s.economy.accounts.balances.is_empty()
+            && s.economy.accounts.bank_deposits.is_empty()
+            && s.economy.prices.multipliers_bps.is_empty()
+            && s.economy.spoilage.batches.is_empty()
+            && s.economy.spoilage.site_stocks.is_empty()
+            && s.economy.spoilage.initial_seeded.is_empty()
+            && s.economy.spoilage.produced_items.is_empty()
+            && s.economy.spoilage.consumed_items.is_empty()
+            && s.economy.spoilage.spoiled_items.is_empty()
+            && s.economy.waste.bins.is_empty()
+            && s.economy.waste.total_collected == 0
+            && s.economy.production.factories.is_empty()
+            && s.economy.production.admissions.is_empty()
+            && s.economy.grocery_sites.is_empty()
+            && s.economy.blocked_grocery_trucks.is_empty()
+            && s.economy.last_economy_tick == 0
+            && s.utilities_sim.districts.is_empty()
+            && s.utilities_sim.global_reason.is_none()
+            && s.ownership.zone_overrides.is_empty()
+            && s.ownership.offense_counts.is_empty()
+            && s.ownership.crime_reports.is_empty()
+            && s.ownership.unseen_thefts.is_empty()
+            && s.ownership.blockage_ticks.is_empty()
+            && s.fauna.animals.is_empty()
+            && s.pasture_yields.is_empty()
+            && s.ontology.is_empty();
+        if is_empty {
+            return None;
+        }
+        let (aff_next_id, affordances) = s.ai_state.affordances.snapshot_parts();
+        let (bb_next_id, blackboard_tickets) = s.ai_state.blackboard.snapshot_parts();
+        Some(Self {
+            npc_custody: NpcCustodySnapshot {
+                hospital_lifts: s
+                    .npc_custody
+                    .hospital_lifts
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect(),
+                subway_lifts: s
+                    .npc_custody
+                    .subway_lifts
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect(),
+                escalators: s
+                    .npc_custody
+                    .escalators
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect(),
+                trains: s.npc_custody.trains.iter().map(|(&k, &v)| (k, v)).collect(),
+                surface_rails: s
+                    .npc_custody
+                    .surface_rails
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect(),
+                ferries: s
+                    .npc_custody
+                    .ferries
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect(),
+                buses: s.npc_custody.buses.iter().map(|(&k, &v)| (k, v)).collect(),
+                airport_links: s
+                    .npc_custody
+                    .airport_links
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect(),
+                airport_coaches: s
+                    .npc_custody
+                    .airport_coaches
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect(),
+                airport_trips: s
+                    .npc_custody
+                    .airport_trips
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect(),
+                stretchers: s
+                    .npc_custody
+                    .stretchers
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect(),
+                laundry_carried: s
+                    .npc_custody
+                    .laundry_carried
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect(),
+                postal_carried: s
+                    .npc_custody
+                    .postal_carried
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect(),
+                boarded_vehicles: s
+                    .npc_custody
+                    .boarded_vehicles
+                    .iter()
+                    .map(|(&k, &v)| (k, v))
+                    .collect(),
+                inventories: s
+                    .npc_custody
+                    .inventories
+                    .iter()
+                    .map(|(&k, v)| (k, v.clone()))
+                    .collect(),
+                player_vehicle: s.npc_custody.player_vehicle,
+            },
+            aff_next_id,
+            affordances,
+            bb_next_id,
+            blackboard_tickets,
+            brains: s
+                .ai_state
+                .brains
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect(),
+            utilities: s.routines.utilities,
+            routine_agents: s
+                .routines
+                .agents
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect(),
+            sound_events: s.perception.sound_queue.events().to_vec(),
+            sound_total_emitted: s.perception.sound_queue.total_emitted,
+            sound_dropped_overflow: s.perception.sound_queue.dropped_overflow,
+            memories: s
+                .perception
+                .memories
+                .rings
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect(),
+            households: s.households.households.clone(),
+            agent_to_household: s
+                .households
+                .agent_to_household
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            home_to_household: s
+                .households
+                .home_to_household
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            workplace_rosters: s
+                .households
+                .workplace_rosters
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect(),
+            social_relations: s
+                .social
+                .relations
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect(),
+            reputation_global: s.social.player_reputation.global_score,
+            reputation_district: s
+                .social
+                .player_reputation
+                .per_district
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            reputation_npc: s
+                .social
+                .player_reputation
+                .per_npc
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            accounts_balances: s
+                .economy
+                .accounts
+                .balances
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            total_cents_issued: s.economy.accounts.total_cents_issued,
+            total_transfers: s.economy.accounts.total_transfers,
+            bank_deposits: s
+                .economy
+                .accounts
+                .bank_deposits
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            prices: s
+                .economy
+                .prices
+                .multipliers_bps
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            spoilage_batches: s.economy.spoilage.batches.clone(),
+            spoilage_site_stocks: s
+                .economy
+                .spoilage
+                .site_stocks
+                .iter()
+                .map(|(&site, m)| (site, m.iter().map(|(&it, &q)| (it, q)).collect()))
+                .collect(),
+            spoilage_initial: s
+                .economy
+                .spoilage
+                .initial_seeded
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            spoilage_produced: s
+                .economy
+                .spoilage
+                .produced_items
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            spoilage_consumed: s
+                .economy
+                .spoilage
+                .consumed_items
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            spoilage_spoiled: s
+                .economy
+                .spoilage
+                .spoiled_items
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            waste_bins: s.economy.waste.bins.iter().map(|(&k, &v)| (k, v)).collect(),
+            waste_collected: s.economy.waste.total_collected,
+            factories: s
+                .economy
+                .production
+                .factories
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect(),
+            admissions: s
+                .economy
+                .production
+                .admissions
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            total_discharged: s.economy.production.total_discharged,
+            grocery_sites: s.economy.grocery_sites.clone(),
+            blocked_grocery_trucks: s.economy.blocked_grocery_trucks.clone(),
+            last_economy_tick: s.economy.last_economy_tick,
+            utility_districts: s
+                .utilities_sim
+                .districts
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            utility_global_reason: s.utilities_sim.global_reason,
+            zone_overrides: s
+                .ownership
+                .zone_overrides
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            offense_counts: s
+                .ownership
+                .offense_counts
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            crime_reports: s.ownership.crime_reports.clone(),
+            unseen_thefts: s.ownership.unseen_thefts.clone(),
+            blockage_ticks: s
+                .ownership
+                .blockage_ticks
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            animals: s.fauna.animals.clone(),
+            fauna_next_id: s.fauna.next_id(),
+            pasture_yields: s.pasture_yields.iter().map(|(&k, &v)| (k, v)).collect(),
+            assemblage_events: s.ontology.assemblage_events.iter().cloned().collect(),
+            icatus_minutes: s
+                .ontology
+                .icatus_minutes
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+            isic_value_cents: s
+                .ontology
+                .isic_value_cents
+                .iter()
+                .map(|(&k, &v)| (k, v))
+                .collect(),
+        })
+    }
+
+    fn apply_to_sandbox(self, s: &mut crate::Sandbox) {
+        s.npc_custody = NpcSubsystemCustody {
+            hospital_lifts: self.npc_custody.hospital_lifts.into_iter().collect(),
+            subway_lifts: self.npc_custody.subway_lifts.into_iter().collect(),
+            escalators: self.npc_custody.escalators.into_iter().collect(),
+            trains: self.npc_custody.trains.into_iter().collect(),
+            surface_rails: self.npc_custody.surface_rails.into_iter().collect(),
+            ferries: self.npc_custody.ferries.into_iter().collect(),
+            buses: self.npc_custody.buses.into_iter().collect(),
+            airport_links: self.npc_custody.airport_links.into_iter().collect(),
+            airport_coaches: self.npc_custody.airport_coaches.into_iter().collect(),
+            airport_trips: self.npc_custody.airport_trips.into_iter().collect(),
+            stretchers: self.npc_custody.stretchers.into_iter().collect(),
+            laundry_carried: self.npc_custody.laundry_carried.into_iter().collect(),
+            postal_carried: self.npc_custody.postal_carried.into_iter().collect(),
+            boarded_vehicles: self.npc_custody.boarded_vehicles.into_iter().collect(),
+            inventories: self.npc_custody.inventories.into_iter().collect(),
+            player_vehicle: self.npc_custody.player_vehicle,
+        };
+        s.ai_state
+            .affordances
+            .restore_parts(self.aff_next_id, self.affordances);
+        s.ai_state
+            .blackboard
+            .restore_parts(self.bb_next_id, self.blackboard_tickets);
+        s.ai_state.brains = self.brains.into_iter().collect();
+        s.routines.utilities = self.utilities;
+        s.routines.agents = self.routine_agents.into_iter().collect();
+        s.perception.sound_queue.restore(
+            self.sound_events,
+            self.sound_total_emitted,
+            self.sound_dropped_overflow,
+        );
+        s.perception.memories.rings = self.memories.into_iter().collect();
+        s.households.households = self.households;
+        s.households.agent_to_household = self.agent_to_household.into_iter().collect();
+        s.households.home_to_household = self.home_to_household.into_iter().collect();
+        s.households.workplace_rosters = self.workplace_rosters.into_iter().collect();
+        s.social.relations = self.social_relations.into_iter().collect();
+        s.social.player_reputation.global_score = self.reputation_global;
+        s.social.player_reputation.per_district = self.reputation_district.into_iter().collect();
+        s.social.player_reputation.per_npc = self.reputation_npc.into_iter().collect();
+        s.economy.accounts.balances = self.accounts_balances.into_iter().collect();
+        s.economy.accounts.total_cents_issued = self.total_cents_issued;
+        s.economy.accounts.total_transfers = self.total_transfers;
+        s.economy.accounts.bank_deposits = self.bank_deposits.into_iter().collect();
+        s.economy.prices.multipliers_bps = self.prices.into_iter().collect();
+        s.economy.spoilage.batches = self.spoilage_batches;
+        s.economy.spoilage.site_stocks = self
+            .spoilage_site_stocks
+            .into_iter()
+            .map(|(site, vec)| (site, vec.into_iter().collect()))
+            .collect();
+        s.economy.spoilage.initial_seeded = self.spoilage_initial.into_iter().collect();
+        s.economy.spoilage.produced_items = self.spoilage_produced.into_iter().collect();
+        s.economy.spoilage.consumed_items = self.spoilage_consumed.into_iter().collect();
+        s.economy.spoilage.spoiled_items = self.spoilage_spoiled.into_iter().collect();
+        s.economy.waste.bins = self.waste_bins.into_iter().collect();
+        s.economy.waste.total_collected = self.waste_collected;
+        s.economy.production.factories = self.factories.into_iter().collect();
+        s.economy.production.admissions = self.admissions.into_iter().collect();
+        s.economy.production.total_discharged = self.total_discharged;
+        s.economy.grocery_sites = self.grocery_sites;
+        s.economy.blocked_grocery_trucks = self.blocked_grocery_trucks;
+        s.economy.last_economy_tick = self.last_economy_tick;
+        s.utilities_sim.districts = self.utility_districts.into_iter().collect();
+        s.utilities_sim.global_reason = self.utility_global_reason;
+        s.ownership.zone_overrides = self.zone_overrides.into_iter().collect();
+        s.ownership.offense_counts = self.offense_counts.into_iter().collect();
+        s.ownership.crime_reports = self.crime_reports;
+        s.ownership.unseen_thefts = self.unseen_thefts;
+        s.ownership.blockage_ticks = self.blockage_ticks.into_iter().collect();
+        s.fauna.restore(self.animals, self.fauna_next_id);
+        s.pasture_yields = self.pasture_yields.into_iter().collect();
+        s.ontology.assemblage_events = self.assemblage_events.into_iter().collect();
+        while s.ontology.assemblage_events.len() > crate::ontology::MAX_ASSEMBLAGE_LOG {
+            s.ontology.assemblage_events.pop_front();
+        }
+        s.ontology.icatus_minutes = self.icatus_minutes.into_iter().collect();
+        s.ontology.isic_value_cents = self.isic_value_cents.into_iter().collect();
+    }
+}
+
+/// Borrowing global snapshot body (contains only non-chunked metadata; chunked edits
+/// and SoA agents live in dirty `16x16` blocks).
+#[derive(Serialize)]
+struct GlobalSnapshotBody<'a> {
+    schema_version: u32,
+    generator_version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    world_features: Option<crate::save::SavedWorldFeatures>,
+    seed: u64,
+    player: Point,
+    #[serde(skip_serializing_if = "is_ground_floor")]
+    player_level: i8,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    bed_rest: Option<crate::BedRest>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home_activity: Option<crate::home_activity::HomeActivityUse>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stretcher_edits: Vec<crate::stretcher::StretcherEdit>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hospital_lifts: Vec<crate::hospital_lift::LiftEdit>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    subway_lifts: Vec<crate::subway_lift::SubwayLiftEdit>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    escalator_ride: Option<crate::hotel_escalator::EscalatorRide>,
+    #[serde(skip_serializing_if = "crate::transit::TransitSnapshot::is_empty")]
+    transit: crate::transit::TransitSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    train_ride: Option<crate::rail::TrainRide>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    surface_rail_ride: Option<crate::surface_rail::SurfaceRailRide>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ferry_ride: Option<crate::ferry::FerryRide>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    airport_trip: Option<crate::AirportTrip>,
+    #[serde(skip_serializing_if = "crate::airport_link::AirportLinkSnapshot::is_empty")]
+    airport_link: crate::airport_link::AirportLinkSnapshot,
+    #[serde(skip_serializing_if = "crate::airport_coach_service::AirportCoachSnapshot::is_empty")]
+    airport_coach: crate::airport_coach_service::AirportCoachSnapshot,
+    #[serde(skip_serializing_if = "crate::postal::PostalSnapshot::is_empty")]
+    postal: crate::postal::PostalSnapshot,
+    #[serde(skip_serializing_if = "crate::laundry::LaundrySnapshot::is_empty")]
+    laundry: crate::laundry::LaundrySnapshot,
+    #[serde(skip_serializing_if = "crate::library_print::LibraryPrintSnapshot::is_empty")]
+    library_print: crate::library_print::LibraryPrintSnapshot,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    desk_documents: Vec<(StoreyPosition, crate::home_activity::DeskDocument)>,
+    opened_doors: Vec<Point>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    opened_storey_doors: Vec<StoreyPosition>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    changed_door_locks: Vec<StoreyPosition>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    hotel_stays: Vec<crate::hotel_reception::HotelStay>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    closed_curtains: Vec<StoreyPosition>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    televisions: Vec<crate::television::TelevisionEdit>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    radios: Vec<crate::radio::RadioEdit>,
+    #[serde(skip_serializing_if = "crate::clock::ClockSnapshot::is_default")]
+    clock: crate::clock::ClockSnapshot,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    plant_moves: Vec<crate::houseplants::PlantEdit>,
+    emptied_caches: Vec<Point>,
+    relay_active: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    seen_hall_rooms: Vec<crate::hall_discovery::SeenHallRooms>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stock: Option<StockSnapshot>,
+    #[serde(skip_serializing_if = "crate::inhabitants::LifeState::is_empty")]
+    life: &'a crate::inhabitants::LifeState,
+    #[serde(skip_serializing_if = "crate::world_time::TickPhase::is_zero")]
+    tick_phase: crate::world_time::TickPhase,
+    #[serde(skip_serializing_if = "crate::weather::WeatherSnapshot::is_default")]
+    weather: crate::weather::WeatherSnapshot,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned_legacy_building: Option<Point>,
+}
+
+fn is_ground_floor(level: &i8) -> bool {
+    *level == 0
+}
+
+#[inline]
+pub fn block_coord(p: Point) -> (i32, i32) {
+    (
+        p.x.div_euclid(SAVE_BLOCK_SIZE),
+        p.y.div_euclid(SAVE_BLOCK_SIZE),
+    )
+}
+
+#[inline]
+fn write_u8(out: &mut Vec<u8>, v: u8) {
+    out.push(v);
+}
+
+#[inline]
+fn write_i8(out: &mut Vec<u8>, v: i8) {
+    out.push(v as u8);
+}
+
+#[inline]
+fn write_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn write_i16(out: &mut Vec<u8>, v: i16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn write_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn write_i32(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[inline]
+fn write_u64(out: &mut Vec<u8>, v: u64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+struct Cursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn take(&mut self, n: usize) -> Result<&'a [u8], SaveError> {
+        let end = self
+            .pos
+            .checked_add(n)
+            .ok_or_else(|| SaveError::Binary("binary offset overflow".into()))?;
+        if end > self.bytes.len() {
+            return Err(SaveError::Binary("unexpected EOF in binary save".into()));
+        }
+        let slice = &self.bytes[self.pos..end];
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, SaveError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn read_i8(&mut self) -> Result<i8, SaveError> {
+        Ok(self.take(1)?[0] as i8)
+    }
+
+    fn read_u16(&mut self) -> Result<u16, SaveError> {
+        let b: [u8; 2] = self
+            .take(2)?
+            .try_into()
+            .map_err(|_| SaveError::Binary("invalid u16".into()))?;
+        Ok(u16::from_le_bytes(b))
+    }
+
+    fn read_i16(&mut self) -> Result<i16, SaveError> {
+        let b: [u8; 2] = self
+            .take(2)?
+            .try_into()
+            .map_err(|_| SaveError::Binary("invalid i16".into()))?;
+        Ok(i16::from_le_bytes(b))
+    }
+
+    fn read_u32(&mut self) -> Result<u32, SaveError> {
+        let b: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| SaveError::Binary("invalid u32".into()))?;
+        Ok(u32::from_le_bytes(b))
+    }
+
+    fn read_i32(&mut self) -> Result<i32, SaveError> {
+        let b: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| SaveError::Binary("invalid i32".into()))?;
+        Ok(i32::from_le_bytes(b))
+    }
+
+    fn read_u64(&mut self) -> Result<u64, SaveError> {
+        let b: [u8; 8] = self
+            .take(8)?
+            .try_into()
+            .map_err(|_| SaveError::Binary("invalid u64".into()))?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    fn read_hash(&mut self) -> Result<[u8; 32], SaveError> {
+        self.take(32)?
+            .try_into()
+            .map_err(|_| SaveError::Binary("invalid hash".into()))
+    }
+}
+
+fn compress_deflate_into(
+    comp_opt: &mut Option<Compress>,
+    raw: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<(), SaveError> {
+    out.clear();
+    // Small sparse chunk blocks (< 512 B) pay more CPU zeroing miniz_oxide's 64 KiB LZ77
+    // dictionary than the ~90 B saved. Emit a standard RFC-1951 stored deflate block directly.
+    if raw.len() < 512 {
+        let len = raw.len() as u16;
+        out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&(!len).to_le_bytes());
+        out.extend_from_slice(raw);
+        return Ok(());
+    }
+    let comp = comp_opt.get_or_insert_with(|| Compress::new(Compression::fast(), false));
+    comp.reset();
+    out.reserve(raw.len() + 64);
+    loop {
+        let consumed = comp.total_in() as usize;
+        if out.len() == out.capacity() {
+            out.reserve(raw.len().saturating_sub(consumed).max(64) + 64);
+        }
+        let status = comp
+            .compress_vec(&raw[consumed..], out, FlushCompress::Finish)
+            .map_err(|e| SaveError::Binary(format!("deflate write failed: {e}")))?;
+        match status {
+            Status::StreamEnd => return Ok(()),
+            Status::Ok | Status::BufError => {
+                if consumed == raw.len() && out.len() == out.capacity() {
+                    out.reserve(64);
+                }
+            }
+        }
+    }
+}
+
+fn compress_deflate(raw: &[u8]) -> Result<Vec<u8>, SaveError> {
+    let mut enc = DeflateEncoder::new(Vec::with_capacity(raw.len() / 2 + 32), Compression::fast());
+    enc.write_all(raw)
+        .map_err(|e| SaveError::Binary(format!("deflate write failed: {e}")))?;
+    enc.finish()
+        .map_err(|e| SaveError::Binary(format!("deflate finish failed: {e}")))
+}
+
+fn decompress_deflate(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>, SaveError> {
+    if expected_len > MAX_BLOCK_UNCOMPRESSED_BYTES {
+        return Err(SaveError::Binary(
+            "decompressed block exceeds size limit".into(),
+        ));
+    }
+    let dec = DeflateDecoder::new(compressed);
+    let mut limited = dec.take(MAX_BLOCK_UNCOMPRESSED_BYTES as u64 + 1);
+    let mut out = Vec::with_capacity(expected_len.min(1024 * 1024));
+    limited
+        .read_to_end(&mut out)
+        .map_err(|e| SaveError::Binary(format!("deflate decode failed: {e}")))?;
+    if out.len() != expected_len {
+        return Err(SaveError::Binary(format!(
+            "decompressed length mismatch: expected {expected_len}, got {}",
+            out.len()
+        )));
+    }
+    Ok(out)
+}
+
+fn encode_chunk_block_into(
+    tiles: Option<&DirtyTileBlock>,
+    agent_indices: &[(i32, i32, u32)],
+    agents: &AgentStore,
+    raw: &mut Vec<u8>,
+) {
+    raw.clear();
+    if let Some(t) = tiles {
+        write_u32(raw, t.opened_doors.len() as u32);
+        for &p in &t.opened_doors {
+            write_i32(raw, p.x);
+            write_i32(raw, p.y);
+        }
+        write_u32(raw, t.opened_storey_doors.len() as u32);
+        for &pos in &t.opened_storey_doors {
+            write_i32(raw, pos.point.x);
+            write_i32(raw, pos.point.y);
+            write_i8(raw, pos.level);
+        }
+        write_u32(raw, t.changed_door_locks.len() as u32);
+        for &pos in &t.changed_door_locks {
+            write_i32(raw, pos.point.x);
+            write_i32(raw, pos.point.y);
+            write_i8(raw, pos.level);
+        }
+        write_u32(raw, t.closed_curtains.len() as u32);
+        for &pos in &t.closed_curtains {
+            write_i32(raw, pos.point.x);
+            write_i32(raw, pos.point.y);
+            write_i8(raw, pos.level);
+        }
+        write_u32(raw, t.emptied_caches.len() as u32);
+        for &p in &t.emptied_caches {
+            write_i32(raw, p.x);
+            write_i32(raw, p.y);
+        }
+    } else {
+        for _ in 0..5 {
+            write_u32(raw, 0);
+        }
+    }
+    write_u32(raw, agent_indices.len() as u32);
+    for &(_, _, idx_u32) in agent_indices {
+        let idx = idx_u32 as usize;
+        let k = &agents.kinematics[idx];
+        let w = &agents.warm[idx];
+        let id = AgentId(idx_u32);
+        let n = agents.needs_of(id);
+        let cond = agents.conditions_of(id);
+        // 4 B exact slot id
+        write_u32(raw, idx_u32);
+        // 32 B kinematic
+        write_i32(raw, k.pos_x);
+        write_i32(raw, k.pos_y);
+        write_i16(raw, k.sub_x);
+        write_i16(raw, k.sub_y);
+        write_i16(raw, k.vel_x);
+        write_i16(raw, k.vel_y);
+        write_i32(raw, k.goal_x);
+        write_i32(raw, k.goal_y);
+        write_i8(raw, k.level);
+        write_u8(raw, k.facing);
+        write_u8(raw, k.tier);
+        write_u8(raw, k.activity);
+        write_u8(raw, k.blocked_ticks);
+        write_u8(raw, k.hold);
+        write_u16(raw, k.flags);
+        // 24 B warm
+        write_u64(raw, w.stable_id);
+        write_u8(raw, w.hunger);
+        write_u8(raw, w.fatigue);
+        write_u8(raw, w.temperament);
+        write_u8(raw, w.age_years);
+        write_u16(raw, w.carrying);
+        write_u16(raw, w.flags);
+        write_u32(raw, w.meals);
+        write_u32(raw, w.jobs);
+        // 10 B cold needs + condition flags
+        write_u8(raw, n.hunger);
+        write_u8(raw, n.thirst);
+        write_u8(raw, n.fatigue);
+        write_u8(raw, n.warmth);
+        write_u8(raw, n.hygiene);
+        write_u8(raw, n.health);
+        write_u8(raw, n.stress);
+        write_u8(raw, n.morale);
+        write_u16(raw, cond.0);
+        // Sparse cold: bag
+        let bag = agents.bag_of(id);
+        write_u16(raw, bag.len() as u16);
+        for stack in bag {
+            write_u16(raw, item_to_u16(stack.item));
+            write_u16(raw, stack.quantity);
+        }
+        // Sparse cold: work order
+        if let Some(order) = agents.work_order(id) {
+            write_u8(raw, 1);
+            write_i32(raw, order.target.point.x);
+            write_i32(raw, order.target.point.y);
+            write_i8(raw, order.target.level);
+            write_u64(raw, order.started_tick);
+            write_u64(raw, order.due_tick);
+            write_u16(raw, order.work_buffer.len() as u16);
+            for stack in &order.work_buffer {
+                write_u16(raw, item_to_u16(stack.item));
+                write_u16(raw, stack.quantity);
+            }
+        } else {
+            write_u8(raw, 0);
+        }
+        // Sparse cold: relations (capped <= 32)
+        if let Some(rel) = agents.relations_of(id) {
+            write_u8(raw, rel.len() as u8);
+            for edge in rel.edges() {
+                write_u64(raw, edge.other_id);
+                write_u32(raw, edge.greetings);
+                write_u64(raw, edge.last_tick);
+                write_u8(raw, u8::from(edge.same_household));
+            }
+        } else {
+            write_u8(raw, 0);
+        }
+        // Sparse cold: episodic memories
+        if let Some(mems) = agents.memories_of_raw(id) {
+            write_u16(raw, mems.len() as u16);
+            for m in mems {
+                write_u64(raw, m.tick);
+                write_i32(raw, m.place_x);
+                write_i32(raw, m.place_y);
+                write_u64(raw, m.subject_id);
+                write_u8(raw, m.kind);
+                write_u8(raw, m.salience);
+            }
+        } else {
+            write_u16(raw, 0);
+        }
+        // Sparse cold: cached path
+        if let Some(path) = agents.path_of(id) {
+            write_u8(raw, 1);
+            write_u16(raw, path.cursor);
+            write_u8(raw, path.blocked_ticks);
+            write_u64(raw, path.nav_epoch);
+            write_i32(raw, path.goal.point.x);
+            write_i32(raw, path.goal.point.y);
+            write_i8(raw, path.goal.level);
+            write_u16(raw, path.waypoints.len() as u16);
+            for wp in &path.waypoints {
+                write_i32(raw, wp.point.x);
+                write_i32(raw, wp.point.y);
+                write_i8(raw, wp.level);
+            }
+        } else {
+            write_u8(raw, 0);
+        }
+    }
+}
+
+struct DecodedAgent {
+    slot_id: u32,
+    kinematic: AgentKinematic,
+    warm: AgentWarm,
+    needs: NeedsPacked,
+    conditions: ConditionFlags,
+    bag: SmallVec<[ItemStack; 4]>,
+    order: Option<WorkOrder>,
+    rels: Vec<(u64, u32, u64, bool)>,
+    memories: Vec<AgentMemory>,
+    cold_path: Option<AgentColdPath>,
+}
+
+struct DecodedChunk {
+    opened_doors: Vec<Point>,
+    opened_storey_doors: Vec<StoreyPosition>,
+    changed_door_locks: Vec<StoreyPosition>,
+    closed_curtains: Vec<StoreyPosition>,
+    emptied_caches: Vec<Point>,
+    agents: Vec<DecodedAgent>,
+}
+
+fn decode_chunk_block(block: &LazyChunkBlock) -> Result<DecodedChunk, SaveError> {
+    let raw = decompress_deflate(&block.compressed_bytes, block.uncompressed_len as usize)?;
+    if *blake3::hash(&raw).as_bytes() != block.chunk_blake3 {
+        return Err(SaveError::CorruptChecksum);
+    }
+    let mut cur = Cursor::new(&raw);
+
+    let doors_n = cur.read_u32()? as usize;
+    let mut opened_doors = Vec::with_capacity(doors_n.min(4096));
+    for _ in 0..doors_n {
+        let p = Point::new(cur.read_i32()?, cur.read_i32()?);
+        if !p.in_bounds() {
+            return Err(SaveError::OutOfBounds(p));
+        }
+        opened_doors.push(p);
+    }
+
+    let storey_doors_n = cur.read_u32()? as usize;
+    let mut opened_storey_doors = Vec::with_capacity(storey_doors_n.min(4096));
+    for _ in 0..storey_doors_n {
+        let p = Point::new(cur.read_i32()?, cur.read_i32()?);
+        let level = cur.read_i8()?;
+        if !p.in_bounds() {
+            return Err(SaveError::OutOfBounds(p));
+        }
+        opened_storey_doors.push(StoreyPosition { point: p, level });
+    }
+
+    let locks_n = cur.read_u32()? as usize;
+    let mut changed_door_locks = Vec::with_capacity(locks_n.min(4096));
+    for _ in 0..locks_n {
+        let p = Point::new(cur.read_i32()?, cur.read_i32()?);
+        let level = cur.read_i8()?;
+        if !p.in_bounds() {
+            return Err(SaveError::OutOfBounds(p));
+        }
+        changed_door_locks.push(StoreyPosition { point: p, level });
+    }
+
+    let curtains_n = cur.read_u32()? as usize;
+    let mut closed_curtains = Vec::with_capacity(curtains_n.min(4096));
+    for _ in 0..curtains_n {
+        let p = Point::new(cur.read_i32()?, cur.read_i32()?);
+        let level = cur.read_i8()?;
+        if !p.in_bounds() {
+            return Err(SaveError::OutOfBounds(p));
+        }
+        closed_curtains.push(StoreyPosition { point: p, level });
+    }
+
+    let caches_n = cur.read_u32()? as usize;
+    let mut emptied_caches = Vec::with_capacity(caches_n.min(4096));
+    for _ in 0..caches_n {
+        let p = Point::new(cur.read_i32()?, cur.read_i32()?);
+        if !p.in_bounds() {
+            return Err(SaveError::OutOfBounds(p));
+        }
+        emptied_caches.push(p);
+    }
+
+    let agents_n = cur.read_u32()? as usize;
+    if agents_n > crate::agents::MAX_SIM_AGENTS {
+        return Err(SaveError::Binary("chunk agent count exceeds cap".into()));
+    }
+    let mut agents = Vec::with_capacity(agents_n);
+    for _ in 0..agents_n {
+        let slot_id = cur.read_u32()?;
+        let k = AgentKinematic {
+            pos_x: cur.read_i32()?,
+            pos_y: cur.read_i32()?,
+            sub_x: cur.read_i16()?,
+            sub_y: cur.read_i16()?,
+            vel_x: cur.read_i16()?,
+            vel_y: cur.read_i16()?,
+            goal_x: cur.read_i32()?,
+            goal_y: cur.read_i32()?,
+            level: cur.read_i8()?,
+            facing: cur.read_u8()?,
+            tier: cur.read_u8()?,
+            activity: cur.read_u8()?,
+            blocked_ticks: cur.read_u8()?,
+            hold: cur.read_u8()?,
+            flags: cur.read_u16()?,
+        };
+        if !Point::new(k.pos_x, k.pos_y).in_bounds() {
+            return Err(SaveError::OutOfBounds(Point::new(k.pos_x, k.pos_y)));
+        }
+        let w = AgentWarm {
+            stable_id: cur.read_u64()?,
+            hunger: cur.read_u8()?,
+            fatigue: cur.read_u8()?,
+            temperament: cur.read_u8()?,
+            age_years: cur.read_u8()?,
+            carrying: cur.read_u16()?,
+            flags: cur.read_u16()?,
+            meals: cur.read_u32()?,
+            jobs: cur.read_u32()?,
+        };
+        if w.carrying != AgentWarm::CARRY_NONE && item_from_u16(w.carrying).is_none() {
+            return Err(SaveError::Binary("invalid carried item code".into()));
+        }
+        let needs = NeedsPacked {
+            hunger: cur.read_u8()?,
+            thirst: cur.read_u8()?,
+            fatigue: cur.read_u8()?,
+            warmth: cur.read_u8()?,
+            hygiene: cur.read_u8()?,
+            health: cur.read_u8()?,
+            stress: cur.read_u8()?,
+            morale: cur.read_u8()?,
+        };
+        let conditions = ConditionFlags(cur.read_u16()?);
+        let bag_len = usize::from(cur.read_u16()?);
+        let mut bag = SmallVec::with_capacity(bag_len.min(16));
+        for _ in 0..bag_len {
+            let code = cur.read_u16()?;
+            let item =
+                item_from_u16(code).ok_or_else(|| SaveError::Binary("invalid bag item".into()))?;
+            let quantity = cur.read_u16()?;
+            bag.push(ItemStack { item, quantity });
+        }
+        let has_order = cur.read_u8()?;
+        let order = if has_order == 1 {
+            let target = StoreyPosition {
+                point: Point::new(cur.read_i32()?, cur.read_i32()?),
+                level: cur.read_i8()?,
+            };
+            let started_tick = cur.read_u64()?;
+            let due_tick = cur.read_u64()?;
+            let buf_len = usize::from(cur.read_u16()?);
+            let mut work_buffer = SmallVec::with_capacity(buf_len.min(8));
+            for _ in 0..buf_len {
+                let code = cur.read_u16()?;
+                let item = item_from_u16(code)
+                    .ok_or_else(|| SaveError::Binary("invalid work buffer item".into()))?;
+                let quantity = cur.read_u16()?;
+                work_buffer.push(ItemStack { item, quantity });
+            }
+            Some(WorkOrder {
+                target,
+                started_tick,
+                due_tick,
+                work_buffer,
+            })
+        } else {
+            None
+        };
+        let rel_len = usize::from(cur.read_u8()?);
+        if rel_len > crate::agents::relations::MAX_RELATIONS_PER_AGENT {
+            return Err(SaveError::Binary("relation count exceeds cap".into()));
+        }
+        let mut rels = Vec::with_capacity(rel_len);
+        for _ in 0..rel_len {
+            let other_id = cur.read_u64()?;
+            let greetings = cur.read_u32()?;
+            let last_tick = cur.read_u64()?;
+            let same_household = cur.read_u8()? != 0;
+            rels.push((other_id, greetings, last_tick, same_household));
+        }
+        let mem_len = usize::from(cur.read_u16()?);
+        let mut memories = Vec::with_capacity(mem_len.min(32));
+        for _ in 0..mem_len {
+            memories.push(AgentMemory {
+                tick: cur.read_u64()?,
+                place_x: cur.read_i32()?,
+                place_y: cur.read_i32()?,
+                subject_id: cur.read_u64()?,
+                kind: cur.read_u8()?,
+                salience: cur.read_u8()?,
+            });
+        }
+        let has_path = cur.read_u8()?;
+        let cold_path = if has_path == 1 {
+            let cursor = cur.read_u16()?;
+            let blocked_ticks = cur.read_u8()?;
+            let nav_epoch = cur.read_u64()?;
+            let goal = StoreyPosition {
+                point: Point::new(cur.read_i32()?, cur.read_i32()?),
+                level: cur.read_i8()?,
+            };
+            let wp_len = usize::from(cur.read_u16()?);
+            let mut waypoints = SmallVec::with_capacity(wp_len.min(32));
+            for _ in 0..wp_len {
+                waypoints.push(StoreyPosition {
+                    point: Point::new(cur.read_i32()?, cur.read_i32()?),
+                    level: cur.read_i8()?,
+                });
+            }
+            Some(AgentColdPath {
+                waypoints,
+                cursor,
+                blocked_ticks,
+                nav_epoch,
+                goal,
+            })
+        } else {
+            None
+        };
+        agents.push(DecodedAgent {
+            slot_id,
+            kinematic: k,
+            warm: w,
+            needs,
+            conditions,
+            bag,
+            order,
+            rels,
+            memories,
+            cold_path,
+        });
+    }
+    if cur.pos != raw.len() {
+        return Err(SaveError::Binary("trailing bytes in chunk block".into()));
+    }
+    Ok(DecodedChunk {
+        opened_doors,
+        opened_storey_doors,
+        changed_door_locks,
+        closed_curtains,
+        emptied_caches,
+        agents,
+    })
+}
+
+impl crate::Sandbox {
+    /// Serialize the entire world state directly from `&self` (zero `self.life.clone()`)
+    /// into a compressed `SLSAVE01` binary envelope with dirty-only `16x16` chunk blocks
+    /// and BLAKE3 integrity checksums.
+    pub fn to_binary(&self) -> Result<Vec<u8>, SaveError> {
+        let stock = self.stock_snapshot();
+        let default_recipe = crate::stock::RecipeVersion::for_version(self.generation_version());
+        let body = GlobalSnapshotBody {
+            schema_version: SAVE_SCHEMA_VERSION,
+            generator_version: self.generation_version(),
+            world_features: self.saved_world_features(),
+            seed: self.seed(),
+            player: self.player,
+            player_level: self.player_level(),
+            bed_rest: self.player_bed_rest(),
+            home_activity: self.player_home_activity(),
+            stretcher_edits: self.stretcher_edits(),
+            hospital_lifts: self.hospital_lift_edits(),
+            subway_lifts: self.subway_lift_edits(),
+            escalator_ride: match self.activity {
+                crate::PlayerActivity::Escalator(ride) => Some(ride),
+                _ => None,
+            },
+            transit: self.transit.snapshot(match self.activity {
+                crate::PlayerActivity::Bus(ride) => Some(ride),
+                _ => None,
+            }),
+            train_ride: match self.activity {
+                crate::PlayerActivity::Train(ride) => Some(ride),
+                _ => None,
+            },
+            surface_rail_ride: match self.activity {
+                crate::PlayerActivity::SurfaceRail(ride) => Some(ride),
+                _ => None,
+            },
+            ferry_ride: match self.activity {
+                crate::PlayerActivity::Ferry(ride) => Some(ride),
+                _ => None,
+            },
+            airport_trip: self.airport_trip,
+            airport_link: self.airport_link.snapshot(match self.activity {
+                crate::PlayerActivity::AirportLink(ride) => Some(ride),
+                _ => None,
+            }),
+            airport_coach: self.airport_coach_service.snapshot(match self.activity {
+                crate::PlayerActivity::AirportCoach(ride) => Some(ride),
+                _ => None,
+            }),
+            postal: self.postal.snapshot(),
+            laundry: self.laundry.snapshot(),
+            library_print: self.library_print.snapshot(),
+            desk_documents: self
+                .desk_documents
+                .iter()
+                .map(|(&a, d)| (a, d.clone()))
+                .collect(),
+            opened_doors: self.opened_doors.iter().copied().collect(),
+            opened_storey_doors: self.opened_storey_doors.iter().copied().collect(),
+            changed_door_locks: self.changed_door_locks.iter().copied().collect(),
+            hotel_stays: self.hotel_stays().collect(),
+            closed_curtains: self.closed_curtains.iter().copied().collect(),
+            televisions: self
+                .televisions
+                .iter()
+                .map(|(&at, &state)| crate::television::TelevisionEdit { at, state })
+                .collect(),
+            radios: self.radio_edits(),
+            clock: self.clock_snapshot(),
+            plant_moves: self.plants.snapshot(),
+            emptied_caches: self.emptied_caches.iter().copied().collect(),
+            relay_active: self.relay_active,
+            seen_hall_rooms: self
+                .seen_hall_rooms
+                .iter()
+                .map(|(at, &mask)| crate::hall_discovery::SeenHallRooms {
+                    entrance: at.point,
+                    level: at.level,
+                    mask,
+                })
+                .collect(),
+            stock: (!stock.is_empty(default_recipe)).then_some(stock),
+            life: &self.life,
+            tick_phase: self.tick_phase,
+            weather: self.weather.snapshot(),
+            pinned_legacy_building: self.pinned_legacy_building,
+        };
+        let global_env = GlobalBinarySnapshot {
+            snapshot: body,
+            parking: &self.parking,
+            tiers: &self.tiers,
+            total_agent_slots: self.agents.slot_len() as u32,
+            living_world: LivingWorldBinarySnapshot::from_sandbox(self),
+        };
+        let global_raw = serde_json::to_vec(&global_env)?;
+        let global_hash = *blake3::hash(&global_raw).as_bytes();
+        let global_compressed = compress_deflate(&global_raw)?;
+
+        // Partition SoA agents into 16x16 blocks (tile edits are validated in GlobalSnapshotBody).
+        let tile_blocks: FxHashMap<(i32, i32), DirtyTileBlock> = FxHashMap::default();
+
+        let mut agent_entries: Vec<(i32, i32, u32)> = Vec::with_capacity(self.agents.len());
+        for (idx, k) in self.agents.kinematics.iter().enumerate() {
+            if k.flags & FLAG_ALIVE == 0 {
+                continue;
+            }
+            let (bx, by) = block_coord(Point::new(k.pos_x, k.pos_y));
+            agent_entries.push((bx, by, idx as u32));
+        }
+        agent_entries.sort_unstable_by_key(|&(bx, by, _)| (bx, by));
+
+        // Build contiguous slice spans into `agent_entries` (+ any tile-only blocks).
+        let mut block_spans: Vec<((i32, i32), usize, usize)> = Vec::new();
+        let mut i = 0usize;
+        while i < agent_entries.len() {
+            let (bx, by, _) = agent_entries[i];
+            let start = i;
+            i += 1;
+            while i < agent_entries.len() && agent_entries[i].0 == bx && agent_entries[i].1 == by {
+                i += 1;
+            }
+            block_spans.push(((bx, by), start, i));
+        }
+        for &coord in tile_blocks.keys() {
+            if block_spans
+                .binary_search_by_key(&coord, |&(c, _, _)| c)
+                .is_err()
+            {
+                block_spans.push((coord, 0, 0));
+            }
+        }
+        block_spans.sort_unstable_by_key(|&(c, _, _)| c);
+
+        // Batch-encode into ~10 contiguous buffers (`par_chunks(256)`) with zero per-block
+        // Vec allocations and lazy `Compress` allocation only when a block >= 512 B.
+        let batch_bufs: Vec<Vec<u8>> = block_spans
+            .par_chunks(256)
+            .map_init(
+                || {
+                    (
+                        None::<Compress>,
+                        Vec::with_capacity(4096),
+                        Vec::with_capacity(4096),
+                    )
+                },
+                |(comp_opt, raw, comp_buf), chunk| {
+                    let mut batch = Vec::with_capacity(chunk.len() * 360);
+                    for &(coord, start, end) in chunk {
+                        let tiles = tile_blocks.get(&coord);
+                        encode_chunk_block_into(
+                            tiles,
+                            &agent_entries[start..end],
+                            &self.agents,
+                            raw,
+                        );
+                        let chunk_blake3 = *blake3::hash(raw).as_bytes();
+                        compress_deflate_into(comp_opt, raw, comp_buf)?;
+                        write_i32(&mut batch, coord.0);
+                        write_i32(&mut batch, coord.1);
+                        write_u32(&mut batch, (end - start) as u32);
+                        write_u32(&mut batch, raw.len() as u32);
+                        write_u32(&mut batch, comp_buf.len() as u32);
+                        batch.extend_from_slice(&chunk_blake3);
+                        batch.extend_from_slice(comp_buf);
+                    }
+                    Ok(batch)
+                },
+            )
+            .collect::<Result<Vec<_>, SaveError>>()?;
+
+        let mut extra_lazy: Vec<&LazyChunkBlock> = Vec::new();
+        if !self.lazy_chunks.is_empty() {
+            for (coord, lazy) in &self.lazy_chunks {
+                if block_spans
+                    .binary_search_by_key(coord, |&(c, _, _)| c)
+                    .is_err()
+                {
+                    extra_lazy.push(lazy);
+                }
+            }
+            extra_lazy.sort_unstable_by_key(|b| b.block);
+        }
+
+        let total_chunks = block_spans.len() + extra_lazy.len();
+        let batches_bytes: usize = batch_bufs.iter().map(Vec::len).sum();
+        let lazy_bytes: usize = extra_lazy
+            .iter()
+            .map(|b| 52 + b.compressed_bytes.len())
+            .sum();
+        let est_size = 128 + global_compressed.len() + batches_bytes + lazy_bytes;
+        let mut out = Vec::with_capacity(est_size);
+        out.extend_from_slice(&BINARY_SAVE_MAGIC);
+        write_u32(&mut out, BINARY_FORMAT_VERSION);
+        write_u32(&mut out, SAVE_SCHEMA_VERSION);
+        write_u32(&mut out, self.generation_version());
+        write_u64(&mut out, self.seed());
+        write_u64(&mut out, self.inhabitant_tick());
+        write_u32(&mut out, global_raw.len() as u32);
+        write_u32(&mut out, global_compressed.len() as u32);
+        out.extend_from_slice(&global_hash);
+        write_u32(&mut out, total_chunks as u32);
+        out.extend_from_slice(&global_compressed);
+
+        for batch in &batch_bufs {
+            out.extend_from_slice(batch);
+        }
+        for b in &extra_lazy {
+            write_i32(&mut out, b.block.0);
+            write_i32(&mut out, b.block.1);
+            write_u32(&mut out, b.agent_count);
+            write_u32(&mut out, b.uncompressed_len);
+            write_u32(&mut out, b.compressed_bytes.len() as u32);
+            out.extend_from_slice(&b.chunk_blake3);
+            out.extend_from_slice(&b.compressed_bytes);
+        }
+
+        let file_hash = blake3::hash(&out);
+        out.extend_from_slice(file_hash.as_bytes());
+        Ok(out)
+    }
+
+    /// Atomic write-temp-fsync-rename of `SLSAVE01` binary save to `path`.
+    pub fn save_binary_to_path(&self, path: &Path) -> Result<usize, SaveError> {
+        let bytes = self.to_binary()?;
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| SaveError::Io(e.to_string()))?;
+
+        let seq = SAVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let file_name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("save.slsave");
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{pid}.{seq}"));
+
+        {
+            let file = File::create(&tmp_path).map_err(|e| SaveError::Io(e.to_string()))?;
+            let mut writer = BufWriter::new(file);
+            if let Err(e) = writer.write_all(&bytes) {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(SaveError::Io(e.to_string()));
+            }
+            let inner = match writer.into_inner() {
+                Ok(f) => f,
+                Err(e) => {
+                    let msg = e.error().to_string();
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(SaveError::Io(msg));
+                }
+            };
+            if let Err(e) = inner.sync_all() {
+                let _ = fs::remove_file(&tmp_path);
+                return Err(SaveError::Io(e.to_string()));
+            }
+        }
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(SaveError::Io(e.to_string()));
+        }
+        Ok(bytes.len())
+    }
+
+    /// Bounded read + load of `SLSAVE01` binary save from `path` (no TOCTOU).
+    pub fn load_binary_from_path(path: &Path) -> Result<Self, SaveError> {
+        let file = File::open(path).map_err(|e| SaveError::Io(e.to_string()))?;
+        let mut limited = file.take(MAX_BINARY_SAVE_BYTES as u64 + 1);
+        let mut bytes = Vec::new();
+        limited
+            .read_to_end(&mut bytes)
+            .map_err(|e| SaveError::Io(e.to_string()))?;
+        if bytes.len() > MAX_BINARY_SAVE_BYTES {
+            return Err(SaveError::Binary("binary save exceeds max size".into()));
+        }
+        Self::from_binary(&bytes)
+    }
+
+    /// Cold load from `SLSAVE01` binary bytes with whole-file BLAKE3 verification and
+    /// lazy per-chunk deferral for Tier 2 blocks (`> 650 m` from player).
+    pub fn from_binary(bytes: &[u8]) -> Result<Self, SaveError> {
+        if bytes.len() < 80 + 32 || bytes.len() > MAX_BINARY_SAVE_BYTES {
+            return Err(SaveError::Binary(
+                "invalid or truncated binary save size".into(),
+            ));
+        }
+        let (payload, trailing_hash) = bytes.split_at(bytes.len() - 32);
+        if blake3::hash(payload).as_bytes() != trailing_hash {
+            return Err(SaveError::CorruptChecksum);
+        }
+
+        let mut cur = Cursor::new(payload);
+        let magic = cur.take(8)?;
+        if magic != BINARY_SAVE_MAGIC {
+            return Err(SaveError::Binary("invalid binary save magic".into()));
+        }
+        let format_version = cur.read_u32()?;
+        if format_version != BINARY_FORMAT_VERSION {
+            return Err(SaveError::UnsupportedSchema(format_version));
+        }
+        let schema_version = cur.read_u32()?;
+        if schema_version != SAVE_SCHEMA_VERSION {
+            return Err(SaveError::UnsupportedSchema(schema_version));
+        }
+        let _generator_version = cur.read_u32()?;
+        let _seed = cur.read_u64()?;
+        let _clock = cur.read_u64()?;
+        let global_uncompressed_len = cur.read_u32()? as usize;
+        let global_compressed_len = cur.read_u32()? as usize;
+        let global_hash = cur.read_hash()?;
+        let chunk_count = cur.read_u32()? as usize;
+        if chunk_count > MAX_BINARY_CHUNKS {
+            return Err(SaveError::Binary("binary chunk count exceeds cap".into()));
+        }
+
+        let global_compressed = cur.take(global_compressed_len)?;
+        let global_raw = decompress_deflate(global_compressed, global_uncompressed_len)?;
+        if *blake3::hash(&global_raw).as_bytes() != global_hash {
+            return Err(SaveError::CorruptChecksum);
+        }
+
+        let global_owned: GlobalBinarySnapshotOwned = serde_json::from_slice(&global_raw)?;
+        let mut sandbox = Self::decode_snapshot(global_owned.snapshot, None)?;
+        sandbox.parking = global_owned.parking;
+        sandbox.tiers = global_owned.tiers;
+        sandbox
+            .agents
+            .reserve_dead_slots(global_owned.total_agent_slots as usize);
+        if let Some(lw) = global_owned.living_world {
+            lw.apply_to_sandbox(&mut sandbox);
+        }
+
+        let player = sandbox.player();
+        let active_limit_sq = (TIER1_DEMOTE_M + 32) * (TIER1_DEMOTE_M + 32);
+        let mut lazy_chunks = FxHashMap::default();
+        let mut eager_doors = BTreeSet::new();
+        let mut eager_storey_doors = BTreeSet::new();
+        let mut eager_locks = BTreeSet::new();
+        let mut eager_curtains = BTreeSet::new();
+        let mut eager_caches = BTreeSet::new();
+
+        for _ in 0..chunk_count {
+            let bx = cur.read_i32()?;
+            let by = cur.read_i32()?;
+            let agent_count = cur.read_u32()?;
+            let uncompressed_len = cur.read_u32()?;
+            let compressed_len = cur.read_u32()? as usize;
+            let chunk_blake3 = cur.read_hash()?;
+            let compressed_bytes = cur.take(compressed_len)?.to_vec();
+            let block = LazyChunkBlock {
+                block: (bx, by),
+                agent_count,
+                uncompressed_len,
+                chunk_blake3,
+                compressed_bytes,
+            };
+
+            let cx = i64::from(bx) * i64::from(SAVE_BLOCK_SIZE) + i64::from(SAVE_BLOCK_SIZE / 2);
+            let cy = i64::from(by) * i64::from(SAVE_BLOCK_SIZE) + i64::from(SAVE_BLOCK_SIZE / 2);
+            let dx = cx - i64::from(player.x);
+            let dy = cy - i64::from(player.y);
+            let dist_sq = dx * dx + dy * dy;
+
+            if dist_sq <= active_limit_sq {
+                let decoded = decode_chunk_block(&block)?;
+                sandbox.apply_decoded_chunk(
+                    decoded,
+                    &mut eager_doors,
+                    &mut eager_storey_doors,
+                    &mut eager_locks,
+                    &mut eager_curtains,
+                    &mut eager_caches,
+                )?;
+            } else {
+                lazy_chunks.insert((bx, by), block);
+            }
+        }
+        if cur.pos != payload.len() {
+            return Err(SaveError::Binary("trailing bytes after chunk table".into()));
+        }
+
+        for d in eager_doors {
+            if !d.in_bounds() {
+                return Err(SaveError::OutOfBounds(d));
+            }
+            sandbox.opened_doors.insert(sandbox.ground_door_anchor(d));
+        }
+        for c in eager_caches {
+            if !c.in_bounds() {
+                return Err(SaveError::OutOfBounds(c));
+            }
+            sandbox.emptied_caches.insert(c);
+        }
+        for door in eager_storey_doors {
+            if !sandbox.valid_storey_door(door) {
+                return Err(SaveError::InvalidStoreyDoor(door));
+            }
+            sandbox.opened_storey_doors.insert(door);
+        }
+        for lock in eager_locks {
+            if sandbox.generated_private_lock(lock).is_none() {
+                return Err(SaveError::InvalidDoorLock(lock));
+            }
+            sandbox.changed_door_locks.insert(lock);
+        }
+        for wall in eager_curtains {
+            if !sandbox.valid_curtain(wall) {
+                return Err(SaveError::InvalidCurtain(wall));
+            }
+            sandbox.closed_curtains.insert(wall);
+        }
+        sandbox.lazy_chunks = lazy_chunks;
+        sandbox.agents.rebuild_spatial();
+        Ok(sandbox)
+    }
+
+    fn apply_decoded_chunk(
+        &mut self,
+        decoded: DecodedChunk,
+        doors: &mut BTreeSet<Point>,
+        storey_doors: &mut BTreeSet<StoreyPosition>,
+        locks: &mut BTreeSet<StoreyPosition>,
+        curtains: &mut BTreeSet<StoreyPosition>,
+        caches: &mut BTreeSet<Point>,
+    ) -> Result<(), SaveError> {
+        doors.extend(decoded.opened_doors);
+        storey_doors.extend(decoded.opened_storey_doors);
+        locks.extend(decoded.changed_door_locks);
+        curtains.extend(decoded.closed_curtains);
+        caches.extend(decoded.emptied_caches);
+        for agent in decoded.agents {
+            let id = self
+                .agents
+                .spawn_at_slot(
+                    agent.slot_id,
+                    agent.kinematic,
+                    agent.warm,
+                    agent.needs,
+                    agent.conditions,
+                )
+                .map_err(|e| SaveError::Binary(e.to_string()))?;
+            for stack in agent.bag {
+                self.agents.add_bag_item(id, stack.item, stack.quantity);
+            }
+            if agent.order.is_some() {
+                self.agents.set_work_order(id, agent.order);
+            }
+            for (other, greetings, last_tick, same_home) in agent.rels {
+                self.agents
+                    .relations
+                    .entry(id)
+                    .or_default()
+                    .restore_edge(other, greetings, last_tick, same_home);
+            }
+            for mem in agent.memories {
+                self.agents.restore_memory_raw(id, mem);
+            }
+            if let Some(path) = agent.cold_path {
+                self.agents.restore_path(id, path);
+            }
+        }
+        Ok(())
+    }
+
+    /// Number of cold Tier 2 chunk blocks awaiting lazy per-chunk validation.
+    pub fn lazy_chunk_count(&self) -> usize {
+        self.lazy_chunks.len()
+    }
+
+    /// Total agents currently loaded in `AgentStore` plus deferred in `lazy_chunks`.
+    pub fn total_saved_agent_count(&self) -> usize {
+        self.agents.len()
+            + self
+                .lazy_chunks
+                .values()
+                .map(|c| c.agent_count as usize)
+                .sum::<usize>()
+    }
+
+    /// Lazily decompress, BLAKE3-validate, and promote a cold `16x16` chunk block
+    /// on Tier 2 -> Tier 1 promotion. Returns `Err(SaveError)` on corrupt checksum or data.
+    pub fn promote_lazy_chunk(&mut self, block_coord: (i32, i32)) -> Result<bool, SaveError> {
+        let Some(block) = self.lazy_chunks.remove(&block_coord) else {
+            return Ok(false);
+        };
+        let decoded = decode_chunk_block(&block)?;
+        let mut doors = BTreeSet::new();
+        let mut storey_doors = BTreeSet::new();
+        let mut locks = BTreeSet::new();
+        let mut curtains = BTreeSet::new();
+        let mut caches = BTreeSet::new();
+        self.apply_decoded_chunk(
+            decoded,
+            &mut doors,
+            &mut storey_doors,
+            &mut locks,
+            &mut curtains,
+            &mut caches,
+        )?;
+        for d in doors {
+            if !d.in_bounds() {
+                return Err(SaveError::OutOfBounds(d));
+            }
+            self.opened_doors.insert(self.ground_door_anchor(d));
+        }
+        for d in storey_doors {
+            if !self.valid_storey_door(d) {
+                return Err(SaveError::InvalidStoreyDoor(d));
+            }
+            self.opened_storey_doors.insert(d);
+        }
+        for l in locks {
+            if self.generated_private_lock(l).is_none() {
+                return Err(SaveError::InvalidDoorLock(l));
+            }
+            self.changed_door_locks.insert(l);
+        }
+        for w in curtains {
+            if !self.valid_curtain(w) {
+                return Err(SaveError::InvalidCurtain(w));
+            }
+            self.closed_curtains.insert(w);
+        }
+        for c in caches {
+            if !c.in_bounds() {
+                return Err(SaveError::OutOfBounds(c));
+            }
+            self.emptied_caches.insert(c);
+        }
+        Ok(true)
+    }
+
+    /// Promote and validate all lazy chunks within `radius_m` of `focus`.
+    pub fn promote_lazy_chunks_near(
+        &mut self,
+        focus: Point,
+        radius_m: i64,
+    ) -> Result<usize, SaveError> {
+        if self.lazy_chunks.is_empty() {
+            return Ok(0);
+        }
+        let r2 = radius_m * radius_m;
+        let coords: Vec<(i32, i32)> = self
+            .lazy_chunks
+            .keys()
+            .copied()
+            .filter(|&(bx, by)| {
+                let cx =
+                    i64::from(bx) * i64::from(SAVE_BLOCK_SIZE) + i64::from(SAVE_BLOCK_SIZE / 2);
+                let cy =
+                    i64::from(by) * i64::from(SAVE_BLOCK_SIZE) + i64::from(SAVE_BLOCK_SIZE / 2);
+                let dx = cx - i64::from(focus.x);
+                let dy = cy - i64::from(focus.y);
+                dx * dx + dy * dy <= r2
+            })
+            .collect();
+        let mut promoted = 0usize;
+        for coord in coords {
+            if self.promote_lazy_chunk(coord)? {
+                promoted += 1;
+            }
+        }
+        if promoted > 0 {
+            self.agents.rebuild_spatial();
+        }
+        Ok(promoted)
+    }
+
+    /// Materialize and validate every remaining lazy chunk (e.g. for full verification).
+    pub fn materialize_all_lazy_chunks(&mut self) -> Result<usize, SaveError> {
+        let coords: Vec<(i32, i32)> = self.lazy_chunks.keys().copied().collect();
+        let mut promoted = 0usize;
+        for coord in coords {
+            if self.promote_lazy_chunk(coord)? {
+                promoted += 1;
+            }
+        }
+        if promoted > 0 {
+            self.agents.rebuild_spatial();
+        }
+        Ok(promoted)
+    }
+
+    /// Test helper: corrupt a deferred lazy chunk's compressed bytes to verify
+    /// lazy per-chunk validation catches corruption cleanly on Tier 2 -> Tier 1 promotion.
+    #[doc(hidden)]
+    pub fn corrupt_lazy_chunk_for_test(&mut self, block_coord: (i32, i32)) -> bool {
+        if let Some(chunk) = self.lazy_chunks.get_mut(&block_coord)
+            && let Some(first) = chunk.compressed_bytes.first_mut()
+        {
+            *first ^= 0xFF;
+            return true;
+        }
+        false
+    }
+}

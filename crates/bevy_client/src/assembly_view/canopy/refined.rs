@@ -1,0 +1,821 @@
+//! Layered branch fans built around a shared, metre-scale tree skeleton.
+use super::{Lod, Sprays, color, direction};
+use bevy::prelude::*;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+use worldgen::ecology::CanopyKind;
+
+const BARK_REPEAT: f32 = 1.8;
+pub(super) const ORCHARD_FRUIT_SOCKETS: usize = 7;
+
+#[derive(Clone, Copy)]
+struct Limits {
+    radius: f32,
+    height: f32,
+}
+
+impl Limits {
+    fn keep(self, p: Vec3) -> Vec3 {
+        let width = p.xz().length();
+        let horizontal = p.xz() * (self.radius / width.max(self.radius));
+        Vec3::new(horizontal.x, p.y.clamp(0., self.height), horizontal.y)
+    }
+}
+
+#[derive(Default)]
+struct Bark {
+    surface: Sprays,
+    tangents: Vec<[f32; 4]>,
+}
+
+impl Bark {
+    fn tube(
+        &mut self,
+        rings: &[(Vec3, f32)],
+        sides: usize,
+        phase: f32,
+        shade: f32,
+        limits: Limits,
+    ) {
+        let first = self.surface.positions.len() as u32;
+        let stride = sides as u32 + 1;
+        let mut length = 0.;
+        let axis = (rings[rings.len() - 1].0 - rings[0].0).normalize();
+        let reference = if axis.z.abs() < 0.83 {
+            Vec3::Z
+        } else {
+            Vec3::X
+        };
+        let grain_offset = phase.rem_euclid(TAU) * 0.13;
+        for (i, &(center, radius)) in rings.iter().enumerate() {
+            let prev = rings[i.saturating_sub(1)].0;
+            let next = rings[(i + 1).min(rings.len() - 1)].0;
+            let axis = (next - prev).normalize();
+            let u = axis.cross(reference).normalize();
+            let v = axis.cross(u);
+            length += prev.distance(center);
+            for side in 0..=sides {
+                let angle = (side % sides) as f32 * TAU / sides as f32;
+                let (sin, cos) = angle.sin_cos();
+                let normal = u * cos + v * sin;
+                let tangent = v * cos - u * sin;
+                let rib = 1. + (angle * 3. + phase).cos() * if i == 0 { 0.13 } else { 0.06 };
+                let position = limits.keep(center + normal * (radius * rib));
+                // Base darkening near ground contact (0.62 at y = 0 -> 1.0 above 0.60 m).
+                let base_ao = 0.62 + 0.38 * (position.y / 0.60).clamp(0.0, 1.0);
+                self.surface.positions.push(position.to_array());
+                self.surface.normals.push(normal.to_array());
+                self.surface.uv.push([
+                    side as f32 / sides as f32,
+                    length / BARK_REPEAT + grain_offset,
+                ]);
+                self.surface.tints.push(color(
+                    [1., 0.98, 0.94],
+                    base_ao * shade * (0.94 + 0.06 * (angle + phase).cos()),
+                ));
+                self.tangents.push(tangent.extend(-1.).to_array());
+            }
+        }
+        for i in 0..rings.len() as u32 - 1 {
+            for j in 0..sides as u32 {
+                let a = first + i * stride + j;
+                self.surface.indices.extend([
+                    a,
+                    a + 1,
+                    a + stride + 1,
+                    a,
+                    a + stride + 1,
+                    a + stride,
+                ]);
+            }
+        }
+    }
+
+    fn mesh(self) -> Mesh {
+        self.surface
+            .mesh()
+            .with_inserted_attribute(Mesh::ATTRIBUTE_TANGENT, self.tangents)
+    }
+}
+
+struct Spray {
+    root: Vec3,
+    yaw: f32,
+    width: f32,
+    reach: f32,
+    rise: f32,
+    shade: f32,
+}
+
+impl Spray {
+    fn draw(&self, mesh: &mut Sprays, limits: Limits) {
+        let out = direction(self.yaw);
+        let across = direction(self.yaw + FRAC_PI_2);
+        let bend = 0.09 * self.yaw.sin();
+        let twist = 0.18 * (3.0 * self.yaw).cos();
+        let first = mesh.positions.len() as u32;
+        for t in [0., 0.52, 1.] {
+            let arc = 4. * t * (1. - t);
+            let center = self.root
+                + out * (self.reach * t)
+                + across * (bend * t * t)
+                + Vec3::Y * (self.rise * t + 0.12 * self.width * arc);
+            for side in [-1., 1.] {
+                let edge = Vec3::Y * (twist * (0.25 + t));
+                let point = limits.keep(center + (across * 0.5 + edge) * (side * self.width));
+                let normal = (Vec3::Y - out * (self.rise * 0.38) + across * (twist + side * 0.19))
+                    .normalize();
+                mesh.positions.push(point.to_array());
+                mesh.uv.push([(side + 1.) * 0.5, 1. - t]);
+                mesh.normals.push(normal.to_array());
+                mesh.tints.push(color(
+                    [0.93 + 0.07 * t, 1., 0.91 - 0.05 * t],
+                    self.shade * (0.88 + 0.12 * t),
+                ));
+            }
+        }
+        mesh.indices
+            .extend([0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4].map(|i| i + first));
+    }
+}
+
+// The oak has irregular, spreading scaffold limbs below the crown's center.
+// The birch has more whorls, with a narrower upper crown and pendent tips.
+const OAK_BOUGHS: [(f32, f32, f32); 10] = [
+    (0.37, 1.11, 0.58),
+    (0.45, 1.23, 0.76),
+    (0.49, 1.01, 1.04),
+    (0.53, 1.26, 0.66),
+    (0.57, 1.12, 0.77),
+    (0.62, 1.34, 0.58),
+    (0.68, 1.20, 0.62),
+    (0.72, 0.87, 0.87),
+    (0.77, 0.92, 0.58),
+    (0.83, 0.78, 0.55),
+];
+const BIRCH_BOUGHS: [(f32, f32, f32); 12] = [
+    (0.36, 0.68, 0.53),
+    (0.41, 0.80, 0.48),
+    (0.47, 0.78, 0.58),
+    (0.52, 0.73, 0.62),
+    (0.55, 0.74, 0.55),
+    (0.59, 0.84, 0.63),
+    (0.64, 0.69, 0.56),
+    (0.68, 0.67, 0.62),
+    (0.73, 0.62, 0.52),
+    (0.77, 0.60, 0.58),
+    (0.81, 0.49, 0.47),
+    (0.86, 0.42, 0.48),
+];
+
+#[derive(Clone, Copy)]
+enum CrownForm {
+    Spreading,
+    Upright,
+    Forked,
+}
+
+impl CrownForm {
+    fn lean(self) -> f32 {
+        match self {
+            Self::Spreading => 1.06,
+            Self::Upright => 0.48,
+            Self::Forked => 1.76,
+        }
+    }
+
+    fn branch(self, i: usize, yaw: f32, phase: f32, wings: (f32, f32, f32)) -> (f32, f32, f32) {
+        let (start, reach, rise) = wings;
+        let sector = (yaw - phase - 0.88).cos();
+        match self {
+            Self::Spreading => (
+                start - 0.032 + 0.023 * (i as f32 * 1.7).cos(),
+                reach * (1.22 - start * 0.19),
+                rise * (0.71 + start * 0.34),
+            ),
+            Self::Upright => (
+                start + 0.028,
+                reach * (0.73 + start * 0.23),
+                rise * (1.34 - start * 0.21),
+            ),
+            Self::Forked => (
+                start - 0.039 * sector,
+                reach * (0.92 + 0.31 * sector),
+                rise * (1.13 + 0.25 * sector),
+            ),
+        }
+    }
+}
+
+pub(super) fn model(kind: CanopyKind, variant: usize, lod: Lod) -> (Mesh, Mesh) {
+    build(kind, variant, lod, None, 1.)
+}
+
+pub(super) fn grounded_model(kind: CanopyKind, variant: usize, lod: Lod) -> (Mesh, Mesh) {
+    let form = [CrownForm::Spreading, CrownForm::Upright, CrownForm::Forked][variant % 3];
+    build(kind, variant, lod, Some(form), 1.)
+}
+
+pub(super) fn woodland_model(kind: CanopyKind, variant: usize, lod: Lod) -> (Mesh, Mesh) {
+    let form = [CrownForm::Spreading, CrownForm::Upright, CrownForm::Forked][variant % 3];
+    let spread = match (kind, form) {
+        (CanopyKind::Oak, CrownForm::Spreading) => 1.42,
+        (CanopyKind::Oak, CrownForm::Upright) => 1.28,
+        (CanopyKind::Oak, CrownForm::Forked) => 1.44,
+        (CanopyKind::Birch, CrownForm::Spreading) => 1.38,
+        (CanopyKind::Birch, CrownForm::Upright) => 1.19,
+        (CanopyKind::Birch, CrownForm::Forked) => 1.34,
+    };
+    build(kind, variant, lod, Some(form), spread)
+}
+
+/// Young park birch with a slim pale leader, lifted lower limbs and a tapered crown.
+pub(super) fn compact_birch(variant: usize, lod: Lod) -> (Mesh, Mesh) {
+    let limits = Limits {
+        radius: 1.4,
+        height: 4.2,
+    };
+    let near = lod == Lod::Near;
+    let far = lod == Lod::Far;
+    let phase = variant as f32 * 2.12;
+    let leader = |t: f32| {
+        Vec3::Y * (3.89 * t)
+            + direction(phase + 1.15 * t) * ((0.09 + 0.035 * variant as f32) * t * t)
+    };
+    let rings = [
+        (leader(0.0), 0.093),
+        (leader(0.05), 0.071),
+        (leader(0.31), 0.058),
+        (leader(0.55), 0.042),
+        (leader(0.74), 0.032),
+        (leader(0.90), 0.015),
+        (leader(1.0), 0.005),
+    ];
+    let mut bark = Bark::default();
+    let mut crown = Sprays::default();
+    bark.tube(
+        &rings,
+        if near {
+            10
+        } else if far {
+            5
+        } else {
+            7
+        },
+        phase,
+        1.04,
+        limits,
+    );
+    if near {
+        for i in 0..3 {
+            let yaw = phase + TAU * i as f32 / 3.0;
+            let out = direction(yaw);
+            bark.tube(
+                &[
+                    (leader(0.039), 0.053),
+                    (out * 0.10 + Vec3::Y * 0.04, 0.034),
+                    (out * 0.21, 0.009),
+                ],
+                4,
+                yaw,
+                0.84,
+                limits,
+            );
+        }
+    }
+    for (i, [at, reach, rise]) in [
+        [0.41, 0.72, 0.43],
+        [0.47, 0.83, 0.36],
+        [0.53, 0.79, 0.43],
+        [0.59, 0.81, 0.44],
+        [0.65, 0.74, 0.46],
+        [0.71, 0.61, 0.45],
+        [0.77, 0.61, 0.38],
+        [0.83, 0.49, 0.33],
+        [0.89, 0.35, 0.30],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let yaw = phase + i as f32 * 2.399_96 + 0.14 * (i as f32 * 1.8 + phase).sin();
+        let out = direction(yaw);
+        let root = leader(at);
+        let elbow = root + out * (reach * 0.47) + Vec3::Y * (rise * 0.67);
+        let tip = root + out * reach + Vec3::Y * rise;
+        let branch = [(root, 0.044 - at * 0.029), (elbow, 0.019), (tip, 0.004)];
+        bark.tube(
+            &branch,
+            if near {
+                6
+            } else if far {
+                3
+            } else {
+                4
+            },
+            yaw,
+            0.90,
+            limits,
+        );
+        for fork in [-1.0, 1.0] {
+            let twig_yaw = yaw + fork * 0.82;
+            let join = elbow.lerp(tip, 0.52);
+            let end = join + direction(twig_yaw) * (reach * 0.31) + Vec3::Y * (0.15 + 0.05 * fork);
+            if near {
+                bark.tube(&[(join, 0.014), (end, 0.003)], 4, twig_yaw, 0.85, limits);
+            }
+            Spray {
+                root: end,
+                yaw: twig_yaw,
+                width: (0.58 - 0.22 * at) * if far { 1.36 } else { 1.0 },
+                reach: 0.64 - 0.25 * at,
+                rise: -0.16 + 0.29 * at,
+                shade: 0.86 + 0.12 * at,
+            }
+            .draw(&mut crown, limits);
+            if near || (!far && fork > 0.0) {
+                Spray {
+                    root: elbow,
+                    yaw: twig_yaw + fork * 0.75,
+                    width: 0.39,
+                    reach: 0.41,
+                    rise: 0.19,
+                    shade: 0.75 + 0.14 * at,
+                }
+                .draw(&mut crown, limits);
+            }
+        }
+        if !far {
+            Spray {
+                root: tip,
+                yaw: yaw + 0.17,
+                width: 0.49 - 0.18 * at,
+                reach: 0.55 - 0.21 * at,
+                rise: 0.10,
+                shade: 1.0,
+            }
+            .draw(&mut crown, limits);
+        }
+    }
+    for i in 0..if near { 6 } else { 4 } {
+        Spray {
+            root: leader(0.89 + i as f32 * 0.018),
+            yaw: phase + i as f32 * 2.399_96,
+            width: 0.34,
+            reach: 0.40,
+            rise: 0.28,
+            shade: 1.0,
+        }
+        .draw(&mut crown, limits);
+    }
+    (bark.mesh(), crown.mesh())
+}
+
+fn build(
+    kind: CanopyKind,
+    variant: usize,
+    lod: Lod,
+    form: Option<CrownForm>,
+    crown_spread: f32,
+) -> (Mesh, Mesh) {
+    let oak = kind == CanopyKind::Oak;
+    let (limits, stem, radius, profile) = if oak {
+        (
+            Limits {
+                radius: 2.05 * crown_spread,
+                height: 5.10,
+            },
+            4.43,
+            0.17,
+            OAK_BOUGHS.as_slice(),
+        )
+    } else {
+        (
+            Limits {
+                radius: 1.48 * crown_spread,
+                height: 6.00,
+            },
+            5.45,
+            0.107,
+            BIRCH_BOUGHS.as_slice(),
+        )
+    };
+    let phase = variant as f32 * 1.93;
+    let lean = if oak { 0.28 } else { 0.16 } * form.map_or(1., CrownForm::lean);
+    let spine = |t: f32| Vec3::Y * (stem * t) + direction(phase + 0.5 + t * 1.54) * (lean * t * t);
+    let rings = [
+        (spine(0.), radius * 1.54),
+        (spine(0.08), radius * 1.11),
+        (spine(0.29), radius * 0.97),
+        (spine(0.46), radius * 0.80),
+        (spine(0.64), radius * 0.55),
+        (spine(0.83), radius * 0.29),
+        (spine(1.), radius * 0.07),
+    ];
+    let near = lod == Lod::Near;
+    let far = lod == Lod::Far;
+    let mut bark = Bark::default();
+    let mut crown = Sprays::default();
+    if far {
+        bark.tube(
+            &[rings[0], rings[1], rings[3], rings[5], rings[6]],
+            5,
+            phase,
+            1.,
+            limits,
+        );
+    } else {
+        bark.tube(&rings, if near { 11 } else { 8 }, phase, 1., limits);
+    }
+    if near {
+        let roots = if oak { 5 } else { 3 };
+        for i in 0..roots {
+            let yaw = phase + TAU * i as f32 / roots as f32;
+            let out = direction(yaw);
+            bark.tube(
+                &[
+                    (spine(0.065) + out * (radius * 0.46), radius * 0.57),
+                    (out * (radius * 1.48) + Vec3::Y * 0.073, radius * 0.36),
+                    (
+                        out * (radius * (2.26 + 0.28 * yaw.sin())) + Vec3::Y * 0.017,
+                        0.018,
+                    ),
+                ],
+                5,
+                yaw,
+                0.85,
+                limits,
+            );
+        }
+    }
+    for (i, &branch) in profile.iter().enumerate() {
+        let yaw = phase + i as f32 * 2.39996;
+        let (yaw, (start, reach, rise)) = if let Some(form) = form {
+            let tangent = yaw + 0.21 * (i as f32 * 1.73 + phase).sin();
+            (tangent, form.branch(i, tangent, phase, branch))
+        } else {
+            (yaw, branch)
+        };
+        let reach = reach * crown_spread;
+        let spread = 0.93 + 0.15 * (yaw * 1.48 + phase).sin();
+        let out = direction(yaw);
+        let side = direction(yaw + FRAC_PI_2);
+        let root = spine(start);
+        let rise = Vec3::Y * rise;
+        let elbow = root + out * (reach * spread * 0.40) + rise * 0.55;
+        let tip = root + out * (reach * spread) + rise + side * (0.10 * (i as f32).sin());
+        let collar = radius * (0.63 - 0.39 * start) * (1. + 0.27 * (yaw + phase).sin());
+        let bough = [(root, collar), (elbow, collar * 0.64), (tip, 0.006)];
+        if far {
+            bark.tube(&[bough[0], bough[2]], 4, yaw, 0.94, limits);
+        } else {
+            bark.tube(&bough, if near { 7 } else { 5 }, yaw, 0.91, limits);
+        }
+        let leaf_width = (if oak { 0.86 } else { 0.65 }) * (1.16 - 0.33 * start) * crown_spread;
+        let leaf_reach = (if oak { 0.70 } else { 0.62 }) * crown_spread;
+        for fork in [-1., 1.] {
+            let twig_yaw = yaw + fork * (0.88 + 0.11 * yaw.cos());
+            let crotch = elbow.lerp(tip, 0.40);
+            let drop = if matches!(form, Some(CrownForm::Spreading)) && !oak {
+                -0.14
+            } else {
+                0.15
+            };
+            let twig = crotch + direction(twig_yaw) * (0.40 * reach) + Vec3::Y * drop;
+            if near {
+                let tiplet = twig + direction(twig_yaw - fork * 0.63) * 0.22 + Vec3::Y * 0.10;
+                bark.tube(
+                    &[(crotch, 0.026), (twig, 0.013), (tiplet, 0.004)],
+                    4,
+                    twig_yaw,
+                    0.83,
+                    limits,
+                );
+                Spray {
+                    root: crotch,
+                    yaw: yaw + fork * 1.44,
+                    width: leaf_width * 0.86,
+                    reach: leaf_reach * 0.92,
+                    rise: if oak { 0.13 } else { -0.20 },
+                    shade: 0.74,
+                }
+                .draw(&mut crown, limits);
+                Spray {
+                    root: tiplet,
+                    yaw: twig_yaw - fork * 0.79,
+                    width: leaf_width * 0.77,
+                    reach: leaf_reach * 0.69,
+                    rise: if oak { 0.32 } else { 0.17 },
+                    shade: 0.98,
+                }
+                .draw(&mut crown, limits);
+            } else if !far && fork > 0. {
+                bark.tube(&[(crotch, 0.026), (twig, 0.004)], 3, twig_yaw, 0.87, limits);
+            }
+            Spray {
+                root: twig,
+                yaw: twig_yaw + fork * 0.22,
+                width: leaf_width * if far { 1.26 } else { 1. },
+                reach: leaf_reach * 0.87,
+                rise: if matches!(form, Some(CrownForm::Spreading)) && !oak {
+                    -0.35 + 0.40 * start
+                } else if oak {
+                    0.22 + 0.21 * start
+                } else {
+                    -0.24 + 0.39 * start
+                },
+                shade: 0.88 + 0.12 * start,
+            }
+            .draw(&mut crown, limits);
+        }
+        Spray {
+            root: elbow.lerp(tip, 0.68),
+            yaw: yaw + 0.29 * (yaw + phase).sin(),
+            width: leaf_width * 1.08,
+            reach: leaf_reach * 1.20,
+            rise: if oak { 0.43 } else { 0.20 },
+            shade: 1.,
+        }
+        .draw(&mut crown, limits);
+        if near {
+            Spray {
+                root: elbow,
+                yaw: yaw - PI * 0.71,
+                width: leaf_width * 0.91,
+                reach: leaf_reach * 0.81,
+                rise: 0.27,
+                shade: 0.76 + 0.17 * start,
+            }
+            .draw(&mut crown, limits);
+        }
+    }
+    let crest = if near { 8 } else { 5 };
+    for i in 0..crest {
+        Spray {
+            root: spine(0.84 + 0.13 * i as f32 / crest as f32),
+            yaw: phase + i as f32 * 2.39996,
+            width: if oak { 0.89 } else { 0.71 },
+            reach: if oak { 0.82 } else { 0.59 },
+            rise: 0.43 + 0.17 * i as f32 / crest as f32,
+            shade: 0.91 + 0.08 * i as f32 / crest as f32,
+        }
+        .draw(&mut crown, limits);
+    }
+    (bark.mesh(), crown.mesh())
+}
+
+pub(super) fn orchard(variant: usize) -> (Mesh, Mesh, [Vec3; ORCHARD_FRUIT_SOCKETS]) {
+    let limits = Limits {
+        radius: 0.70,
+        height: 2.10,
+    };
+    let phase = variant as f32 * 1.93;
+    let axis = direction(phase);
+    let middle = Vec3::Y * 0.80 + axis * 0.03;
+    let shoulder = Vec3::Y * 1.12 + axis * 0.064;
+    let lead = Vec3::Y * 1.73 + axis * 0.11;
+    let mut bark = Bark::default();
+    let mut crown = Sprays::default();
+    bark.tube(
+        &[
+            (Vec3::ZERO, 0.082),
+            (Vec3::Y * 0.12, 0.066),
+            (middle, 0.056),
+            (shoulder, 0.039),
+            (lead, 0.008),
+        ],
+        9,
+        phase,
+        0.96,
+        limits,
+    );
+    let fruit = std::array::from_fn(|i| {
+        let yaw =
+            phase + TAU * i as f32 / ORCHARD_FRUIT_SOCKETS as f32 + 0.12 * (i as f32 + phase).cos();
+        let out = direction(yaw);
+        let root = middle.lerp(shoulder, 0.134 * i as f32);
+        let elbow = root + out * 0.25 + Vec3::Y * 0.18;
+        let tip = elbow + out * (0.20 + 0.04 * yaw.sin()) + Vec3::Y * 0.23;
+        bark.tube(
+            &[(root, 0.028), (elbow, 0.019), (tip, 0.005)],
+            6,
+            yaw,
+            0.87,
+            limits,
+        );
+        for (angle, rise, width) in [(-1., 0.18, 0.39), (0.8, 0.22, 0.39), (0.1, 0.24, 0.32)] {
+            Spray {
+                root: elbow.lerp(tip, 0.34 + 0.37 * (1. + angle) * 0.5),
+                yaw: yaw + angle,
+                width,
+                reach: 0.27,
+                rise,
+                shade: 0.89 + 0.06 * rise,
+            }
+            .draw(&mut crown, limits);
+        }
+        tip - Vec3::Y * 0.055
+    });
+    for i in 0..7 {
+        Spray {
+            root: lead.lerp(shoulder, 0.14 * i as f32),
+            yaw: phase + i as f32 * 2.39996,
+            width: 0.43,
+            reach: 0.32,
+            rise: 0.29,
+            shade: 0.93 + 0.01 * i as f32,
+        }
+        .draw(&mut crown, limits);
+    }
+    (bark.mesh(), crown.mesh(), fruit)
+}
+
+// A pruned trunk carrying a fan of high, ascending scaffold limbs. In the
+// upper crown the leaders arch and carry outward hanging sprays.
+pub(super) fn street_elm(variant: usize, lod: Lod) -> (Mesh, Mesh, f32) {
+    let limits = Limits {
+        radius: 2.68,
+        height: 7.20,
+    };
+    let phase = 1.57 * variant as f32;
+    let spine =
+        |t: f32| Vec3::Y * (limits.height * t) + direction(phase + 1.25 * t) * (0.32 * t * t);
+    let trunk = [
+        (spine(0.0), 0.24),
+        (spine(0.09), 0.205),
+        (spine(0.27), 0.169),
+        (spine(0.435), 0.143),
+        (spine(0.53), 0.105),
+        (spine(0.67), 0.027),
+    ];
+    let mut bark = Bark::default();
+    let mut leaves = Sprays::default();
+    let wide_sides = match lod {
+        Lod::Near => 8,
+        Lod::Mid => 5,
+        Lod::Far => 3,
+    };
+    let trunk_proxy = [trunk[0], trunk[2], trunk[3], trunk[5]];
+    bark.tube(
+        if lod == Lod::Far {
+            &trunk_proxy
+        } else {
+            &trunk[..]
+        },
+        wide_sides,
+        phase,
+        0.95,
+        limits,
+    );
+    let trunk_vertices = bark.surface.positions.len();
+    for (arm, root_height) in [0.451, 0.479, 0.451, 0.473, 0.489, 0.463]
+        .into_iter()
+        .enumerate()
+    {
+        let spread = (1.94 * arm as f32 + phase).sin();
+        let yaw = phase + arm as f32 * TAU / 6. + 0.17 * spread;
+        let out = direction(yaw);
+        let side = direction(yaw + FRAC_PI_2);
+        let lift = if arm == variant { 0.019 } else { 0.0 };
+        let curve = |radius: f32, height: f32| {
+            out * (limits.radius * radius)
+                + side * (0.23 * spread * radius)
+                + Vec3::Y * (limits.height * (height + lift))
+        };
+        let elbow = curve(0.23, 0.635);
+        let reach = curve(0.58, 0.802 + 0.022 * spread);
+        let bend = curve(0.84, 0.879 + 0.016 * spread);
+        let tip = curve(0.92, 0.849 + 0.017 * spread);
+        let fork = [
+            (spine(root_height), 0.125),
+            (elbow, 0.101),
+            (reach, 0.073),
+            (bend, 0.039),
+            (tip, 0.013),
+        ];
+        let fork_proxy = [fork[0], fork[1], fork[2], fork[4]];
+        bark.tube(
+            if lod == Lod::Far {
+                &fork_proxy
+            } else {
+                &fork[..]
+            },
+            wide_sides,
+            yaw,
+            0.89 + 0.045 * spread,
+            limits,
+        );
+
+        // The same sprays keep the crown outline and its open underside at
+        // every distance. Closer forks carry smaller leaves between them.
+        let apex_rise = if arm == variant {
+            1.0
+        } else {
+            0.46 + 0.21 * spread
+        };
+        for (root, heading, width, length, rise, shade) in [
+            (bend, yaw + 0.24, 1.42, 1.05, apex_rise, 0.98),
+            (tip, yaw + 0.98, 1.14, 0.78, -0.55, 0.91),
+            (tip, yaw - 0.86, 1.07, 0.89, -0.43, 0.88),
+            (reach, yaw + PI - 0.52, 1.37, 1.09, 0.63, 0.89),
+            (bend, yaw + PI + 0.46, 1.29, 1.40, 0.55, 0.92),
+        ] {
+            Spray {
+                root,
+                yaw: heading,
+                width,
+                reach: length,
+                rise,
+                shade: shade + 0.055 * spread,
+            }
+            .draw(&mut leaves, limits);
+        }
+
+        // Layer sprays at differing heights and bearings around the upper
+        // fork to carry shade through the gaps between its terminal branches.
+        let cluster = reach.lerp(bend, 0.36 + 0.11 * spread);
+        let layers = match lod {
+            Lod::Near => 11,
+            Lod::Mid => 7,
+            Lod::Far => 2,
+        };
+        for (root, angle, width, length, rise, shade) in [
+            (cluster, 2.09, 1.73, 1.33, 0.39, 0.97),
+            (bend.lerp(tip, 0.44), -1.24, 1.66, 1.16, -0.08, 1.02),
+            (reach, -2.13, 1.55, 1.16, 0.69, 0.90),
+            (cluster, -0.74, 1.51, 1.26, -0.22, 0.85),
+            (bend, 1.44, 1.52, 1.25, -0.47, 0.92),
+            (reach, 2.91, 1.65, 1.26, 0.28, 0.88),
+            (bend, 2.71, 1.35, 1.39, 0.33, 0.99),
+            (cluster, 0.63, 1.34, 1.35, 0.21, 1.00),
+            (cluster, -2.91, 1.39, 1.06, -0.27, 0.84),
+            (tip, 2.10, 1.21, 1.18, -0.44, 0.91),
+            (reach, 1.27, 1.12, 0.97, 0.82, 0.95),
+        ]
+        .into_iter()
+        .take(layers)
+        {
+            Spray {
+                root,
+                yaw: yaw + angle + 0.21 * spread,
+                width: width * (0.96 + 0.12 * spread),
+                reach: length,
+                rise,
+                shade: shade + 0.065 * spread,
+            }
+            .draw(&mut leaves, limits);
+        }
+
+        if lod == Lod::Far {
+            continue;
+        }
+        for (sign, root) in [(-1.0, elbow.lerp(reach, 0.42)), (1.0, reach)] {
+            let heading = yaw + sign * (0.87 + 0.15 * spread);
+            let base = root + direction(heading) * 0.55 + Vec3::Y * 0.47;
+            let twig = base + direction(heading + sign * 0.32) * 0.43 + Vec3::Y * 0.16;
+            bark.tube(
+                &[(root, 0.053), (base, 0.028), (twig, 0.011)],
+                if lod == Lod::Near { 5 } else { 3 },
+                heading,
+                0.86,
+                limits,
+            );
+            Spray {
+                root: twig,
+                yaw: heading,
+                width: 0.96,
+                reach: 0.68,
+                rise: 0.42,
+                shade: 0.94,
+            }
+            .draw(&mut leaves, limits);
+            if lod == Lod::Near {
+                Spray {
+                    root: base,
+                    yaw: heading - sign * 0.73,
+                    width: 0.70,
+                    reach: 0.78,
+                    rise: -0.30,
+                    shade: 0.82,
+                }
+                .draw(&mut leaves, limits);
+            }
+        }
+    }
+    // Share the authored material inputs. The elm has grayer bark and deep
+    // summer-green foliage with warmer highlights in the outer sprays.
+    for tint in &mut bark.surface.tints {
+        tint[0] *= 0.82;
+        tint[1] *= 0.88;
+        tint[2] *= 0.91;
+    }
+    for tint in &mut leaves.tints {
+        tint[0] *= 0.83;
+        tint[1] *= 0.96;
+        tint[2] *= 0.72;
+    }
+    let crown_floor = bark.surface.positions[trunk_vertices..]
+        .iter()
+        .chain(&leaves.positions)
+        .map(|p| p[1])
+        .fold(f32::INFINITY, f32::min);
+    (bark.mesh(), leaves.mesh(), crown_floor)
+}

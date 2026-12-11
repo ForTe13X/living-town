@@ -1,0 +1,27 @@
+Copyright (c) 2026 Yang Peng (ForTe13X)
+All rights reserved.
+
+This repository is published as a public showcase snapshot of the Living Town
+engine (actively developed in a separate private repository).
+
+Permission is granted to view, clone, and compile this repository locally for
+personal evaluation and study only. Without prior written permission from the
+copyright holder, you may not redistribute, sell, sublicense, publish modified
+versions of, or use any original source code, shaders, documentation, or
+authored assets from this repository in commercial or public projects.
+
+Exceptions:
+- Third-party Rust crate dependencies referenced in Cargo.toml / Cargo.lock
+  are governed by their own respective licenses.
+- Third-party open assets (such as CC0 materials and models credited in
+  assets/kits/README.md) remain subject to their original upstream license terms.
+- The archived legacy prototype on the `master` branch and its earlier tagged
+  releases remain governed by the license file included on that branch.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

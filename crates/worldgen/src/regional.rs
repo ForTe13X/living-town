@@ -1,0 +1,4077 @@
+//! Materializes local street and parcel detail from a sparse regional atlas.
+
+mod airport;
+mod airport_coach;
+mod airport_link;
+mod airport_passenger_hall;
+mod attached;
+pub use airport::{
+    AirportBounds, AirportContact, AirportFixture, AirportFixtureKind, AirportRunway,
+    AirportSurface, AirportTerminal, AirportTier,
+};
+pub use airport_coach::{
+    AirportCoachCircuit, AirportCoachStop, CoachBay, CoachBayShelter, CoachBaySurface,
+    CoachRoadFailure, CoachRoadFit, CoachRoadRejection,
+};
+pub use airport_link::{
+    AirportLinkGatewayHandoff, AirportLinkGatewayHandoffs, AirportLinkGeometryPose,
+    AirportLinkLine, AirportLinkShelter, AirportLinkStop, AirportLinkSurface,
+};
+pub use airport_passenger_hall::{
+    AirportHallFixture, AirportHallFixtureKind, AirportHallZone, AirportPassengerHall,
+};
+mod bank;
+mod postal;
+mod pottery;
+pub use bank::{BankBranch, BankHall, BankHallZone, BankOffice, BankProgram, BankWallArt};
+pub use postal::{
+    PostalAmenity, PostalAmenityKind, PostalBranch, PostalCollection, PostalCollectionSize,
+    PostalFixture, PostalFixtureKind, PostalTier,
+};
+pub use pottery::{CommercialStreet, PotteryProgram, PotteryShop};
+mod block_cache;
+mod bus;
+pub use bus::{BusLoop, BusPose, BusShelter, BusStop, BusStopKind};
+mod subway;
+pub use subway::{
+    SubwayFixture, SubwayFixtureKind, SubwayLift, SubwayLiftStop, SubwayRailLine, SubwayRailStop,
+    SubwayStation, SubwaySurface,
+};
+mod subway_transfer;
+pub use subway_transfer::{
+    CoachSubwayAccess, CoachSubwayInterchange, SubwayTransferCourt, SubwayTransferFixture,
+    SubwayTransferFixtureKind, SubwayTransferSurface,
+};
+mod commercial;
+pub use commercial::{CommercialService, OfficeStaffAccess};
+mod bridges;
+mod civic;
+mod megaprojects;
+mod nts_micro;
+pub use megaprojects::{
+    MegaKind, MegaPortal, MegaPortalKind, MegaProjectAtlas, MegaProjectState, MegaStructurePlan,
+};
+pub use nts_micro::{NtsMicroAtlas, NtsMicroKind, NtsMicroUnit};
+mod county_joins;
+mod downtown_survey;
+mod estate;
+mod farmsteads;
+mod fringe;
+mod hotels;
+mod housing_mix;
+pub mod layer;
+pub use crate::hotel::HotelEscalator;
+use hotels::HotelAtlas;
+use hotels::hall::HallHotelAtlas;
+pub use hotels::hall::{HallHotelBuilding, HallHotelTurn};
+pub use hotels::{HotelBuilding, HotelRoadFrontage, HotelSitingStats};
+mod industry;
+pub use industry::{CorrugatedLink, CorrugatedTier, MachineShopFreight};
+mod industry_site;
+mod preserves_market;
+pub use preserves_market::PreservesMarket;
+mod journey;
+mod metro_survey;
+mod motels;
+use motels::MotelAtlas;
+pub use motels::{
+    MotelBuilding, MotelContext, MotelDistrictFit, MotelDistrictMeasurements, MotelSitingStats,
+};
+mod neighborhood_park;
+pub use neighborhood_park::{ParkPlant, ParkPlantKind};
+mod corner_commons;
+pub use corner_commons::{CornerCommons, CornerCommonsTile};
+mod neighborhood_shop;
+pub use neighborhood_park::{
+    NeighborhoodPark, ParkKind, ParkPauseCourt, ParkPauseCourtSize, ParkPauseSeat, ParkPavilion,
+};
+mod parking;
+pub use parking::{
+    DistrictDriveway, ParkedBody, ParkedVehicle, ParkingBay, ParkingUse, ResidentialDrive,
+    ResidentialDriveFinish,
+};
+mod primary_plot;
+pub use primary_plot::{PrimaryCrop, PrimaryPlot};
+mod public_courts;
+pub mod rail_surface;
+pub use rail_surface::{RailLineKind, RailSegment, RailStation, RailTileKind, SurfaceRailNetwork};
+mod residential_walks;
+mod riparian_frontages;
+mod river_street_ends;
+pub mod road_inventory;
+pub use residential_walks::{ResidentialWalkCell, ResidentialWalkFinish};
+pub use river_street_ends::{RiverStreetEnd, RiverStreetEndTile};
+mod roads;
+pub mod rural_parcels;
+pub use rural_parcels::{RuralFeatureKind, RuralParcelsPass};
+mod sites;
+pub use sites::SiteKind;
+mod studio_transfers;
+mod studios;
+use studio_transfers::TransferAtlas;
+pub use studio_transfers::{StudioDonor, StudioTransfer, StudioWardBudget};
+pub mod non_grid_town;
+mod side_street;
+mod tract;
+pub use non_grid_town::{
+    NonGridBlock, NonGridBuilding, NonGridNode, NonGridParcel, NonGridRoadEdge, NonGridTownAtlas,
+    NonGridTownPlan, OrientedBox, ParcelUse, RoadTier, Tensor2, TownArchetype,
+    UrbanMorphologyMetrics,
+};
+pub mod transit_hooks;
+pub use transit_hooks::{FerryRouteCandidate, RvSite, RvSiteKind};
+mod urban_link;
+pub mod utilities;
+pub use utilities::{StreetUtility, UtilitiesPass, UtilityKind};
+pub mod venues_v2;
+pub use venues_v2::{PlacedVenueV2, VenueCategory, VenuesV2Atlas};
+mod zoning;
+pub use zoning::{
+    CivicRoadConnection, CommercialStreetRun, FrontageBuilding, FrontageOperation,
+    FrontageOperationKind, FrontageYard, FrontageYardKind, FrontageZone, WorksRoadConnection,
+};
+
+use std::{
+    cmp::Reverse,
+    collections::{BTreeMap, VecDeque},
+    path::Path,
+    sync::{Arc, OnceLock},
+};
+
+use rustc_hash::FxHashMap;
+
+use crate::{
+    BuildingKind, BuildingPlan, CHUNK_SIZE, Chunk, ChunkCoord, Feature, Point, PublicCourt,
+    Terrain, Tile, cellar,
+    config::{CivicArchetypeKind, FixtureSlot, R2VenueKind, WorldgenSpecs},
+    district::{Block, BuildingLot, District, Ground, LANDMARK_RADIUS_METRES},
+    geom::distance_squared,
+    region::{ClimateDetail, LandUse, RegionAtlas, RegionSample, Settlement, SettlementKind},
+    sample,
+    storeys::{FloorCellKind, RiserCore, StructuralGrid},
+};
+
+pub use crate::district::DOWNTOWN_RADIUS_METRES;
+pub use crate::district::{CommercialUse, ShopAccess, ShopAccessKind, ShopGoods};
+use attached::AttachedCache;
+pub use attached::{AttachedBay, AttachedDonor, AttachedHomes};
+pub use bridges::{BridgeCrossing, BridgeSpan};
+use civic::CivicAtlas;
+pub use civic::{
+    CivicSite, CivicTile, ParkFieldhouseAccess, ParkFieldhouseSurface, RecreationFacility,
+    RecreationFixture, RecreationTier, RecreationZone,
+};
+use county_joins::CountyJoins;
+pub use county_joins::{CountyConnection, CountyJoinStatus};
+use estate::EstateAtlas;
+pub use estate::{
+    EmploymentEstate, EstateBand, EstateBuilding, EstateBuildingKind, EstateCandidateScreen,
+    EstateFitStats, EstateRejection, EstateRoadSource, EstateTile,
+};
+use farmsteads::FarmsteadAtlas;
+pub use farmsteads::{
+    FarmGardenCell, FarmGardenCrop, FarmWorkCourt, FarmWorkCourtKind, FarmWorkCourtZone,
+    FarmsteadSite,
+};
+use fringe::FringeAtlas;
+pub use fringe::{CompactHouseFamily, FringeSite, FringeTile};
+use housing_mix::HousingMix;
+pub use housing_mix::{
+    HOUSING_MIX_ADMISSION_PERCENT, HousingMixBuilding, HousingMixKind, HousingMixPair,
+};
+use industry::IndustryAtlas;
+pub use industry_site::{
+    FactoryDepartment, FactoryMachine, FactoryMachineKind, FactorySector, FactorySupport,
+    FactorySupportKind, FactoryWorkcell, IndustrialSite, IndustryKind, IndustryTile, MillGallery,
+};
+pub use industry_site::{StockistEquipment, StockistZone};
+pub use journey::{JourneyStop, JourneyWaypoint, RegionalJourney};
+pub use layer::{LayerRegistry, SiteLayer, StageDag, StageDagError, StageSpec};
+use public_courts::CourtAtlas;
+pub use public_courts::{
+    MarketPavilion, MarketPavilionKind, MarketPavilionTile, MarketStall, MarketStallKind,
+};
+use roads::StitchedRoads;
+pub use tract::{
+    CompoundAddress, HardwareFit, HighStreetCover, HighStreetDoorFrame, HighStreetFacade,
+    HighStreetFacadeBay, HighStreetFacadeOpening, HighStreetFacadeSide, HighStreetFrontage,
+    HighStreetParcels, HighStreetPlant, HighStreetPlantKind, HighStreetStudy, SettlementTract,
+    ShopDisplay, ShopDisplayKind, ShopWindow, SideReceiving, SourceFrontage, TractBlock,
+    TractCompound, TractFitStats, TractParcel, TractParcelKind, TractRejection, TractShop,
+    TractShopKind, TractTile,
+};
+use tract::{HighStreetAtlas, TractAtlas};
+
+pub const LEGACY_REGION_GENERATOR_VERSION: u32 = 2;
+pub const STITCHED_REGION_GENERATOR_VERSION: u32 = 3;
+pub const COUNTY_REGION_GENERATOR_VERSION: u32 = 4;
+pub const WORKSHOP_REGION_GENERATOR_VERSION: u32 = 5;
+pub const URBAN_REGION_GENERATOR_VERSION: u32 = 6;
+pub const INFILL_REGION_GENERATOR_VERSION: u32 = 7;
+pub const DETACHED_HOUSE_REGION_GENERATOR_VERSION: u32 = 8;
+pub const CELLAR_REGION_GENERATOR_VERSION: u32 = 9;
+pub const RETAIL_REGION_GENERATOR_VERSION: u32 = 10;
+pub const SETBACK_REGION_GENERATOR_VERSION: u32 = 11;
+pub const DOWNTOWN_REGION_GENERATOR_VERSION: u32 = 12;
+pub const PUBLIC_COURT_REGION_GENERATOR_VERSION: u32 = 13;
+pub const INDUSTRY_REGION_GENERATOR_VERSION: u32 = 14;
+pub const WALKUP_REGION_GENERATOR_VERSION: u32 = 15;
+pub const CIVIC_REGION_GENERATOR_VERSION: u32 = 16;
+pub const FRINGE_REGION_GENERATOR_VERSION: u32 = 17;
+pub const COMPACT_REGION_GENERATOR_VERSION: u32 = 18;
+pub const SHOP_ACCESS_REGION_GENERATOR_VERSION: u32 = 19;
+pub const ESTATE_REGION_GENERATOR_VERSION: u32 = 20;
+pub const TRACT_REGION_GENERATOR_VERSION: u32 = 21;
+pub const URBAN_LINK_REGION_GENERATOR_VERSION: u32 = 22;
+pub const URBAN_DENSITY_REGION_GENERATOR_VERSION: u32 = 23;
+pub const HOUSING_MIX_REGION_GENERATOR_VERSION: u32 = 24;
+pub const ATTACHED_HOMES_REGION_GENERATOR_VERSION: u32 = 25;
+pub const COMPACT_ATTACHED_REGION_GENERATOR_VERSION: u32 = 26;
+pub const STUDIO_REGION_GENERATOR_VERSION: u32 = 27;
+pub const STUDIO_TRANSFER_REGION_GENERATOR_VERSION: u32 = 28;
+pub const MOTEL_REGION_GENERATOR_VERSION: u32 = 29;
+pub const HOTEL_REGION_GENERATOR_VERSION: u32 = 30;
+pub const HOTEL_INTERIOR_REGION_GENERATOR_VERSION: u32 = 31;
+pub const HALL_HOTEL_REGION_GENERATOR_VERSION: u32 = 32;
+pub const AFTER_HOURS_SHOP_REGION_GENERATOR_VERSION: u32 = 33;
+pub const REAR_SHOP_STAIR_REGION_GENERATOR_VERSION: u32 = 34;
+pub const TRANSVERSE_SHOP_STAIR_REGION_GENERATOR_VERSION: u32 = 35;
+pub const SHARED_SHOP_GALLERY_REGION_GENERATOR_VERSION: u32 = 36;
+pub const FRINGE_ENVELOPE_REGION_GENERATOR_VERSION: u32 = 37;
+pub const THREE_FLAT_SHOP_REGION_GENERATOR_VERSION: u32 = 38;
+pub const GALLERY_LIVING_ENTRY_REGION_GENERATOR_VERSION: u32 = 39;
+pub const UNIFORM_TRACT_REGION_GENERATOR_VERSION: u32 = 40;
+pub const NEIGHBORHOOD_PARK_REGION_GENERATOR_VERSION: u32 = 41;
+pub const FACILITY_REGION_GENERATOR_VERSION: u32 = 42;
+pub const ROOM_FITOUT_REGION_GENERATOR_VERSION: u32 = 43;
+pub const PUBLIC_VENUE_REGION_GENERATOR_VERSION: u32 = 44;
+pub const FRONTAGE_ZONE_REGION_GENERATOR_VERSION: u32 = 45;
+pub const SIDE_STREET_REGION_GENERATOR_VERSION: u32 = 46;
+pub const COMMERCIAL_BLOCK_REGION_GENERATOR_VERSION: u32 = 47;
+pub const OPEN_WARD_REGION_GENERATOR_VERSION: u32 = 48;
+pub const MEDICAL_CAMPUS_REGION_GENERATOR_VERSION: u32 = 49;
+pub const TWIN_CINEMA_REGION_GENERATOR_VERSION: u32 = 50;
+pub const MILL_GALLERY_REGION_GENERATOR_VERSION: u32 = 51;
+pub const WORKS_DISTRICT_REGION_GENERATOR_VERSION: u32 = 52;
+pub const FITTED_OFFICE_REGION_GENERATOR_VERSION: u32 = 53;
+pub const ROOM_DRESSING_REGION_GENERATOR_VERSION: u32 = 54;
+pub const SEATING_GROUP_REGION_GENERATOR_VERSION: u32 = 55;
+pub const FOCAL_FURNITURE_REGION_GENERATOR_VERSION: u32 = 56;
+pub const LODGING_FURNITURE_REGION_GENERATOR_VERSION: u32 = 57;
+pub const GALLERY_MOTEL_REGION_GENERATOR_VERSION: u32 = 58;
+pub const TWIN_GUEST_REGION_GENERATOR_VERSION: u32 = 59;
+pub const COURT_DISTRICT_REGION_GENERATOR_VERSION: u32 = 60;
+pub const CLINICAL_ALCOVE_REGION_GENERATOR_VERSION: u32 = 61;
+pub const BANK_BRANCH_REGION_GENERATOR_VERSION: u32 = 62;
+pub const POTTERY_BLOCK_REGION_GENERATOR_VERSION: u32 = 63;
+pub const POTTERY_SALES_REGION_GENERATOR_VERSION: u32 = 64;
+pub const HOUSEPLANT_REGION_GENERATOR_VERSION: u32 = 65;
+pub const UPPER_HOME_REGION_GENERATOR_VERSION: u32 = 66;
+pub const UPPER_FRONTAGE_REGION_GENERATOR_VERSION: u32 = 67;
+pub const HOUSEHOLD_ACTIVITY_REGION_GENERATOR_VERSION: u32 = 68;
+pub const TRACT_COMPOUND_REGION_GENERATOR_VERSION: u32 = 69;
+pub const HIGHSTREET_COMPOUND_REGION_GENERATOR_VERSION: u32 = 70;
+pub const HIGHSTREET_WINDOW_REGION_GENERATOR_VERSION: u32 = 71;
+pub const KITCHEN_WALL_RUN_REGION_GENERATOR_VERSION: u32 = 72;
+pub const OFFICE_STAFF_ACCESS_REGION_GENERATOR_VERSION: u32 = 73;
+pub const MANAGED_PARK_REGION_GENERATOR_VERSION: u32 = 74;
+pub const CORNER_RECEIVING_REGION_GENERATOR_VERSION: u32 = 75;
+pub const DOMESTIC_ROOM_REGION_GENERATOR_VERSION: u32 = 76;
+pub const WAREHOUSE_LOADING_BAY_REGION_GENERATOR_VERSION: u32 = 77;
+pub const CIVIC_PLANTING_REGION_GENERATOR_VERSION: u32 = 78;
+pub const HIGHSTREET_FACADE_REGION_GENERATOR_VERSION: u32 = 79;
+pub const HIGHSTREET_UPPER_STUDY_REGION_GENERATOR_VERSION: u32 = 80;
+pub const WORKS_BAY_INTEGRATION_REGION_GENERATOR_VERSION: u32 = 81;
+pub const CIVIC_PLANTING_FIT_REGION_GENERATOR_VERSION: u32 = 82;
+pub const MEDICAL_PARKING_ISLAND_REGION_GENERATOR_VERSION: u32 = 83;
+pub const MEDICAL_EMERGENCY_COURT_REGION_GENERATOR_VERSION: u32 = 84;
+pub const MEDICAL_STRETCHER_REGION_GENERATOR_VERSION: u32 = 85;
+pub const MEDICAL_EXAM_WORKGROUP_REGION_GENERATOR_VERSION: u32 = 86;
+pub const PARK_PLANTING_FIT_REGION_GENERATOR_VERSION: u32 = 87;
+pub const RESIDENTIAL_PARCEL_FIT_REGION_GENERATOR_VERSION: u32 = 88;
+pub const RESIDENTIAL_DRIVE_REGION_GENERATOR_VERSION: u32 = 89;
+pub const COMPACT_TRADE_REGION_GENERATOR_VERSION: u32 = 90;
+pub const HIGHSTREET_COVER_REGION_GENERATOR_VERSION: u32 = 91;
+pub const HIGHSTREET_ENTRY_REGION_GENERATOR_VERSION: u32 = 92;
+pub const WORKS_RECEIVING_SKIDS_REGION_GENERATOR_VERSION: u32 = 93;
+pub const MEDICAL_COURT_PLANTING_REGION_GENERATOR_VERSION: u32 = 94;
+pub const WORKS_PASSAGE_REGION_GENERATOR_VERSION: u32 = 95;
+pub const SOIL_MATERIAL_REGION_GENERATOR_VERSION: u32 = 96;
+pub const SKINNED_EXPLORER_REGION_GENERATOR_VERSION: u32 = 97;
+pub const SKINNED_RESIDENT_REGION_GENERATOR_VERSION: u32 = 98;
+pub const REFINED_GARDEN_REGION_GENERATOR_VERSION: u32 = 99;
+pub const HIGHSTREET_HARDWARE_REGION_GENERATOR_VERSION: u32 = 100;
+pub const URBAN_CINEMA_REGION_GENERATOR_VERSION: u32 = 101;
+pub const GROUNDED_NATURE_REGION_GENERATOR_VERSION: u32 = 102;
+pub const TAILORED_RESIDENT_REGION_GENERATOR_VERSION: u32 = 103;
+pub const URBAN_CROSSING_REGION_GENERATOR_VERSION: u32 = 104;
+pub const DUAL_BAY_WAREHOUSE_REGION_GENERATOR_VERSION: u32 = 105;
+pub const URBAN_GREEN_BELT_REGION_GENERATOR_VERSION: u32 = 106;
+pub const WAREHOUSE_KEEPER_REGION_GENERATOR_VERSION: u32 = 107;
+pub const CURVED_URBAN_APPROACH_REGION_GENERATOR_VERSION: u32 = 108;
+pub const MEASURED_WALL_GROUP_REGION_GENERATOR_VERSION: u32 = 109;
+pub const POCKET_GREEN_REGION_GENERATOR_VERSION: u32 = 110;
+pub const POCKET_BIRCH_REGION_GENERATOR_VERSION: u32 = 111;
+pub const ROUNDED_URBAN_APPROACH_REGION_GENERATOR_VERSION: u32 = 112;
+pub const SERVICE_LANDING_REGION_GENERATOR_VERSION: u32 = 113;
+pub const HOTEL_SERVICE_CORRIDOR_REGION_GENERATOR_VERSION: u32 = 114;
+pub const HOTEL_PUBLIC_FIT_REGION_GENERATOR_VERSION: u32 = 115;
+pub const HOTEL_LIGHTING_REGION_GENERATOR_VERSION: u32 = 116;
+pub const HOTEL_CHECK_IN_REGION_GENERATOR_VERSION: u32 = 117;
+pub const LODGING_PORCELAIN_REGION_GENERATOR_VERSION: u32 = 118;
+pub const GUEST_SUITE_REGION_GENERATOR_VERSION: u32 = 119;
+pub const CLINICAL_PRIVACY_REGION_GENERATOR_VERSION: u32 = 120;
+pub const WAREHOUSE_RECEIVING_LAYOUT_REGION_GENERATOR_VERSION: u32 = 121;
+pub const FACTORY_WORKCELL_REGION_GENERATOR_VERSION: u32 = 122;
+pub const INDUSTRIAL_STOCK_RACK_REGION_GENERATOR_VERSION: u32 = 123;
+pub const DOMESTIC_BATH_PROGRAM_REGION_GENERATOR_VERSION: u32 = 124;
+pub const RETAIL_RESERVE_REGION_GENERATOR_VERSION: u32 = 125;
+pub const PARK_PAUSE_COURT_REGION_GENERATOR_VERSION: u32 = 126;
+pub const WARD_OBSERVATION_REGION_GENERATOR_VERSION: u32 = 127;
+pub const DOMESTIC_LIVING_PROGRAM_REGION_GENERATOR_VERSION: u32 = 128;
+pub const DOMESTIC_KITCHEN_PROGRAM_REGION_GENERATOR_VERSION: u32 = 129;
+pub const FARM_WORK_COURT_REGION_GENERATOR_VERSION: u32 = 130;
+pub const HOSPITAL_LIFT_REGION_GENERATOR_VERSION: u32 = 131;
+pub const DOMESTIC_BEDROOM_PROGRAM_REGION_GENERATOR_VERSION: u32 = 132;
+pub const RESIDENTIAL_SUITE_SUBDIVISION_REGION_GENERATOR_VERSION: u32 = 133;
+pub const CLIMATE_SURFACES_REGION_GENERATOR_VERSION: u32 = 134;
+pub const HABITAT_COVER_REGION_GENERATOR_VERSION: u32 = 135;
+pub const DOMESTIC_ACCENT_REGION_GENERATOR_VERSION: u32 = 136;
+pub const LIVING_COMPOSITION_REGION_GENERATOR_VERSION: u32 = 137;
+pub const LIBRARY_UPPER_REGION_GENERATOR_VERSION: u32 = 138;
+pub const FRONTAGE_OPERATIONS_REGION_GENERATOR_VERSION: u32 = 139;
+pub const PARLOR_WALNUT_REGION_GENERATOR_VERSION: u32 = 140;
+pub const EXPLORER_OUTFIT_REGION_GENERATOR_VERSION: u32 = 141;
+pub const NEIGHBORHOOD_HALL_REGION_GENERATOR_VERSION: u32 = 142;
+pub const NEIGHBORHOOD_RECORDS_REGION_GENERATOR_VERSION: u32 = 143;
+pub const NEIGHBORHOOD_UPPER_REGION_GENERATOR_VERSION: u32 = 144;
+pub const CIVIC_INTERIOR_REGION_GENERATOR_VERSION: u32 = 145;
+pub const DEEP_CIVIC_PARCEL_REGION_GENERATOR_VERSION: u32 = 146;
+pub const CIVIC_FORECOURT_REGION_GENERATOR_VERSION: u32 = 147;
+pub const FACTORY_YARD_REGION_GENERATOR_VERSION: u32 = 148;
+pub const BANK_PUBLIC_HALL_REGION_GENERATOR_VERSION: u32 = 149;
+pub const CINEMA_PUBLIC_PLAN_REGION_GENERATOR_VERSION: u32 = 150;
+pub const RESIDENTIAL_FRONT_GARDEN_REGION_GENERATOR_VERSION: u32 = 151;
+pub const HOTEL_ESCALATOR_REGION_GENERATOR_VERSION: u32 = 152;
+pub const VOCATIONAL_STUDIO_REGION_GENERATOR_VERSION: u32 = 153;
+pub const RETAIL_SALES_REGION_GENERATOR_VERSION: u32 = 154;
+pub const SUPPORTED_LIGHT_REGION_GENERATOR_VERSION: u32 = 155;
+pub const CIVIC_ROAD_ZONING_REGION_GENERATOR_VERSION: u32 = 156;
+pub const FITTED_WORKSHOP_EQUIPMENT_REGION_GENERATOR_VERSION: u32 = 157;
+pub const GRAIN_ELEVATOR_REGION_GENERATOR_VERSION: u32 = 158;
+pub const FEED_MILL_REGION_GENERATOR_VERSION: u32 = 159;
+pub const LIVESTOCK_FARM_REGION_GENERATOR_VERSION: u32 = 160;
+pub const MARKET_PAVILION_REGION_GENERATOR_VERSION: u32 = 161;
+pub const MARKET_RECEIVING_REGION_GENERATOR_VERSION: u32 = 162;
+pub const MARKET_PORTER_REGION_GENERATOR_VERSION: u32 = 163;
+pub const COMPOUND_GROCERY_REGION_GENERATOR_VERSION: u32 = 164;
+pub const GROCERY_HANDLING_REGION_GENERATOR_VERSION: u32 = 165;
+pub const GROCERY_DELIVERY_REGION_GENERATOR_VERSION: u32 = 166;
+pub const GROCERY_SERVICE_COURT_REGION_GENERATOR_VERSION: u32 = 167;
+pub const MACHINE_SHOP_REGION_GENERATOR_VERSION: u32 = 168;
+pub const STOCKIST_WAREHOUSE_REGION_GENERATOR_VERSION: u32 = 169;
+pub const RECREATION_CENTER_REGION_GENERATOR_VERSION: u32 = 170;
+pub const PARK_FIELDHOUSE_REGION_GENERATOR_VERSION: u32 = 171;
+pub const BUS_REGION_GENERATOR_VERSION: u32 = 172;
+pub const SUBWAY_REGION_GENERATOR_VERSION: u32 = 173;
+pub const SUBWAY_RAIL_REGION_GENERATOR_VERSION: u32 = 174;
+pub const AIRPORT_REGION_GENERATOR_VERSION: u32 = 175;
+pub const AIRPORT_LINK_REGION_GENERATOR_VERSION: u32 = 176;
+pub const SUBWAY_TRANSFER_REGION_GENERATOR_VERSION: u32 = 177;
+pub const AIRPORT_PASSENGER_HALL_REGION_GENERATOR_VERSION: u32 = 178;
+pub const AIRPORT_COACH_REGION_GENERATOR_VERSION: u32 = 179;
+pub const AIRPORT_ROAD_HANDOFF_REGION_GENERATOR_VERSION: u32 = 180;
+pub const AIRPORT_COACH_STREET_REGION_GENERATOR_VERSION: u32 = 181;
+pub const AIRPORT_COACH_CIRCUIT_REGION_GENERATOR_VERSION: u32 = 182;
+pub const COACH_SUBWAY_INTERCHANGE_REGION_GENERATOR_VERSION: u32 = 183;
+pub const SURFACE_EDGE_REGION_GENERATOR_VERSION: u32 = 184;
+pub const POSTAL_BRANCH_REGION_GENERATOR_VERSION: u32 = 185;
+pub const POSTAL_DRESSING_REGION_GENERATOR_VERSION: u32 = 186;
+pub const HOTEL_LAUNDRY_REGION_GENERATOR_VERSION: u32 = 187;
+pub const STITCHED_EDGE_REGION_GENERATOR_VERSION: u32 = 188;
+pub const CIVIC_CROSSING_REGION_GENERATOR_VERSION: u32 = 189;
+pub const LIBRARY_PRINT_REGION_GENERATOR_VERSION: u32 = 190;
+pub const POSTAL_COLLECTION_REGION_GENERATOR_VERSION: u32 = 191;
+pub const OILSEED_PRESS_REGION_GENERATOR_VERSION: u32 = 192;
+pub const CONSTRUCTION_MATERIALS_REGION_GENERATOR_VERSION: u32 = 193;
+pub const CORRUGATED_REGION_GENERATOR_VERSION: u32 = 194;
+pub const HOSPITAL_ADMISSIONS_REGION_GENERATOR_VERSION: u32 = 195;
+pub const PRESERVES_MARKET_REGION_GENERATOR_VERSION: u32 = 196;
+pub const LANDSCAPE_TURF_REGION_GENERATOR_VERSION: u32 = 197;
+pub const RESIDENTIAL_FRONT_WALK_REGION_GENERATOR_VERSION: u32 = 198;
+pub const CONNECTED_WORKS_REGION_GENERATOR_VERSION: u32 = 199;
+pub const CORNER_COMMONS_REGION_GENERATOR_VERSION: u32 = 200;
+pub const ROOF_SERVICE_REGION_GENERATOR_VERSION: u32 = 201;
+pub const COMMERCIAL_STREET_RUN_REGION_GENERATOR_VERSION: u32 = 202;
+pub const STREET_SHOP_SALES_REGION_GENERATOR_VERSION: u32 = 203;
+pub const FRONTAGE_BANDS_REGION_GENERATOR_VERSION: u32 = 204;
+pub const BROADER_COVER_REGION_GENERATOR_VERSION: u32 = 205;
+pub const COASTAL_HEIGHT_REGION_GENERATOR_VERSION: u32 = 206;
+pub const DISTRICT_CANOPY_REGION_GENERATOR_VERSION: u32 = 207;
+pub const RESIDENTIAL_ENVELOPE_REGION_GENERATOR_VERSION: u32 = 208;
+pub const COUNTY_ROAD_GRADE_REGION_GENERATOR_VERSION: u32 = 209;
+pub const DENSE_HABITAT_COVER_REGION_GENERATOR_VERSION: u32 = 210;
+pub const WOODLAND_FLOOR_REGION_GENERATOR_VERSION: u32 = 211;
+pub const INLAND_RELIEF_REGION_GENERATOR_VERSION: u32 = 212;
+pub const RESIDENTIAL_LANDING_REGION_GENERATOR_VERSION: u32 = 213;
+pub const RIPARIAN_FRONTAGE_REGION_GENERATOR_VERSION: u32 = 214;
+pub const RIVER_STREET_END_REGION_GENERATOR_VERSION: u32 = 215;
+/// Epoch Policy (`v215` Frozen Baseline):
+/// - `REGION_GENERATOR_VERSION = 215` is the frozen v1 baseline epoch. All benchmark seeds
+///   (`42`, `731`, `20261117`, `573114`) at `<= 215` must remain bit-identical.
+/// - `LEGACY_REGION_GENERATOR_VERSION..REGION_GENERATOR_VERSION` (`v2..=v214`) are historical
+///   epochs retained for regression comparisons and differential checks.
+/// - Post-v215 changes (`>= SHOP_HARDWARE_REGION_GENERATOR_VERSION` / `v300` PCG v2) must be
+///   explicitly gated behind `version >= 216` / `WorldFeatures`.
+pub const REGION_GENERATOR_VERSION: u32 = RIVER_STREET_END_REGION_GENERATOR_VERSION;
+/// Version threshold enabling `ShopGoods::Hardware` and unsigned coordinate hashing in `ShopGoods::at_version`.
+pub const SHOP_HARDWARE_REGION_GENERATOR_VERSION: u32 = 216;
+/// Version threshold enabling full 1:1 mainstream commercial transit corridors (2200×45 m runways w/ 48 m dual
+/// 737-800 stands, AASHTO BUS-40 R=12.5 m bus loops for 12.50 m XD40, 13.72 m MCI J4500 coach constants, and
+/// centered `>= 18 m` wide river channels for the 26 m commuter catamaran).
+pub const REAL_SCALE_TRANSIT_REGION_GENERATOR_VERSION: u32 = SHOP_HARDWARE_REGION_GENERATOR_VERSION;
+/// Version threshold enabling real-scale building footprints (61×31 m Municipal and 105×41 m Regional
+/// airport terminals with dual gates, dual carousels, TSA divider baffle, ADG-II/III 11/15 m taxiways,
+/// and >= 50 m apron-to-runway taxiway stubs; see Report 13). Keeps frozen `<= 215` bit-identical.
+pub const REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION: u32 = 217;
+/// PCG v2 epoch enabling continuous 0–120 m DEM, priority-flood/D∞ hydrology,
+/// aspect/season climate, least-cost A* roads, surface rail, E/W lots, utilities,
+/// `FloorEdge`-only topology, MEP risers, `.ron` specs, and civic/R2 venues.
+pub const PCG_V2_REGION_GENERATOR_VERSION: u32 = 300;
+/// PCG v3 epoch enabling organic non-grid towns (`Tensor2` streamlines, OBB parcels, Boeing metrics).
+pub const PCG_V3_REGION_GENERATOR_VERSION: u32 = 400;
+
+/// Feature flags computed once from `version` in `RegionalWorld::with_version`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct WorldFeatures {
+    pub stitched_roads: bool,
+    pub county_joins: bool,
+    pub farmsteads: bool,
+    pub farm_work_courts: bool,
+    pub urban_programs: bool,
+    pub downtown: bool,
+    pub public_courts: bool,
+    pub industry: bool,
+    pub civic: bool,
+    pub fringe: bool,
+    pub estates: bool,
+    pub medical_campus: bool,
+    pub tracts: bool,
+    pub urban_link: bool,
+    pub housing_mix: bool,
+    pub attached_homes: bool,
+    pub studios: bool,
+    pub studio_transfers: bool,
+    pub motels: bool,
+    pub hotels: bool,
+    pub hall_hotels: bool,
+    pub room_fitout: bool,
+    pub zoning: bool,
+    pub side_streets: bool,
+    pub commercial_blocks: bool,
+    pub works_district: bool,
+    pub highstreet_compounds: bool,
+    pub urban_verges: bool,
+    pub residential_front_gardens: bool,
+    pub grain_elevators: bool,
+    pub feed_mills: bool,
+    pub livestock_farms: bool,
+    pub market_pavilions: bool,
+    pub market_receiving: bool,
+    pub grocery_service_courts: bool,
+    pub bus: bool,
+    pub subway: bool,
+    pub airports: bool,
+    pub airport_links: bool,
+    pub subway_transfers: bool,
+    pub airport_passenger_halls: bool,
+    pub airport_coaches: bool,
+    pub postal_branches: bool,
+    pub library_print: bool,
+    pub oilseed_presses: bool,
+    pub construction_materials: bool,
+    pub preserves_market: bool,
+    pub residential_front_walks: bool,
+    pub corner_commons: bool,
+    pub district_canopy: bool,
+    pub coastal_height: bool,
+    pub county_road_grade: bool,
+    pub inland_relief: bool,
+    pub riparian_frontages: bool,
+    pub river_street_ends: bool,
+    pub pcg_v2: bool,
+    pub venues_v2: bool,
+    pub non_grid_towns: bool,
+    pub real_scale_transit: bool,
+    pub real_scale_buildings: bool,
+    /// Opt-in Tier-L0 regional megaprojects reserved upstream of `NonGridTownAtlas`.
+    pub megaprojects: bool,
+    /// Opt-in *Never Too Small* compact residential interior showcase sites.
+    pub nts_micro: bool,
+}
+
+impl WorldFeatures {
+    pub const fn for_version(version: u32) -> Self {
+        #[cfg(feature = "legacy-worldgen")]
+        {
+            Self {
+                stitched_roads: version >= STITCHED_REGION_GENERATOR_VERSION,
+                county_joins: version >= COUNTY_REGION_GENERATOR_VERSION,
+                farmsteads: version >= WORKSHOP_REGION_GENERATOR_VERSION,
+                farm_work_courts: version >= FARM_WORK_COURT_REGION_GENERATOR_VERSION,
+                urban_programs: version >= URBAN_REGION_GENERATOR_VERSION,
+                downtown: version >= DOWNTOWN_REGION_GENERATOR_VERSION,
+                public_courts: version >= PUBLIC_COURT_REGION_GENERATOR_VERSION,
+                industry: version >= INDUSTRY_REGION_GENERATOR_VERSION,
+                civic: version >= CIVIC_REGION_GENERATOR_VERSION,
+                fringe: version >= FRINGE_REGION_GENERATOR_VERSION,
+                estates: version >= ESTATE_REGION_GENERATOR_VERSION,
+                medical_campus: version >= MEDICAL_CAMPUS_REGION_GENERATOR_VERSION,
+                tracts: version >= TRACT_REGION_GENERATOR_VERSION,
+                urban_link: version >= URBAN_LINK_REGION_GENERATOR_VERSION,
+                housing_mix: version >= HOUSING_MIX_REGION_GENERATOR_VERSION,
+                attached_homes: version >= ATTACHED_HOMES_REGION_GENERATOR_VERSION,
+                studios: version >= STUDIO_REGION_GENERATOR_VERSION,
+                studio_transfers: version >= STUDIO_TRANSFER_REGION_GENERATOR_VERSION,
+                motels: version >= MOTEL_REGION_GENERATOR_VERSION,
+                hotels: version >= HOTEL_REGION_GENERATOR_VERSION,
+                hall_hotels: version >= HALL_HOTEL_REGION_GENERATOR_VERSION,
+                room_fitout: version >= ROOM_FITOUT_REGION_GENERATOR_VERSION,
+                zoning: version >= FRONTAGE_ZONE_REGION_GENERATOR_VERSION,
+                side_streets: version >= SIDE_STREET_REGION_GENERATOR_VERSION,
+                commercial_blocks: version >= COMMERCIAL_BLOCK_REGION_GENERATOR_VERSION,
+                works_district: version >= WORKS_DISTRICT_REGION_GENERATOR_VERSION,
+                highstreet_compounds: version >= HIGHSTREET_COMPOUND_REGION_GENERATOR_VERSION,
+                urban_verges: version >= URBAN_GREEN_BELT_REGION_GENERATOR_VERSION,
+                residential_front_gardens: version
+                    >= RESIDENTIAL_FRONT_GARDEN_REGION_GENERATOR_VERSION,
+                grain_elevators: version >= GRAIN_ELEVATOR_REGION_GENERATOR_VERSION,
+                feed_mills: version >= FEED_MILL_REGION_GENERATOR_VERSION,
+                livestock_farms: version >= LIVESTOCK_FARM_REGION_GENERATOR_VERSION,
+                market_pavilions: version >= MARKET_PAVILION_REGION_GENERATOR_VERSION,
+                market_receiving: version >= MARKET_RECEIVING_REGION_GENERATOR_VERSION,
+                grocery_service_courts: version >= GROCERY_SERVICE_COURT_REGION_GENERATOR_VERSION,
+                bus: version >= BUS_REGION_GENERATOR_VERSION,
+                subway: version >= SUBWAY_REGION_GENERATOR_VERSION,
+                airports: version >= AIRPORT_REGION_GENERATOR_VERSION,
+                airport_links: version >= AIRPORT_LINK_REGION_GENERATOR_VERSION,
+                subway_transfers: version >= SUBWAY_TRANSFER_REGION_GENERATOR_VERSION,
+                airport_passenger_halls: version >= AIRPORT_PASSENGER_HALL_REGION_GENERATOR_VERSION,
+                airport_coaches: version >= AIRPORT_COACH_REGION_GENERATOR_VERSION,
+                postal_branches: version >= POSTAL_BRANCH_REGION_GENERATOR_VERSION,
+                library_print: version >= LIBRARY_PRINT_REGION_GENERATOR_VERSION,
+                oilseed_presses: version >= OILSEED_PRESS_REGION_GENERATOR_VERSION,
+                construction_materials: version >= CONSTRUCTION_MATERIALS_REGION_GENERATOR_VERSION,
+                preserves_market: version >= PRESERVES_MARKET_REGION_GENERATOR_VERSION,
+                residential_front_walks: version >= RESIDENTIAL_FRONT_WALK_REGION_GENERATOR_VERSION,
+                corner_commons: version >= CORNER_COMMONS_REGION_GENERATOR_VERSION,
+                district_canopy: version >= DISTRICT_CANOPY_REGION_GENERATOR_VERSION,
+                coastal_height: version >= COASTAL_HEIGHT_REGION_GENERATOR_VERSION,
+                county_road_grade: version >= COUNTY_ROAD_GRADE_REGION_GENERATOR_VERSION,
+                inland_relief: version >= INLAND_RELIEF_REGION_GENERATOR_VERSION,
+                riparian_frontages: version >= RIPARIAN_FRONTAGE_REGION_GENERATOR_VERSION,
+                river_street_ends: version >= RIVER_STREET_END_REGION_GENERATOR_VERSION,
+                pcg_v2: version >= PCG_V2_REGION_GENERATOR_VERSION,
+                venues_v2: version >= PCG_V2_REGION_GENERATOR_VERSION,
+                non_grid_towns: version >= PCG_V3_REGION_GENERATOR_VERSION,
+                real_scale_transit: version >= REAL_SCALE_TRANSIT_REGION_GENERATOR_VERSION,
+                real_scale_buildings: version >= REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION,
+                megaprojects: false,
+                nts_micro: false,
+            }
+        }
+        #[cfg(not(feature = "legacy-worldgen"))]
+        {
+            Self {
+                stitched_roads: true,
+                county_joins: true,
+                farmsteads: true,
+                farm_work_courts: true,
+                urban_programs: true,
+                downtown: true,
+                public_courts: true,
+                industry: true,
+                civic: true,
+                fringe: true,
+                estates: true,
+                medical_campus: true,
+                tracts: true,
+                urban_link: true,
+                housing_mix: true,
+                attached_homes: true,
+                studios: true,
+                studio_transfers: true,
+                motels: true,
+                hotels: true,
+                hall_hotels: true,
+                room_fitout: true,
+                zoning: true,
+                side_streets: true,
+                commercial_blocks: true,
+                works_district: true,
+                highstreet_compounds: true,
+                urban_verges: true,
+                residential_front_gardens: true,
+                grain_elevators: true,
+                feed_mills: true,
+                livestock_farms: true,
+                market_pavilions: true,
+                market_receiving: true,
+                grocery_service_courts: true,
+                bus: true,
+                subway: true,
+                airports: true,
+                airport_links: true,
+                subway_transfers: true,
+                airport_passenger_halls: true,
+                airport_coaches: true,
+                postal_branches: true,
+                library_print: true,
+                oilseed_presses: true,
+                construction_materials: true,
+                preserves_market: true,
+                residential_front_walks: true,
+                corner_commons: true,
+                district_canopy: true,
+                coastal_height: true,
+                county_road_grade: true,
+                inland_relief: true,
+                riparian_frontages: true,
+                river_street_ends: true,
+                pcg_v2: version >= PCG_V2_REGION_GENERATOR_VERSION,
+                venues_v2: version >= PCG_V2_REGION_GENERATOR_VERSION,
+                non_grid_towns: version >= PCG_V3_REGION_GENERATOR_VERSION,
+                real_scale_transit: version >= REAL_SCALE_TRANSIT_REGION_GENERATOR_VERSION,
+                real_scale_buildings: version >= REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION,
+                megaprojects: false,
+                nts_micro: false,
+            }
+        }
+    }
+
+    /// Deterministic 64-bit hash of all `WorldFeatures` flags for isolated cache keys.
+    pub const fn features_tag(&self) -> u64 {
+        let flags = [
+            self.stitched_roads,
+            self.county_joins,
+            self.farmsteads,
+            self.farm_work_courts,
+            self.urban_programs,
+            self.downtown,
+            self.public_courts,
+            self.industry,
+            self.civic,
+            self.fringe,
+            self.estates,
+            self.medical_campus,
+            self.tracts,
+            self.urban_link,
+            self.housing_mix,
+            self.attached_homes,
+            self.studios,
+            self.studio_transfers,
+            self.motels,
+            self.hotels,
+            self.hall_hotels,
+            self.room_fitout,
+            self.zoning,
+            self.side_streets,
+            self.commercial_blocks,
+            self.works_district,
+            self.highstreet_compounds,
+            self.urban_verges,
+            self.residential_front_gardens,
+            self.grain_elevators,
+            self.feed_mills,
+            self.livestock_farms,
+            self.market_pavilions,
+            self.market_receiving,
+            self.grocery_service_courts,
+            self.bus,
+            self.subway,
+            self.airports,
+            self.airport_links,
+            self.subway_transfers,
+            self.airport_passenger_halls,
+            self.airport_coaches,
+            self.postal_branches,
+            self.library_print,
+            self.oilseed_presses,
+            self.construction_materials,
+            self.preserves_market,
+            self.residential_front_walks,
+            self.corner_commons,
+            self.district_canopy,
+            self.coastal_height,
+            self.county_road_grade,
+            self.inland_relief,
+            self.riparian_frontages,
+            self.river_street_ends,
+            self.pcg_v2,
+            self.venues_v2,
+            self.non_grid_towns,
+            self.real_scale_transit,
+            self.real_scale_buildings,
+            self.megaprojects,
+            self.nts_micro,
+        ];
+        let mut bits = 0u64;
+        let mut i = 0;
+        while i < flags.len() {
+            if flags[i] {
+                bits |= 1u64 << i;
+            }
+            i += 1;
+        }
+        let mut z = bits.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+}
+
+fn corner_paving(role: CornerCommonsTile) -> bool {
+    matches!(role, CornerCommonsTile::Paving | CornerCommonsTile::Bench)
+}
+
+mod compound_grocery;
+pub use compound_grocery::{CompoundGrocery, CompoundGroceryFixture, CompoundGroceryKind};
+mod grocery_delivery;
+pub use grocery_delivery::{
+    CompoundGroceryDelivery, GroceryCourtSurface, GroceryDeliveryKind, GroceryServiceCourt,
+    GroceryVanPose,
+};
+mod market_receiving;
+pub use market_receiving::{
+    MarketCartRoute, MarketReceiving, MarketReceivingKind, MarketReceivingStation,
+    MarketReceivingTile, MarketStaffWash,
+};
+mod livestock_farms;
+pub use livestock_farms::{
+    LivestockFarm, LivestockFence, LivestockHandling, LivestockPen, LivestockTier, LivestockTile,
+    LivestockVolume,
+};
+mod feed_mills;
+pub use feed_mills::{
+    FeedEquipment, FeedEquipmentKind, FeedMill, FeedTier, FeedTile, FeedVolume, FeedZone,
+};
+mod oilseed_presses;
+pub use oilseed_presses::{OilseedPress, OilseedTier, OilseedTile};
+mod construction;
+pub use construction::{
+    ConstructionFinish, ConstructionKind, ConstructionPair, ConstructionTier, ConstructionTile,
+    ConstructionYard,
+};
+mod grain_elevators;
+pub use grain_elevators::{GrainElevator, GrainSilo, GrainStation, GrainTier, GrainTile};
+mod vocational;
+pub use vocational::{
+    TeachingBoard, TrainingFixture, VocationalDisplacedUse, VocationalProgram, VocationalRoom,
+    VocationalSite,
+};
+mod residential_envelope;
+pub use residential_envelope::{ResidentialEnvelope, ResidentialRoofForm};
+mod residential_front_gardens;
+pub use residential_front_gardens::{
+    FrontGardenCell, FrontGardenPlant, FrontGardenStyle, ResidentialFrontGarden,
+};
+mod factory_yards;
+pub use factory_yards::{FactoryYard, FactoryYardRole};
+mod industrial_stock;
+pub use industrial_stock::{IndustrialRackKind, IndustrialStockRack};
+mod landscape;
+mod surface_height;
+pub use surface_height::{
+    ExteriorAccess, ExteriorAccessKind, FoundationKind, ParcelPad, RoadCorridorGrade,
+    TerrainSurface,
+};
+mod neighborhood_hall;
+pub use neighborhood_hall::{NeighborhoodForecourt, NeighborhoodHall, NeighborhoodHallProgram};
+struct FittedNeighborhoodHall {
+    plan: BuildingPlan,
+    hall: NeighborhoodHall,
+    bounds: (Point, Point),
+}
+mod library_print;
+pub use library_print::{
+    LibraryPrintLayout, LibraryPrintRoom, PrintAmenity, PrintAmenityKind, PrintFixture,
+    PrintFixtureKind,
+};
+mod retail_reserve;
+pub use retail_reserve::{
+    RetailReserveAccess, RetailReserveKind, RetailReserveLayout, RetailReservePlan,
+    RetailReserveRack, RetailReserveZone,
+};
+mod retail_sales;
+pub use retail_sales::RetailSalesShelves;
+mod works_district;
+mod works_tenant;
+pub use works_district::{
+    WorksAddress, WorksDistrict, WorksDistrictKind, WorksLoadingBay, WorksPedestrianPassage,
+    WorksReceivingRoute, WorksSurface, WorksWarehouseDock, WorksWarehouseLayout,
+    WorksWarehouseZone,
+};
+pub use works_tenant::{OfficeStation, WorksTenant, WorksTenantKind};
+pub mod venue;
+pub use venue::{CivicVenue, TwinCinemaAccess};
+mod hospital;
+pub use hospital::alcove::{ClinicalAlcove, ClinicalWaiting};
+pub use hospital::campus::{HospitalAdmission, HospitalAdmissionDirectory, HospitalAdmissionTier};
+pub use hospital::{
+    HospitalLift, HospitalLiftLanding, WardHeadwall, WardObservation, WardObservationLayout,
+    WardObservationStation, WardObservationZone, WardObservedBed, WardSupply,
+};
+mod medical_district;
+pub use medical_district::{
+    MedicalApproach, MedicalCampus, MedicalEmergencyBay, MedicalEmergencyCourt,
+    MedicalEmergencyRect, MedicalEmergencySurface, MedicalExamConsultation, MedicalExamFixture,
+    MedicalExamFixtureKind, MedicalExamPrivacy, MedicalExamWallFixture, MedicalExamWallFixtureKind,
+    MedicalExamWorkgroup, MedicalParking, MedicalParkingIsland, MedicalParkingIslandKind,
+    MedicalStretcherAction, MedicalStretcherStep, MedicalStretcherTransfer,
+};
+use studios::StudioAtlas;
+pub use studios::{StudioBudget, StudioBuilding};
+use urban_link::UrbanAtlas;
+mod district_canopy;
+mod urban_verges;
+pub use urban_link::{
+    CivicCrossingMarker, CivicPedestrianCrossing, CivicWalkChange, UrbanApproachCurve, UrbanBlock,
+    UrbanBlockCoverage, UrbanCrossing, UrbanCrossingTile, UrbanCurveSample, UrbanDensityFitStats,
+    UrbanDistrict, UrbanDwellingRelocation, UrbanFitStats, UrbanRejection,
+};
+const CELLAR_PARCEL: u64 = 0x4dbb_a4ce_7268_10f5;
+const SHOP_FRONT_APPROACH_LIMIT: u8 = 8;
+
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct RoadSpan {
+    pub start: Point,
+    pub end: Point,
+    pub half_width: i32,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SurveyRoute {
+    pub start: Point,
+    pub end: Point,
+    pub points: Vec<Point>,
+    pub label: String,
+    pub settlement: u32,
+    /// The first road tile beyond the area surveyed at the starting end.
+    pub edge: Point,
+    pub bridge: Option<Point>,
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct SurveyRank {
+    bridge: bool,
+    fields: bool,
+    town: bool,
+    field_samples: usize,
+    length: Reverse<usize>,
+}
+
+pub struct RegionalWorld {
+    seed: u64,
+    version: u32,
+    features: WorldFeatures,
+    atlas: RegionAtlas,
+    stitched: Option<StitchedRoads>,
+    county_joins: Option<CountyJoins>,
+    farmsteads: Option<FarmsteadAtlas>,
+    primary_plots: primary_plot::PrimaryPlotCache,
+    downtown_landmarks: FxHashMap<(u32, Point), Vec<BuildingLot>>,
+    public_courts: CourtAtlas,
+    industry: IndustryAtlas,
+    factory_yards: factory_yards::FactoryYardAtlas,
+    grain_elevators: grain_elevators::GrainAtlas,
+    feed_mills: feed_mills::FeedAtlas,
+    oilseed_presses: oilseed_presses::OilseedAtlas,
+    construction: construction::ConstructionAtlas,
+    livestock_farms: livestock_farms::LivestockAtlas,
+    market_receivers: market_receiving::MarketReceivingAtlas,
+    works: works_district::WorksAtlas,
+    civic: CivicAtlas,
+    fringe: FringeAtlas,
+    estates: EstateAtlas,
+    tracts: TractAtlas,
+    highstreet: HighStreetAtlas,
+    grocery_service_courts: grocery_delivery::GroceryCourtAtlas,
+    preserves_markets: preserves_market::PreservesMarketAtlas,
+    urban: UrbanAtlas,
+    bus: bus::BusAtlas,
+    subway: subway::SubwayAtlas,
+    subway_transfers: subway_transfer::SubwayTransferAtlas,
+    airports: airport::AirportAtlas,
+    airport_links: airport_link::AirportLinkAtlas,
+    airport_passenger_halls: airport_passenger_hall::AirportPassengerHallAtlas,
+    airport_coaches: airport_coach::AirportCoachAtlas,
+    postal_branches: postal::PostalAtlas,
+    library_print: library_print::LibraryPrintAtlas,
+    urban_verges: urban_verges::UrbanVergeAtlas,
+    district_canopy: district_canopy::DistrictCanopy,
+    housing_mix: Option<HousingMix>,
+    attached: Option<AttachedCache>,
+    studios: StudioAtlas,
+    transfers: TransferAtlas,
+    motels: std::sync::Arc<MotelAtlas>,
+    hotels: HotelAtlas,
+    hall_hotels: HallHotelAtlas,
+    zoning: Option<zoning::Zoning>,
+    spawn: Point,
+    objective: BuildingLot,
+    relay: Point,
+    parking: parking::ParkingAtlas,
+    side_streets: Option<side_street::SideStreets>,
+    commercial: Option<commercial::CommercialBlocks>,
+    furnished_houses: Option<block_cache::HousePlans>,
+    clinical_reserves: BTreeMap<crate::storeys::StoreyPosition, crate::furnishing::SupplyFamily>,
+    clinical_alcoves: BTreeMap<Point, Vec<ClinicalAlcove>>,
+    ward_observations: BTreeMap<Point, Vec<WardObservation>>,
+    bank_branches: BTreeMap<Point, BankBranch>,
+    bank_halls: BTreeMap<Point, BankHall>,
+    pottery_shops: BTreeMap<Point, PotteryShop>,
+    medical_campuses: Vec<MedicalCampus>,
+    twin_cinema_access: Option<TwinCinemaAccess>,
+    urban_cinema_access: BTreeMap<Point, venue::neighborhood::UrbanCinemaAccess>,
+    cinema_public_plans: BTreeMap<Point, venue::CinemaPublicPlan>,
+    residential_front_gardens: residential_front_gardens::FrontGardenAtlas,
+    residential_front_walks: Option<residential_walks::FrontWalkCache>,
+    corner_commons: Option<corner_commons::CornerCommonsCache>,
+    neighborhood_halls: BTreeMap<Point, NeighborhoodHall>,
+    neighborhood_forecourts: BTreeMap<Point, NeighborhoodForecourt>,
+    vocational_sites: BTreeMap<Point, VocationalSite>,
+    terrain_surfaces: surface_height::TerrainCache,
+    river_street_ends: river_street_ends::RiverStreetEndCache,
+    specs: WorldgenSpecs,
+    layer_registry: LayerRegistry,
+    county_bridges: bridges::BridgeIndex,
+    surface_rail: SurfaceRailNetwork,
+    venues_v2: VenuesV2Atlas,
+    nts_micro: NtsMicroAtlas,
+    megaprojects: MegaProjectAtlas,
+    non_grid_towns: NonGridTownAtlas,
+    non_grid_start: Point,
+    non_grid_kept_ids: [Option<Point>; 3],
+    rural_parcels: RuralParcelsPass,
+    utilities: UtilitiesPass,
+    transit_hooks: OnceLock<transit_hooks::TransitHooksCache>,
+}
+
+/// Reusable scratch buffer for unified `RegionalWorld::tile(p)` / `chunk(c)` resolution.
+pub(crate) struct TileScratch<'a> {
+    chunk: Option<ChunkCoord>,
+    chunk_min: Point,
+    chunk_max: Point,
+    studios: Option<Vec<&'a studios::StudioBuilding>>,
+    commons: Option<Vec<Arc<CornerCommons>>>,
+    blocks: FxHashMap<(u32, Point), Vec<BuildingLot>>,
+}
+
+impl Default for TileScratch<'_> {
+    fn default() -> Self {
+        Self {
+            chunk: None,
+            chunk_min: Point::new(0, 0),
+            chunk_max: Point::new(0, 0),
+            studios: None,
+            commons: None,
+            blocks: FxHashMap::default(),
+        }
+    }
+}
+
+impl<'a> TileScratch<'a> {
+    pub(crate) fn for_point() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn for_chunk(world: &'a RegionalWorld, coord: ChunkCoord) -> Self {
+        let min = coord.origin();
+        let max = end_of_chunk(min);
+        let mut studios = world.studios.in_chunk(world, coord);
+        studios.extend(world.transfers.in_chunk(world, coord));
+        let commons = world.corner_commons_in_chunk(coord);
+        Self {
+            chunk: Some(coord),
+            chunk_min: min,
+            chunk_max: max,
+            studios: Some(studios),
+            commons: Some(commons),
+            blocks: FxHashMap::default(),
+        }
+    }
+}
+
+impl RegionalWorld {
+    pub fn new(seed: u64) -> Option<Self> {
+        Self::with_version(seed, REGION_GENERATOR_VERSION)
+    }
+
+    /// Construct a PCG v2 (`v300`) regional world using embedded RON specifications,
+    /// unified `SiteLayer` + `StageDag`, 0–120 m DEM, priority-flood/D∞ hydrology,
+    /// climate-wired ecology/architecture, surface rail, E/W lots, utilities, and R2 venues.
+    pub fn new_v2(seed: u64) -> Option<Self> {
+        Self::with_version(seed, PCG_V2_REGION_GENERATOR_VERSION)
+    }
+
+    /// Construct a PCG v3 (`v400`) regional world with organic non-grid towns enabled.
+    pub fn new_v3(seed: u64) -> Option<Self> {
+        Self::with_version(seed, PCG_V3_REGION_GENERATOR_VERSION)
+    }
+
+    pub fn load_or_build_cached(seed: u64, version: u32) -> Option<Self> {
+        Self::load_or_build_cached_in(seed, version, crate::region::DEFAULT_ATLAS_CACHE_DIR)
+    }
+
+    pub fn load_or_build_cached_in(
+        seed: u64,
+        version: u32,
+        cache_dir: impl AsRef<Path>,
+    ) -> Option<Self> {
+        Self::load_or_build_cached_with_features(
+            seed,
+            version,
+            WorldFeatures::for_version(version),
+            cache_dir,
+        )
+    }
+
+    /// Load or build a `RegionalWorld` with explicit `WorldFeatures`.
+    /// When `features != WorldFeatures::for_version(version)`, uses an isolated cache file
+    /// `atlas-{seed}-v{version}-f{features_tag:08x}.bin` so canonical `v215`/`v300` caches are never overwritten.
+    pub fn load_or_build_cached_with_features(
+        seed: u64,
+        version: u32,
+        features: WorldFeatures,
+        cache_dir: impl AsRef<Path>,
+    ) -> Option<Self> {
+        if !Self::supports_version(version) {
+            return None;
+        }
+        let default_features = WorldFeatures::for_version(version);
+        let features_tag = (features != default_features).then(|| features.features_tag());
+        let lakes = version >= WORKSHOP_REGION_GENERATOR_VERSION;
+        let connect_lakes = version >= WALKUP_REGION_GENERATOR_VERSION;
+        let atlas = RegionAtlas::load_or_build_cached_with_tag(
+            seed,
+            lakes,
+            connect_lakes,
+            features.pcg_v2,
+            version,
+            features_tag,
+            cache_dir,
+        );
+        Self::from_atlas_with_features(atlas, version, features)
+    }
+
+    #[cfg(feature = "legacy-worldgen")]
+    pub const LEGACY_EPOCH_RANGE: std::ops::RangeInclusive<u32> =
+        LEGACY_REGION_GENERATOR_VERSION..=REGION_GENERATOR_VERSION;
+
+    #[cfg(feature = "legacy-worldgen")]
+    pub const fn legacy_feature_matrix(version: u32) -> WorldFeatures {
+        WorldFeatures::for_version(version)
+    }
+
+    pub fn supports_version(version: u32) -> bool {
+        #[cfg(feature = "legacy-worldgen")]
+        {
+            (LEGACY_REGION_GENERATOR_VERSION..=PCG_V3_REGION_GENERATOR_VERSION).contains(&version)
+        }
+        #[cfg(not(feature = "legacy-worldgen"))]
+        {
+            matches!(
+                version,
+                REGION_GENERATOR_VERSION
+                    | REAL_SCALE_TRANSIT_REGION_GENERATOR_VERSION
+                    | REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION
+                    | PCG_V2_REGION_GENERATOR_VERSION
+                    | PCG_V3_REGION_GENERATOR_VERSION
+            )
+        }
+    }
+
+    pub fn with_version(seed: u64, version: u32) -> Option<Self> {
+        Self::with_features(seed, version, WorldFeatures::for_version(version))
+    }
+
+    pub fn with_features(seed: u64, version: u32, features: WorldFeatures) -> Option<Self> {
+        if !Self::supports_version(version) {
+            return None;
+        }
+        #[cfg(feature = "legacy-worldgen")]
+        let atlas = if features.pcg_v2 {
+            RegionAtlas::new_v2(seed)
+        } else if version >= WALKUP_REGION_GENERATOR_VERSION {
+            RegionAtlas::with_connected_lakes(seed)
+        } else if version >= WORKSHOP_REGION_GENERATOR_VERSION {
+            RegionAtlas::with_lakes(seed)
+        } else {
+            RegionAtlas::new(seed)
+        };
+        #[cfg(not(feature = "legacy-worldgen"))]
+        let atlas = if features.pcg_v2 {
+            RegionAtlas::new_v2(seed)
+        } else {
+            RegionAtlas::with_connected_lakes(seed)
+        };
+        Self::from_atlas_with_features(atlas, version, features)
+    }
+
+    fn from_atlas_with_features(
+        atlas: RegionAtlas,
+        version: u32,
+        features: WorldFeatures,
+    ) -> Option<Self> {
+        let seed = atlas.seed();
+        let stitched = features
+            .stitched_roads
+            .then(|| StitchedRoads::new(&atlas, version));
+        let anchor = *atlas
+            .settlements()
+            .iter()
+            .find(|place| place.kind == SettlementKind::Metro)?;
+        let spawn = anchor.center;
+        let district = District::for_version(seed, anchor, version)
+            .with_workshops(since_epoch(version, WORKSHOP_REGION_GENERATOR_VERSION));
+        let mut candidates = Vec::new();
+        for y in -1..=1 {
+            for x in -1..=1 {
+                candidates.extend(district.lots(district.block(Point::new(x, y))));
+            }
+        }
+        candidates.sort_unstable_by_key(|lot| (distance(spawn, lot.door), lot.door));
+        let objective = candidates.into_iter().find(|lot| {
+            distance(spawn, lot.door) <= 75 && usable_lot(&atlas, stitched.as_ref(), anchor, *lot)
+        })?;
+        let relay = [
+            Point::new(spawn.x + 122, spawn.y),
+            Point::new(spawn.x - 122, spawn.y),
+            Point::new(spawn.x, spawn.y + 122),
+            Point::new(spawn.x, spawn.y - 122),
+        ]
+        .into_iter()
+        .filter(|&point| distance(objective.door, point) <= 160)
+        .find(|&point| {
+            atlas.sample(point).is_some_and(|sample| {
+                !sample.water && sample.settlement.is_some_and(|site| site.id == anchor.id)
+            })
+        })?;
+        let county_joins = stitched
+            .as_ref()
+            .filter(|_| version >= COUNTY_REGION_GENERATOR_VERSION)
+            .map(|roads| CountyJoins::new(&atlas, roads, version));
+        let farmsteads = (version >= WORKSHOP_REGION_GENERATOR_VERSION).then(|| {
+            FarmsteadAtlas::new(
+                &atlas,
+                version >= FARM_WORK_COURT_REGION_GENERATOR_VERSION,
+                |point| {
+                    stitched.as_ref().is_some_and(|roads| roads.covers(point))
+                        || county_joins
+                            .as_ref()
+                            .is_some_and(|joins| joins.covers(point))
+                },
+            )
+        });
+        let specs = WorldgenSpecs::load_embedded().ok()?;
+        let county_bridges = if features.pcg_v2 {
+            bridges::BridgeIndex::from_county_segments(atlas.rivers(), atlas.county_segments())
+        } else {
+            bridges::BridgeIndex::default()
+        };
+        let mut world = Self {
+            seed,
+            version,
+            features,
+            atlas,
+            stitched,
+            county_joins,
+            farmsteads,
+            primary_plots: Default::default(),
+            downtown_landmarks: FxHashMap::default(),
+            public_courts: CourtAtlas::default(),
+            industry: IndustryAtlas::default(),
+            factory_yards: Default::default(),
+            grain_elevators: Default::default(),
+            feed_mills: Default::default(),
+            oilseed_presses: Default::default(),
+            construction: Default::default(),
+            livestock_farms: Default::default(),
+            market_receivers: Default::default(),
+            works: Default::default(),
+            civic: CivicAtlas::default(),
+            fringe: FringeAtlas::default(),
+            estates: EstateAtlas::default(),
+            tracts: TractAtlas::default(),
+            highstreet: HighStreetAtlas::default(),
+            grocery_service_courts: Default::default(),
+            preserves_markets: Default::default(),
+            bus: Default::default(),
+            subway: Default::default(),
+            subway_transfers: Default::default(),
+            airports: Default::default(),
+            airport_links: Default::default(),
+            airport_passenger_halls: Default::default(),
+            airport_coaches: Default::default(),
+            postal_branches: Default::default(),
+            library_print: Default::default(),
+            urban: UrbanAtlas::default(),
+            urban_verges: Default::default(),
+            district_canopy: Default::default(),
+            housing_mix: None,
+            attached: None,
+            studios: StudioAtlas::default(),
+            transfers: TransferAtlas::default(),
+            motels: Default::default(),
+            hotels: Default::default(),
+            hall_hotels: Default::default(),
+            zoning: None,
+            spawn,
+            objective,
+            relay,
+            parking: parking::ParkingAtlas::default(),
+            side_streets: None,
+            commercial: None,
+            furnished_houses: None,
+            clinical_reserves: BTreeMap::new(),
+            clinical_alcoves: BTreeMap::new(),
+            ward_observations: BTreeMap::new(),
+            bank_branches: BTreeMap::new(),
+            bank_halls: BTreeMap::new(),
+            pottery_shops: BTreeMap::new(),
+            medical_campuses: Vec::new(),
+            twin_cinema_access: None,
+            urban_cinema_access: BTreeMap::new(),
+            cinema_public_plans: BTreeMap::new(),
+            residential_front_gardens: Default::default(),
+            residential_front_walks: None,
+            corner_commons: None,
+            neighborhood_halls: BTreeMap::new(),
+            neighborhood_forecourts: BTreeMap::new(),
+            vocational_sites: BTreeMap::new(),
+            terrain_surfaces: Default::default(),
+            river_street_ends: Default::default(),
+            specs,
+            layer_registry: LayerRegistry::standard(),
+            county_bridges,
+            surface_rail: SurfaceRailNetwork::default(),
+            venues_v2: VenuesV2Atlas::default(),
+            nts_micro: NtsMicroAtlas::default(),
+            megaprojects: MegaProjectAtlas::default(),
+            non_grid_towns: NonGridTownAtlas::default(),
+            non_grid_start: spawn,
+            non_grid_kept_ids: [None; 3],
+            rural_parcels: RuralParcelsPass::new(seed, features.pcg_v2),
+            utilities: UtilitiesPass::default(),
+            transit_hooks: OnceLock::new(),
+        };
+        if since_epoch(version, DOWNTOWN_REGION_GENERATOR_VERSION) {
+            world.downtown_landmarks = world.plan_downtown_landmarks(anchor);
+        }
+        if since_epoch(version, PUBLIC_COURT_REGION_GENERATOR_VERSION) {
+            world.public_courts = CourtAtlas::plan(&world);
+        }
+        if since_epoch(version, INDUSTRY_REGION_GENERATOR_VERSION) {
+            world.industry = IndustryAtlas::plan(&world);
+        }
+        if since_epoch(version, CIVIC_REGION_GENERATOR_VERSION) {
+            world.civic = CivicAtlas::plan(&world);
+        }
+        if since_epoch(version, FRINGE_REGION_GENERATOR_VERSION) {
+            world.fringe = FringeAtlas::plan(&world);
+        }
+        if since_epoch(version, ESTATE_REGION_GENERATOR_VERSION) {
+            world.estates = EstateAtlas::plan(&world);
+        }
+        if since_epoch(version, MEDICAL_CAMPUS_REGION_GENERATOR_VERSION) {
+            world.reserve_medical_district();
+        }
+        if since_epoch(version, TRACT_REGION_GENERATOR_VERSION) {
+            world.tracts = TractAtlas::plan(&world);
+        }
+        if since_epoch(version, URBAN_LINK_REGION_GENERATOR_VERSION) {
+            world.urban = UrbanAtlas::plan(&world);
+        }
+        if since_epoch(version, HOUSING_MIX_REGION_GENERATOR_VERSION) {
+            world.housing_mix = Some(HousingMix::default());
+        }
+        if since_epoch(version, ATTACHED_HOMES_REGION_GENERATOR_VERSION) {
+            world.attached = Some(AttachedCache::default());
+        }
+        if since_epoch(version, STUDIO_REGION_GENERATOR_VERSION) {
+            world.studios = StudioAtlas::new(&world);
+        }
+        if since_epoch(version, STUDIO_TRANSFER_REGION_GENERATOR_VERSION) {
+            world.transfers = TransferAtlas::new(&world);
+        }
+        if since_epoch(version, MOTEL_REGION_GENERATOR_VERSION) {
+            world.motels = MotelAtlas::for_world(&world);
+        }
+        if since_epoch(version, HOTEL_REGION_GENERATOR_VERSION) {
+            world.hotels = HotelAtlas::new(&world);
+        }
+        if since_epoch(version, HALL_HOTEL_REGION_GENERATOR_VERSION) {
+            world.hall_hotels = HallHotelAtlas::new(&world);
+        }
+        if since_epoch(version, FRINGE_ENVELOPE_REGION_GENERATOR_VERSION) {
+            world.extend_settled_fringe();
+        }
+        if since_epoch(version, NEIGHBORHOOD_PARK_REGION_GENERATOR_VERSION) {
+            world.tracts.fit_parks(seed, version);
+            world.urban.fit_parks(seed, version);
+        }
+        if since_epoch(version, FACILITY_REGION_GENERATOR_VERSION) {
+            world.fit_hospitals();
+        }
+        if since_epoch(version, ROOM_FITOUT_REGION_GENERATOR_VERSION) {
+            world.fit_neighborhood_shops();
+            world.furnished_houses = Some(block_cache::HousePlans::default());
+            for plan in world
+                .tracts
+                .fitted_plans_mut()
+                .chain(world.urban.fitted_plans_mut())
+            {
+                crate::furnishing::room_fit::furnish(seed, plan, true, false);
+                crate::furnishing::seating::furnish(seed, version, plan);
+            }
+        }
+        if since_epoch(version, PUBLIC_VENUE_REGION_GENERATOR_VERSION) {
+            world.fit_public_venues();
+        }
+        if since_epoch(version, TWIN_CINEMA_REGION_GENERATOR_VERSION) {
+            world.fit_twin_cinema();
+        }
+        if since_epoch(version, BANK_BRANCH_REGION_GENERATOR_VERSION) {
+            world.fit_bank_branches();
+        }
+        if since_epoch(version, URBAN_CINEMA_REGION_GENERATOR_VERSION) {
+            world.fit_urban_cinemas();
+        }
+        if since_epoch(version, TRACT_COMPOUND_REGION_GENERATOR_VERSION) {
+            world.tracts.fit_compounds(seed, version);
+        }
+        if since_epoch(version, FRONTAGE_ZONE_REGION_GENERATOR_VERSION) {
+            world.zoning = Some(zoning::Zoning::plan(&world));
+            world.parking = parking::ParkingAtlas::fit(&world);
+        }
+        if since_epoch(version, SIDE_STREET_REGION_GENERATOR_VERSION) {
+            world.side_streets = Some(side_street::SideStreets::new(&world));
+        }
+        if since_epoch(version, COMMERCIAL_BLOCK_REGION_GENERATOR_VERSION) {
+            world.commercial = Some(commercial::CommercialBlocks::default());
+        }
+        if since_epoch(version, WORKS_DISTRICT_REGION_GENERATOR_VERSION) {
+            world.works = works_district::WorksAtlas::fit(&world);
+        }
+        if since_epoch(version, CLINICAL_ALCOVE_REGION_GENERATOR_VERSION) {
+            world.fit_clinical_alcoves();
+        }
+        if since_epoch(version, MEDICAL_EXAM_WORKGROUP_REGION_GENERATOR_VERSION) {
+            world.fit_medical_exam_workgroups();
+        }
+        if since_epoch(version, WARD_OBSERVATION_REGION_GENERATOR_VERSION) {
+            world.fit_ward_observations();
+        }
+        if since_epoch(version, BANK_BRANCH_REGION_GENERATOR_VERSION) {
+            world.fit_bank_frontages();
+        }
+        if since_epoch(version, POTTERY_BLOCK_REGION_GENERATOR_VERSION) {
+            world.fit_pottery_blocks();
+        }
+        if since_epoch(version, HIGHSTREET_COMPOUND_REGION_GENERATOR_VERSION) {
+            world.highstreet = HighStreetAtlas::fit(&world);
+            for site in world.highstreet.compounds() {
+                world.parking.register_compound(seed, site);
+            }
+        }
+        // Staff access uses the final parcels and drives from the existing siting pass.
+        if since_epoch(version, OFFICE_STAFF_ACCESS_REGION_GENERATOR_VERSION)
+            && let Some(commercial) = &mut world.commercial
+        {
+            commercial.enable_staff_access();
+        }
+        if since_epoch(version, DOMESTIC_ROOM_REGION_GENERATOR_VERSION) {
+            for plan in world
+                .tracts
+                .fitted_plans_mut()
+                .chain(world.urban.fitted_plans_mut())
+            {
+                crate::furnishing::domestic::fit(seed, version, plan);
+            }
+        }
+        if since_epoch(version, CIVIC_PLANTING_REGION_GENERATOR_VERSION) {
+            world.civic.fit_grounds(seed, version);
+        }
+        if since_epoch(version, WORKS_PASSAGE_REGION_GENERATOR_VERSION) {
+            let passages = world.works.propose_passages(&world);
+            world.works.add_passages(passages);
+        }
+        if since_epoch(version, URBAN_CROSSING_REGION_GENERATOR_VERSION) {
+            world.fit_urban_crossings();
+        }
+        if since_epoch(version, DUAL_BAY_WAREHOUSE_REGION_GENERATOR_VERSION) {
+            world.fit_secondary_loading_bays();
+        }
+        if since_epoch(version, WAREHOUSE_RECEIVING_LAYOUT_REGION_GENERATOR_VERSION) {
+            world.fit_warehouse_layouts();
+        }
+        if since_epoch(version, ROUNDED_URBAN_APPROACH_REGION_GENERATOR_VERSION) {
+            world.fit_rounded_urban_approach_curves();
+        } else {
+            #[cfg(feature = "legacy-worldgen")]
+            if version >= CURVED_URBAN_APPROACH_REGION_GENERATOR_VERSION {
+                world.fit_urban_approach_curves();
+            }
+        }
+        if since_epoch(version, URBAN_GREEN_BELT_REGION_GENERATOR_VERSION) {
+            world.urban_verges = urban_verges::UrbanVergeAtlas::fit(&world);
+        }
+        if since_epoch(version, POCKET_GREEN_REGION_GENERATOR_VERSION) {
+            world.fit_pocket_greens();
+        }
+        if since_epoch(version, HOSPITAL_LIFT_REGION_GENERATOR_VERSION) {
+            world.fit_hospital_lifts();
+        }
+        // Final plans include the established frontage annexes and fixture contacts.
+        if since_epoch(version, DOMESTIC_BEDROOM_PROGRAM_REGION_GENERATOR_VERSION) {
+            for plan in world
+                .tracts
+                .fitted_plans_mut()
+                .chain(world.urban.fitted_plans_mut())
+            {
+                crate::furnishing::domestic::fit_bedrooms(seed, version, plan);
+            }
+            world.highstreet.fit_bedrooms(seed, version);
+            world.fringe.fit_bedrooms(seed, version);
+        }
+        if since_epoch(version, NEIGHBORHOOD_HALL_REGION_GENERATOR_VERSION) {
+            world.fit_neighborhood_halls();
+        }
+        if since_epoch(version, VOCATIONAL_STUDIO_REGION_GENERATOR_VERSION) {
+            world.fit_vocational_sites();
+        }
+        if since_epoch(version, CIVIC_FORECOURT_REGION_GENERATOR_VERSION) {
+            world.fit_neighborhood_forecourts();
+        }
+        if since_epoch(version, FACTORY_YARD_REGION_GENERATOR_VERSION) {
+            world.factory_yards = factory_yards::FactoryYardAtlas::fit(&world);
+        }
+        if since_epoch(version, FRONTAGE_OPERATIONS_REGION_GENERATOR_VERSION) {
+            world.enable_frontage_operations();
+        }
+        if since_epoch(version, BANK_PUBLIC_HALL_REGION_GENERATOR_VERSION) {
+            world.fit_bank_halls();
+        }
+        if since_epoch(version, CINEMA_PUBLIC_PLAN_REGION_GENERATOR_VERSION) {
+            world.fit_cinema_public_plans();
+        }
+        if since_epoch(version, RESIDENTIAL_FRONT_GARDEN_REGION_GENERATOR_VERSION) {
+            world.residential_front_gardens =
+                residential_front_gardens::FrontGardenAtlas::fit(&world);
+        }
+        if since_epoch(version, GRAIN_ELEVATOR_REGION_GENERATOR_VERSION) {
+            world.grain_elevators = grain_elevators::GrainAtlas::fit(&world);
+        }
+        if since_epoch(version, FEED_MILL_REGION_GENERATOR_VERSION) {
+            world.feed_mills = feed_mills::FeedAtlas::fit(&world);
+        }
+        if since_epoch(version, LIVESTOCK_FARM_REGION_GENERATOR_VERSION) {
+            world.livestock_farms = livestock_farms::LivestockAtlas::fit(&world);
+        }
+        if since_epoch(version, MARKET_PAVILION_REGION_GENERATOR_VERSION) {
+            world.public_courts = CourtAtlas::with_market_pavilions(&world);
+        }
+        if since_epoch(version, MARKET_RECEIVING_REGION_GENERATOR_VERSION) {
+            world.market_receivers = market_receiving::MarketReceivingAtlas::fit(&world);
+        }
+        if since_epoch(version, GROCERY_SERVICE_COURT_REGION_GENERATOR_VERSION) {
+            world.grocery_service_courts = grocery_delivery::GroceryCourtAtlas::fit(&world);
+        }
+        if since_epoch(version, PARK_FIELDHOUSE_REGION_GENERATOR_VERSION) {
+            world.fit_park_fieldhouses();
+        }
+        if since_epoch(version, BUS_REGION_GENERATOR_VERSION) {
+            world.bus = bus::BusAtlas::fit(&world);
+        }
+        if since_epoch(version, SUBWAY_REGION_GENERATOR_VERSION) {
+            world.subway = subway::SubwayAtlas::fit(&world);
+        }
+        if since_epoch(version, AIRPORT_REGION_GENERATOR_VERSION) {
+            world.airports = airport::AirportAtlas::fit(&world);
+        }
+        if since_epoch(version, AIRPORT_LINK_REGION_GENERATOR_VERSION) {
+            world.airport_links = airport_link::AirportLinkAtlas::fit(&world);
+        }
+        if since_epoch(version, SUBWAY_TRANSFER_REGION_GENERATOR_VERSION) {
+            world.subway_transfers = subway_transfer::SubwayTransferAtlas::fit(&world);
+        }
+        if since_epoch(version, AIRPORT_PASSENGER_HALL_REGION_GENERATOR_VERSION) {
+            world.airport_passenger_halls =
+                airport_passenger_hall::AirportPassengerHallAtlas::fit(&world);
+        }
+        if since_epoch(version, AIRPORT_COACH_REGION_GENERATOR_VERSION) {
+            world.airport_coaches = airport_coach::AirportCoachAtlas::fit(&world);
+        }
+        if since_epoch(version, AIRPORT_COACH_CIRCUIT_REGION_GENERATOR_VERSION) {
+            world.fit_airport_coach_circuits();
+        }
+        if since_epoch(version, COACH_SUBWAY_INTERCHANGE_REGION_GENERATOR_VERSION) {
+            world.fit_coach_subway_interchanges();
+        }
+        if since_epoch(version, POSTAL_BRANCH_REGION_GENERATOR_VERSION) {
+            world.postal_branches = postal::PostalAtlas::fit(&mut world);
+        }
+        if since_epoch(version, CIVIC_CROSSING_REGION_GENERATOR_VERSION) {
+            world.fit_civic_crossings();
+        }
+        if since_epoch(version, LIBRARY_PRINT_REGION_GENERATOR_VERSION) {
+            world.library_print = library_print::LibraryPrintAtlas::fit(&world);
+        }
+        if since_epoch(version, POSTAL_COLLECTION_REGION_GENERATOR_VERSION) {
+            let mut postal = std::mem::take(&mut world.postal_branches);
+            postal.fit_collection(&mut world);
+            world.postal_branches = postal;
+        }
+        if since_epoch(version, OILSEED_PRESS_REGION_GENERATOR_VERSION) {
+            world.oilseed_presses = oilseed_presses::OilseedAtlas::fit(&world);
+        }
+        if since_epoch(version, CONSTRUCTION_MATERIALS_REGION_GENERATOR_VERSION) {
+            world.construction = construction::ConstructionAtlas::fit(&world);
+        }
+        if since_epoch(version, PRESERVES_MARKET_REGION_GENERATOR_VERSION) {
+            world.preserves_markets = preserves_market::PreservesMarketAtlas::fit(&world);
+        }
+        if since_epoch(version, RESIDENTIAL_FRONT_WALK_REGION_GENERATOR_VERSION) {
+            world.residential_front_walks = Some(Default::default());
+        }
+        if since_epoch(version, CORNER_COMMONS_REGION_GENERATOR_VERSION) {
+            world.corner_commons = Some(Default::default());
+        }
+        if since_epoch(version, DISTRICT_CANOPY_REGION_GENERATOR_VERSION) {
+            world.district_canopy = district_canopy::DistrictCanopy::fit(&world);
+        }
+        if features.pcg_v2 {
+            // Execute PCG v2 stages validated via StageDag::regional_siting().
+            let _dag = StageDag::regional_siting().ok()?;
+            let grain_pts: Vec<Point> =
+                world.grain_elevators.sites().iter().map(|s| s.id).collect();
+            let feed_pts: Vec<Point> = world.feed_mills.sites().iter().map(|s| s.id).collect();
+            let ind_pts: Vec<Point> = world.industry.sites().iter().map(|s| s.id).collect();
+            world.surface_rail =
+                SurfaceRailNetwork::build(&world.atlas, &grain_pts, &feed_pts, &ind_pts);
+            world.utilities =
+                UtilitiesPass::new(true, world.specs.density.utility_spacings_m.clone());
+        }
+        if features.venues_v2 {
+            world.venues_v2 = VenuesV2Atlas::plan(&world, &world.specs);
+        }
+        if features.nts_micro {
+            world.nts_micro = NtsMicroAtlas::plan(&world);
+        }
+        if features.megaprojects {
+            let atlas_ref = &world.atlas;
+            let use_relief = features.pcg_v2;
+            let height_of = |p: Point| {
+                if use_relief {
+                    world.height_cm(p) as f32 * 0.01
+                } else {
+                    let _ = atlas_ref;
+                    0.0
+                }
+            };
+            world.megaprojects = MegaProjectAtlas::build(seed, &world.atlas, height_of);
+        }
+        if features.non_grid_towns {
+            let reserved = world.megaprojects.reserved_obbs();
+            let mut ng = NonGridTownAtlas::build_with_reserved(seed, &world.atlas, &reserved);
+            let spawn_pt = world.spawn();
+            let outpost_id = world.objective.door;
+            let spawn_bldg = world.building_id_at(spawn_pt);
+            let base_kept = [Some(outpost_id), spawn_bldg];
+            ng.prune_buildings(|b| {
+                let rad = b.obb.half_extents[0].hypot(b.obb.half_extents[1]) + 3.5;
+                if [spawn_pt, outpost_id].into_iter().any(|a| {
+                    let dx = b.obb.center[0] - f64::from(a.x);
+                    let dz = b.obb.center[1] - f64::from(a.y);
+                    dx * dx + dz * dz < rad * rad
+                }) {
+                    return true;
+                }
+                b.sample_points().into_iter().any(|[sx, sz]| {
+                    let cx = sx.round() as i32;
+                    let cz = sz.round() as i32;
+                    (-1..=1).any(|dz| {
+                        (-1..=1).any(|dx| {
+                            world
+                                .building_id_at(Point::new(cx + dx, cz + dz))
+                                .is_some_and(|id| base_kept.contains(&Some(id)))
+                        })
+                    })
+                })
+            });
+            let mut ng_start = spawn_pt;
+            if let Some(town) = ng.towns().first() {
+                'search: for r in 0..=32_i32 {
+                    for dy in -r..=r {
+                        for dx in -r..=r {
+                            if dx.abs() != r && dy.abs() != r {
+                                continue;
+                            }
+                            let pt = Point::new(town.center.x + dx, town.center.y + dy);
+                            if pt.in_bounds()
+                                && world.building_id_at(pt).is_none()
+                                && !matches!(world.tile(pt).terrain, Terrain::Water | Terrain::Rock)
+                                && !ng.point_blocked_by_building(pt, |_| false)
+                            {
+                                ng_start = pt;
+                                break 'search;
+                            }
+                        }
+                    }
+                }
+            }
+            let start_bldg = world.building_id_at(ng_start);
+            world.non_grid_kept_ids = [Some(outpost_id), spawn_bldg, start_bldg];
+            world.non_grid_start = ng_start;
+            world.non_grid_towns = ng;
+        }
+        Some(world)
+    }
+
+    pub fn postal_branches(&self) -> impl Iterator<Item = &PostalBranch> {
+        self.postal_branches.branches()
+    }
+
+    pub fn postal_branch(&self, id: Point) -> Option<&PostalBranch> {
+        self.postal_branches.get(id)
+    }
+
+    fn fit_neighborhood_halls(&mut self) {
+        let tracts = self.settlement_tracts().iter().flat_map(|site| {
+            site.parcels.iter().filter_map(|parcel| {
+                self.neighborhood_hall_candidate(site.tier, parcel, |point| site.tile(point))
+            })
+        });
+        let urban = self.urban_districts().iter().flat_map(|site| {
+            site.parcels.iter().filter_map(|parcel| {
+                if self.version >= DEEP_CIVIC_PARCEL_REGION_GENERATOR_VERSION
+                    && let Some(bounds) = site.deeper_service_bounds(parcel, |point| {
+                        site.tile(point) == Some(TractTile::Meadow)
+                            && self.urban_verge_plant_at(point).is_none()
+                            && !self.parking_pavement_at(point)
+                            && self.building_id_at(point).is_none()
+                            && {
+                                let tile = self.tile(point);
+                                tile.terrain == Terrain::Grass && tile.feature.is_none()
+                            }
+                    })
+                {
+                    let mut deeper = parcel.clone();
+                    (deeper.min, deeper.max) = bounds;
+                    if let Some(fit) =
+                        self.neighborhood_hall_candidate(site.tier, &deeper, |point| {
+                            site.tile(point)
+                        })
+                        && fit.plan.storeys == 2
+                        && fit
+                            .plan
+                            .tiles
+                            .iter()
+                            .any(|&point| !tract::site::within(point, parcel.min, parcel.max))
+                    {
+                        return Some(fit);
+                    }
+                }
+                self.neighborhood_hall_candidate(site.tier, parcel, |point| site.tile(point))
+            })
+        });
+        let mut candidates: BTreeMap<_, _> = tracts
+            .chain(urban)
+            .map(|fit| (fit.hall.entrance, fit))
+            .collect();
+        for parcel in self
+            .tracts
+            .service_parcels_mut()
+            .chain(self.urban.service_parcels_mut())
+        {
+            if let Some(fit) = candidates.remove(&parcel.id) {
+                (parcel.min, parcel.max) = fit.bounds;
+                parcel.plan = Some(fit.plan);
+                self.neighborhood_halls.insert(parcel.id, fit.hall);
+            }
+        }
+    }
+
+    fn neighborhood_hall_candidate(
+        &self,
+        tier: SettlementKind,
+        parcel: &TractParcel,
+        surface: impl Fn(Point) -> Option<TractTile>,
+    ) -> Option<FittedNeighborhoodHall> {
+        use crate::RoomKind::{Bath, Meeting, Staff};
+        let former = parcel.plan_ref()?;
+        if parcel.kind != TractParcelKind::Service
+            || former.kind != BuildingKind::Civic
+            || former.storeys != 1
+            || former.civic_venue().is_some()
+            || ![Bath, Meeting, Staff]
+                .into_iter()
+                .all(|room| former.room_tiles.iter().any(|&(_, kind)| kind == room))
+        {
+            return None;
+        }
+        let clear = |point, occupies_floor: bool| {
+            let open_surface = match surface(point) {
+                Some(TractTile::Lawn | TractTile::Meadow) => true,
+                Some(TractTile::Path | TractTile::Sidewalk) => !occupies_floor,
+                _ => false,
+            };
+            if !open_surface || occupies_floor && self.parking_pavement_at(point) {
+                return false;
+            }
+            let tile = self.tile(point);
+            (tile.terrain == Terrain::Grass || !occupies_floor && tile.terrain == Terrain::Pavement)
+                && tile.feature.is_none()
+                && self.building_id_at(point).is_none()
+        };
+        neighborhood_hall::fit(self.seed, self.version, tier, parcel, clear).map(|(plan, hall)| {
+            FittedNeighborhoodHall {
+                plan,
+                hall,
+                bounds: (parcel.min, parcel.max),
+            }
+        })
+    }
+
+    /// Retained civic service sites with a fitted public hall and separate records space.
+    pub fn neighborhood_halls(&self) -> impl Iterator<Item = &NeighborhoodHall> {
+        self.neighborhood_halls.values()
+    }
+
+    pub fn neighborhood_hall(&self, entrance: Point) -> Option<&NeighborhoodHall> {
+        self.neighborhood_halls.get(&entrance)
+    }
+
+    fn fit_neighborhood_forecourts(&mut self) {
+        let tracts = self.settlement_tracts().iter().flat_map(|site| {
+            site.parcels.iter().filter_map(|parcel| {
+                self.neighborhood_forecourt_candidate(parcel, |point| site.tile(point))
+            })
+        });
+        let urban = self.urban_districts().iter().flat_map(|site| {
+            site.parcels.iter().filter_map(|parcel| {
+                self.neighborhood_forecourt_candidate(parcel, |point| site.tile(point))
+            })
+        });
+        let fits: BTreeMap<_, _> = tracts.chain(urban).map(|fit| (fit.hall, fit)).collect();
+        for parcel in self
+            .tracts
+            .service_parcels_mut()
+            .chain(self.urban.service_parcels_mut())
+        {
+            if let Some(fit) = fits.get(&parcel.id) {
+                parcel.path = (fit.min, fit.max);
+            }
+        }
+        self.neighborhood_forecourts = fits;
+    }
+
+    fn neighborhood_forecourt_candidate(
+        &self,
+        parcel: &TractParcel,
+        surface: impl Fn(Point) -> Option<TractTile>,
+    ) -> Option<NeighborhoodForecourt> {
+        let hall = self.neighborhood_hall(parcel.id)?;
+        let [dx, dy] = hall.forward;
+        neighborhood_hall::forecourt::fit(hall, parcel, |point| {
+            let distance = (point.x - hall.entrance.x) * dx + (point.y - hall.entrance.y) * dy;
+            let center = Point::new(
+                hall.entrance.x + distance * dx,
+                hall.entrance.y + distance * dy,
+            );
+            matches!(surface(point), Some(TractTile::Lawn | TractTile::Meadow))
+                && self.urban_verge_plant_at(point).is_none()
+                && !self.parking_pavement_at(point)
+                && self.building_id_at(point).is_none()
+                && self
+                    .atlas
+                    .sample(point)
+                    .zip(self.atlas.sample(center))
+                    .is_some_and(|(side, axis)| !side.water && side.elevation_m == axis.elevation_m)
+                && {
+                    let tile = self.tile(point);
+                    tile.terrain == Terrain::Grass && tile.feature.is_none()
+                }
+        })
+    }
+
+    pub fn neighborhood_forecourts(&self) -> impl Iterator<Item = &NeighborhoodForecourt> {
+        self.neighborhood_forecourts.values()
+    }
+
+    pub fn neighborhood_forecourt(&self, hall: Point) -> Option<&NeighborhoodForecourt> {
+        self.neighborhood_forecourts.get(&hall)
+    }
+
+    pub fn neighborhood_forecourts_in_chunk(
+        &self,
+        coord: ChunkCoord,
+    ) -> Vec<&NeighborhoodForecourt> {
+        let min = coord.origin();
+        let max = Point::new(min.x + CHUNK_SIZE, min.y + CHUNK_SIZE);
+        self.neighborhood_forecourts()
+            .filter(|fit| {
+                fit.min.x < max.x && fit.max.x > min.x && fit.min.y < max.y && fit.max.y > min.y
+            })
+            .collect()
+    }
+
+    /// Public green spaces fitted to the commons of occupied, road-connected blocks.
+    pub fn neighborhood_parks(&self) -> impl Iterator<Item = &NeighborhoodPark> {
+        self.settlement_tracts()
+            .iter()
+            .filter_map(|site| site.park.as_ref())
+            .chain(self.urban_districts().iter().flat_map(UrbanDistrict::parks))
+    }
+
+    pub fn neighborhood_park_at(&self, point: Point) -> Option<&NeighborhoodPark> {
+        self.neighborhood_parks()
+            .find(|park| park.tile(point).is_some())
+    }
+
+    pub const fn seed(&self) -> u64 {
+        self.seed
+    }
+    pub const fn version(&self) -> u32 {
+        self.version
+    }
+    pub const fn features(&self) -> WorldFeatures {
+        self.features
+    }
+    pub const fn spawn(&self) -> Point {
+        self.spawn
+    }
+    pub const fn first_outpost(&self) -> Point {
+        self.objective.door
+    }
+    pub const fn supply(&self) -> Point {
+        self.objective.service
+    }
+    pub const fn relay(&self) -> Point {
+        self.relay
+    }
+    pub fn atlas(&self) -> &RegionAtlas {
+        &self.atlas
+    }
+
+    pub fn farmsteads(&self) -> &[FarmsteadSite] {
+        self.farmsteads.as_ref().map_or(&[], FarmsteadAtlas::sites)
+    }
+
+    pub fn livestock_farms(&self) -> &[LivestockFarm] {
+        self.livestock_farms.sites()
+    }
+
+    pub fn livestock_farm(&self, id: Point) -> Option<&LivestockFarm> {
+        self.livestock_farms().iter().find(|site| site.id == id)
+    }
+
+    pub fn livestock_farm_at(&self, point: Point) -> Option<(&LivestockFarm, LivestockTile)> {
+        self.livestock_farms.at(point)
+    }
+
+    pub fn livestock_farms_in_chunk(
+        &self,
+        chunk: ChunkCoord,
+    ) -> impl Iterator<Item = &LivestockFarm> {
+        self.livestock_farms.in_chunk(chunk)
+    }
+
+    pub fn feed_mills(&self) -> &[FeedMill] {
+        self.feed_mills.sites()
+    }
+
+    pub fn feed_mill(&self, id: Point) -> Option<&FeedMill> {
+        self.feed_mills().iter().find(|site| site.id == id)
+    }
+
+    pub fn feed_mill_at(&self, point: Point) -> Option<(&FeedMill, FeedTile)> {
+        self.feed_mills.at(point)
+    }
+
+    pub fn feed_mills_in_chunk(&self, chunk: ChunkCoord) -> impl Iterator<Item = &FeedMill> {
+        self.feed_mills.in_chunk(chunk)
+    }
+
+    pub fn oilseed_presses(&self) -> &[OilseedPress] {
+        self.oilseed_presses.sites()
+    }
+
+    pub fn oilseed_press(&self, id: Point) -> Option<&OilseedPress> {
+        self.oilseed_presses().iter().find(|site| site.id == id)
+    }
+
+    pub fn oilseed_for_mill(&self, id: Point) -> Option<&OilseedPress> {
+        self.oilseed_presses().iter().find(|site| site.mill == id)
+    }
+
+    pub fn oilseed_at(&self, point: Point) -> Option<(&OilseedPress, OilseedTile)> {
+        self.oilseed_presses.at(point)
+    }
+
+    pub fn oilseed_in_chunk(&self, chunk: ChunkCoord) -> impl Iterator<Item = &OilseedPress> {
+        self.oilseed_presses.in_chunk(chunk)
+    }
+
+    pub fn construction_pairs(&self) -> &[ConstructionPair] {
+        self.construction.pairs()
+    }
+
+    pub fn construction_pair(&self, id: Point) -> Option<&ConstructionPair> {
+        self.construction_pairs()
+            .iter()
+            .find(|pair| pair.reclamation.id == id || pair.precast.id == id)
+    }
+
+    pub fn construction_at(
+        &self,
+        point: Point,
+    ) -> Option<(&ConstructionPair, &ConstructionYard, ConstructionTile)> {
+        self.construction.at(point)
+    }
+
+    pub fn construction_in_chunk(
+        &self,
+        chunk: ChunkCoord,
+    ) -> impl Iterator<Item = (&ConstructionPair, &ConstructionYard)> {
+        self.construction.in_chunk(chunk)
+    }
+
+    pub fn grain_elevators(&self) -> &[GrainElevator] {
+        self.grain_elevators.sites()
+    }
+
+    pub fn grain_elevator(&self, id: Point) -> Option<&GrainElevator> {
+        self.grain_elevators().iter().find(|site| site.id == id)
+    }
+
+    pub fn grain_elevator_at(&self, point: Point) -> Option<(&GrainElevator, GrainTile)> {
+        self.grain_elevators.at(point)
+    }
+
+    pub fn grain_elevators_in_chunk(
+        &self,
+        coord: ChunkCoord,
+    ) -> impl Iterator<Item = &GrainElevator> {
+        self.grain_elevators.in_chunk(coord)
+    }
+
+    pub fn public_courts(&self) -> &[PublicCourt] {
+        self.public_courts.all()
+    }
+
+    pub fn courts_in_chunk(&self, coord: ChunkCoord) -> Vec<PublicCourt> {
+        self.public_courts.in_chunk(coord).collect()
+    }
+
+    pub fn market_pavilions(&self) -> &[MarketPavilion] {
+        self.public_courts.market_pavilions()
+    }
+
+    pub fn market_pavilion(&self, id: Point) -> Option<&MarketPavilion> {
+        self.public_courts.market_pavilion(id)
+    }
+
+    pub fn market_pavilion_at(&self, point: Point) -> Option<&MarketPavilion> {
+        self.public_courts.market_pavilion_at(point)
+    }
+
+    pub fn market_pavilions_in_chunk(
+        &self,
+        coord: ChunkCoord,
+    ) -> impl Iterator<Item = &MarketPavilion> {
+        self.public_courts.market_pavilions_in_chunk(coord)
+    }
+
+    pub fn market_receivers(&self) -> &[MarketReceiving] {
+        self.market_receivers.all()
+    }
+
+    pub fn market_receiving(&self, court: Point) -> Option<&MarketReceiving> {
+        self.market_receivers.get(court)
+    }
+
+    pub fn market_receiving_at(
+        &self,
+        point: Point,
+    ) -> Option<(&MarketReceiving, MarketReceivingTile)> {
+        self.market_receivers.at(point)
+    }
+
+    pub fn market_receivers_in_chunk(
+        &self,
+        coord: ChunkCoord,
+    ) -> impl Iterator<Item = &MarketReceiving> {
+        self.market_receivers.in_chunk(coord)
+    }
+
+    pub fn industrial_sites(&self) -> &[IndustrialSite] {
+        self.industry.sites()
+    }
+
+    pub fn industrial_sites_in_chunk(&self, coord: ChunkCoord) -> Vec<IndustrialSite> {
+        self.industry.in_chunk(coord).collect()
+    }
+
+    pub fn industrial_site_at(&self, point: Point) -> Option<IndustrialSite> {
+        self.industry.at(point).map(|(site, _)| site)
+    }
+
+    /// County centerline entries and their dry, parcel-safe approaches.
+    /// Archived generators do not plan county approaches.
+    pub fn county_connections(&self) -> &[CountyConnection] {
+        self.county_joins
+            .as_ref()
+            .map_or(&[], |joins| &joins.entries)
+    }
+
+    /// An exact cardinal tile path for a single projected inter-settlement link.
+    pub fn road_link_route(&self, from: u32, to: u32) -> Option<Vec<Point>> {
+        self.stitched.as_ref()?.route(from, to, usize::MAX)
+    }
+    /// The physical width of this particular stitched road, including narrowed approaches.
+    pub fn road_link_covers(&self, from: u32, to: u32, p: Point) -> bool {
+        self.stitched
+            .as_ref()
+            .is_some_and(|r| r.link_covers(from, to, p))
+    }
+
+    /// Select a reproducible low-tier settlement departure for native survey.
+    pub fn survey_route(&self) -> Option<SurveyRoute> {
+        let roads = self.stitched.as_ref()?;
+        let sites: FxHashMap<_, _> = self
+            .atlas
+            .settlements()
+            .iter()
+            .map(|site| (site.id, *site))
+            .collect();
+        let mut best = None;
+        for link in self.atlas.roads() {
+            for (from, to) in [(link.from, link.to), (link.to, link.from)] {
+                let site = sites[&from];
+                if !matches!(site.kind, SettlementKind::Town | SettlementKind::Village) {
+                    continue;
+                }
+                let points = roads.route(from, to, 3_201)?;
+                let Some((score, candidate)) = self.survey_candidate(site, points) else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|(previous, _)| score > *previous) {
+                    best = Some((score, candidate));
+                }
+            }
+        }
+        best.map(|(_, candidate)| candidate)
+    }
+
+    pub fn metro_survey_route(&self) -> Option<SurveyRoute> {
+        metro_survey::metro_survey(self)
+    }
+
+    pub fn downtown_survey_route(&self) -> Option<SurveyRoute> {
+        downtown_survey::route(self)
+    }
+
+    pub fn regional_journey(&self) -> Option<RegionalJourney> {
+        journey::plan(self)
+    }
+
+    fn survey_candidate(
+        &self,
+        site: Settlement,
+        mut points: Vec<Point>,
+    ) -> Option<(SurveyRank, SurveyRoute)> {
+        let radius_squared = i64::from(site.radius).pow(2);
+        let edge = points
+            .iter()
+            .position(|&point| distance_squared(point, site.center) > radius_squared)?;
+        let minimum_end = (edge + 420).max(800);
+        if points.len() <= minimum_end + 60 {
+            return None;
+        }
+        // Probe on the outbound segment. Prefer a crossing with dry land on
+        // both sides; reserve time for the camera to see the landscape beyond it.
+        let first_water = (edge + 45..points.len() - 200).find(|&index| {
+            self.atlas
+                .sample(points[index])
+                .is_some_and(|sample| sample.water)
+        });
+        let last_water = first_water.map(|index| {
+            (index..points.len())
+                .take_while(|&index| {
+                    self.atlas
+                        .sample(points[index])
+                        .is_some_and(|sample| sample.water)
+                })
+                .last()
+                .unwrap_or(index)
+        });
+        let crossing = first_water
+            .zip(last_water)
+            .map(|(first, last)| (first + last) / 2);
+        let desired_end = last_water.map_or(minimum_end, |last| minimum_end.max(last + 160));
+        let end = (desired_end..points.len()).find(|&index| {
+            self.atlas
+                .sample(points[index])
+                .is_some_and(|sample| !sample.water && sample.settlement.is_none())
+        })?;
+        let farmland = points[edge..end]
+            .iter()
+            .step_by(30)
+            .filter(|&&point| {
+                self.atlas
+                    .sample(point)
+                    .is_some_and(|sample| sample.land_use == LandUse::Cropland)
+            })
+            .count();
+        let score = SurveyRank {
+            bridge: crossing.is_some(),
+            fields: farmland > 0,
+            town: site.kind == SettlementKind::Town,
+            field_samples: farmland.min(24),
+            length: Reverse(end),
+        };
+        points.truncate(end + 1);
+        let kind = if site.kind == SettlementKind::Town {
+            "Town"
+        } else {
+            "Village"
+        };
+        let result = SurveyRoute {
+            start: site.center,
+            end: points[end],
+            label: format!("{kind} {} to the countryside", site.id),
+            settlement: site.id,
+            edge: points[edge],
+            bridge: crossing.map(|index| points[index]),
+            points,
+        };
+        Some((score, result))
+    }
+
+    /// Build a chunk's `EcologyChunk` wired to `RegionalWorld`'s climate lattice and RON biome specs.
+    pub fn ecology_chunk(&self, coord: ChunkCoord) -> crate::ecology::EcologyChunk {
+        let can_fringe =
+            self.features.pcg_v2 || self.version >= WOODLAND_FLOOR_REGION_GENERATOR_VERSION;
+        crate::ecology::EcologyChunk::generate_with_climate_and_specs(
+            self.seed,
+            coord,
+            |point| point.in_bounds().then(|| self.tile(point)),
+            |point| can_fringe && self.atlas.is_unsettled_dry_ground(point),
+            Some(&self.specs),
+            |point| {
+                self.climate_at(point, 180)
+                    .map_or((500, 550), |c| (c.base.temperature, c.base.moisture))
+            },
+        )
+    }
+
+    pub fn tile(&self, point: Point) -> Tile {
+        let mut scratch = TileScratch::for_point();
+        self.resolve_tile(point, &mut scratch)
+    }
+
+    /// Unified single-source tile resolution core shared by `RegionalWorld::tile(p)`
+    /// and `RegionalWorld::chunk(c)`, eliminating all point-vs-chunk drift.
+    pub(crate) fn resolve_tile(&self, point: Point, scratch: &mut TileScratch<'_>) -> Tile {
+        let tile = self.resolve_unfitted_corner_tile(point, scratch);
+        let corner_paved = if let Some(commons) = &scratch.commons {
+            commons
+                .iter()
+                .any(|site| site.tile(point).is_some_and(corner_paving))
+        } else {
+            self.corner_commons_at(point)
+                .is_some_and(|(_, role)| corner_paving(role))
+        };
+        if tile.terrain == Terrain::Grass && tile.feature.is_none() && corner_paved {
+            Tile {
+                terrain: Terrain::Pavement,
+                ..tile
+            }
+        } else {
+            tile
+        }
+    }
+
+    pub(super) fn unfitted_corner_tile(&self, point: Point) -> Tile {
+        let mut scratch = TileScratch::for_point();
+        self.resolve_unfitted_corner_tile(point, &mut scratch)
+    }
+
+    fn resolve_unfitted_corner_tile(&self, point: Point, scratch: &mut TileScratch<'_>) -> Tile {
+        let Some(sample) = self.atlas.sample(point) else {
+            return outside();
+        };
+        if let Some(studios) = &scratch.studios {
+            if let Some(tile) = studios
+                .iter()
+                .find(|s| s.site.contains(point))
+                .and_then(|s| {
+                    let plan = self.studios.cached_plan(self.seed, s);
+                    s.tile_with_plan(&plan, point, sample.elevation_m)
+                })
+            {
+                return tile;
+            }
+        } else if let Some(b) = self.studio_at_envelope(point) {
+            let plan = self.studios.cached_plan(self.seed, b);
+            if let Some(tile) = b.tile_with_plan(&plan, point, sample.elevation_m) {
+                return tile;
+            }
+        }
+        if let Some(tile) = self.projected_site_tile(point, sample.elevation_m) {
+            return tile;
+        }
+        let lot = sample
+            .settlement
+            .and_then(|anchor| self.resolve_lot_at(point, anchor, scratch));
+        let tile = self.finished_district_tile(point, sample, lot);
+        if self.features.pcg_v2 {
+            self.rural_parcels
+                .apply_to_natural_tile(&self.atlas, point, tile)
+        } else {
+            tile
+        }
+    }
+
+    fn resolve_lot_at(
+        &self,
+        point: Point,
+        anchor: Settlement,
+        scratch: &mut TileScratch<'_>,
+    ) -> Option<BuildingLot> {
+        let district = self.district(anchor);
+        let block = district.block_at(point);
+        let ground = if self.features.pcg_v2 {
+            district.ground_v2(block, point, |p| self.atlas.base_height_cm(p))
+        } else {
+            district.ground(block, point)
+        };
+        if ground != Ground::Yard {
+            return None;
+        }
+        if scratch.chunk.is_some() {
+            let min = scratch.chunk_min;
+            let max = scratch.chunk_max;
+            scratch
+                .blocks
+                .entry((anchor.id, block.key))
+                .or_insert_with(|| {
+                    self.live_lots_in(district, block, anchor, min, max)
+                        .collect::<Vec<_>>()
+                })
+                .iter()
+                .copied()
+                .find(|lot| lot.contains(point))
+        } else {
+            let end = Point::new(point.x + 1, point.y + 1);
+            self.live_lots_in(district, block, anchor, point, end)
+                .find(|lot| lot.contains(point))
+        }
+    }
+
+    pub fn building_id_at(&self, point: Point) -> Option<Point> {
+        if let Some(id) = self.layer_registry.building_at(self, point) {
+            return Some(id);
+        }
+        if let Some(studio) = self.studio_building_at(point) {
+            return Some(studio.site.entrance);
+        }
+        if self.urban.donor_at(point).is_some() || self.tracts.donor_at(point).is_some() {
+            return None;
+        }
+        self.atlas
+            .sample(point)?
+            .settlement
+            .and_then(|anchor| self.lot_at(point, anchor))
+            .map(|lot| lot.door)
+            .or_else(|| self.farmsteads.as_ref()?.building_id_at(point))
+    }
+
+    /// Access to a fitted two-storey shop and its dwelling, including shared sales entrances.
+    /// A front lobby can use an existing street crossing if its sidewalk is across the road.
+    pub fn shop_access_at(&self, building_door: Point) -> Option<ShopAccess> {
+        let anchor = self.atlas.sample(building_door)?.settlement?;
+        let lot = self.lot_at(building_door, anchor)?;
+        (lot.door == building_door).then_some(())?;
+        self.accessible_shop(lot, anchor)
+            .or_else(|| self.shop_front_crossing(lot, anchor))
+    }
+
+    /// District street-centerline block bounds containing a fitted shop (maximum exclusive).
+    pub fn shop_block_bounds_at(&self, building_door: Point) -> Option<(Point, Point)> {
+        let anchor = self.atlas.sample(building_door)?.settlement?;
+        let lot = self.lot_at(building_door, anchor)?;
+        if lot.door != building_door || lot.shop_access().is_none() {
+            return None;
+        }
+        let block = self.district(anchor).block_at(building_door).rect;
+        Some((block.min, block.max))
+    }
+
+    /// The v19 side-passage seed draw for a fitted shop, including archived plans.
+    pub fn shop_side_passage_selected_at(&self, building_door: Point) -> Option<bool> {
+        let anchor = self.atlas.sample(building_door)?.settlement?;
+        let lot = self.lot_at(building_door, anchor)?;
+        (lot.door == building_door).then_some(())?;
+        lot.shop_side_passage_selected(self.seed)
+    }
+
+    /// Address-selected v33 candidate before the street fit; other draws keep the v19 selection.
+    pub fn shop_after_hours_candidate_at(&self, building_door: Point) -> Option<ShopAccessKind> {
+        let anchor = self.atlas.sample(building_door)?.settlement?;
+        let lot = self.lot_at(building_door, anchor)?;
+        (lot.door == building_door).then_some(())?;
+        if lot.shop_access()?.is_transverse_rear_court() {
+            return Some(ShopAccessKind::ExteriorStair);
+        }
+        Some(lot.fit_after_hours_shop(self.seed)?.shop_access()?.kind)
+    }
+
+    /// Floors eligible for the vestibule variant at a selected infill entrance.
+    /// A zero mask records a seed-selected parcel whose paired floors do not fit.
+    /// Older region versions can be queried to evaluate their original parcels.
+    pub fn walkup_candidate_levels(&self, entrance: Point) -> Option<u16> {
+        let anchor = self.atlas.sample(entrance)?.settlement?;
+        let lot = self.lot_at(entrance, anchor)?;
+        if lot.door != entrance {
+            return None;
+        }
+        lot.walkup_vestibule_levels(self.seed)
+    }
+
+    /// Occupied by a fitted house's ground-floor furnishings, even outside the resident window.
+    pub fn detached_ground_fixture_at(&self, point: Point) -> bool {
+        self.fringe.fixture_at(point)
+            || (self.version >= DETACHED_HOUSE_REGION_GENERATOR_VERSION
+                && self
+                    .atlas
+                    .sample(point)
+                    .and_then(|sample| self.lot_at(point, sample.settlement?))
+                    .is_some_and(|lot| {
+                        lot.is_fitted_detached()
+                            && lot.plan().props.iter().any(|prop| prop.point == point)
+                    }))
+    }
+
+    /// Fitted fixtures and openings that block ground traversal.
+    pub fn ground_detail_blocks_at(&self, point: Point) -> bool {
+        self.public_tree_at(point).is_some() || self.non_canopy_ground_detail_blocks_at(point)
+    }
+
+    pub(super) fn non_canopy_ground_detail_blocks_at(&self, point: Point) -> bool {
+        self.unfitted_corner_ground_blocks_at(point)
+            || self
+                .corner_commons_at(point)
+                .is_some_and(|(_, role)| role.blocks())
+    }
+
+    pub(super) fn unfitted_corner_ground_blocks_at(&self, point: Point) -> bool {
+        if self.layer_registry.blocks_ground(self, point) {
+            return true;
+        }
+        if self.frontage_operation_blocks_at(point) {
+            return true;
+        }
+        if self
+            .farm_work_court_at(point)
+            .is_some_and(|court| court.bench == point)
+        {
+            return true;
+        }
+        if let Some(studio) = self.studio_building_at(point) {
+            let plan = self.studios.cached_plan(self.seed, studio);
+            return studio.blocks_ground_with_plan(&plan, point);
+        }
+        if self.version < CELLAR_REGION_GENERATOR_VERSION {
+            return self.detached_ground_fixture_at(point);
+        }
+        let Some(lot) = self
+            .atlas
+            .sample(point)
+            .and_then(|sample| self.lot_at(point, sample.settlement?))
+        else {
+            return false;
+        };
+        if let Some(cache) = &self.furnished_houses
+            && (lot.is_single_house_candidate()
+                || self.version >= FOCAL_FURNITURE_REGION_GENERATOR_VERSION
+                    && lot.frontage_kind() == crate::BuildingKind::Apartment)
+        {
+            let plan = cache.get(self, lot, self.select_cellar(lot));
+            return plan.props.iter().any(|p| p.point == point)
+                || plan.domestic_blocks_at(0, point)
+                || plan
+                    .resolved_storeys
+                    .as_ref()
+                    .and_then(|s| s.floor(0))
+                    .is_some_and(|f| f.cell(point) == Some(FloorCellKind::Opening));
+        }
+        if self.version >= FITTED_WORKSHOP_EQUIPMENT_REGION_GENERATOR_VERSION
+            && lot.has_fitted_workshop()
+            && let Some(cache) = &self.furnished_houses
+        {
+            return cache
+                .get(self, lot, self.select_cellar(lot))
+                .resolved_storeys
+                .as_ref()
+                .and_then(|s| s.floor(0))
+                .is_some_and(|floor| {
+                    floor.cell(point) == Some(FloorCellKind::Opening)
+                        || floor.props.iter().any(|prop| {
+                            prop.point == point && prop.role == crate::PropRole::MachineFrame
+                        })
+                });
+        }
+        if self.version >= SHOP_ACCESS_REGION_GENERATOR_VERSION
+            && let Some(blocks) = lot.shop_fixture_blocks(point)
+        {
+            return blocks;
+        }
+        if let Some(blocks) = lot.attached_fixture(point) {
+            return blocks;
+        }
+        if let Some(blocks) = lot.housing_mix_ground_fixture(point) {
+            return blocks;
+        }
+        let cellar_selected = self.select_cellar(lot);
+        let fitted = lot.is_fitted_detached() || lot.storefront().is_some();
+        if !cellar_selected && !fitted {
+            return false;
+        }
+        let plan = self.plan_lot(lot, cellar_selected);
+        (fitted && plan.props.iter().any(|prop| prop.point == point))
+            || plan
+                .resolved_storeys
+                .as_ref()
+                .and_then(|storeys| storeys.floor(0))
+                .is_some_and(|floor| floor.cell(point) == Some(FloorCellKind::Opening))
+    }
+
+    fn select_cellar(&self, lot: BuildingLot) -> bool {
+        self.version >= CELLAR_REGION_GENERATOR_VERSION
+            && lot.door != self.objective.door
+            && sample(self.seed, CELLAR_PARCEL, lot.door.x, lot.door.y) % 100 < lot.cellar_chance()
+    }
+
+    fn plan_lot(&self, lot: BuildingLot, cellar_selected: bool) -> BuildingPlan {
+        if let Some(cache) = &self.furnished_houses
+            && (lot.is_single_house_candidate()
+                || self.version >= FOCAL_FURNITURE_REGION_GENERATOR_VERSION
+                    && (lot.frontage_kind() == crate::BuildingKind::Apartment
+                        || lot.has_fitted_shop())
+                || self.version >= FITTED_WORKSHOP_EQUIPMENT_REGION_GENERATOR_VERSION
+                    && lot.has_fitted_workshop())
+        {
+            return cache.get(self, lot, cellar_selected).as_ref().clone();
+        }
+        let mut plan = self.base_lot(lot, cellar_selected);
+        self.fit_roof_service(&mut plan);
+        plan
+    }
+
+    fn fit_roof_service(&self, plan: &mut BuildingPlan) {
+        if self.version >= ROOF_SERVICE_REGION_GENERATOR_VERSION
+            && let Some(roof) = crate::storeys::roof_service::fit(plan)
+            && let Some(storeys) = &mut plan.resolved_storeys
+        {
+            storeys.stairs.push(roof.stair);
+            storeys.floors.push(roof.deck);
+        }
+    }
+
+    /// Ordinary district workshop with a fitted entry, work bay and loft.
+    pub fn has_fitted_workshop_at(&self, entrance: Point) -> bool {
+        self.version >= FITTED_WORKSHOP_EQUIPMENT_REGION_GENERATOR_VERSION
+            && self
+                .atlas
+                .sample(entrance)
+                .and_then(|sample| self.lot_at(entrance, sample.settlement?))
+                .is_some_and(|lot| lot.door == entrance && lot.has_fitted_workshop())
+    }
+
+    fn base_lot(&self, lot: BuildingLot, cellar_selected: bool) -> BuildingPlan {
+        let mut plan = lot.plan();
+        if cellar_selected
+            && plan
+                .tiles
+                .iter()
+                .all(|&point| self.atlas.is_dry_ground(point))
+        {
+            if self.features.pcg_v2 {
+                let min_wt = plan
+                    .tiles
+                    .iter()
+                    .map(|&p| self.atlas.water_table_depth_cm(p))
+                    .min()
+                    .unwrap_or(0);
+                cellar::fit_with_water_table(self.seed, &mut plan, min_wt);
+            } else {
+                cellar::fit(self.seed, &mut plan);
+            }
+        }
+        if self.version >= FITTED_WORKSHOP_EQUIPMENT_REGION_GENERATOR_VERSION {
+            lot.fit_workshop_equipment(self.seed, &mut plan);
+        }
+        if self.features.pcg_v2
+            && let Some(storeys) = plan.resolved_storeys.take()
+        {
+            plan.resolved_storeys = Some(Box::new(storeys.to_thin_edge_topology()));
+        }
+        plan
+    }
+
+    fn lot_at(&self, point: Point, anchor: Settlement) -> Option<BuildingLot> {
+        let district = self.district(anchor);
+        let block = district.block_at(point);
+        if district.ground(block, point) != Ground::Yard {
+            return None;
+        }
+        let end = Point::new(point.x + 1, point.y + 1);
+        self.live_lots_in(district, block, anchor, point, end)
+            .find(|lot| lot.contains(point))
+    }
+
+    fn district(&self, anchor: Settlement) -> District {
+        District::for_version(self.seed, anchor, self.version)
+            .with_workshops(self.version >= WORKSHOP_REGION_GENERATOR_VERSION)
+            .with_urban_programs(
+                (self.version >= URBAN_REGION_GENERATOR_VERSION).then_some(self.objective.door),
+            )
+            .with_real_scale_buildings(self.features.real_scale_buildings)
+    }
+
+    fn plan_downtown_landmarks(
+        &self,
+        metro: Settlement,
+    ) -> FxHashMap<(u32, Point), Vec<BuildingLot>> {
+        let district = self.district(metro);
+        let mut landmarks = FxHashMap::default();
+        for block in district.blocks_near_center(LANDMARK_RADIUS_METRES) {
+            let arterial = self.near_arterial(block);
+            let mut lots = district.lots(block);
+            let merged =
+                district.consolidate_downtown_landmark(block, &mut lots, arterial, |base| {
+                    if !usable_lot(&self.atlas, self.stitched.as_ref(), metro, base) {
+                        return None;
+                    }
+                    let lot = self
+                        .fit_accessible_storefront(district, block, base, metro, arterial)
+                        .unwrap_or(base);
+                    district.fit_downtown_tower(block, lot, arterial)
+                });
+            if merged {
+                landmarks.insert((metro.id, block.key), lots);
+            }
+        }
+        landmarks
+    }
+
+    fn near_arterial(&self, block: Block) -> bool {
+        self.stitched.as_ref().is_some_and(|roads| {
+            let center = Point::new(
+                (block.rect.min.x + block.rect.max.x) / 2,
+                (block.rect.min.y + block.rect.max.y) / 2,
+            );
+            roads.near_axis(center, 240)
+        })
+    }
+
+    fn live_lots_in(
+        &self,
+        district: District,
+        block: Block,
+        anchor: Settlement,
+        min: Point,
+        max: Point,
+    ) -> impl Iterator<Item = BuildingLot> + '_ {
+        let staff = self.office_staff_in_block(district, block, anchor);
+        let block_v2 = self
+            .features
+            .pcg_v2
+            .then(|| district.block_v2_features(block, |p| self.atlas.base_height_cm(p)));
+        self.frontage_lots_and_services(district, block, anchor, min, max)
+            .filter(|lot| !self.highstreet.is_host(lot.door))
+            .filter(move |lot| {
+                block_v2
+                    .as_ref()
+                    .is_none_or(|f| district.lot_clear_of_v2_streets(block, *lot, f))
+            })
+            .map(move |lot| {
+                staff
+                    .as_ref()
+                    .and_then(|sites| sites.iter().find(|s| s.entrance == lot.door))
+                    .map_or(lot, |s| lot.with_office_staff_door(s.access.door))
+            })
+            .map(|lot| {
+                let lot = self.library_print.resolve_lot(lot);
+                if self.version >= STREET_SHOP_SALES_REGION_GENERATOR_VERSION {
+                    lot.with_street_shop_sales(self.seed, self.version)
+                } else {
+                    lot
+                }
+            })
+    }
+
+    fn frontage_lots_and_services(
+        &self,
+        district: District,
+        block: Block,
+        anchor: Settlement,
+        min: Point,
+        max: Point,
+    ) -> impl Iterator<Item = BuildingLot> + '_ {
+        let cottages = self
+            .side_streets
+            .as_ref()
+            .and_then(|s| s.cottages(self, district, block, anchor));
+        let services = self
+            .commercial
+            .as_ref()
+            .and_then(|commercial| commercial.block(self, district, block, anchor));
+        self.frontage_lots_in(district, block, anchor, min, max)
+            .map(move |lot| {
+                if let Some(site) = services
+                    .as_ref()
+                    .and_then(|sites| sites.iter().find(|s| s.lot.door == lot.door))
+                {
+                    return site.lot;
+                }
+                if let Some(sites) = &self.side_streets {
+                    self.riparian_refit(
+                        district,
+                        lot,
+                        side_street::commercial_floor(sites, self.seed, district, lot),
+                    )
+                } else {
+                    lot
+                }
+            })
+            .chain(
+                (0..cottages.as_ref().map_or(0, |lots| lots.len()))
+                    .map(move |i| cottages.as_ref().unwrap()[i])
+                    .filter(move |lot| lot.intersects(min, max)),
+            )
+    }
+
+    fn frontage_lots_in(
+        &self,
+        district: District,
+        block: Block,
+        anchor: Settlement,
+        min: Point,
+        max: Point,
+    ) -> impl Iterator<Item = BuildingLot> + '_ {
+        let yards = self
+            .zoning
+            .as_ref()
+            .and_then(|z| z.yards(self, district, anchor, block));
+        self.retained_lots_in(district, block, anchor, min, max)
+            .filter(move |lot| {
+                !yards
+                    .as_ref()
+                    .is_some_and(|sites| sites.iter().any(|s| s.entrance == lot.door))
+            })
+            // Split the inhabited upper floor only after prior wards have selected
+            // their housing. Each admitted gallery then contributes one new flat.
+            .map(move |lot| {
+                let lot = self.zoning.as_ref().map_or(lot, |zoning| {
+                    zoning.fit_lot(self, district, anchor, block, lot)
+                });
+                if self.version >= SHARED_SHOP_GALLERY_REGION_GENERATOR_VERSION {
+                    lot.with_shared_shop_gallery(self.seed, self.version)
+                } else {
+                    lot
+                }
+            })
+    }
+
+    fn retained_lots_in(
+        &self,
+        district: District,
+        block: Block,
+        anchor: Settlement,
+        min: Point,
+        max: Point,
+    ) -> impl Iterator<Item = BuildingLot> + '_ {
+        let ward = self.transfers.by_block(self, anchor, block.key);
+        self.lots_in(district, block, anchor, min, max)
+            .filter(move |lot| ward.is_none_or(|w| !w.donors.contains(&lot.door)))
+    }
+
+    fn lots_in(
+        &self,
+        district: District,
+        block: Block,
+        anchor: Settlement,
+        min: Point,
+        max: Point,
+    ) -> impl Iterator<Item = BuildingLot> + '_ {
+        let fit = self.housing_mix_fit(district, block, anchor);
+        let row = self.attached_fit(district, block, anchor);
+        let replaced = row.clone();
+        self.baseline_lots_in(district, block, anchor, min, max)
+            .filter(move |lot| !replaced.as_ref().is_some_and(|r| r.removes(lot.door)))
+            .map(move |lot| fit.map_or(lot, |pair| pair.apply(lot)))
+            .chain(
+                row.into_iter()
+                    .flat_map(move |r| (0..r.lots.len()).map(move |i| r.lots[i]))
+                    .filter(move |lot| lot.intersects(min, max)),
+            )
+    }
+
+    fn baseline_lots_in(
+        &self,
+        district: District,
+        block: Block,
+        anchor: Settlement,
+        min: Point,
+        max: Point,
+    ) -> impl Iterator<Item = BuildingLot> + '_ {
+        let infill = self.version >= INFILL_REGION_GENERATOR_VERSION && district.infill_belt(block);
+        let retail =
+            self.version >= RETAIL_REGION_GENERATOR_VERSION && district.mixed_use_core(block);
+        let setback = self.version >= SETBACK_REGION_GENERATOR_VERSION;
+        let downtown = self.version >= DOWNTOWN_REGION_GENERATOR_VERSION;
+        let arterial = (infill || retail) && self.near_arterial(block);
+        let lots = self
+            .downtown_landmarks
+            .get(&(anchor.id, block.key))
+            .cloned()
+            .unwrap_or_else(|| district.lots(block));
+        lots.into_iter()
+            .filter_map(move |baseline| {
+                if infill
+                    && let Some(candidate) = district.infill_lot(block, baseline, arterial)
+                    && candidate.intersects(min, max)
+                    && self.admit_infill(anchor, candidate)
+                    && self.riparian_frontage_fits(district, candidate)
+                {
+                    return Some(candidate);
+                }
+                let expand = 2 * i32::from(
+                    self.version >= TRANSVERSE_SHOP_STAIR_REGION_GENERATOR_VERSION
+                        && baseline.has_fitted_shop(),
+                );
+                (baseline.intersects(
+                    Point::new(min.x - expand, min.y),
+                    Point::new(max.x + expand, max.y),
+                ) && (baseline.is_downtown_landmark()
+                    || usable_lot(&self.atlas, self.stitched.as_ref(), anchor, baseline)))
+                .then(|| {
+                    if retail
+                        && let Some(candidate) = self
+                            .fit_accessible_storefront(district, block, baseline, anchor, arterial)
+                        && self.riparian_frontage_fits(district, candidate)
+                    {
+                        return candidate;
+                    }
+                    if self.version >= DETACHED_HOUSE_REGION_GENERATOR_VERSION {
+                        self.riparian_refit(
+                            district,
+                            baseline,
+                            district.fit_detached_house(block, baseline),
+                        )
+                    } else {
+                        baseline
+                    }
+                })
+            })
+            .map(move |lot| {
+                let before = lot;
+                let lot = if downtown
+                    && let Some(tower) = district.fit_downtown_tower(block, lot, arterial)
+                {
+                    tower
+                } else {
+                    lot
+                };
+                let lot = if setback {
+                    district.fit_apartment_setback(block, lot)
+                } else {
+                    lot
+                };
+                let lot = if self.version < SHOP_ACCESS_REGION_GENERATOR_VERSION {
+                    lot
+                } else {
+                    let shop = lot.with_shop_merchandise(self.seed, self.version);
+                    (self.version >= AFTER_HOURS_SHOP_REGION_GENERATOR_VERSION)
+                        .then(|| shop.fit_after_hours_shop(self.seed))
+                        .flatten()
+                        .filter(|&candidate| self.accessible_shop(candidate, anchor).is_some())
+                        .map(|admitted| {
+                            (self.version >= REAR_SHOP_STAIR_REGION_GENERATOR_VERSION)
+                                .then(|| admitted.fit_shop_rear_approach(self.seed))
+                                .flatten()
+                                .filter(|&rear| self.accessible_shop(rear, anchor).is_some())
+                                .unwrap_or(admitted)
+                        })
+                        .or_else(|| {
+                            shop.fit_shop_side_passage(self.seed)
+                                .filter(|&side| self.accessible_shop(side, anchor).is_some())
+                        })
+                        .unwrap_or(shop)
+                };
+                let lot = if infill && self.version >= WALKUP_REGION_GENERATOR_VERSION {
+                    lot.with_walkup_vestibules(self.seed)
+                } else {
+                    lot
+                };
+                self.riparian_refit(district, before, lot)
+            })
+            .filter(|lot| {
+                !self.fringe.is_donor(lot.door)
+                    && !self.tracts.is_donor(lot.door)
+                    && !self.urban.is_donor(lot.door)
+            })
+            .map(move |lot| {
+                if self.version < TRANSVERSE_SHOP_STAIR_REGION_GENERATOR_VERSION {
+                    return lot;
+                }
+                if !lot.has_exterior_shop_stair() {
+                    return lot;
+                }
+                let (Some((_, first, _)), Some((_, _, last))) = (
+                    district.frontages(block).next(),
+                    district.frontages(block).last(),
+                ) else {
+                    return lot;
+                };
+                let bounds = lot.rect();
+                let corner = if bounds.min.x == first + 1 {
+                    Some((1, bounds.min.x - first))
+                } else if bounds.max.x == last - 1 {
+                    Some((-1, last - (bounds.max.x - 1)))
+                } else {
+                    None
+                };
+                let Some(fit) = lot.fit_transverse_court(self.seed, self.version, corner) else {
+                    return lot;
+                };
+                if !self.valid_transverse_frontage(fit, lot, anchor, corner)
+                    || self.accessible_shop(fit, anchor).is_none()
+                    || !self.riparian_frontage_fits(district, fit)
+                {
+                    return lot;
+                }
+                fit
+            })
+            .filter(move |lot| {
+                (self.version < TRANSVERSE_SHOP_STAIR_REGION_GENERATOR_VERSION
+                    || lot.intersects(min, max))
+                    && self.riparian_frontage_fits(district, *lot)
+            })
+    }
+
+    fn valid_transverse_frontage(
+        &self,
+        fit: BuildingLot,
+        previous: BuildingLot,
+        anchor: Settlement,
+        corner: Option<(i32, i32)>,
+    ) -> bool {
+        let clear = |p: Point| {
+            let s = self.atlas.sample(p)?;
+            if s.settlement?.id != anchor.id
+                || s.water
+                || self.site_tile(p, s.elevation_m).is_some()
+            {
+                return None;
+            }
+            let tile = self.compose(p, s, None);
+            (tile.feature.is_none() && tile.walkable()).then_some(tile.terrain)
+        };
+        if let Some((side, margin)) = corner {
+            let foot = fit.shop_access().unwrap().resident_entrance;
+            let district = self.district(anchor);
+            let block = district.block_at(foot);
+            // Only the unoccupied end margin of this very block is eligible for a
+            // projecting stair. Check the real second road and each wing square.
+            let inward = fit.door.y - fit.outward_from_door(1).y;
+            if (0..margin).any(|column| {
+                (-1..=2).any(|offset| {
+                    let p = Point::new(foot.x + side * column, foot.y + inward * offset);
+                    district.ground(block, p) != Ground::Yard
+                        || !matches!(clear(p), Some(Terrain::Grass | Terrain::Pavement))
+                })
+            }) {
+                return false;
+            }
+            if !matches!(
+                clear(Point::new(foot.x - side, foot.y)),
+                Some(Terrain::Pavement)
+            ) || !matches!(
+                clear(Point::new(foot.x - 2 * side, foot.y)),
+                Some(Terrain::Pavement)
+            ) || clear(Point::new(foot.x - 3 * side, foot.y)) != Some(Terrain::Road)
+            {
+                return false;
+            }
+        }
+        let setback = fit.door.y.abs_diff(previous.door.y);
+        (1..=setback + 1).all(|n| {
+            matches!(
+                clear(fit.outward_from_door(n as i32)),
+                Some(Terrain::Grass | Terrain::Pavement)
+            )
+        })
+    }
+
+    fn fit_accessible_storefront(
+        &self,
+        district: District,
+        block: Block,
+        lot: BuildingLot,
+        anchor: Settlement,
+        arterial: bool,
+    ) -> Option<BuildingLot> {
+        let candidate = district.fit_storefront(block, lot, arterial)?;
+        self.storefront_access(candidate, anchor)
+            .then_some(candidate)
+    }
+
+    fn accessible_shop(&self, lot: BuildingLot, anchor: Settlement) -> Option<ShopAccess> {
+        let access = lot.shop_access()?;
+        let mut height = None::<u16>;
+        let new_access = matches!(
+            access.kind,
+            ShopAccessKind::ExteriorStair | ShopAccessKind::ThroughSales
+        );
+        for (index, &point) in access.resident_approach.iter().enumerate() {
+            let sample = self.atlas.sample(point)?;
+            if sample.settlement?.id != anchor.id
+                || self.site_tile(point, sample.elevation_m).is_some()
+                || height.is_some_and(|previous| previous.abs_diff(sample.elevation_m) > 1)
+            {
+                return None;
+            }
+            let paved_stair = access.kind == ShopAccessKind::ExteriorStair && lot.contains(point);
+            let tile = self.compose(point, sample, paved_stair.then_some(lot));
+            if tile.feature.is_some()
+                || (index == 0 && tile.terrain != Terrain::Pavement)
+                || (index == 0 && new_access && {
+                    let district = self.district(anchor);
+                    district.ground(district.block_at(point), point) != Ground::Sidewalk
+                })
+                || !(matches!(tile.terrain, Terrain::Grass | Terrain::Pavement)
+                    || (paved_stair && tile.terrain == Terrain::Floor))
+            {
+                return None;
+            }
+            height = Some(sample.elevation_m);
+        }
+        if (access.kind == ShopAccessKind::SidePassage || new_access)
+            && height?.abs_diff(self.atlas.sample(access.resident_entrance)?.elevation_m) > 1
+        {
+            return None;
+        }
+        if new_access {
+            // Continue outward across the actual width of the pavement to a drivable
+            // street. Other regional overlays can cut through a district's nominal grid.
+            let first = access.resident_approach[0];
+            let outward = lot.outward_from_door(1).y - lot.door.y;
+            let mut previous = self.atlas.sample(first)?.elevation_m;
+            for step in 1..=SHOP_FRONT_APPROACH_LIMIT {
+                let point = Point::new(first.x, first.y + outward * i32::from(step));
+                let at = self.atlas.sample(point)?;
+                if at.settlement?.id != anchor.id
+                    || previous.abs_diff(at.elevation_m) > 1
+                    || self.site_tile(point, at.elevation_m).is_some()
+                {
+                    return None;
+                }
+                let tile = self.compose(point, at, None);
+                if tile.feature.is_some() {
+                    return None;
+                }
+                match tile.terrain {
+                    Terrain::Road => return Some(access),
+                    Terrain::Pavement => previous = at.elevation_m,
+                    _ => return None,
+                }
+            }
+            return None;
+        }
+        Some(access)
+    }
+
+    fn shop_front_crossing(&self, lot: BuildingLot, anchor: Settlement) -> Option<ShopAccess> {
+        let mut access = lot.shop_access()?;
+        if access.kind != ShopAccessKind::FrontLobby {
+            return None;
+        }
+        let &outside = access.resident_approach.last()?;
+        let district = self.district(anchor);
+        let outdoor_tile = |point| {
+            let sample = self.atlas.sample(point)?;
+            if sample.settlement?.id != anchor.id || sample.water {
+                return None;
+            }
+            let tile = if self.version < STUDIO_TRANSFER_REGION_GENERATOR_VERSION {
+                self.tile(point)
+            } else if let Some(tile) = self.site_tile(point, sample.elevation_m) {
+                tile
+            } else {
+                let block = district.block_at(point);
+                let lot = self
+                    .lots_in(
+                        district,
+                        block,
+                        anchor,
+                        point,
+                        Point::new(point.x + 1, point.y + 1),
+                    )
+                    .find(|lot| lot.contains(point));
+                self.compose(point, sample, lot)
+            };
+            let sidewalk = tile.terrain == Terrain::Pavement
+                && district.ground(district.block_at(point), point) == Ground::Sidewalk;
+            (tile.feature.is_none()
+                && matches!(
+                    tile.terrain,
+                    Terrain::Grass | Terrain::Pavement | Terrain::Road
+                ))
+            .then_some((sample.elevation_m, sidewalk))
+        };
+        let (height, sidewalk) = outdoor_tile(outside)?;
+        if height.abs_diff(self.atlas.sample(access.resident_entrance)?.elevation_m) > 1 {
+            return None;
+        }
+
+        let mut toward_door = BTreeMap::from([(outside, outside)]);
+        let mut pending = VecDeque::from([(outside, height, sidewalk, 0)]);
+        while let Some((point, height, sidewalk, distance)) = pending.pop_front() {
+            if sidewalk {
+                access.resident_approach.clear();
+                let mut tile = point;
+                while tile != outside {
+                    access.resident_approach.push(tile);
+                    tile = toward_door[&tile];
+                }
+                access.resident_approach.push(outside);
+                return Some(access);
+            }
+            if distance == SHOP_FRONT_APPROACH_LIMIT {
+                continue;
+            }
+            for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                let next = Point::new(point.x + dx, point.y + dy);
+                if let std::collections::btree_map::Entry::Vacant(edge) = toward_door.entry(next)
+                    && let Some((next_height, sidewalk)) = outdoor_tile(next)
+                    && height.abs_diff(next_height) <= 1
+                {
+                    edge.insert(point);
+                    pending.push_back((next, next_height, sidewalk, distance + 1));
+                }
+            }
+        }
+        None
+    }
+
+    fn storefront_access(&self, lot: BuildingLot, anchor: Settlement) -> bool {
+        let Some(approach) = lot.storefront_approach() else {
+            return false;
+        };
+        let [Some(near), Some(sidewalk)] = approach.map(|point| {
+            let at = self.atlas.sample(point)?;
+            (at.settlement?.id == anchor.id).then(|| self.compose(point, at, None))
+        }) else {
+            return false;
+        };
+        near.walkable()
+            && near.feature.is_none()
+            && !matches!(near.terrain, Terrain::Road | Terrain::Bridge)
+            && sidewalk.terrain == Terrain::Pavement
+            && sidewalk.feature.is_none()
+    }
+
+    fn admit_infill(&self, anchor: Settlement, lot: BuildingLot) -> bool {
+        let rect = lot.rect();
+        usable_lot(&self.atlas, self.stitched.as_ref(), anchor, lot)
+            && (rect.min.y..rect.max.y).all(|y| {
+                (rect.min.x..rect.max.x).all(|x| {
+                    !self
+                        .county_joins
+                        .as_ref()
+                        .is_some_and(|joins| joins.covers(Point::new(x, y)))
+                })
+            })
+    }
+
+    pub fn chunk(&self, coord: ChunkCoord) -> Chunk {
+        let min = coord.origin();
+        let max = end_of_chunk(min);
+        let mut scratch = TileScratch::for_chunk(self, coord);
+        let mut tiles = Vec::with_capacity((CHUNK_SIZE * CHUNK_SIZE) as usize);
+        for y in min.y..max.y {
+            for x in min.x..max.x {
+                tiles.push(self.resolve_tile(Point::new(x, y), &mut scratch));
+            }
+        }
+        Chunk { coord, tiles }
+    }
+
+    /// Buildings with a service address eligible to receive regional freight.
+    /// The stock system checks the requested goods and available fixture capacity.
+    pub fn freight_customers(&self) -> impl Iterator<Item = &BuildingPlan> {
+        self.settlement_tracts()
+            .iter()
+            .map(|s| &s.parcels)
+            .chain(self.urban_districts().iter().map(|s| &s.parcels))
+            .flatten()
+            .filter(|p| p.kind != TractParcelKind::Commons)
+            .filter_map(TractParcel::plan_ref)
+            .chain(self.medical_campuses().iter().map(MedicalCampus::building))
+            .chain(self.highstreet.shops())
+    }
+
+    pub fn buildings_in_chunk(&self, coord: ChunkCoord) -> Vec<BuildingPlan> {
+        let min = coord.origin();
+        let max = end_of_chunk(min);
+        let mut lots = Vec::new();
+        for anchor in self.atlas.settlements_in_rect(min, max) {
+            let district = self.district(anchor);
+            for block in district.blocks_in_chunk(coord) {
+                lots.extend(self.live_lots_in(district, block, anchor, min, max));
+            }
+        }
+        let mut plans: Vec<_> = lots
+            .into_iter()
+            .map(|lot| self.plan_lot(lot, self.select_cellar(lot)))
+            .filter(|plan| {
+                plan.tiles.iter().any(|point| point.chunk() == coord)
+                    || plan.resolved_storeys.as_ref().is_some_and(|s| {
+                        s.floors.iter().any(|f| {
+                            !f.edges.is_empty() && f.cells.iter().any(|c| c.point.chunk() == coord)
+                        })
+                    })
+            })
+            .collect();
+        self.append_site_buildings(coord, &mut plans);
+        for plan in &mut plans {
+            self.preserves_markets.furnish(plan);
+        }
+        plans.sort_unstable_by_key(|plan| plan.id);
+        plans
+    }
+
+    fn append_site_buildings(&self, coord: ChunkCoord, plans: &mut Vec<BuildingPlan>) {
+        self.layer_registry.append_buildings(self, coord, plans);
+        if let Some(farms) = &self.farmsteads {
+            plans.extend(farms.buildings_in_chunk(coord));
+        }
+        plans.extend(
+            self.studios
+                .in_chunk(self, coord)
+                .into_iter()
+                .chain(self.transfers.in_chunk(self, coord))
+                .map(|s| self.studios.cached_plan(self.seed, s))
+                .filter(|p| {
+                    p.resolved_storeys.as_ref().is_some_and(|s| {
+                        s.floors
+                            .iter()
+                            .any(|f| f.cells.iter().any(|c| c.point.chunk() == coord))
+                    })
+                })
+                .map(|p| (*p).clone()),
+        );
+    }
+
+    fn projected_site_tile(&self, point: Point, elevation_m: u16) -> Option<Tile> {
+        self.layer_registry.tile_at(self, point, elevation_m)
+    }
+
+    // Older allocation layers must see their original inputs even if newer
+    // catalogues were already materialized, reused, or evicted.
+    fn site_tile(&self, point: Point, elevation_m: u16) -> Option<Tile> {
+        if let Some(campus) = self.medical_campus_at(point) {
+            return Some(campus.tile(point, elevation_m));
+        }
+        self.market_receivers
+            .tile(point, elevation_m)
+            .or_else(|| self.public_courts.tile(point, elevation_m))
+            .or_else(|| self.industry.tile(point, elevation_m))
+            .or_else(|| self.civic.tile(point, elevation_m))
+            .or_else(|| self.fringe.tile(point, elevation_m))
+            .or_else(|| self.estates.tile(point, elevation_m))
+            .or_else(|| self.tracts.tile(point, elevation_m))
+            .or_else(|| self.urban.tile(point, elevation_m))
+    }
+
+    /// Trunk (and in `v300`, rural county) bridge spans intersecting `coord`.
+    pub fn bridge_spans_in_chunk(&self, coord: ChunkCoord) -> Vec<BridgeSpan> {
+        let mut spans = self
+            .stitched
+            .as_ref()
+            .map_or_else(Vec::new, |roads| roads.bridge_spans_in_chunk(coord));
+        if self.features.pcg_v2 {
+            for span in self.county_bridges.in_chunk(coord) {
+                if !spans.contains(&span) {
+                    spans.push(span);
+                }
+            }
+        }
+        spans
+    }
+
+    /// Rural county river crossings intersecting `coord`.
+    pub fn county_bridge_spans_in_chunk(&self, coord: ChunkCoord) -> Vec<BridgeSpan> {
+        self.county_bridges.in_chunk(coord)
+    }
+
+    /// Any trunk or county bridge deck covering `point`.
+    pub fn bridge_at(&self, point: Point) -> Option<BridgeSpan> {
+        let coord = point.chunk();
+        self.bridge_spans_in_chunk(coord)
+            .into_iter()
+            .find(|span| span.covers_tile(point))
+            .or_else(|| self.county_bridges.at(point))
+    }
+
+    /// Rich bridge crossings (distinguishing trunk vs county bridges and deck elevation).
+    pub fn bridge_crossings_in_chunk(&self, coord: ChunkCoord) -> Vec<BridgeCrossing> {
+        let mut out = Vec::new();
+        if let Some(roads) = &self.stitched {
+            for span in roads.bridge_spans_in_chunk(coord) {
+                let mid = Point::new(
+                    ((span.start[0] + span.end[0]) * 0.5).round() as i32,
+                    ((span.start[1] + span.end[1]) * 0.5).round() as i32,
+                );
+                let deck_cm = self.height_cm(mid) + 120;
+                out.push(BridgeCrossing {
+                    span,
+                    is_county: false,
+                    deck_cm,
+                });
+            }
+        }
+        for span in self.county_bridges.in_chunk(coord) {
+            let mid = Point::new(
+                ((span.start[0] + span.end[0]) * 0.5).round() as i32,
+                ((span.start[1] + span.end[1]) * 0.5).round() as i32,
+            );
+            let deck_cm = self.height_cm(mid) + 90;
+            out.push(BridgeCrossing {
+                span,
+                is_county: true,
+                deck_cm,
+            });
+        }
+        out
+    }
+
+    /// P3.4 seasonal, aspect, wind, and lake-moderated climate query (`season_day: 0..365`).
+    pub fn climate_at(&self, point: Point, season_day: u16) -> Option<ClimateDetail> {
+        self.atlas.climate_detail_at(point, season_day)
+    }
+
+    /// P3.3 groundwater depth below surface in cm (`<= 0` means flooded / open water).
+    pub fn water_table_depth_cm(&self, point: Point) -> i32 {
+        self.atlas.water_table_depth_cm(point)
+    }
+
+    pub fn is_flooded_or_wetland(&self, point: Point) -> bool {
+        self.atlas.is_flooded_or_wetland(point)
+    }
+
+    pub fn specs(&self) -> &WorldgenSpecs {
+        &self.specs
+    }
+
+    pub fn rail_segments_in_chunk(&self, coord: ChunkCoord) -> Vec<RailSegment> {
+        self.surface_rail.segments_in_chunk(coord)
+    }
+
+    pub fn rail_stations(&self) -> &[RailStation] {
+        self.surface_rail.stations()
+    }
+
+    pub fn non_grid_towns(&self) -> &[NonGridTownPlan] {
+        self.non_grid_towns.towns()
+    }
+
+    pub fn non_grid_town_for(&self, settlement_id: u32) -> Option<&NonGridTownPlan> {
+        self.non_grid_towns.town_for_settlement(settlement_id)
+    }
+
+    pub fn non_grid_road_edges_in_chunk(&self, coord: ChunkCoord) -> Vec<NonGridRoadEdge> {
+        self.non_grid_towns.road_edges_in_chunk(coord)
+    }
+
+    pub fn non_grid_parcels_in_chunk(&self, coord: ChunkCoord) -> Vec<NonGridParcel> {
+        self.non_grid_towns.parcels_in_chunk(coord)
+    }
+
+    pub fn non_grid_buildings_in_chunk(&self, coord: ChunkCoord) -> Vec<NonGridBuilding> {
+        self.non_grid_towns.buildings_in_chunk(coord)
+    }
+
+    pub fn non_grid_start_point(&self) -> Point {
+        if self.features.non_grid_towns {
+            self.non_grid_start
+        } else {
+            self.spawn()
+        }
+    }
+
+    pub fn non_grid_default_kept_ids(&self) -> [Option<Point>; 3] {
+        self.non_grid_kept_ids
+    }
+
+    #[inline]
+    pub fn point_inside_non_grid_town_core(&self, point: Point) -> bool {
+        self.features.non_grid_towns && self.non_grid_towns.point_inside_town_core(point, 0.0)
+    }
+
+    #[inline]
+    pub fn chunk_inside_non_grid_town_core(&self, coord: ChunkCoord) -> bool {
+        if !self.features.non_grid_towns {
+            return false;
+        }
+        let o = coord.origin();
+        let center = Point::new(o.x + CHUNK_SIZE / 2, o.y + CHUNK_SIZE / 2);
+        self.non_grid_towns
+            .point_inside_town_core(center, f64::from(CHUNK_SIZE))
+    }
+
+    /// Authoritative legacy-grid suppression predicate shared by `sandbox_world`, Ring-1 chunk
+    /// assembly, and Ring-2 distant LOD massing so collision and visuals stay in exact lockstep.
+    #[inline]
+    pub fn is_legacy_building_suppressed(&self, id: Point, extra_kept: Option<Point>) -> bool {
+        if !self.features.non_grid_towns
+            || extra_kept == Some(id)
+            || self.non_grid_kept_ids.contains(&Some(id))
+        {
+            return false;
+        }
+        self.non_grid_towns.point_inside_town_core(id, 4.0)
+    }
+
+    /// True if a `NonGridBuilding` footprint overlaps a session-pinned legacy building.
+    pub fn non_grid_building_overlaps_legacy(
+        &self,
+        building: &NonGridBuilding,
+        legacy_id: Point,
+    ) -> bool {
+        building.sample_points().into_iter().any(|[sx, sz]| {
+            let cx = sx.round() as i32;
+            let cz = sz.round() as i32;
+            (-1..=1).any(|dz| {
+                (-1..=1)
+                    .any(|dx| self.building_id_at(Point::new(cx + dx, cz + dz)) == Some(legacy_id))
+            })
+        })
+    }
+
+    #[inline]
+    pub fn point_blocked_by_non_grid_building(
+        &self,
+        point: Point,
+        extra_kept: Option<Point>,
+    ) -> bool {
+        if !self.features.non_grid_towns {
+            return false;
+        }
+        if let Some(pinned) = extra_kept
+            && self.building_id_at(point) == Some(pinned)
+        {
+            return false;
+        }
+        self.non_grid_towns.point_blocked_by_building(point, |b| {
+            extra_kept.is_some_and(|pinned| self.non_grid_building_overlaps_legacy(b, pinned))
+        })
+    }
+
+    pub fn megaprojects(&self) -> &[MegaStructurePlan] {
+        self.megaprojects.plans()
+    }
+
+    pub fn megaprojects_in_chunk(&self, coord: ChunkCoord) -> Vec<&MegaStructurePlan> {
+        self.megaprojects.in_chunk(coord)
+    }
+
+    pub fn nts_micro_units(&self) -> &[NtsMicroUnit] {
+        self.nts_micro.units()
+    }
+
+    pub fn nts_micro_by_kind(&self, kind: NtsMicroKind) -> Option<&NtsMicroUnit> {
+        self.nts_micro.by_kind(kind)
+    }
+
+    pub fn nts_micro_at_building(&self, id: Point) -> Option<&NtsMicroUnit> {
+        self.nts_micro.by_building_id(id)
+    }
+
+    fn transit_hooks(&self) -> &transit_hooks::TransitHooksCache {
+        self.transit_hooks
+            .get_or_init(|| transit_hooks::TransitHooksCache::build(self))
+    }
+
+    pub fn rv_sites(&self) -> &[RvSite] {
+        &self.transit_hooks().rv_sites
+    }
+
+    pub fn rv_sites_in_chunk(&self, coord: ChunkCoord) -> Vec<RvSite> {
+        self.rv_sites()
+            .iter()
+            .copied()
+            .filter(|site| {
+                transit_hooks::rect_overlaps_chunk(
+                    Point::new(site.center.x - 4, site.center.y - 4),
+                    Point::new(site.center.x + 4, site.center.y + 4),
+                    coord,
+                )
+            })
+            .collect()
+    }
+
+    pub fn ferry_routes(&self) -> &[FerryRouteCandidate] {
+        &self.transit_hooks().ferry_routes
+    }
+
+    pub fn ferry_routes_in_chunk(&self, coord: ChunkCoord) -> Vec<FerryRouteCandidate> {
+        self.ferry_routes()
+            .iter()
+            .copied()
+            .filter(|route| {
+                let min_x = route
+                    .pier_a
+                    .x
+                    .min(route.pier_b.x)
+                    .min(route.channel_start.x)
+                    .min(route.channel_end.x);
+                let min_y = route
+                    .pier_a
+                    .y
+                    .min(route.pier_b.y)
+                    .min(route.channel_start.y)
+                    .min(route.channel_end.y);
+                let max_x = route
+                    .pier_a
+                    .x
+                    .max(route.pier_b.x)
+                    .max(route.channel_start.x)
+                    .max(route.channel_end.x);
+                let max_y = route
+                    .pier_a
+                    .y
+                    .max(route.pier_b.y)
+                    .max(route.channel_start.y)
+                    .max(route.channel_end.y);
+                transit_hooks::rect_overlaps_chunk(
+                    Point::new(min_x, min_y),
+                    Point::new(max_x, max_y),
+                    coord,
+                )
+            })
+            .collect()
+    }
+
+    pub fn surface_rail_stops(&self) -> &[RailStation] {
+        &self.transit_hooks().rail_stops
+    }
+
+    pub fn surface_rail_showcase_segments(&self) -> &[RailSegment] {
+        &self.transit_hooks().rail_segments
+    }
+
+    pub fn utilities_in_chunk(&self, coord: ChunkCoord) -> Vec<StreetUtility> {
+        self.utilities.in_chunk(self, coord)
+    }
+
+    pub fn utility_at(&self, point: Point) -> Option<StreetUtility> {
+        self.utilities.at(self, point)
+    }
+
+    pub fn venues_v2(&self) -> &[PlacedVenueV2] {
+        self.venues_v2.all()
+    }
+
+    pub fn building_r2_venue(&self, building_id: Point) -> Option<R2VenueKind> {
+        match &self.venues_v2.by_id(building_id)?.category {
+            VenueCategory::R2(k) => Some(*k),
+            VenueCategory::Civic(_) => None,
+        }
+    }
+
+    pub fn building_civic_archetype(&self, building_id: Point) -> Option<CivicArchetypeKind> {
+        match &self.venues_v2.by_id(building_id)?.category {
+            VenueCategory::Civic(k) => Some(*k),
+            VenueCategory::R2(_) => None,
+        }
+    }
+
+    pub fn building_fixtures(&self, plan: &BuildingPlan) -> Vec<FixtureSlot> {
+        if let Some(v) = self.venues_v2.by_id(plan.id) {
+            return v.fixtures.clone();
+        }
+        venues_v2::derive_fixtures_for_plan(plan)
+    }
+
+    pub fn building_structural_grid(&self, plan: &BuildingPlan) -> StructuralGrid {
+        let storeys = crate::storeys::plan_building(plan);
+        storeys.structural_grid()
+    }
+
+    pub fn building_riser_cores(&self, plan: &BuildingPlan) -> Vec<RiserCore> {
+        let storeys = crate::storeys::plan_building(plan);
+        storeys.riser_cores()
+    }
+
+    pub fn rural_parcel_role_at(&self, point: Point) -> Option<RuralFeatureKind> {
+        self.rural_parcels.role_at(&self.atlas, point)
+    }
+
+    pub fn urban_block_v2_features_at(&self, point: Point) -> Option<crate::UrbanBlockV2Features> {
+        let anchor = self.atlas.sample(point)?.settlement?;
+        let district = self.district(anchor);
+        let block = district.block_at(point);
+        Some(district.block_v2_features(block, |p| self.atlas.base_height_cm(p)))
+    }
+
+    /// Diagonal stitched axes and nominal half-widths for drawing paved surfaces.
+    pub fn road_spans_in_chunk(&self, coord: ChunkCoord) -> Vec<RoadSpan> {
+        self.stitched
+            .as_ref()
+            .map_or_else(Vec::new, |roads| roads.road_spans_in_chunk(coord, true))
+    }
+
+    /// The signed stitched axes used by the road finish, including cardinal arrivals.
+    pub fn stitched_edge_spans_in_chunk(&self, coord: ChunkCoord) -> Vec<RoadSpan> {
+        self.stitched
+            .as_ref()
+            .map_or_else(Vec::new, |roads| roads.road_spans_in_chunk(coord, false))
+    }
+
+    /// Ground available to the stitched road finish. A town's actual grid and
+    /// specialist approaches retain their own paving at the point of arrival.
+    pub fn stitched_edge_substrate(&self, point: Point) -> Option<Terrain> {
+        let sample = self.atlas.sample(point)?;
+        if sample.settlement.is_some_and(|anchor| {
+            let district = self.district(anchor);
+            !matches!(
+                district.ground(district.block_at(point), point),
+                Ground::Yard
+            ) || self.lot_at(point, anchor).is_some()
+        }) {
+            return None;
+        }
+        self.road_edge_substrate(point, sample)
+    }
+
+    /// The original ground available to the county road finish, away from
+    /// authored roads, waterfronts, parcels and fitted service yards.
+    pub fn county_edge_substrate(&self, point: Point) -> Option<Terrain> {
+        self.county_edge_tiles(point).map(|(_, backing)| backing)
+    }
+
+    // Outside a settlement, the shared exclusion and composition pass has
+    // already resolved the final tile as well as its road backing surface.
+    fn county_edge_tiles(&self, point: Point) -> Option<(Tile, Terrain)> {
+        let sample = self.atlas.sample(point)?;
+        if sample.settlement.is_some()
+            || uses_regional_corridor(self.stitched.as_ref(), point, sample)
+        {
+            return None;
+        }
+        self.road_edge_tiles(point, sample)
+    }
+
+    fn road_edge_substrate(&self, point: Point, sample: RegionSample) -> Option<Terrain> {
+        self.road_edge_tiles(point, sample)
+            .map(|(_, backing)| backing)
+    }
+
+    fn road_edge_tiles(&self, point: Point, sample: RegionSample) -> Option<(Tile, Terrain)> {
+        if sample.water
+            || matches!(sample.land_use, LandUse::Water | LandUse::Wetland)
+            || point == self.relay
+            || self
+                .county_joins
+                .as_ref()
+                .is_some_and(|joins| joins.covers(point))
+            || self.studio_at_envelope(point).is_some()
+            || self
+                .projected_site_tile(point, sample.elevation_m)
+                .is_some()
+            || self
+                .farmsteads
+                .as_ref()
+                .is_some_and(|farms| farms.tile(point).is_some())
+            || self.ground_detail_blocks_at(point)
+        {
+            return None;
+        }
+        let tile = self.compose(point, sample, None);
+        if self.with_frontage_surface(point, sample, tile) != tile
+            || !matches!(
+                tile.terrain,
+                Terrain::Road | Terrain::Field | Terrain::Grass | Terrain::Forest
+            )
+        {
+            return None;
+        }
+        let backing = match sample.land_use {
+            LandUse::Cropland => Terrain::Field,
+            LandUse::Woodland => Terrain::Forest,
+            _ => Terrain::Grass,
+        };
+        Some((tile, backing))
+    }
+
+    fn compose(&self, point: Point, sample: RegionSample, lot: Option<BuildingLot>) -> Tile {
+        let elevation = sample.elevation_m.min(255) as u8;
+        if sample.water && (self.atlas.is_lake(point) || self.atlas.is_inland_water(point)) {
+            return Tile {
+                terrain: Terrain::Water,
+                elevation,
+                feature: None,
+            };
+        }
+        if let Some(lot) = lot {
+            let feature = if lot == self.objective && point == lot.service {
+                Some(Feature::Supply)
+            } else {
+                lot.feature(point)
+            };
+            return Tile {
+                terrain: Terrain::Floor,
+                elevation,
+                feature,
+            };
+        }
+        if let Some(tile) = self.farmsteads.as_ref().and_then(|farms| farms.tile(point)) {
+            return Tile {
+                terrain: tile.terrain,
+                elevation,
+                feature: tile.feature,
+            };
+        }
+        let regional_road = uses_regional_corridor(self.stitched.as_ref(), point, sample)
+            || (sample.settlement.is_none() && self.atlas.county_road(point))
+            || self
+                .county_joins
+                .as_ref()
+                .is_some_and(|joins| joins.covers(point));
+        let terrain = if regional_road && sample.water {
+            Terrain::Bridge
+        } else if regional_road || point == self.relay {
+            Terrain::Road
+        } else if sample.water {
+            Terrain::Water
+        } else if let Some(anchor) = sample.settlement {
+            let district = self.district(anchor);
+            let ground = if self.features.pcg_v2 {
+                district.ground_v2(district.block_at(point), point, |p| {
+                    self.atlas.base_height_cm(p)
+                })
+            } else {
+                district.ground(district.block_at(point), point)
+            };
+            match ground {
+                Ground::Street => Terrain::Road,
+                Ground::Sidewalk => Terrain::Pavement,
+                Ground::Yard => {
+                    let natural = if self.version >= RIPARIAN_FRONTAGE_REGION_GENERATOR_VERSION {
+                        self.atlas.riparian_ground(point)
+                    } else {
+                        None
+                    };
+                    natural.unwrap_or(if sample.road.is_some() {
+                        Terrain::Grass
+                    } else {
+                        sample.terrain
+                    })
+                }
+            }
+        } else if sample.land_use == LandUse::Cropland && sample.terrain != Terrain::Rock {
+            Terrain::Field
+        } else {
+            sample.terrain
+        };
+        Tile {
+            terrain,
+            elevation,
+            feature: (point == self.relay).then_some(Feature::Relay),
+        }
+    }
+}
+
+fn since_epoch(version: u32, epoch: u32) -> bool {
+    #[cfg(feature = "legacy-worldgen")]
+    {
+        version >= epoch
+    }
+    #[cfg(not(feature = "legacy-worldgen"))]
+    {
+        let _ = (version, epoch);
+        true
+    }
+}
+
+fn usable_lot(
+    atlas: &RegionAtlas,
+    stitched: Option<&StitchedRoads>,
+    anchor: Settlement,
+    lot: BuildingLot,
+) -> bool {
+    let rect = lot.rect();
+    for y in rect.min.y..rect.max.y {
+        for x in rect.min.x..rect.max.x {
+            let point = Point::new(x, y);
+            if lot.contains(point)
+                && !atlas.sample(point).is_some_and(|sample| {
+                    !sample.water
+                        && !uses_regional_corridor(stitched, point, sample)
+                        && sample.settlement.is_some_and(|site| site.id == anchor.id)
+                })
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn uses_regional_corridor(
+    stitched: Option<&StitchedRoads>,
+    point: Point,
+    sample: RegionSample,
+) -> bool {
+    if let Some(roads) = stitched {
+        return roads.covers(point);
+    }
+    sample.road.is_some()
+        && (sample.water
+            || sample.settlement.is_none_or(|site| {
+                // Atlas links terminate at the same anchor. The local street grid
+                // takes over around that hub so the spokes don't pave the blocks.
+                let approach = i64::from((site.radius / 4).clamp(60, 320));
+                distance_squared(point, site.center) >= approach.pow(2)
+            }))
+}
+
+fn end_of_chunk(min: Point) -> Point {
+    Point::new(
+        min.x.saturating_add(CHUNK_SIZE),
+        min.y.saturating_add(CHUNK_SIZE),
+    )
+}
+
+const fn outside() -> Tile {
+    Tile {
+        terrain: Terrain::Water,
+        feature: None,
+        elevation: 0,
+    }
+}
+
+fn distance(a: Point, b: Point) -> u32 {
+    a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_world_blake3(world: &RegionalWorld) -> [u8; 32] {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&world.seed().to_le_bytes());
+        hasher.update(&world.version().to_le_bytes());
+        hasher.update(&world.spawn().x.to_le_bytes());
+        hasher.update(&world.spawn().y.to_le_bytes());
+        hasher.update(&(world.motels().len() as u64).to_le_bytes());
+        hasher.update(&(world.airports().len() as u64).to_le_bytes());
+        hasher.update(&(world.market_pavilions().len() as u64).to_le_bytes());
+
+        let mut coords: Vec<ChunkCoord> = world
+            .atlas()
+            .settlements()
+            .iter()
+            .take(12)
+            .map(|s| s.center.chunk())
+            .collect();
+        coords.push(world.spawn().chunk());
+        for airport in world.airports() {
+            coords.push(airport.id.chunk());
+        }
+        coords.sort_unstable_by_key(|c| (c.x, c.y));
+        coords.dedup();
+
+        for coord in coords {
+            let chunk = world.chunk(coord);
+            for tile in &chunk.tiles {
+                hasher.update(&[tile.terrain as u8]);
+                hasher.update(&[tile.feature.map_or(255, |f| f as u8)]);
+                hasher.update(&[tile.elevation]);
+            }
+            for plan in world.buildings_in_chunk(coord) {
+                hasher.update(&plan.id.x.to_le_bytes());
+                hasher.update(&plan.id.y.to_le_bytes());
+                hasher.update(format!("{:?}", plan.kind).as_bytes());
+                hasher.update(&[plan.storeys]);
+                hasher.update(&(plan.tiles.len() as u64).to_le_bytes());
+            }
+        }
+        *hasher.finalize().as_bytes()
+    }
+
+    #[test]
+    fn rayon_single_thread_and_multi_thread_produce_bit_identical_blake3() {
+        let pool_1 = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("1-thread rayon pool");
+        let w1 = pool_1.install(|| RegionalWorld::new(42).expect("1-thread world"));
+        let h1 = sample_world_blake3(&w1);
+        drop(w1);
+
+        let wn = RegionalWorld::new(42).expect("N-thread world");
+        assert_eq!(
+            wn.features(),
+            WorldFeatures::for_version(REGION_GENERATOR_VERSION)
+        );
+        let hn = sample_world_blake3(&wn);
+        assert_eq!(h1, hn);
+    }
+
+    #[test]
+    fn cached_atlas_roundtrip_and_corrupt_cache_recovery_are_bit_identical() {
+        let dir =
+            std::env::temp_dir().join(format!("worldgen_cache_test_{}_{}", std::process::id(), 42));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let w1 = RegionalWorld::load_or_build_cached_in(42, REGION_GENERATOR_VERSION, &dir)
+            .expect("cold cached build");
+        let h1 = sample_world_blake3(&w1);
+        let cache_file = dir.join(format!("atlas-42-v{REGION_GENERATOR_VERSION}.bin"));
+        assert!(cache_file.exists(), "cache file must be written");
+
+        // Warm cache hit must match cold build bit-for-bit.
+        let w2 = RegionalWorld::load_or_build_cached_in(42, REGION_GENERATOR_VERSION, &dir)
+            .expect("warm cached load");
+        assert_eq!(sample_world_blake3(&w2), h1);
+
+        // R3 Mode 1: Bad magic header (direct RegionAtlas recovery).
+        let mut bad_magic = vec![0u8; 128];
+        bad_magic[..8].copy_from_slice(b"BADMAGIC");
+        std::fs::write(&cache_file, &bad_magic).expect("write bad magic");
+        let a1 = RegionAtlas::load_or_build_cached(42, true, true, REGION_GENERATOR_VERSION, &dir);
+        assert_eq!(a1.seed(), 42);
+        assert!(cache_file.exists());
+
+        // R3 Mode 2: Truncated file (direct RegionAtlas recovery).
+        let valid_bytes = std::fs::read(&cache_file).expect("read valid cache");
+        assert!(valid_bytes.len() > 64);
+        std::fs::write(&cache_file, &valid_bytes[..64]).expect("write truncated cache");
+        let a2 = RegionAtlas::load_or_build_cached(42, true, true, REGION_GENERATOR_VERSION, &dir);
+        assert_eq!(a2.settlements().len(), a1.settlements().len());
+
+        // R3 Mode 3: Flipped byte inside payload (BLAKE3 mismatch via RegionalWorld).
+        let mut flipped = valid_bytes;
+        let idx = flipped.len() / 2;
+        flipped[idx] ^= 0xff;
+        std::fs::write(&cache_file, &flipped).expect("write flipped cache");
+        let w5 = RegionalWorld::load_or_build_cached_in(42, REGION_GENERATOR_VERSION, &dir)
+            .expect("recover from checksum mismatch");
+        assert_eq!(sample_world_blake3(&w5), h1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v300_cached_atlas_roundtrip_preserves_hydrology_and_recovers_from_corruption() {
+        let dir = std::env::temp_dir().join(format!(
+            "worldgen_v300_cache_test_{}_{}",
+            std::process::id(),
+            42
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let w1 = RegionalWorld::load_or_build_cached_in(42, PCG_V2_REGION_GENERATOR_VERSION, &dir)
+            .expect("cold v300 cached build");
+        let h1 = sample_world_blake3(&w1);
+        let bodies_len = w1.atlas().inland_water_bodies().len();
+        let reaches_len = w1.atlas().river_reaches_v2().len();
+        let runoff = w1.atlas().runoff_totals();
+        assert!(bodies_len >= 10 && reaches_len > 0 && runoff.is_some());
+
+        let cache_file = dir.join(format!("atlas-42-v{PCG_V2_REGION_GENERATOR_VERSION}.bin"));
+        assert!(cache_file.exists(), "v300 cache file must be written");
+
+        let w2 = RegionalWorld::load_or_build_cached_in(42, PCG_V2_REGION_GENERATOR_VERSION, &dir)
+            .expect("warm v300 cache hit");
+        assert_eq!(sample_world_blake3(&w2), h1);
+        assert_eq!(w2.atlas().inland_water_bodies().len(), bodies_len);
+        assert_eq!(w2.atlas().river_reaches_v2().len(), reaches_len);
+        assert_eq!(w2.atlas().runoff_totals(), runoff);
+        assert_eq!(
+            w2.water_table_depth_cm(w2.spawn()),
+            w1.water_table_depth_cm(w1.spawn())
+        );
+
+        let mut corrupt = std::fs::read(&cache_file).expect("read v300 cache");
+        let mid = corrupt.len() / 2;
+        corrupt[mid] ^= 0xa5;
+        std::fs::write(&cache_file, &corrupt).expect("write corrupt v300 cache");
+        let w3 = RegionalWorld::load_or_build_cached_in(42, PCG_V2_REGION_GENERATOR_VERSION, &dir)
+            .expect("v300 cache rebuild on corruption");
+        assert_eq!(sample_world_blake3(&w3), h1);
+        assert_eq!(w3.atlas().inland_water_bodies().len(), bodies_len);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v215_frozen_determinism_and_feature_cache_key_isolation() {
+        let f215 = WorldFeatures::for_version(REGION_GENERATOR_VERSION);
+        assert!(!f215.pcg_v2);
+        assert!(!f215.venues_v2);
+        assert!(!f215.non_grid_towns);
+
+        let f300 = WorldFeatures::for_version(PCG_V2_REGION_GENERATOR_VERSION);
+        assert!(f300.pcg_v2);
+        assert!(f300.venues_v2);
+        assert!(!f300.non_grid_towns);
+
+        let f400 = WorldFeatures::for_version(PCG_V3_REGION_GENERATOR_VERSION);
+        assert!(f400.pcg_v2);
+        assert!(f400.venues_v2);
+        assert!(f400.non_grid_towns);
+
+        let dir = std::env::temp_dir().join(format!(
+            "worldgen_feature_cache_iso_{}_{}",
+            std::process::id(),
+            42
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let base = RegionalWorld::load_or_build_cached_in(42, REGION_GENERATOR_VERSION, &dir)
+            .expect("v215 default");
+        let base_hash = sample_world_blake3(&base);
+        assert!(base.venues_v2().is_empty());
+        assert!(base.non_grid_towns().is_empty());
+
+        let canonical_path = dir.join(format!("atlas-42-v{REGION_GENERATOR_VERSION}.bin"));
+        assert!(canonical_path.exists());
+        let canonical_bytes = std::fs::read(&canonical_path).expect("read v215 cache");
+
+        let custom_features = WorldFeatures {
+            venues_v2: true,
+            ..f215
+        };
+        assert_ne!(custom_features, f215);
+        let override_world = RegionalWorld::load_or_build_cached_with_features(
+            42,
+            REGION_GENERATOR_VERSION,
+            custom_features,
+            &dir,
+        )
+        .expect("v215 with venues_v2 override");
+        assert!(!override_world.venues_v2().is_empty());
+        let tag = custom_features.features_tag();
+        let isolated_path = dir.join(format!(
+            "atlas-42-v{REGION_GENERATOR_VERSION}-f{tag:08x}.bin"
+        ));
+        assert!(isolated_path.exists(), "isolated cache file must exist");
+        assert_eq!(
+            std::fs::read(&canonical_path).expect("canonical cache untouched"),
+            canonical_bytes
+        );
+
+        let base_again = RegionalWorld::load_or_build_cached_in(42, REGION_GENERATOR_VERSION, &dir)
+            .expect("v215 default reload");
+        assert_eq!(sample_world_blake3(&base_again), base_hash);
+        assert!(base_again.venues_v2().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v400_non_grid_towns_and_transit_hooks_and_bus_clearance() {
+        let w400 = RegionalWorld::new_v3(42).expect("v400 world");
+        assert!(w400.features().non_grid_towns);
+        assert!(!w400.non_grid_towns().is_empty());
+        for town in w400.non_grid_towns().iter().take(12) {
+            assert!(
+                town.metrics.boeing_phi < 0.55,
+                "settlement {} phi={}",
+                town.settlement_id,
+                town.metrics.boeing_phi
+            );
+            assert!(!town.parcels.is_empty());
+        }
+
+        // Verify v215 and v300 transit hooks are deterministic and populated.
+        let w215 = RegionalWorld::new(42).expect("v215 world");
+        assert!(!w215.rv_sites().is_empty());
+        assert!(!w215.ferry_routes().is_empty());
+        assert!(!w215.surface_rail_stops().is_empty());
+
+        let w300 = RegionalWorld::new_v2(42).expect("v300 world");
+        assert!(!w300.rv_sites().is_empty());
+        assert!(!w300.ferry_routes().is_empty());
+        assert!(!w300.surface_rail_stops().is_empty());
+
+        // Verify post-v215 bus loop stays strictly inside 2.50 m carriageway curb on straight berth legs.
+        if let Some(loop300) = w300.bus_loops().next() {
+            let mid_idx = loop300.lane.len() / 8;
+            let p_mid = loop300.pose(mid_idx);
+            let lane_pt = loop300.lane[mid_idx % loop300.lane.len()];
+            let lateral_dist = ((p_mid.center[0] - lane_pt.x as f32).powi(2)
+                + (p_mid.center[1] - lane_pt.y as f32).powi(2))
+            .sqrt();
+            assert!(
+                lateral_dist + 1.305 <= 2.60,
+                "post-v215 bus lateral={lateral_dist}"
+            );
+        }
+    }
+
+    #[test]
+    fn surface_rail_showcase_clears_trees_planters_and_buildings_on_seed_573114() {
+        let w = RegionalWorld::new(573114).expect("v215 seed 573114");
+        let stop = w.surface_rail_stops().first().expect("surface rail stop");
+        let seg = w
+            .surface_rail_showcase_segments()
+            .iter()
+            .find(|s| s.from == stop.id || s.to == stop.id)
+            .expect("matching showcase rail segment");
+        let dx = (seg.to.x - seg.from.x).signum();
+        let dy = (seg.to.y - seg.from.y).signum();
+        let dir = [dx, dy];
+        let right = [-dy, dx];
+        let len = (seg.to.x - seg.from.x)
+            .abs()
+            .max((seg.to.y - seg.from.y).abs());
+        for along in -10..=(len + 10) {
+            for across in -3..=3 {
+                let p = Point::new(
+                    seg.from.x + dir[0] * along + right[0] * across,
+                    seg.from.y + dir[1] * along + right[1] * across,
+                );
+                assert!(!w.ground_detail_blocks_at(p), "blocked at {p:?}");
+                assert!(w.corner_commons_at(p).is_none(), "corner commons at {p:?}");
+                assert!(w.public_tree_at(p).is_none(), "public tree at {p:?}");
+                assert!(
+                    w.urban_verge_plant_at(p).is_none(),
+                    "urban verge plant at {p:?}"
+                );
+                assert!(w.building_id_at(p).is_none(), "building at {p:?}");
+            }
+        }
+    }
+}

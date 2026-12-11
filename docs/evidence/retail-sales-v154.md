@@ -1,0 +1,27 @@
+# Fitted public sales shelves in v154
+
+The public shelf follows the actual trade. Produce has vented pine and dark green enamel. Book and paper shops have oak, brass and framed label clips. Clothiers use a woven liner and painted joinery. The fixtures are empty models. The shop's finite inventory populates both decks in the same order on the street view and the occupied floor. [Model recipe](../../tools/art_pipeline/build_retail154_sales.py) · [Stock placement](../../crates/bevy_client/src/assembly_view/inhabited/stock.rs)
+
+The fitter starts at the signed grade entrance and traces the available public sales floor. It excludes occupied cells and crosses only edges that permit public circulation. A display uses its original shelf slot and facing when its working side lies on that reachable floor. The measured display stays within that one occupied tile. The stockroom racks, specialty pottery and tract displays, and optional kit model substitutions keep their assigned fittings. Saved generator versions through 153 use their earlier shelf projection. [Floor admission](../../crates/worldgen/src/regional/retail_sales.rs) · [Street and interior binding](../../crates/bevy_client/src/assembly_view/retail_sales.rs)
+
+All three original meshes have a 640 × 380 mm central load rectangle on each deck at 420 and 960 mm from the feet. Mesh checks measured 280 mm of free vertical space over each support, and verified that all three meshes fit a footprint less than 810 × 537 mm. Produce, paper and clothing use 914, 376 and 472 triangles per module. Original color, tangent-normal and roughness maps are embedded. Rebuilding the three GLBs produced identical bytes. [Support and bounds audit](../../local/verification/retail-sales-v154/art/mesh-audit.json) · [Build repeat](../../local/verification/retail-sales-v154/art/rebuild-result.json)
+
+## Ordinary shops
+
+| Shop | Entrance | Signed displays | Stock check |
+| --- | --- | ---: | --- |
+| Seed 42 grocery podium | `(-20169, 292127)` | 22 | Apple 1 → 0 → 1 |
+| Seed 731 bookshop | `(-60183, -18985)` | 7 | Notebook 2 → 1 → 2 |
+| Seed 42 clothier | `(-29548, -168688)` | 3 | Cloth 1 → 0 → 1 |
+
+The paired CPU visits start from the actual public pavement, cross the signed shop door and reach the fixture from the existing aisle. They take and return one item. Reopening the exact held-item checkpoint gives the same return state at each shop. The paired routes, initial saves, held saves and returned saves agree after normalizing the generator version. [Grocery proof](../../local/verification/retail-sales-v154/grocery-42/v154/cpu-proof.json) · [Bookshop proof](../../local/verification/retail-sales-v154/books-731/v154/cpu-proof.json) · [Clothier proof](../../local/verification/retail-sales-v154/clothing-42/v154/cpu-proof.json)
+
+## In-game comparisons
+
+The grocery and bookshop visits matched 13 and 16 signed positions and all timed events, five saves per pair after generator normalization, and 323,200 and 369,600 decoded audio samples. In the grocery, the pavement and entrance approach stills are pixel-exact. At the stock stop the new grocery shelves change 88,164 of 1,296,000 pixels. The bookshop cases are visible from the street, where the matched window view changes 11,520 pixels. [Before and after gallery](../../local/verification/retail-sales-v154/native-sales-comparison.png) · [Native comparison](../../local/verification/retail-sales-v154/native-comparison.json) · [Grocery visit](../../local/verification/retail-sales-v154/grocery-42/v154/warm/visit.mp4) · [Bookshop visit](../../local/verification/retail-sales-v154/books-731/v154/warm/visit.mp4)
+
+The clothier walk matched 15 signed positions, all timed events, both saves after normalizing the version, and 398,400 decoded audio samples. Its first two capture attempts reached the aisle and hit the watchdog while waiting for the original cloth transaction. Reloading the shortened visit's terminal save at tick 25 showed three spools and an empty cloth count at the watched shelf. The current shop cutaway still shows the existing overhead light strip with the ceiling removed. [Clothier visit](../../local/verification/retail-sales-v154/clothing-42/v154/warm/visit.mp4) · [Saved inventory audit](../../local/verification/retail-sales-v154/clothing-native-stock-audit.log)
+
+Both versions then cold-loaded their terminal clothier saves and replayed the same live spool withdrawal and return. The bin count went from three to two and back to three. The two timed actions and all four saves matched after version normalization. The stationary replay was silent in both versions. All eight completed native launches used the RTX 4090 on DX12 and logged no new hardware or display alerts. [Cold clothier stock replay](../../local/verification/retail-sales-v154/cloth-stock-42/v154/warm/visit.mp4) · [Paired receipts](../../local/verification/retail-sales-v154/native-comparison.json)
+
+The client stock projection tests include a check that the empty fitted shelf emits no duplicate tray geometry and that notebook units land on both measured decks. All five focused stock tests, the earlier retail reserve regression, workspace formatting, and strict all-target Clippy passed. [Focused stock tests](../../local/verification/retail-sales-v154/stock-tests.log) · [Reserve regression](../../local/verification/retail-sales-v154/retail-reserve-regression.log) · [Strict Clippy](../../local/verification/retail-sales-v154/clippy-fixed.log)
