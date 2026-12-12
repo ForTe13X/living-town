@@ -99,17 +99,20 @@ fn garment_palette(state: ClothingState) -> Option<([f32; 3], [f32; 3], [f32; 3]
     match state {
         ClothingState::Everyday => None,
         ClothingState::Sleepwear => {
-            Some(([0.20, 0.34, 0.72], [0.22, 0.36, 0.74], [0.16, 0.25, 0.56]))
+            // Soft washed chambray cotton top & deep indigo loungewear pants
+            Some(([0.23, 0.33, 0.52], [0.25, 0.35, 0.54], [0.16, 0.22, 0.36]))
         }
         ClothingState::WorkUniform => {
-            Some(([0.09, 0.48, 0.46], [0.12, 0.52, 0.50], [0.14, 0.17, 0.23]))
+            // Deep craftsman slate-teal jacket & charcoal canvas trousers
+            Some(([0.12, 0.40, 0.39], [0.14, 0.43, 0.42], [0.15, 0.17, 0.21]))
         }
         ClothingState::Athletic => {
-            Some(([0.12, 0.52, 0.24], [0.58, 0.64, 0.58], [0.11, 0.13, 0.18]))
+            Some(([0.14, 0.46, 0.26], [0.54, 0.59, 0.54], [0.12, 0.14, 0.19]))
         }
-        ClothingState::Formal => Some(([0.09, 0.11, 0.18], [0.09, 0.11, 0.18], [0.08, 0.09, 0.14])),
+        ClothingState::Formal => Some(([0.10, 0.12, 0.18], [0.10, 0.12, 0.18], [0.08, 0.09, 0.14])),
         ClothingState::ColdWeather => {
-            Some(([0.18, 0.28, 0.44], [0.18, 0.28, 0.44], [0.14, 0.19, 0.28]))
+            // Tailored Nordic wool-navy winter coat & dark slate-indigo trousers
+            Some(([0.16, 0.24, 0.36], [0.17, 0.25, 0.37], [0.13, 0.16, 0.23]))
         }
     }
 }
@@ -171,9 +174,14 @@ fn build_outfit_variant(base: &Mesh, state: ClothingState, show_pack: bool) -> M
             if let Some([tr, tg, tb]) = target {
                 let luma = (0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2]).clamp(0.14, 1.15);
                 let shade = (luma / 0.36).clamp(0.55, 1.45);
-                c[0] = (tr * shade).clamp(0.0, 1.2);
-                c[1] = (tg * shade).clamp(0.0, 1.2);
-                c[2] = (tb * shade).clamp(0.0, 1.2);
+                // Subtle garment vertical ambient occlusion (brighter upper shoulders, deeper hem/waist shadow).
+                let ao = positions.map_or(1.0, |pos| {
+                    let y = pos[i][1];
+                    (0.86 + ((y - 0.30) / 1.15).clamp(0.0, 1.0) * 0.20).clamp(0.84, 1.06)
+                });
+                c[0] = (tr * shade * ao).clamp(0.0, 1.2);
+                c[1] = (tg * shade * ao).clamp(0.0, 1.2);
+                c[2] = (tb * shade * ao).clamp(0.0, 1.2);
             }
         }
     }
@@ -331,8 +339,11 @@ pub(crate) fn sync(
     let moving = !expedition.path.is_empty()
         || expedition.stair_motion.is_some()
         || expedition.door_transfer.is_some();
+    let hide_indoor_exterior =
+        expedition.force_exterior && expedition.world.active_building_plan().is_some();
     for (prop, mut vis) in &mut props {
-        let hide_fx = moving && prop.0 == super::RoutinePropKind::ShowerMist;
+        let hide_fx =
+            hide_indoor_exterior || (moving && prop.0 == super::RoutinePropKind::ShowerMist);
         let wanted = if !hide_fx && active_props.contains(&Some(prop.0)) {
             Visibility::Visible
         } else {
@@ -393,10 +404,10 @@ pub(crate) fn sync(
                     view.state.base_mesh = Some(view.mesh.0.clone());
                     if let Some(cloth) = cloth {
                         let mut outfit_mat = standard_material_from_gltf_material(cloth);
-                        if let Some(matte) = materials.rendered.get(&view.state.matte) {
-                            // Preserve the original roughness under the neutral atlas chart.
-                            outfit_mat.perceptual_roughness = matte.perceptual_roughness;
-                        }
+                        // Give the hero's fabric/leather/skin atlas crisp micro-specular depth
+                        // instead of flat chalky 0.89 matte.
+                        outfit_mat.perceptual_roughness = 0.72;
+                        outfit_mat.reflectance = 0.36;
                         // Keep base_color white; garment colors are tinted per UV chart on cloned meshes
                         // so skin, hair, cap, and boots never shift tint.
                         outfit_mat.base_color = Color::WHITE;
@@ -464,7 +475,10 @@ pub(crate) fn sync(
         let Ok(mut fallback) = rigid.get_mut(view.rig.joints[0]) else {
             continue;
         };
-        if show_skin {
+        if hide_indoor_exterior {
+            view.visibility.set_if_neq(Visibility::Hidden);
+            fallback.set_if_neq(Visibility::Hidden);
+        } else if show_skin {
             view.visibility.set_if_neq(Visibility::Inherited);
             fallback.set_if_neq(Visibility::Hidden);
         } else {

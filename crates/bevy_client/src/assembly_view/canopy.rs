@@ -42,6 +42,11 @@ pub(super) struct TreeAssets {
     elm_extents: [(Vec2, f32); FORMS],
     elm_surface: TreeSurface,
     elm_fade: [Handle<StandardMaterial>; 3],
+    /// v18 Whittaker biome specialty species: [MontanePine, Spruce, AlpineFir, DesertJuniper, RiparianWillow].
+    biome_models: [[[TreeModel; FORMS]; 3]; 5],
+    biome_extents: [[Vec2; FORMS]; 5],
+    maple_surface: TreeSurface,
+    maple_fade: [Handle<StandardMaterial>; 3],
 }
 
 pub(super) struct Catalog {
@@ -133,7 +138,7 @@ fn tree_surface(
     );
     let spray_arm = has_spray_arm.then(|| image("spray-arm", false, ImageAddressMode::ClampToEdge));
     let foliage = materials.add(StandardMaterial {
-        base_color: Color::linear_rgb(1.18, 1.25, 1.08),
+        base_color: Color::linear_rgb(0.86, 0.90, 0.78),
         base_color_texture: Some(image("spray", true, ImageAddressMode::ClampToEdge)),
         normal_map_texture: has_spray_norm
             .then(|| image("spray-nor_gl", false, ImageAddressMode::ClampToEdge)),
@@ -223,6 +228,39 @@ impl TreeAssets {
                 }
             })
         });
+        let mut biome_extents = [[Vec2::ZERO; FORMS]; 5];
+        let biome_models: [[[TreeModel; FORMS]; 3]; 5] = std::array::from_fn(|species_idx| {
+            [Lod::Near, Lod::Mid, Lod::Far].map(|lod| {
+                std::array::from_fn(|variant| {
+                    let (trunk, crown) = match species_idx {
+                        0 => refined::conifer_model(0, variant, lod),
+                        1 => refined::conifer_model(1, variant, lod),
+                        2 => refined::conifer_model(2, variant, lod),
+                        3 => refined::arid_tree_model(0, variant, lod),
+                        _ => refined::arid_tree_model(1, variant, lod),
+                    };
+                    biome_extents[species_idx][variant] = biome_extents[species_idx][variant]
+                        .max(projected_extent(&trunk))
+                        .max(projected_extent(&crown));
+                    TreeModel {
+                        trunk: meshes.add(trunk),
+                        crown: meshes.add(crown),
+                    }
+                })
+            })
+        });
+        // Warm amber-russet autumn maple material variant sharing oak bark/spray PBR maps.
+        let mut maple_foliage_mat = materials
+            .get(&elm_surface.foliage)
+            .expect("elm foliage material")
+            .clone();
+        maple_foliage_mat.base_color = Color::linear_rgb(0.96, 0.56, 0.24);
+        let maple_foliage = materials.add(maple_foliage_mat);
+        let maple_fade = build_fade_steps(materials, &maple_foliage);
+        let maple_surface = TreeSurface {
+            bark: elm_surface.bark.clone(),
+            foliage: maple_foliage,
+        };
         Self {
             classic,
             refined,
@@ -234,6 +272,10 @@ impl TreeAssets {
             elm_extents,
             elm_surface,
             elm_fade,
+            biome_models,
+            biome_extents,
+            maple_surface,
+            maple_fade,
         }
     }
 
@@ -431,6 +473,10 @@ impl TreeAssets {
             world.generation_version() >= DENSE_HABITAT_COVER_REGION_GENERATOR_VERSION;
         let mut forest = [[None; CROWN_TILE_SIDE]; CROWN_TILE_SIDE];
         let origin = coord.origin();
+        let geology_v3 = matches!(
+            world.worldgen(),
+            sandbox_world::WorldSource::Region(r) if r.features().geology_v3
+        );
         let extra = supplemental_canopy_stems(world, coord, stems, &blocked);
         for stem in stems.iter().chain(extra.iter()) {
             let v = usize::from(stem.variant);
@@ -441,6 +487,102 @@ impl TreeAssets {
             let scale = pose.scale.x;
             let yaw = f32::from(stem.variant) * TAU / 256.;
             let corner = pose.translation - (ground(stem.at) - ground(origin));
+
+            if geology_v3 {
+                use worldgen::region::geology::{WhittakerBiome, sample_geology};
+                let g = sample_geology(world.seed(), stem.at);
+                // Strictly respect physical alpine timberline (~1,520 m): no deciduous/conifer trees on glaciated summits.
+                if g.elevation_m > 1_540.0 || g.biome == WhittakerBiome::AlpineGlacier {
+                    continue;
+                }
+                let specialty: Option<(usize, &TreeSurface, &[Handle<StandardMaterial>; 3], f32)> =
+                    match g.biome {
+                        WhittakerBiome::SubalpineConifer => {
+                            let idx = if v.is_multiple_of(3) { 2 } else { 1 }; // AlpineFir + Spruce
+                            Some((idx, &self.elm_surface, &self.elm_fade, 1.15))
+                        }
+                        WhittakerBiome::MontanePine => {
+                            let idx = if v.is_multiple_of(3) { 1 } else { 0 }; // Spruce + MontanePine
+                            Some((idx, &self.elm_surface, &self.elm_fade, 1.22))
+                        }
+                        WhittakerBiome::RiparianBottomland if v.is_multiple_of(2) => {
+                            Some((4, &self.elm_surface, &self.elm_fade, 1.0)) // Weeping Willow
+                        }
+                        WhittakerBiome::SandDesert
+                        | WhittakerBiome::RedrockBadlands
+                        | WhittakerBiome::AridSteppe => {
+                            if !v.is_multiple_of(4) {
+                                continue; // Sparse authentic arid spacing
+                            }
+                            Some((3, &self.elm_surface, &self.elm_fade, 0.90)) // Gnarled Juniper scrub
+                        }
+                        WhittakerBiome::TemperateBroadleaf if v.is_multiple_of(5) => {
+                            // Autumn Maple accents mixed into broadleaf woodlands
+                            let mesh = self.woodland.model(0, variant, lod);
+                            commands.spawn((
+                                Mesh3d(mesh.trunk.clone()),
+                                MeshMaterial3d(self.maple_surface.bark.clone()),
+                                pose,
+                                ChildOf(parent),
+                            ));
+                            let mut crown = commands.spawn((
+                                Mesh3d(mesh.crown.clone()),
+                                MeshMaterial3d(self.maple_surface.foliage.clone()),
+                                pose,
+                                ChildOf(parent),
+                            ));
+                            if lod != Lod::Far {
+                                crown.insert(Crown {
+                                    at: stem.at,
+                                    offset: corner.xz(),
+                                    sway: (lod == Lod::Near).then_some(yaw),
+                                    radius: 2.05 * scale,
+                                    bottom: 1.72 * scale,
+                                    top: 5.1 * scale,
+                                    fade: Some(CrownFade {
+                                        solid: self.maple_surface.foliage.clone(),
+                                        steps: self.maple_fade.clone(),
+                                    }),
+                                });
+                            }
+                            continue;
+                        }
+                        _ => None,
+                    };
+                if let Some((species_idx, surface, fade_steps, height_mul)) = specialty {
+                    let mesh = &self.biome_models[species_idx][detail_index(lod)][variant];
+                    let ext = self.biome_extents[species_idx][variant];
+                    let mut bpose = pose;
+                    bpose.scale = Vec3::new(scale, scale * height_mul, scale);
+                    commands.spawn((
+                        Mesh3d(mesh.trunk.clone()),
+                        MeshMaterial3d(surface.bark.clone()),
+                        bpose,
+                        ChildOf(parent),
+                    ));
+                    let mut crown = commands.spawn((
+                        Mesh3d(mesh.crown.clone()),
+                        MeshMaterial3d(surface.foliage.clone()),
+                        bpose,
+                        ChildOf(parent),
+                    ));
+                    if lod != Lod::Far {
+                        crown.insert(Crown {
+                            at: stem.at,
+                            offset: corner.xz(),
+                            sway: (lod == Lod::Near).then_some(yaw),
+                            radius: ext.x * scale,
+                            bottom: ext.y * scale * height_mul * 0.22,
+                            top: ext.y * scale * height_mul,
+                            fade: Some(CrownFade {
+                                solid: surface.foliage.clone(),
+                                steps: fade_steps.clone(),
+                            }),
+                        });
+                    }
+                    continue;
+                }
+            }
             let woodland_radius = self.woodland.extents[form][variant].x * scale;
             let mature = use_mature_canopy
                 && forest_supports_crown(stem.at, corner.xz(), woodland_radius, |point| {

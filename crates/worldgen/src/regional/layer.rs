@@ -299,6 +299,8 @@ impl LayerRegistry {
                 Box::new(UrbanLayer),
                 Box::new(VenuesV2Layer),
                 Box::new(NtsMicroLayer),
+                Box::new(UrbanThirdPlacesLayer),
+                Box::new(ModularVariantsLayer),
                 Box::new(SurfaceRailLayer),
                 Box::new(RuralParcelsLayer),
                 Box::new(UtilitiesLayer),
@@ -1133,6 +1135,50 @@ impl SiteLayer for NtsMicroLayer {
     }
     fn blocks_ground(&self, w: &RegionalWorld, p: Point) -> bool {
         w.nts_micro.blocks_ground(p)
+    }
+}
+
+struct UrbanThirdPlacesLayer;
+impl SiteLayer for UrbanThirdPlacesLayer {
+    fn id(&self) -> &'static str {
+        "urban_third_places"
+    }
+    fn halo_tiles(&self) -> i32 {
+        12
+    }
+    fn tile_at(&self, w: &RegionalWorld, p: Point, e: u16) -> Option<Tile> {
+        w.urban_plan.tile_at(p, e)
+    }
+    fn building_at(&self, w: &RegionalWorld, p: Point) -> Option<Point> {
+        w.urban_plan.building_at(p)
+    }
+    fn buildings_in_chunk(&self, w: &RegionalWorld, c: ChunkCoord, out: &mut Vec<BuildingPlan>) {
+        w.urban_plan.append_buildings_in_chunk(c, out);
+    }
+    fn blocks_ground(&self, _w: &RegionalWorld, _p: Point) -> bool {
+        false
+    }
+}
+
+struct ModularVariantsLayer;
+impl SiteLayer for ModularVariantsLayer {
+    fn id(&self) -> &'static str {
+        "modular_variants"
+    }
+    fn halo_tiles(&self) -> i32 {
+        16
+    }
+    fn tile_at(&self, w: &RegionalWorld, p: Point, e: u16) -> Option<Tile> {
+        w.modular_variants.tile_at(p, e)
+    }
+    fn building_at(&self, w: &RegionalWorld, p: Point) -> Option<Point> {
+        w.modular_variants.building_at(p)
+    }
+    fn buildings_in_chunk(&self, w: &RegionalWorld, c: ChunkCoord, out: &mut Vec<BuildingPlan>) {
+        w.modular_variants.append_buildings_in_chunk(c, out);
+    }
+    fn blocks_ground(&self, _w: &RegionalWorld, _p: Point) -> bool {
+        false
     }
 }
 

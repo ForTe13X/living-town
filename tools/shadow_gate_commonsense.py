@@ -31,6 +31,13 @@ SPACE_TRAITS = {
     "COLD_STORAGE", "HOME_DWELLING", "WORKPLACE_ZONE", "PUBLIC_ZONE",
     "RESTRICTED_STAFF", "QUIET_NORM", "VEHICLE_CABIN", "POWERED",
     "WATER_ACTIVE", "FORMAL_VENUE", "ATHLETIC_VENUE", "SANITARY_HAZARD",
+    # v8d (Report 16) urban planning & community bits 24..=29
+    "THIRD_PLACE", "CIVIC_COMMONS", "TRANSIT_WAIT", "SCHOOL_ZONE",
+    "CO_DINING", "QUIET_RESIDENTIAL",
+    # v9a (Report 17) modular venue bits 30..=39
+    "LIVE_MUSIC", "STAGE_VIEW", "DANCE_FLOOR", "DRIVE_THRU",
+    "MOBILE_VENDOR", "OUTDOOR_PATIO", "POOL_SPA", "VALET_ARRIVAL",
+    "LATE_NIGHT", "DRESS_SMART",
 }
 GARMENT_TRAITS = {
     "SLEEPWEAR", "OUTDOOR_ACCEPTABLE", "INSULATED", "WATER_RESISTANT",
@@ -46,6 +53,9 @@ BOOL_LEAVES = {
     "actor_seated", "actor_lying", "actor_moving", "actor_riding",
     "actor_on_shift", "actor_has_media", "actor_carrying_visible_bag",
     "actor_wet", "night_sleep_window",
+    # v8d (Report 16) demographic/social/temporal leaves
+    "actor_is_youth", "actor_is_retiree", "has_household_bond",
+    "has_friend_present", "venue_open_now", "school_in_session",
 }
 REPAIR_VERBS = {
     "seek_nearby_space", "seek_nearby_space_without", "substitute_media",
@@ -119,6 +129,12 @@ def eval_expr_on_tuple(expr, row: dict) -> bool:
             ),
             "actor_wet": "WET" in (row.get("conditions") or []),
             "night_sleep_window": hour < 6 or hour >= 23,
+            "actor_is_youth": bool(row.get("actor_is_youth", False)),
+            "actor_is_retiree": bool(row.get("actor_is_retiree", False)),
+            "has_household_bond": bool(row.get("has_household_bond", False)),
+            "has_friend_present": bool(row.get("has_friend_present", False)),
+            "venue_open_now": bool(row.get("venue_open_now", False)),
+            "school_in_session": bool(row.get("school_in_session", False)),
         }
         return mapping.get(expr, False)
     key, val = next(iter(expr.items()))
@@ -169,6 +185,33 @@ def apply_patch(baseline: dict, patch: dict) -> tuple[dict, list[str]]:
             if all(a["id"] != spec.get("id") for a in cand.get("hard_axioms", [])):
                 cand.setdefault("hard_axioms", []).append(spec)
                 applied.append(f"+hard:{spec.get('id')}")
+    return cand, applied
+
+
+def apply_overlay(baseline: dict, overlay: dict) -> tuple[dict, list[str]]:
+    """Merge an optional rule overlay JSON (e.g. `assets/rules/overlays/*.json`) in memory."""
+    if overlay.get("schema_version") != 1:
+        raise ValueError(f"unsupported overlay schema_version: {overlay.get('schema_version')!r}")
+    cand = copy.deepcopy(baseline)
+    applied: list[str] = []
+    for key, op_tag in (("items", "item"), ("garments", "garment")):
+        for name, flags in (overlay.get(key) or {}).items():
+            target = cand.setdefault(key, {})
+            prefix = "~" if name in target else "+"
+            target[name] = list(flags)
+            applied.append(f"{prefix}{op_tag}:{name}")
+    for key, op_tag in (("soft_clauses", "soft"), ("hard_axioms", "hard")):
+        bucket = cand.setdefault(key, [])
+        index_by_id = {entry.get("id"): idx for idx, entry in enumerate(bucket)}
+        for spec in overlay.get(key) or []:
+            cid = spec.get("id")
+            if cid in index_by_id:
+                bucket[index_by_id[cid]] = copy.deepcopy(spec)
+                applied.append(f"~{op_tag}:{cid}")
+            else:
+                index_by_id[cid] = len(bucket)
+                bucket.append(copy.deepcopy(spec))
+                applied.append(f"+{op_tag}:{cid}")
     return cand, applied
 
 
@@ -256,6 +299,7 @@ def main() -> int:
     ap.add_argument("--repo", type=pathlib.Path, default=pathlib.Path("."))
     ap.add_argument("--pack", type=pathlib.Path, default=pathlib.Path("assets/rules/commonsense_v1.json"))
     ap.add_argument("--patch", type=pathlib.Path, default=None, help="Optional proposed_patch.json from slm_trace_critic.py")
+    ap.add_argument("--overlay", type=pathlib.Path, action="append", default=[], help="Optional commonsense overlay JSON merged in memory (repeatable)")
     ap.add_argument("--traces", type=pathlib.Path, default=None, help="Optional JSONL trace file or directory for Gate 5 replay")
     ap.add_argument("--skip-cargo", action="store_true", help="Skip Gate 4 cargo test invocation")
     ap.add_argument("--out", type=pathlib.Path, default=None, help="Optional JSON report path")
@@ -264,11 +308,16 @@ def main() -> int:
     baseline_path = args.pack if args.pack.is_absolute() else args.repo / args.pack
     baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
     applied: list[str] = []
+    candidate = baseline
     if args.patch:
         patch = json.loads(args.patch.read_text(encoding="utf-8"))
-        candidate, applied = apply_patch(baseline, patch)
-    else:
-        candidate = baseline
+        candidate, patch_ops = apply_patch(candidate, patch)
+        applied.extend(patch_ops)
+    for ov_arg in args.overlay:
+        ov_path = ov_arg if ov_arg.is_absolute() else args.repo / ov_arg
+        overlay = json.loads(ov_path.read_text(encoding="utf-8"))
+        candidate, ov_ops = apply_overlay(candidate, overlay)
+        applied.extend(ov_ops)
 
     g1_ok, g1_err = gate1_schema(candidate)
     g2_ok, g2_err = gate2_repairs(candidate)

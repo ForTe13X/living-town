@@ -16,6 +16,7 @@ pub use surface_rail::{SurfaceRailAction, SurfaceRailPose, SurfaceRailRide};
 mod clinical_sound;
 pub mod clock;
 pub mod commonsense;
+pub mod community;
 pub mod compat_math;
 mod habitat_cover;
 mod hall_discovery;
@@ -49,6 +50,7 @@ pub mod houseplants;
 pub mod inhabitants;
 pub mod laundry;
 pub mod library_print;
+pub mod lifetime_track;
 pub mod memory;
 pub mod names;
 pub mod nav;
@@ -75,6 +77,7 @@ pub mod tiers;
 mod transit;
 pub use transit::{BusAction, BusCommuter, BusCommuterActivity, BusPose, BusRide};
 mod rail;
+pub mod urban_demographics;
 pub mod utilities_sim;
 pub use rail::{TrainAction, TrainPose, TrainRide};
 mod walkability;
@@ -265,6 +268,7 @@ pub struct Sandbox {
     pub(crate) perception: perception::PerceptionState,
     pub(crate) households: households::HouseholdLedger,
     pub(crate) social: relations::SocialLedger,
+    pub community: community::CommunityLedger,
     pub(crate) economy: economy::EconomyState,
     pub(crate) utilities_sim: utilities_sim::UtilitiesSimState,
     pub(crate) ownership: ownership::OwnershipState,
@@ -423,6 +427,9 @@ impl Sandbox {
             non_grid_towns: actual.non_grid_towns,
             megaprojects: actual.megaprojects,
             nts_micro: actual.nts_micro,
+            urban_planning_v1: actual.urban_planning_v1,
+            modular_variants_v1: actual.modular_variants_v1,
+            macro_atlas_v2: actual.macro_atlas_v2,
         })
     }
 
@@ -620,6 +627,7 @@ impl Sandbox {
             perception: perception::PerceptionState::default(),
             households: households::HouseholdLedger::default(),
             social: relations::SocialLedger::default(),
+            community: community::CommunityLedger::default(),
             economy: economy::EconomyState::default(),
             utilities_sim: utilities_sim::UtilitiesSimState::default(),
             ownership: ownership::OwnershipState::default(),
@@ -641,6 +649,10 @@ impl Sandbox {
             interior.stock_floors.take();
         }
         self.interior_lru.clear();
+    }
+
+    pub fn agent_store(&self) -> &agents::AgentStore {
+        &self.agents
     }
 
     pub fn agent_needs(&self, agent: agents::AgentId) -> needs::NeedsPacked {
@@ -2187,8 +2199,20 @@ impl Sandbox {
         let mut dwellings: Vec<(Point, StoreyPosition, Point, u8)> = Vec::new();
         let mut workplaces: Vec<Point> = Vec::new();
         let mut groceries: Vec<Point> = Vec::new();
+        let mut schools: Vec<Point> = Vec::new();
+        let mut clinics: Vec<Point> = Vec::new();
+        let mut third_places: Vec<Point> = Vec::new();
+        let mut parks: Vec<Point> = Vec::new();
+        let mut settlements_meta: Vec<(
+            Point,
+            i32,
+            worldgen::region::SettlementKind,
+            worldgen::regional::EconomicBase,
+        )> = Vec::new();
+        let mut urban_planning = false;
 
         if let WorldSource::Region(region) = self.worldgen() {
+            urban_planning = region.features().urban_planning_v1;
             for d in region.urban_districts() {
                 workplaces.push(d.id);
                 groceries.push(d.id);
@@ -2209,6 +2233,9 @@ impl Sandbox {
                         BuildingKind::Workshop | BuildingKind::Civic | BuildingKind::Hospital
                     ) {
                         workplaces.push(b.id);
+                        if b.kind == BuildingKind::Hospital {
+                            clinics.push(b.id);
+                        }
                     } else if b.kind == BuildingKind::Shop {
                         groceries.push(b.id);
                     }
@@ -2234,6 +2261,72 @@ impl Sandbox {
                     }
                 }
             }
+            if urban_planning {
+                for s in region.atlas().settlements() {
+                    let base = region
+                        .settlement_profile(s.id)
+                        .map_or(worldgen::regional::EconomicBase::AgriculturalMarket, |p| {
+                            p.economic_base
+                        });
+                    settlements_meta.push((s.center, s.radius.max(120), s.kind, base));
+                }
+                for tp in region.third_places() {
+                    third_places.push(tp.id);
+                    if tp.kind == worldgen::regional::ThirdPlaceKind::CivicPlaza {
+                        parks.push(tp.id);
+                    }
+                }
+                for v in region.venues_v2() {
+                    match v.category {
+                        worldgen::regional::VenueCategory::Civic(
+                            worldgen::config::CivicArchetypeKind::School,
+                        ) => {
+                            schools.push(v.id);
+                            workplaces.push(v.id);
+                        }
+                        worldgen::regional::VenueCategory::R2(
+                            worldgen::config::R2VenueKind::Restaurant
+                            | worldgen::config::R2VenueKind::Gym
+                            | worldgen::config::R2VenueKind::SportsCourt
+                            | worldgen::config::R2VenueKind::KaraokeLounge,
+                        ) => {
+                            third_places.push(v.id);
+                            workplaces.push(v.id);
+                        }
+                        _ => workplaces.push(v.id),
+                    }
+                }
+                if region.features().non_grid_towns {
+                    let cap = target_agents.max(256);
+                    for town in region.non_grid_towns() {
+                        for b in &town.buildings {
+                            if dwellings.len() >= cap {
+                                break;
+                            }
+                            if b.use_kind == worldgen::regional::ParcelUse::Residential {
+                                let area = b.obb.half_extents[0] * b.obb.half_extents[1] * 4.0;
+                                let beds = ((area / 36.0).round() as i32).clamp(1, 4) as u8;
+                                dwellings.push((
+                                    b.door_world,
+                                    StoreyPosition {
+                                        point: b.door_world,
+                                        level: 0,
+                                    },
+                                    town.center,
+                                    beds,
+                                ));
+                            } else if b.use_kind == worldgen::regional::ParcelUse::PocketPark {
+                                parks.push(b.door_world);
+                            } else {
+                                workplaces.push(b.door_world);
+                            }
+                        }
+                    }
+                }
+                if schools.is_empty() && !workplaces.is_empty() {
+                    schools.extend(workplaces.iter().copied().step_by(7).take(16));
+                }
+            }
         }
 
         if workplaces.is_empty() {
@@ -2243,12 +2336,12 @@ impl Sandbox {
             groceries.push(self.player);
         }
 
-        // Fill remaining residential lots deterministically across districts/tracts until `target_agents` reached.
-        let mut lot_seq = 0i32;
-        while self.agents.len() < target_agents {
-            let (b_pt, home_pos, dist_pt, beds) = if (lot_seq as usize) < dwellings.len() {
-                dwellings[lot_seq as usize]
-            } else {
+        if urban_planning {
+            let spec = urban_demographics::demographics_spec();
+            let mut pool: Vec<(Point, StoreyPosition, Point, u8)> = dwellings;
+            let mut lot_seq = pool.len() as i32;
+            let needed_lots = target_agents.saturating_mul(2) / 3 + 32;
+            while pool.len() < needed_lots && lot_seq < 50_000 {
                 let anchor = workplaces[(lot_seq as usize) % workplaces.len()];
                 let dx = (lot_seq % 128) * 8 - 512;
                 let dy = ((lot_seq / 128) % 128) * 8 - 512;
@@ -2257,8 +2350,8 @@ impl Sandbox {
                     (anchor.x + dx).clamp(-WORLD_LIMIT + 16, WORLD_LIMIT - 16),
                     (anchor.y + dy).clamp(-WORLD_LIMIT + 16, WORLD_LIMIT - 16),
                 );
-                let beds = 1 + ((lot_seq as u64 + seed) % 3) as u8;
-                (
+                let beds = 1 + ((lot_seq as u64 + seed) % 4) as u8;
+                pool.push((
                     pt,
                     StoreyPosition {
                         point: pt,
@@ -2266,22 +2359,207 @@ impl Sandbox {
                     },
                     self.district_anchor_at(pt),
                     beds,
-                )
-            };
-            lot_seq += 1;
+                ));
+                lot_seq += 1;
+            }
+            let mut district_cultures: rustc_hash::FxHashMap<Point, [u32; 5]> =
+                rustc_hash::FxHashMap::default();
+            let mut draw_idx = 0u64;
+            while self.agents.len() < target_agents && !pool.is_empty() && draw_idx < 50_000 {
+                let mut h = seed ^ draw_idx.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                h ^= h >> 30;
+                h = h.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                h ^= h >> 27;
+                draw_idx += 1;
 
-            self.households.generate_household(
+                let sample_pt = pool[(h as usize) % pool.len()].0;
+                let (s_center, s_rad, s_kind, s_base) = settlements_meta
+                    .iter()
+                    .copied()
+                    .min_by_key(|(c, _, _, _)| {
+                        let dx = i64::from(c.x - sample_pt.x);
+                        let dy = i64::from(c.y - sample_pt.y);
+                        dx * dx + dy * dy
+                    })
+                    .unwrap_or((
+                        sample_pt,
+                        400,
+                        worldgen::region::SettlementKind::Town,
+                        worldgen::regional::EconomicBase::AgriculturalMarket,
+                    ));
+                let (sub_kind, quintile) =
+                    urban_demographics::sample_ipf_household(h, s_kind, s_base);
+                let monthly_income = spec.quintile_income_usd[(quintile.clamp(1, 5) - 1) as usize];
+                let ages = sub_kind.sample_member_ages(h.rotate_left(19));
+                let desired_beds = sub_kind.desired_bedrooms(ages.len());
+                let has_kids = sub_kind.has_youth();
+                let hh_culture = ((h >> 40) % 5) as u8;
+                let provisional_dist =
+                    f64::from(sample_pt.x - s_center.x).hypot(f64::from(sample_pt.y - s_center.y));
+                let provisional_val = worldgen::regional::bid_rent_value(
+                    provisional_dist,
+                    f64::from(s_rad),
+                    provisional_dist,
+                    provisional_dist,
+                    0.5,
+                    900.0,
+                );
+                let provisional_t =
+                    worldgen::regional::TransectZone::from_bid_rent(provisional_val);
+                let (owns_home, has_car) = urban_demographics::sample_tenure_and_car(
+                    h.rotate_left(33),
+                    sub_kind,
+                    quintile,
+                    provisional_t,
+                );
+
+                let window = pool.len().min(12);
+                let mut best_pos = 0usize;
+                let mut best_score = f64::NEG_INFINITY;
+                for (wi, &(b_pt, _, d_pt, beds)) in pool.iter().enumerate().take(window) {
+                    let dist_cbd =
+                        f64::from(b_pt.x - s_center.x).hypot(f64::from(b_pt.y - s_center.y));
+                    let val = worldgen::regional::bid_rent_value(
+                        dist_cbd,
+                        f64::from(s_rad),
+                        dist_cbd,
+                        urban_demographics::nearest_school(b_pt, &parks).map_or(500.0, |p| {
+                            f64::from(p.x - b_pt.x).hypot(f64::from(p.y - b_pt.y))
+                        }),
+                        0.45,
+                        900.0,
+                    );
+                    let transect = worldgen::regional::TransectZone::from_bid_rent(val);
+                    let dist_school = urban_demographics::nearest_school(b_pt, &schools)
+                        .map_or(900.0, |s| {
+                            f64::from(s.x - b_pt.x).hypot(f64::from(s.y - b_pt.y))
+                        });
+                    let dist_park = urban_demographics::nearest_school(b_pt, &parks)
+                        .map_or(420.0, |p| {
+                            f64::from(p.x - b_pt.x).hypot(f64::from(p.y - b_pt.y))
+                        });
+                    let monthly_rent_usd = 520.0 + val * 1_650.0 + f64::from(beds) * 290.0;
+                    let counts = district_cultures.get(&d_pt).copied().unwrap_or([0; 5]);
+                    let total: u32 = counts.iter().sum();
+                    let same_share = if total > 0 {
+                        f64::from(counts[hh_culture as usize]) / f64::from(total)
+                    } else {
+                        0.50
+                    };
+                    let offer = urban_demographics::DwellingOffer {
+                        building: b_pt,
+                        bedrooms: beds,
+                        monthly_rent_usd,
+                        transect,
+                        dist_transit_m: dist_cbd,
+                        dist_school_m: dist_school,
+                        dist_park_m: dist_park,
+                        culture_tag: ((b_pt.x.wrapping_mul(31) ^ b_pt.y) as u64 % 5) as u8,
+                    };
+                    let jitter = (((h.wrapping_add(wi as u64 * 17) & 0xff) as f64) / 255.0) - 0.5;
+                    let score = urban_demographics::score_dwelling_bid_rent(
+                        monthly_income,
+                        desired_beds,
+                        has_kids,
+                        has_car,
+                        hh_culture,
+                        same_share,
+                        &offer,
+                        jitter,
+                    );
+                    if score > best_score {
+                        best_score = score;
+                        best_pos = wi;
+                    }
+                }
+                let (b_pt, home_pos, dist_pt, beds) = pool.swap_remove(best_pos);
+                let school = if has_kids {
+                    urban_demographics::nearest_school(b_pt, &schools)
+                } else {
+                    None
+                };
+                let fav_third: Vec<Point> = third_places
+                    .iter()
+                    .copied()
+                    .skip((draw_idx as usize) % third_places.len().max(1))
+                    .take(3)
+                    .collect();
+                if self
+                    .households
+                    .generate_ipf_household(
+                        seed,
+                        b_pt,
+                        home_pos,
+                        dist_pt,
+                        beds,
+                        sub_kind,
+                        quintile,
+                        monthly_income,
+                        &ages,
+                        owns_home,
+                        has_car,
+                        hh_culture,
+                        school,
+                        &workplaces,
+                        fav_third,
+                        &mut self.agents,
+                        &mut self.social,
+                    )
+                    .is_some()
+                {
+                    let entry = district_cultures.entry(dist_pt).or_insert([0; 5]);
+                    entry[hh_culture as usize] += 1;
+                }
+            }
+            self.community.seed_community_ties(
                 seed,
-                b_pt,
-                home_pos,
-                dist_pt,
-                beds,
-                &workplaces,
-                &mut self.agents,
+                &self.households,
+                &self.agents,
                 &mut self.social,
+                &third_places,
+                &clinics,
             );
-            if lot_seq > 50_000 {
-                break;
+        } else {
+            // Fill remaining residential lots deterministically across districts/tracts until `target_agents` reached.
+            let mut lot_seq = 0i32;
+            while self.agents.len() < target_agents {
+                let (b_pt, home_pos, dist_pt, beds) = if (lot_seq as usize) < dwellings.len() {
+                    dwellings[lot_seq as usize]
+                } else {
+                    let anchor = workplaces[(lot_seq as usize) % workplaces.len()];
+                    let dx = (lot_seq % 128) * 8 - 512;
+                    let dy = ((lot_seq / 128) % 128) * 8 - 512;
+                    let lvl = ((lot_seq / (128 * 128)) % 4) as i8;
+                    let pt = Point::new(
+                        (anchor.x + dx).clamp(-WORLD_LIMIT + 16, WORLD_LIMIT - 16),
+                        (anchor.y + dy).clamp(-WORLD_LIMIT + 16, WORLD_LIMIT - 16),
+                    );
+                    let beds = 1 + ((lot_seq as u64 + seed) % 3) as u8;
+                    (
+                        pt,
+                        StoreyPosition {
+                            point: pt,
+                            level: lvl,
+                        },
+                        self.district_anchor_at(pt),
+                        beds,
+                    )
+                };
+                lot_seq += 1;
+
+                self.households.generate_household(
+                    seed,
+                    b_pt,
+                    home_pos,
+                    dist_pt,
+                    beds,
+                    &workplaces,
+                    &mut self.agents,
+                    &mut self.social,
+                );
+                if lot_seq > 50_000 {
+                    break;
+                }
             }
         }
 
@@ -2343,6 +2621,7 @@ impl Sandbox {
         let clock = self.world_clock();
         let tick = clock.total_ticks;
         let day = (tick / economy::spoilage::TICKS_PER_DAY) as u32;
+        self.households.maybe_rollover_year(clock.year);
 
         self.step_crowd_tiers(true);
         self.step_economy_ticks(ticks);
@@ -2356,6 +2635,22 @@ impl Sandbox {
         if tick.is_multiple_of(360) {
             self.households
                 .step_coworker_meetings(tick, &mut self.agents, &mut self.social);
+        }
+        if !self.community.groups.is_empty() {
+            self.community.step_community_meetings(
+                day,
+                clock.minute_of_day,
+                tick,
+                &mut self.social,
+            );
+            if day >= self.community.last_life_course_day.saturating_add(90) {
+                self.community.last_life_course_day = day;
+                self.community.step_seasonal_life_course(
+                    &mut self.households,
+                    &mut self.agents,
+                    &mut self.social,
+                );
+            }
         }
         self.step_fauna_ticks(ticks.min(4));
         if tick.is_multiple_of(360) {

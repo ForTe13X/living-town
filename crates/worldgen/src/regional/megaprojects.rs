@@ -14,12 +14,16 @@ use super::non_grid_town::OrientedBox;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
 pub enum MegaKind {
     CableStayedCrossing,
+    GrandCentralStation,
+    CathedralCistern,
 }
 
 impl MegaKind {
     pub const fn label(self) -> &'static str {
         match self {
             Self::CableStayedCrossing => "Cable-Stayed River Crossing",
+            Self::GrandCentralStation => "Grand Intermodal Central Station",
+            Self::CathedralCistern => "Cathedral Flood-Retention Cistern",
         }
     }
 }
@@ -173,11 +177,64 @@ impl MegaProjectAtlas {
             plans.push(plan);
         }
 
+        // Plan Grand Intermodal Central Station & Subterranean Cathedral Cistern near the region's
+        // largest hub settlement on wide clear dry ground without disturbing cable-bridge sites.
+        if let Some(hub) = settlements
+            .iter()
+            .max_by_key(|s| (s.radius, std::cmp::Reverse(s.id)))
+            .copied()
+        {
+            if let Some(st_anchor) =
+                find_dry_mega_pad(atlas, &plans, hub.center, 46, 28, 280, 1_600, 0)
+            {
+                let plan = build_rect_landmark(
+                    seed,
+                    101,
+                    MegaKind::GrandCentralStation,
+                    st_anchor,
+                    84.0,
+                    46.0,
+                    20.5,
+                    sample_height_m(st_anchor),
+                    MegaPortalKind::RailDeck,
+                );
+                let plan_idx = plans.len();
+                for &cc in &plan.covered_chunks {
+                    by_chunk.entry(cc).or_default().push(plan_idx);
+                }
+                plans.push(plan);
+            }
+            if let Some(ci_anchor) =
+                find_dry_mega_pad(atlas, &plans, hub.center, 42, 26, 420, 1_800, 2)
+            {
+                let plan = build_rect_landmark(
+                    seed,
+                    202,
+                    MegaKind::CathedralCistern,
+                    ci_anchor,
+                    74.0,
+                    42.0,
+                    14.8,
+                    sample_height_m(ci_anchor),
+                    MegaPortalKind::PedestrianPromenade,
+                );
+                let plan_idx = plans.len();
+                for &cc in &plan.covered_chunks {
+                    by_chunk.entry(cc).or_default().push(plan_idx);
+                }
+                plans.push(plan);
+            }
+        }
+
         Self { plans, by_chunk }
     }
 
     pub fn plans(&self) -> &[MegaStructurePlan] {
         &self.plans
+    }
+
+    pub fn first_of_kind(&self, kind: MegaKind) -> Option<&MegaStructurePlan> {
+        self.plans.iter().find(|p| p.kind == kind)
     }
 
     pub fn in_chunk(&self, coord: ChunkCoord) -> Vec<&MegaStructurePlan> {
@@ -268,6 +325,129 @@ fn build_cable_crossing(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn find_dry_mega_pad(
+    atlas: &RegionAtlas,
+    existing: &[MegaStructurePlan],
+    center: Point,
+    half_x: i32,
+    half_z: i32,
+    min_r: i32,
+    max_r: i32,
+    quadrant_bias: i32,
+) -> Option<Point> {
+    let step = 32_i32;
+    let mut r = min_r;
+    while r <= max_r {
+        for q in 0..4 {
+            let qi = (q + quadrant_bias) % 4;
+            let sx = if qi == 0 || qi == 3 { 1 } else { -1 };
+            let sz = if qi < 2 { 1 } else { -1 };
+            let mut off = 0;
+            while off <= r {
+                let candidates = [
+                    Point::new(center.x + sx * r, center.y + sz * off),
+                    Point::new(center.x + sx * off, center.y + sz * r),
+                ];
+                for cand in candidates {
+                    if existing.iter().any(|p| {
+                        f64::from(p.anchor.x - cand.x).hypot(f64::from(p.anchor.y - cand.y)) < 260.0
+                    }) {
+                        continue;
+                    }
+                    let mut ok = true;
+                    'grid: for dz in (-half_z..=half_z).step_by(8) {
+                        for dx in (-half_x..=half_x).step_by(8) {
+                            let pt = Point::new(cand.x + dx, cand.y + dz);
+                            let Some(s) = atlas.sample(pt) else {
+                                ok = false;
+                                break 'grid;
+                            };
+                            if !atlas.is_dry_ground(pt) || s.road.is_some() || atlas.county_road(pt)
+                            {
+                                ok = false;
+                                break 'grid;
+                            }
+                        }
+                    }
+                    if ok {
+                        return Some(cand);
+                    }
+                }
+                off += step;
+            }
+        }
+        r += step;
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_rect_landmark(
+    seed: u64,
+    ordinal: u64,
+    kind: MegaKind,
+    anchor: Point,
+    width_x_m: f32,
+    depth_z_m: f32,
+    height_m: f32,
+    ground_y_m: f32,
+    portal_kind: MegaPortalKind,
+) -> MegaStructurePlan {
+    let half_w = f64::from(width_x_m) * 0.5 + 3.0;
+    let half_d = f64::from(depth_z_m) * 0.5 + 3.0;
+    let portals = [
+        MegaPortal {
+            point: Point::new(anchor.x - (width_x_m * 0.5).round() as i32, anchor.y),
+            yaw_rad: std::f64::consts::FRAC_PI_2,
+            kind: portal_kind,
+        },
+        MegaPortal {
+            point: Point::new(anchor.x + (width_x_m * 0.5).round() as i32, anchor.y),
+            yaw_rad: -std::f64::consts::FRAC_PI_2,
+            kind: portal_kind,
+        },
+    ];
+    let bounds = OrientedBox {
+        center: [f64::from(anchor.x), f64::from(anchor.y)],
+        half_extents: [half_w, half_d],
+        angle_rad: 0.0,
+    };
+    let reach = half_w.hypot(half_d).ceil() as i32 + CHUNK_SIZE;
+    let c0 = Point::new(anchor.x - reach, anchor.y - reach).chunk();
+    let c1 = Point::new(anchor.x + reach, anchor.y + reach).chunk();
+    let mut covered_chunks = Vec::new();
+    for cy in c0.y..=c1.y {
+        for cx in c0.x..=c1.x {
+            covered_chunks.push(ChunkCoord::new(cx, cy));
+        }
+    }
+    let id = sample(
+        seed ^ ordinal.wrapping_mul(0x9e37_79b9),
+        0x7e6a_0002,
+        anchor.x,
+        anchor.y,
+    );
+    MegaStructurePlan {
+        id,
+        kind,
+        state: MegaProjectState::Operational,
+        anchor,
+        yaw_rad: 0.0,
+        length_m: depth_z_m,
+        main_span_m: width_x_m,
+        width_m: width_x_m,
+        pylon_height_m: height_m,
+        deck_clearance_m: 0.0,
+        water_level_m: ground_y_m,
+        crossing_river_width_m: 0,
+        owner_chunk: anchor.chunk(),
+        bounds,
+        covered_chunks,
+        portals,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -283,5 +463,36 @@ mod tests {
         let d = f64::from(plan.portals[1].point.x - plan.portals[0].point.x)
             .hypot(f64::from(plan.portals[1].point.y - plan.portals[0].point.y));
         assert!((d - f64::from(plan.length_m)).abs() <= 2.5);
+    }
+
+    #[test]
+    fn rectangular_engineering_wonders_cover_owner_chunk_and_portals() {
+        let st = build_rect_landmark(
+            42,
+            101,
+            MegaKind::GrandCentralStation,
+            Point::new(1000, -1000),
+            84.0,
+            46.0,
+            20.5,
+            0.0,
+            MegaPortalKind::RailDeck,
+        );
+        let ci = build_rect_landmark(
+            42,
+            202,
+            MegaKind::CathedralCistern,
+            Point::new(1500, -1000),
+            74.0,
+            42.0,
+            14.8,
+            0.0,
+            MegaPortalKind::PedestrianPromenade,
+        );
+        assert_eq!(st.kind, MegaKind::GrandCentralStation);
+        assert_eq!(ci.kind, MegaKind::CathedralCistern);
+        assert!(st.covered_chunks.contains(&st.owner_chunk));
+        assert!(ci.covered_chunks.contains(&ci.owner_chunk));
+        assert_eq!(st.portals[1].point.x - st.portals[0].point.x, 84);
     }
 }

@@ -41,6 +41,7 @@ struct Address {
     version: u32,
     level: i8,
     origin: Point,
+    archviz: bool,
 }
 
 struct Luminaire {
@@ -303,12 +304,14 @@ pub(crate) fn update(
                 _ => false,
             })
     };
+    let archviz = expedition.is_archviz();
     let address = occupied.map(|(b, f)| Address {
         id: b.id,
         seed: world.seed(),
         version: world.generation_version(),
         origin,
         level: f.level,
+        archviz,
     });
     let restored = state.restore_epoch != expedition.view_restore_epoch
         && world.generation_version() >= worldgen::regional::HOUSEPLANT_REGION_GENERATOR_VERSION;
@@ -329,6 +332,8 @@ pub(crate) fn update(
                         || r.building_civic_archetype(b.id)
                             == Some(worldgen::config::CivicArchetypeKind::Supermarket)
                         || r.nts_micro_at_building(b.id).is_some()
+                        || r.third_place_at_building(b.id).is_some()
+                        || r.modular_variant_at_building(b.id).is_some()
             );
             state.grocery_sales = if is_open_venue {
                 Some(
@@ -355,7 +360,7 @@ pub(crate) fn update(
             // remembered room behind a shut door. Their own renderer grades that floor.
             let hall = b.kind == BuildingKind::Hotel
                 && matches!(world.worldgen(),WorldSource::Region(r) if r.hall_hotel_building_on(b.id,0).is_some());
-            if !hall {
+            if !hall && !archviz {
                 let mask_height = if f.level == 0
                     && world
                         .civic_site_at(b.id)
@@ -377,7 +382,7 @@ pub(crate) fn update(
                     &mut shades,
                 );
             }
-            if clinical_sight::applies(world.generation_version(), Some(b.kind)) {
+            if !archviz && clinical_sight::applies(world.generation_version(), Some(b.kind)) {
                 state.exterior = exterior::Exterior::spawn(
                     f,
                     world.generation_version(),
@@ -404,6 +409,31 @@ pub(crate) fn update(
                     .unwrap_or_default(),
                 _ => BTreeSet::new(),
             };
+            if archviz {
+                let mut archviz_batch = envelope::build_archviz_shell(
+                    b,
+                    f,
+                    world.seed(),
+                    height,
+                    center,
+                    (exterior, rail),
+                    &screens,
+                );
+                let archviz_surfaces = archviz_batch.extract_surfaces();
+                archviz_surfaces.spawn(
+                    &mut commands,
+                    &mut meshes,
+                    &view,
+                    root,
+                    origin,
+                    |cmd, e, _| {
+                        cmd.entity(e).insert(light_layers());
+                    },
+                );
+                if let Some(e) = archviz_batch.spawn(&mut commands, &mut meshes, &view, root) {
+                    commands.entity(e).insert(light_layers());
+                }
+            }
             let envelope = envelope::build(
                 b,
                 f,
@@ -420,7 +450,9 @@ pub(crate) fn update(
                     .insert(RenderLayers::layer(ENVELOPE_LAYER));
                 Some(e)
             };
-            shadow_mesh(envelope.shell);
+            if !archviz {
+                shadow_mesh(envelope.shell);
+            }
             for (p, door) in envelope.doors {
                 if let Some(e) = shadow_mesh(door) {
                     state.doors.push((p, e, false));

@@ -170,13 +170,20 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 
     pbr.material.flags |= STANDARD_MATERIAL_FLAGS_FOG_ENABLED_BIT;
 @if(VERTEX_COLORS)
-    pbr.material.base_color = in.color;
+    let raw_col = in.color;
 @else
-    pbr.material.base_color = vec4<f32>(0.55, 0.58, 0.62, 1.0);
+    let raw_col = vec4<f32>(0.55, 0.58, 0.62, 1.0);
 
-    pbr.material.perceptual_roughness = 0.84;
+    // Per-material micro-contrast + soft fabric grazing sheen so LOD1 VAT crowd blends
+    // seamlessly with LOD0 hero residents across midday, golden hour, and night.
+    let luma = dot(raw_col.rgb, vec3<f32>(0.299, 0.587, 0.114));
+    let ndotv = clamp(dot(pbr.N, pbr.V), 0.0, 1.0);
+    let cloth_sheen = pow(1.0 - ndotv, 3.2) * 0.095;
+    let height_ao = clamp(0.88 + 0.16 * clamp(pbr.N.y * 0.5 + 0.5, 0.0, 1.0), 0.85, 1.05);
+    pbr.material.base_color = vec4<f32>(clamp(raw_col.rgb * height_ao + vec3<f32>(cloth_sheen), vec3<f32>(0.0), vec3<f32>(1.0)), raw_col.a);
+    pbr.material.perceptual_roughness = mix(0.68, 0.84, clamp(luma * 1.15, 0.0, 1.0));
     pbr.material.metallic = 0.0;
-    pbr.material.reflectance = vec3<f32>(0.24);
+    pbr.material.reflectance = vec3<f32>(mix(0.32, 0.24, clamp(luma, 0.0, 1.0)));
 
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(pbr, apply_pbr_lighting(pbr));

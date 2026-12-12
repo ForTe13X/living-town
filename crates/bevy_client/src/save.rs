@@ -226,6 +226,7 @@ mod tests {
             camera_orbit_deg: 0.0,
             camera_orbit_elapsed: 0.0,
             foreground_cutaways_enabled: true,
+            force_exterior: false,
             stair_motion: None,
             door_transfer: None,
             plant_motion: None,

@@ -1,0 +1,10 @@
+ExtensionPackManifest(
+    schema_version: 1,
+    pack_id: "community.street_culture",
+    display_name: "Street Kiosks & Global Comfort Dining",
+    version: "0.1.0",
+    depends_on: ["core.v9"],
+    tiers_files: ["tiers.ron"],
+    themes_files: ["themes.ron"],
+    modules_files: ["modules.ron"],
+)

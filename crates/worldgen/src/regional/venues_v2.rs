@@ -52,16 +52,19 @@ impl VenuesV2Atlas {
         if !world.features.venues_v2 {
             return atlas;
         }
+        let planned = world.features.urban_planning_v1;
+        let max_settlements = if planned { 160 } else { 80 };
+        let slots_per_settlement = if planned { 24 } else { 16 };
         let mut candidates: Vec<(i64, Point)> = Vec::new();
         for settlement in world
             .atlas
             .settlements()
             .iter()
             .filter(|s| s.kind >= crate::region::SettlementKind::Town)
-            .take(80)
+            .take(max_settlements)
         {
-            let r = (settlement.radius / 2).clamp(160, 800);
-            for slot in 0..16 {
+            let r = (settlement.radius / 2).clamp(160, if planned { 1_050 } else { 800 });
+            for slot in 0..slots_per_settlement {
                 let k = sample(
                     world.seed,
                     VENUE_SITING,
@@ -89,8 +92,14 @@ impl VenuesV2Atlas {
         }
         let budget = &specs.density.per_1000_km2;
         let area_scale = (crate::region::REGION_AREA_KM2 as f32 / 1000.0) / 36.0;
-        let target_for =
-            |per_1000: f32| -> usize { ((per_1000 * area_scale).round() as usize).clamp(1, 10) };
+        let settlement_count = world.atlas.settlements().len();
+        let target_for = |per_1000: f32| -> usize {
+            if planned {
+                super::urban_planning::regional_venue_target_v8a(per_1000, settlement_count)
+            } else {
+                ((per_1000 * area_scale).round() as usize).clamp(1, 10)
+            }
+        };
         let mut spec_entries: Vec<SpecEntry> = Vec::new();
         for c in &specs.archetypes.civic_archetypes {
             let density = match c.kind {

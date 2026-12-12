@@ -1,0 +1,164 @@
+{
+  "schema_version": 1,
+  "overlay_id": "modular-variants-v9c",
+  "extends_pack": "illinois-baseline-v1",
+  "description": "Optional Report 17 v9c soft clauses consuming SpaceTraits bits 30..=39. Leaves frozen assets/rules/commonsense_v1.json (G3=ebd7013af9c61d36) untouched.",
+  "hard_axioms": [],
+  "soft_clauses": [
+    {
+      "id": "V9_S01_dress_smart_formal_bonus",
+      "when": {
+        "all": [
+          { "space_has": "DRESS_SMART" },
+          { "garment_has": "FORMAL_GRADE" },
+          "venue_open_now"
+        ]
+      },
+      "weight_ml": 950
+    },
+    {
+      "id": "V9_S02_dress_smart_casual_mismatch_penalty",
+      "when": {
+        "all": [
+          { "space_has": "DRESS_SMART" },
+          { "any": [{ "garment_has": "ATHLETIC_FLEX" }, { "garment_has": "SLEEPWEAR" }] },
+          { "not": "actor_on_shift" }
+        ]
+      },
+      "weight_ml": -2400
+    },
+    {
+      "id": "V9_S03_outdoor_patio_rain_penalty",
+      "when": {
+        "all": [
+          { "space_has": "OUTDOOR_PATIO" },
+          "weather_precipitating",
+          { "not": { "space_has": "OVERHEAD_SHELTER" } },
+          { "not": { "object_or_media_has": "RAIN_SHIELD" } }
+        ]
+      },
+      "weight_ml": -2600
+    },
+    {
+      "id": "V9_S04_outdoor_patio_cold_uninsulated_penalty",
+      "when": {
+        "all": [
+          { "space_has": "OUTDOOR_PATIO" },
+          { "temp_below_c": 10 },
+          { "not": { "space_has": "ENCLOSED_INDOOR" } },
+          { "not": { "garment_has": "INSULATED" } }
+        ]
+      },
+      "weight_ml": -1600
+    },
+    {
+      "id": "V9_S05_mobile_vendor_dry_handheld_bonus",
+      "when": {
+        "all": [
+          { "space_has": "MOBILE_VENDOR" },
+          { "action_class": "ConsumeMeal" },
+          { "object_or_media_has": "HANDHELD_EDIBLE" },
+          "venue_open_now",
+          { "not": "weather_precipitating" }
+        ]
+      },
+      "weight_ml": 750
+    },
+    {
+      "id": "V9_S06_mobile_vendor_rain_exposed_penalty",
+      "when": {
+        "all": [
+          { "space_has": "MOBILE_VENDOR" },
+          "weather_precipitating",
+          { "not": { "space_has": "OVERHEAD_SHELTER" } },
+          { "not": { "object_or_media_has": "RAIN_SHIELD" } }
+        ]
+      },
+      "weight_ml": -1700
+    },
+    {
+      "id": "V9_S07_drive_thru_quick_handheld_bonus",
+      "when": {
+        "all": [
+          { "space_has": "DRIVE_THRU" },
+          { "action_class": "ConsumeMeal" },
+          { "object_or_media_has": "HANDHELD_EDIBLE" },
+          "venue_open_now"
+        ]
+      },
+      "weight_ml": 650
+    },
+    {
+      "id": "V9_S08_live_music_stage_leisure_bonus",
+      "when": {
+        "all": [
+          { "space_has": "LIVE_MUSIC" },
+          { "space_has": "STAGE_VIEW" },
+          { "action_class": "Leisure" },
+          "venue_open_now"
+        ]
+      },
+      "weight_ml": 1150
+    },
+    {
+      "id": "V9_S09_dance_floor_social_leisure_bonus",
+      "when": {
+        "all": [
+          { "space_has": "DANCE_FLOOR" },
+          { "action_class": "Leisure" },
+          "has_friend_present",
+          "venue_open_now"
+        ]
+      },
+      "weight_ml": 1250
+    },
+    {
+      "id": "V9_S10_pool_spa_inclement_penalty",
+      "when": {
+        "all": [
+          { "space_has": "POOL_SPA" },
+          { "not": { "space_has": "ENCLOSED_INDOOR" } },
+          { "any": ["weather_precipitating", { "temp_below_c": 16 }] }
+        ]
+      },
+      "weight_ml": -3100
+    },
+    {
+      "id": "V9_S11_valet_arrival_formal_bonus",
+      "when": {
+        "all": [
+          { "space_has": "VALET_ARRIVAL" },
+          { "garment_has": "FORMAL_GRADE" },
+          "venue_open_now"
+        ]
+      },
+      "weight_ml": 600
+    },
+    {
+      "id": "V9_S12_late_night_open_adult_leisure_bonus",
+      "when": {
+        "all": [
+          { "space_has": "LATE_NIGHT" },
+          "night_sleep_window",
+          { "action_class": "Leisure" },
+          "venue_open_now",
+          { "not": "actor_is_youth" },
+          { "not": "actor_on_shift" }
+        ]
+      },
+      "weight_ml": 1100
+    },
+    {
+      "id": "V9_S13_late_night_youth_unaccompanied_penalty",
+      "when": {
+        "all": [
+          { "space_has": "LATE_NIGHT" },
+          "night_sleep_window",
+          "actor_is_youth",
+          { "not": "has_household_bond" }
+        ]
+      },
+      "weight_ml": -3600
+    }
+  ]
+}

@@ -306,6 +306,24 @@ impl Front {
             Visibility::Inherited,
             ChildOf(owner),
         ));
+        // Warm circadian storefront window-wash light: spills onto the sidewalk at dusk/night
+        // and shuts off cleanly at clear midday or during a district power outage.
+        commands.spawn((
+            crate::lighting_cycle::NightWindowLamp {
+                base_intensity: 22_000.0,
+            },
+            PointLight {
+                color: Color::srgb(1.0, 0.82, 0.54),
+                intensity: 0.0,
+                radius: 0.22,
+                range: 5.8,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_translation(base + turn * Vec3::new(offset, 2.15, -0.82)),
+            Visibility::Inherited,
+            ChildOf(owner),
+        ));
     }
 
     fn display_bay(&self) -> Option<i32> {

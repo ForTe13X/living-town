@@ -1067,7 +1067,672 @@ pub(super) fn build_unit_geometry(
                 },
             ]);
         }
+        NtsMicroKind::AdaptiveLoft => {
+            build_adaptive_loft(&mut output, base, w, d, light_gain);
+        }
     }
 
     output
+}
+
+/// Weathered heritage brick industrial shell (paired closed `--exterior` with 3-bay north-light
+/// sawtooth monitor roof) paired with a sunlit adaptive-reuse roastery, walnut archive bookshop,
+/// exposed dark-iron trusses, oiled-oak mezzanine & `SurfaceSocket`-grounded micro-vignettes.
+fn build_adaptive_loft(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, light_gain: f32) {
+    use crate::scene_kit::fixture_catalog::{grounded_prop_y, surface_socket_y};
+
+    let brick = color([0.56, 0.30, 0.23], 1.0);
+    let brick_dark = color([0.42, 0.22, 0.17], 1.0);
+    let lime_brick = color([0.79, 0.75, 0.69], 1.0);
+    let iron = color([0.15, 0.16, 0.19], 1.0);
+    let iron_mid = color([0.27, 0.29, 0.33], 1.0);
+    let stone = color([0.74, 0.71, 0.65], 1.0);
+    let terrazzo = color([0.85, 0.83, 0.78], 1.0);
+    let travertine = color([0.89, 0.85, 0.77], 1.0);
+    let oak = color([0.70, 0.53, 0.34], 1.0);
+    let walnut = color([0.38, 0.25, 0.16], 1.0);
+    let copper = color([0.78, 0.44, 0.24], 1.0);
+    let brass = color([0.82, 0.67, 0.36], 1.0);
+    let cognac = color([0.62, 0.34, 0.20], 1.0);
+    let sage = color([0.40, 0.50, 0.43], 1.0);
+    let linen = color([0.91, 0.88, 0.82], 1.0);
+    let terracotta = color([0.69, 0.36, 0.25], 1.0);
+    let kilim = color([0.64, 0.31, 0.24], 1.0);
+    let poche = color([0.13, 0.14, 0.16], 1.0);
+    let zinc_roof = color([0.34, 0.37, 0.40], 1.0);
+    let awning = color([0.19, 0.31, 0.27], 1.0);
+    let glass = color([0.68, 0.80, 0.86], 1.0);
+    let warm_glaze = color([0.92, 0.82, 0.58], 1.0);
+    let wt = 0.36_f32;
+    let ext_h = 5.45_f32;
+
+    // --- 1. Closed heritage mill exterior shell (visible when outside or with `--exterior`) ---
+    {
+        let mut eb = RoomBuilder {
+            mesh: &mut output.exterior.ground,
+            base,
+        };
+        // Stone plinth foundation apron & main brick mass.
+        eb.rect(-0.35, w + 0.35, -FLOOR, 0.42, -0.35, d + 0.35, stone);
+        eb.mesh.surface_face(
+            [
+                base + Vec3::new(0.0, 0.42, d + 0.01),
+                base + Vec3::new(w, 0.42, d + 0.01),
+                base + Vec3::new(w, ext_h, d + 0.01),
+                base + Vec3::new(0.0, ext_h, d + 0.01),
+            ],
+            brick,
+            Surface::StripBrick,
+        );
+        eb.mesh.surface_face(
+            [
+                base + Vec3::new(w + 0.01, 0.42, d),
+                base + Vec3::new(w + 0.01, 0.42, 0.0),
+                base + Vec3::new(w + 0.01, ext_h, 0.0),
+                base + Vec3::new(w + 0.01, ext_h, d),
+            ],
+            brick,
+            Surface::StripBrick,
+        );
+        eb.rect(0.0, w, 0.42, ext_h, 0.0, d, brick);
+        // Perimeter brick pilasters & limestone parapet coping.
+        for px in [0.18_f32, 3.6, 7.0, 10.4, w - 0.18] {
+            for pz in [-0.08_f32, d + 0.08] {
+                eb.rect(
+                    px - 0.28,
+                    px + 0.28,
+                    0.0,
+                    ext_h + 0.52,
+                    pz - 0.18,
+                    pz + 0.18,
+                    brick_dark,
+                );
+            }
+        }
+        for pz in [0.18_f32, 3.4, 6.6, d - 0.18] {
+            for px in [-0.08_f32, w + 0.08] {
+                eb.rect(
+                    px - 0.18,
+                    px + 0.18,
+                    0.0,
+                    ext_h + 0.52,
+                    pz - 0.28,
+                    pz + 0.28,
+                    brick_dark,
+                );
+            }
+        }
+        eb.rect(
+            -0.22,
+            w + 0.22,
+            ext_h,
+            ext_h + 0.56,
+            -0.22,
+            0.26,
+            brick_dark,
+        );
+        eb.rect(
+            -0.22,
+            w + 0.22,
+            ext_h,
+            ext_h + 0.56,
+            d - 0.26,
+            d + 0.22,
+            brick_dark,
+        );
+        eb.rect(-0.22, 0.26, ext_h, ext_h + 0.56, 0.0, d, brick_dark);
+        eb.rect(w - 0.26, w + 0.22, ext_h, ext_h + 0.56, 0.0, d, brick_dark);
+        eb.rect(
+            -0.30,
+            w + 0.30,
+            ext_h + 0.54,
+            ext_h + 0.72,
+            -0.30,
+            0.34,
+            stone,
+        );
+        eb.rect(
+            -0.30,
+            w + 0.30,
+            ext_h + 0.54,
+            ext_h + 0.72,
+            d - 0.34,
+            d + 0.30,
+            stone,
+        );
+        eb.rect(
+            -0.30,
+            0.34,
+            ext_h + 0.54,
+            ext_h + 0.72,
+            -0.30,
+            d + 0.30,
+            stone,
+        );
+        eb.rect(
+            w - 0.34,
+            w + 0.30,
+            ext_h + 0.54,
+            ext_h + 0.72,
+            -0.30,
+            d + 0.30,
+            stone,
+        );
+        // Dark flat roof membrane + 3-bay north-light sawtooth monitor skylights.
+        eb.rect(
+            0.24,
+            w - 0.24,
+            ext_h - 0.08,
+            ext_h + 0.08,
+            0.24,
+            d - 0.24,
+            zinc_roof,
+        );
+        let bays = 3usize;
+        let span_x = (w - 0.9) / bays as f32;
+        for bi in 0..bays {
+            let x0 = 0.45 + bi as f32 * span_x;
+            let xm = x0 + span_x * 0.5;
+            let slope_rot = Quat::from_rotation_z(0.40);
+            eb.mesh.oriented_box(
+                base + Vec3::new(xm, ext_h + 0.92, d * 0.5),
+                Vec3::new(span_x * 1.04, 0.20, d - 0.92),
+                slope_rot,
+                zinc_roof,
+            );
+            eb.rect(
+                x0 + span_x - 0.12,
+                x0 + span_x + 0.06,
+                ext_h + 0.08,
+                ext_h + 1.66,
+                0.54,
+                d - 0.54,
+                warm_glaze,
+            );
+            for mz in [2.1_f32, 3.9, 5.7, 7.5] {
+                eb.rect(
+                    x0 + span_x - 0.14,
+                    x0 + span_x + 0.09,
+                    ext_h + 0.08,
+                    ext_h + 1.68,
+                    mz - 0.05,
+                    mz + 0.05,
+                    iron,
+                );
+            }
+            for side_z in [0.48_f32, d - 0.48] {
+                eb.rect(
+                    x0 + 0.12,
+                    x0 + span_x,
+                    ext_h + 0.08,
+                    ext_h + 0.96,
+                    side_z - 0.10,
+                    side_z + 0.10,
+                    brick_dark,
+                );
+            }
+        }
+        // Roastery matte-black steel exhaust stack rising at north-east corner.
+        eb.rect(
+            w - 2.35,
+            w - 1.75,
+            ext_h + 0.05,
+            ext_h + 3.45,
+            1.45,
+            2.05,
+            iron,
+        );
+        eb.rect(
+            w - 2.48,
+            w - 1.62,
+            ext_h + 3.45,
+            ext_h + 3.64,
+            1.32,
+            2.18,
+            copper,
+        );
+        // South & east tall industrial factory steel-sash multi-pane windows.
+        for wx in [5.3_f32, 8.7, 12.0] {
+            eb.rect(wx - 1.18, wx + 1.18, 1.15, 4.35, d - 0.04, d + 0.10, iron);
+            eb.rect(wx - 1.04, wx + 1.04, 1.28, 4.22, d, d + 0.13, glass);
+            for mx in [-0.36_f32, 0.36] {
+                eb.rect(
+                    wx + mx - 0.04,
+                    wx + mx + 0.04,
+                    1.24,
+                    4.26,
+                    d,
+                    d + 0.16,
+                    iron,
+                );
+            }
+            for my in [2.25_f32, 3.25] {
+                eb.rect(
+                    wx - 1.08,
+                    wx + 1.08,
+                    my - 0.04,
+                    my + 0.04,
+                    d,
+                    d + 0.16,
+                    iron,
+                );
+            }
+            eb.rect(wx - 1.28, wx + 1.28, 1.02, 1.18, d, d + 0.24, stone);
+            eb.rect(wx - 1.26, wx + 1.26, 4.34, 4.56, d, d + 0.20, stone);
+        }
+        for wz in [1.8_f32, 5.0, 8.2] {
+            eb.rect(w - 0.04, w + 0.10, 1.15, 4.35, wz - 1.12, wz + 1.12, iron);
+            eb.rect(w, w + 0.13, 1.28, 4.22, wz - 0.98, wz + 0.98, glass);
+            for mz in [-0.34_f32, 0.34] {
+                eb.rect(
+                    w,
+                    w + 0.16,
+                    1.24,
+                    4.26,
+                    wz + mz - 0.04,
+                    wz + mz + 0.04,
+                    iron,
+                );
+            }
+            for my in [2.25_f32, 3.25] {
+                eb.rect(
+                    w,
+                    w + 0.16,
+                    my - 0.04,
+                    my + 0.04,
+                    wz - 1.02,
+                    wz + 1.02,
+                    iron,
+                );
+            }
+            eb.rect(w, w + 0.24, 1.02, 1.18, wz - 1.22, wz + 1.22, stone);
+        }
+        // Double steel-and-glass roastery entry portal + deep forest-green canopy awning + brass fascia.
+        eb.rect(1.15, 3.25, 0.02, 3.18, d - 0.05, d + 0.12, iron);
+        eb.rect(1.34, 3.06, 0.12, 3.02, d, d + 0.15, warm_glaze);
+        eb.rect(2.16, 2.24, 0.08, 3.06, d, d + 0.19, brass);
+        eb.rect(0.85, 3.55, 3.16, 3.44, d, d + 1.38, awning);
+        eb.rect(0.85, 3.55, 3.12, 3.20, d + 1.32, d + 1.44, brass);
+        eb.rect(0.75, 3.65, -0.02, 0.14, d, d + 1.65, stone);
+    }
+
+    // --- 2. Contemporary adaptive-reuse interior cutaway ---
+    let wall_h = 4.35_f32;
+    let curb_h = 0.42_f32;
+    let mut rb = RoomBuilder {
+        mesh: &mut output.cutaway,
+        base,
+    };
+    // Pale stone foundation collar & honed speckled terrazzo floor slab with subtle brass inlay grid.
+    rb.rect(-0.32, w + 0.32, -FLOOR, 0.01, -0.32, d + 0.32, stone);
+    rb.floor_quad(0.0, w, 0.015, 0.0, d, terrazzo, Surface::Concrete);
+    for gx in [4.5_f32, 8.8] {
+        rb.rect(gx - 0.02, gx + 0.02, 0.016, 0.024, 0.36, d - 0.36, brass);
+    }
+    // Far north & west full-height weathered brick walls with dark graphite section-poché caps.
+    rb.rect(0.0, w, 0.0, wall_h, 0.0, wt, brick);
+    rb.rect(0.0, w, 0.0, wall_h, wt, wt + 0.05, lime_brick);
+    rb.rect(0.0, wt, 0.0, wall_h, 0.0, d, brick);
+    rb.rect(
+        -0.02,
+        w + 0.02,
+        wall_h,
+        wall_h + 0.09,
+        -0.02,
+        wt + 0.06,
+        poche,
+    );
+    rb.rect(
+        -0.02,
+        wt + 0.04,
+        wall_h,
+        wall_h + 0.09,
+        -0.02,
+        d + 0.02,
+        poche,
+    );
+    // Tall north industrial steel-sash clerestory windows bringing light onto mezzanine.
+    for wx in [3.2_f32, 6.9, 10.6] {
+        rb.rect(wx - 1.15, wx + 1.15, 2.48, 3.98, wt - 0.06, wt + 0.10, iron);
+        rb.glass_z(wx - 1.04, wx + 1.04, 2.58, 3.88, wt + 0.08, glass);
+        for mx in [-0.36_f32, 0.36] {
+            rb.rect(
+                wx + mx - 0.03,
+                wx + mx + 0.03,
+                2.54,
+                3.92,
+                wt + 0.04,
+                wt + 0.12,
+                iron,
+            );
+        }
+    }
+    // Exposed brick pilasters & blackened-steel I-beam columns + partial north sawtooth truss ribs.
+    for px in [3.6_f32, 7.0, 10.2] {
+        rb.rect(px - 0.22, px + 0.22, 0.0, wall_h, wt, wt + 0.24, brick_dark);
+        rb.rect(
+            px - 0.09,
+            px + 0.09,
+            0.0,
+            wall_h - 0.1,
+            wt + 0.24,
+            wt + 0.38,
+            iron,
+        );
+        rb.rect(
+            px - 0.08,
+            px + 0.08,
+            wall_h - 0.24,
+            wall_h - 0.06,
+            wt,
+            4.15,
+            iron,
+        );
+    }
+    // Foreground south & east low brick cutaway knee curbs with door opening at x = 2..3.
+    rb.rect(0.0, 1.9, 0.0, curb_h, d - wt, d, brick);
+    rb.rect(3.1, w, 0.0, curb_h, d - wt, d, brick);
+    rb.rect(w - wt, w, 0.0, curb_h, 0.0, d, brick);
+    rb.rect(
+        -0.02,
+        1.92,
+        curb_h,
+        curb_h + 0.08,
+        d - wt - 0.02,
+        d + 0.02,
+        poche,
+    );
+    rb.rect(
+        3.08,
+        w + 0.02,
+        curb_h,
+        curb_h + 0.08,
+        d - wt - 0.02,
+        d + 0.02,
+        poche,
+    );
+    rb.rect(
+        w - wt - 0.02,
+        w + 0.02,
+        curb_h,
+        curb_h + 0.08,
+        -0.02,
+        d + 0.02,
+        poche,
+    );
+    rb.rect(1.9, 3.1, 0.0, 0.045, d - wt, d, oak);
+
+    // North oiled-oak timber mezzanine deck (`y = 2.15 m`) + H-columns + oak/glass balustrade.
+    let mez_y = 2.15_f32;
+    let mez_x0 = 2.45_f32;
+    let mez_x1 = 9.45_f32;
+    let mez_z1 = 3.55_f32;
+    rb.rect(mez_x0, mez_x1, mez_y - 0.18, mez_y, wt + 0.04, mez_z1, oak);
+    rb.rect(
+        mez_x0,
+        mez_x1,
+        mez_y - 0.22,
+        mez_y - 0.14,
+        mez_z1 - 0.16,
+        mez_z1 + 0.04,
+        iron,
+    );
+    for cx in [mez_x0 + 0.14, 5.95, mez_x1 - 0.14] {
+        rb.rect(
+            cx - 0.09,
+            cx + 0.09,
+            0.02,
+            mez_y - 0.18,
+            mez_z1 - 0.18,
+            mez_z1,
+            iron,
+        );
+    }
+    rb.glass_z(
+        mez_x0 + 0.12,
+        mez_x1 - 0.12,
+        mez_y + 0.05,
+        mez_y + 0.96,
+        mez_z1 - 0.05,
+        glass,
+    );
+    rb.rect(
+        mez_x0,
+        mez_x1,
+        mez_y + 0.94,
+        mez_y + 1.03,
+        mez_z1 - 0.11,
+        mez_z1 + 0.02,
+        oak,
+    );
+    rb.rect(
+        mez_x1 - 0.08,
+        mez_x1 + 0.02,
+        mez_y + 0.94,
+        mez_y + 1.03,
+        wt + 0.04,
+        mez_z1 + 0.02,
+        oak,
+    );
+    // Open-tread steel-stringer timber staircase climbing east-to-north along west brick wall.
+    let steps = 10usize;
+    for si in 0..steps {
+        let t = (si as f32 + 0.5) / steps as f32;
+        let sy = mez_y * t;
+        let sz = 6.10 - t * 3.35;
+        rb.rect(0.55, 2.32, sy - 0.06, sy, sz - 0.17, sz + 0.17, oak);
+    }
+    let st_a = base + Vec3::new(2.26, 0.12, 6.08);
+    let st_b = base + Vec3::new(2.26, mez_y + 0.05, 2.75);
+    let st_d = st_b - st_a;
+    let st_rot = Quat::from_rotation_arc(Vec3::Y, st_d.normalize());
+    rb.mesh.oriented_box(
+        (st_a + st_b) * 0.5,
+        Vec3::new(0.10, st_d.length(), 0.22),
+        st_rot,
+        iron,
+    );
+    rb.mesh.oriented_box(
+        (st_a + st_b) * 0.5 + Vec3::Y * 0.94,
+        Vec3::new(0.06, st_d.length(), 0.06),
+        st_rot,
+        brass,
+    );
+    // Mezzanine architect desk & warm chair.
+    rb.rect(3.45, 5.55, mez_y + 0.70, mez_y + 0.77, 1.05, 1.92, walnut);
+    for lx in [3.58_f32, 5.42] {
+        rb.rect(lx - 0.04, lx + 0.04, mez_y, mez_y + 0.70, 1.15, 1.82, iron);
+    }
+    rb.rect(4.18, 4.82, mez_y + 0.44, mez_y + 0.50, 2.12, 2.66, cognac);
+    rb.rect(4.18, 4.82, mez_y + 0.50, mez_y + 0.86, 2.58, 2.68, cognac);
+
+    // Under-mezzanine walnut bookshop/archive wall + colorful art-book runs + brass ladder.
+    rb.rect(3.05, 8.95, 0.02, 1.94, wt + 0.08, wt + 0.56, walnut);
+    let palette = [terracotta, sage, linen, brass, cognac, iron_mid];
+    for shelf_y in [0.42_f32, 0.88, 1.34] {
+        rb.rect(
+            3.15,
+            8.85,
+            shelf_y,
+            shelf_y + 0.045,
+            wt + 0.12,
+            wt + 0.58,
+            oak,
+        );
+        for bi in 0..18usize {
+            let bx = 3.24 + bi as f32 * 0.30;
+            let bh = 0.24 + ((bi * 7) % 3) as f32 * 0.05;
+            rb.rect(
+                bx,
+                bx + 0.22,
+                shelf_y + 0.045,
+                shelf_y + 0.045 + bh,
+                wt + 0.22,
+                wt + 0.50,
+                palette[bi % palette.len()],
+            );
+        }
+    }
+    rb.rect(3.05, 8.95, 1.82, 1.87, wt + 0.62, wt + 0.67, brass);
+    for lx in [6.35_f32, 6.82] {
+        rb.rect(
+            lx - 0.025,
+            lx + 0.025,
+            0.02,
+            1.88,
+            wt + 0.66,
+            wt + 0.72,
+            brass,
+        );
+    }
+
+    // East espresso roastery & tasting bar (travertine top at y = 0.94 m) + copper-drum roaster.
+    let bar_y = 0.94_f32;
+    rb.rect(10.05, 11.15, 0.02, bar_y - 0.08, 3.45, 7.65, walnut);
+    let mut fz = 3.56_f32;
+    while fz < 7.55 {
+        rb.rect(9.99, 10.05, 0.05, bar_y - 0.10, fz, fz + 0.055, oak);
+        fz += 0.11;
+    }
+    rb.rect(9.86, 11.24, bar_y - 0.08, bar_y, 3.35, 7.75, travertine);
+    rb.rect(w - 1.25, w - wt, 0.02, bar_y, 3.35, 7.75, iron_mid);
+    // Small-batch copper drum coffee roaster + brass hopper + cooling tray + matte black flue.
+    rb.rect(10.75, 12.65, 0.02, 0.88, 1.15, 2.55, iron);
+    rb.rect(10.95, 12.35, 0.88, 1.78, 1.32, 2.38, copper);
+    rb.rect(11.35, 11.95, 1.78, 2.28, 1.55, 2.15, brass);
+    rb.rect(10.18, 11.02, 0.56, 0.92, 1.42, 2.28, iron_mid);
+    rb.rect(11.42, 11.92, 2.28, wall_h + 0.45, 1.62, 2.12, iron);
+    // Terracotta stools along tasting bar + 4 brass dome pendants.
+    for sz in [4.05_f32, 5.05, 6.05, 7.05] {
+        rb.rect(9.26, 9.66, 0.62, 0.69, sz - 0.20, sz + 0.20, terracotta);
+        rb.rect(9.42, 9.50, 0.02, 0.62, sz - 0.04, sz + 0.04, iron);
+        rb.brass_pendant(10.55, 2.28, 3.72, sz, 0.19);
+    }
+
+    // South-west velvet/cognac reading lounge on warm kilim rug + wall triptych.
+    rb.rect(1.45, 5.45, 0.02, 0.05, 6.45, d - 0.65, kilim);
+    rb.rect(1.75, 4.45, 0.12, 0.44, 7.92, 8.88, cognac);
+    rb.rect(1.75, 4.45, 0.44, 0.84, 8.64, 8.92, cognac);
+    rb.rect(1.98, 2.58, 0.44, 0.68, 8.34, 8.64, linen);
+    rb.rect(3.58, 4.18, 0.44, 0.68, 8.34, 8.64, sage);
+    rb.framed_art_north(4.1, 5.1, 2.75, 3.62, wt + 0.06, brass);
+    rb.framed_art_north(7.8, 8.8, 2.75, 3.62, wt + 0.06, brass);
+    rb.indoor_tree(12.65, 0.02, 8.55, 0.34, 1.95, terracotta);
+    rb.indoor_tree(0.96, 0.02, 8.45, 0.28, 1.58, linen);
+
+    // --- 3. SurfaceSocket-grounded MikkTSpace GLB furniture & editorial micro-vignettes ---
+    let trestle_pos = base
+        + Vec3::new(
+            6.75,
+            grounded_prop_y(0.02, r2_props::VIGNETTE_TRESTLE_TABLE),
+            5.65,
+        );
+    output.interior_imports.push(ImportedFixture {
+        path: r2_props::VIGNETTE_TRESTLE_TABLE,
+        pose: Transform::from_translation(trestle_pos)
+            .with_rotation(Quat::from_rotation_y(FRAC_PI_2)),
+    });
+    let trestle_top = 0.02 + surface_socket_y("trestle_table").unwrap_or(0.735);
+    for (path, ox, oz) in [
+        (r2_props::VIGNETTE_LIVING_GREENERY, 0.0, 0.0),
+        (r2_props::VIGNETTE_SERVICE_CARAFE, 0.12, -0.44),
+        (r2_props::VIGNETTE_PLACE_SETTING, -0.10, 0.48),
+    ] {
+        output.interior_imports.push(ImportedFixture {
+            path,
+            pose: Transform::from_translation(
+                base + Vec3::new(6.75 + ox, grounded_prop_y(trestle_top, path), 5.65 + oz),
+            ),
+        });
+    }
+    let walnut_pos = base
+        + Vec3::new(
+            3.15,
+            grounded_prop_y(0.05, r2_props::VIGNETTE_WALNUT_TABLE),
+            7.12,
+        );
+    output.interior_imports.push(ImportedFixture {
+        path: r2_props::VIGNETTE_WALNUT_TABLE,
+        pose: Transform::from_translation(walnut_pos),
+    });
+    let walnut_top = 0.05 + surface_socket_y("focal_walnut_table").unwrap_or(0.417);
+    for (path, ox, oz) in [
+        (r2_props::VIGNETTE_LIVING_READING, -0.18, 0.0),
+        (r2_props::VIGNETTE_LIVING_STONEWARE, 0.20, 0.04),
+    ] {
+        output.interior_imports.push(ImportedFixture {
+            path,
+            pose: Transform::from_translation(
+                base + Vec3::new(3.15 + ox, grounded_prop_y(walnut_top, path), 7.12 + oz),
+            ),
+        });
+    }
+    // Espresso bar grounded GLBs.
+    for (path, x, z, yaw) in [
+        (r2_props::COFFEE_MACHINE, 10.55, 4.35, -FRAC_PI_2),
+        (r2_props::MOKA_POT, 10.52, 5.18, 0.2),
+        (r2_props::VIGNETTE_PRESERVES_TRAY, 10.55, 6.12, 0.0),
+        (r2_props::VIGNETTE_WORKROOM_CERAMICS, 10.55, 7.05, 0.4),
+    ] {
+        output.interior_imports.push(ImportedFixture {
+            path,
+            pose: Transform::from_translation(base + Vec3::new(x, grounded_prop_y(bar_y, path), z))
+                .with_rotation(Quat::from_rotation_y(yaw)),
+        });
+    }
+    // Mezzanine architect desk lamp (compensating exact 12 mm GLB base offset!).
+    output.interior_imports.push(ImportedFixture {
+        path: r2_props::VIGNETTE_DESK_LAMP,
+        pose: Transform::from_translation(
+            base + Vec3::new(
+                5.12,
+                grounded_prop_y(mez_y + 0.77, r2_props::VIGNETTE_DESK_LAMP),
+                1.38,
+            ),
+        ),
+    });
+    output.interior_imports.push(ImportedFixture {
+        path: r2_props::VIGNETTE_OAK_SIDE_TABLE,
+        pose: Transform::from_translation(
+            base + Vec3::new(
+                7.45,
+                grounded_prop_y(mez_y, r2_props::VIGNETTE_OAK_SIDE_TABLE),
+                1.65,
+            ),
+        ),
+    });
+    let side_top = mez_y + surface_socket_y("oak_side_table").unwrap_or(0.5507);
+    output.interior_imports.push(ImportedFixture {
+        path: r2_props::VIGNETTE_GUEST_WATER,
+        pose: Transform::from_translation(
+            base + Vec3::new(
+                7.45,
+                grounded_prop_y(side_top, r2_props::VIGNETTE_GUEST_WATER),
+                1.65,
+            ),
+        ),
+    });
+
+    output.interior_lights.extend([
+        work_block::office::Light {
+            position: base + Vec3::new(10.55, 2.22, 5.55),
+            lumens: 3_400.0 * light_gain,
+            range: 11.5,
+        },
+        work_block::office::Light {
+            position: base + Vec3::new(6.75, 3.15, 5.65),
+            lumens: 3_100.0 * light_gain,
+            range: 12.0,
+        },
+        work_block::office::Light {
+            position: base + Vec3::new(4.95, mez_y + 1.55, 1.85),
+            lumens: 2_300.0 * light_gain,
+            range: 9.5,
+        },
+        work_block::office::Light {
+            position: base + Vec3::new(3.25, 2.35, 7.65),
+            lumens: 2_200.0 * light_gain,
+            range: 9.5,
+        },
+    ]);
 }

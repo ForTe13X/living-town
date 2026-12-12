@@ -7,12 +7,13 @@
 
 use std::f32::consts::FRAC_PI_2;
 
+use super::ImportedFixture;
 use bevy::prelude::*;
 use sandbox_world::Sandbox;
 use worldgen::{
     ChunkCoord, Point,
     design::{ArchitecturalGenre, RoofGrammar},
-    regional::{NonGridBuilding, NonGridParcel, ParcelUse, RegionalWorld},
+    regional::{NonGridBuilding, NonGridParcel, NonGridTypology, ParcelUse, RegionalWorld},
 };
 
 use super::{
@@ -54,7 +55,7 @@ fn genre_style(b: &NonGridBuilding) -> GenreStyle {
             Surface::TowerDressedStone,
             [0.64, 0.60, 0.52],
             Surface::Concrete,
-            [0.78, 0.66, 0.38],
+            [0.76, 0.71, 0.59],
             [0.19, 0.35, 0.37],
         ),
         ArchitecturalGenre::BauhausModern => (
@@ -126,17 +127,28 @@ fn genre_style(b: &NonGridBuilding) -> GenreStyle {
             [0.20, 0.21, 0.23],
         ),
         ArchitecturalGenre::MassTimberContemporary => (
-            [[0.46, 0.54, 0.58], [0.52, 0.58, 0.60], [0.43, 0.50, 0.56]][idx],
-            Surface::Concrete,
-            [0.31, 0.47, 0.29],
-            Surface::Grass,
-            [0.78, 0.58, 0.36],
-            [0.74, 0.54, 0.33],
+            [[0.66, 0.59, 0.49], [0.56, 0.60, 0.59], [0.71, 0.64, 0.54]][idx],
+            Surface::AuditoriumPlaster,
+            [0.27, 0.29, 0.30],
+            Surface::Felt,
+            [0.68, 0.52, 0.35],
+            [0.34, 0.46, 0.38],
         ),
     };
     let p = b.identity.patina;
+    let sh = b.style_hash;
+    // Subtle deterministic per-building +-5% luminance & warmth drift beyond 3-slot `palette_idx`.
+    let luma_k = 0.95 + (((sh >> 3) & 0x1f) as f32 / 31.0) * 0.10;
+    let warm_d = (((sh >> 9) & 0x0f) as f32 / 15.0 - 0.5) * 0.035;
+    let vary = |rgb: [f32; 3]| {
+        [
+            (rgb[0] * luma_k + warm_d).clamp(0.08, 0.90),
+            (rgb[1] * luma_k).clamp(0.08, 0.90),
+            (rgb[2] * luma_k - warm_d).clamp(0.08, 0.90),
+        ]
+    };
     GenreStyle {
-        wall_rgb: apply_patina(wc, p),
+        wall_rgb: vary(apply_patina(wc, p)),
         wall_surface: ws,
         roof_rgb: apply_patina(rc, p / 2),
         roof_surface: rs,
@@ -204,20 +216,70 @@ pub(super) fn point_in_kept_building(
     false
 }
 
-/// Shared height and wall/roof tints so Ring-2 distant LOD matches Ring-1 genre identity seamlessly.
-pub(super) fn building_massing_spec(b: &NonGridBuilding) -> (f32, Tint, Tint) {
+/// Shared silhouette and diffuse-matched tints so Ring-2 distant LOD matches Ring-1 seamlessly.
+pub(super) struct DistantMassingSpec {
+    pub(super) eave_h: f32,
+    pub(super) crown_h: f32,
+    pub(super) storeys: u32,
+    pub(super) wall_tint: Tint,
+    pub(super) roof_tint: Tint,
+    pub(super) trim_tint: Tint,
+    pub(super) roof_grammar: RoofGrammar,
+    pub(super) is_podium: bool,
+    pub(super) party_sides: u8,
+}
+
+fn surface_mean_albedo_scale(surface: Surface) -> f32 {
+    // sRGB multipliers (~0.61-0.79x in linear space) matching mean `Diffuse.ktx2` luminance.
+    match surface {
+        Surface::MillBrick | Surface::StripBrick | Surface::Brick => 0.80,
+        Surface::Slate
+        | Surface::RoofTile
+        | Surface::Felt
+        | Surface::Sheet
+        | Surface::CompositionShingles => 0.78,
+        Surface::Siding | Surface::PaintedClapboard => 0.86,
+        Surface::TowerDressedStone | Surface::ResidentialLimestone | Surface::Concrete => 0.88,
+        _ => 0.90,
+    }
+}
+
+fn scale_tint_rgb(rgb: [f32; 3], factor: f32) -> Tint {
+    let mut t = color(
+        [
+            (rgb[0] * factor).clamp(0.05, 0.88),
+            (rgb[1] * factor).clamp(0.05, 0.88),
+            (rgb[2] * factor).clamp(0.05, 0.88),
+        ],
+        1.0,
+    );
+    for c in &mut t[..3] {
+        *c = c.min(0.76);
+    }
+    t
+}
+
+pub(super) fn building_massing_spec(b: &NonGridBuilding) -> DistantMassingSpec {
+    let roof_grammar = b.identity.genre.roof_grammar();
     if b.use_kind == ParcelUse::PocketPark {
-        return (
-            0.0,
-            color([0.4, 0.5, 0.3], 1.0),
-            color([0.4, 0.5, 0.3], 1.0),
-        );
+        let g = color([0.32, 0.42, 0.25], 1.0);
+        return DistantMassingSpec {
+            eave_h: 0.0,
+            crown_h: 0.0,
+            storeys: 0,
+            wall_tint: g,
+            roof_tint: g,
+            trim_tint: g,
+            roof_grammar,
+            is_podium: false,
+            party_sides: 0,
+        };
     }
     let st = genre_style(b);
-    let storeys = f32::from(b.storeys.max(1));
+    let storeys = b.storeys.max(1);
     let storey_h = datum_storey_height(b);
     let min_half = b.obb.half_extents[0].min(b.obb.half_extents[1]) as f32;
-    let crown = match b.identity.genre.roof_grammar() {
+    let crown_h = match roof_grammar {
         RoofGrammar::Gable | RoofGrammar::StandingSeamGable => (min_half * 0.46).clamp(1.1, 2.2),
         RoofGrammar::LowHip | RoofGrammar::MachiyaEave => (min_half * 0.34).clamp(0.9, 1.7),
         RoofGrammar::Mansard => 1.85,
@@ -226,11 +288,58 @@ pub(super) fn building_massing_spec(b: &NonGridBuilding) -> (f32, Tint, Tint) {
         RoofGrammar::FlatCantilever | RoofGrammar::MinimalMonolith => 0.45,
         RoofGrammar::GreenTerrace => 0.78,
     };
-    (
-        0.24 + storeys * storey_h + crown,
-        color(st.wall_rgb, 1.0),
-        color(st.roof_rgb, 1.0),
-    )
+    DistantMassingSpec {
+        eave_h: 0.24 + f32::from(storeys) * storey_h,
+        crown_h,
+        storeys: u32::from(storeys),
+        wall_tint: scale_tint_rgb(st.wall_rgb, surface_mean_albedo_scale(st.wall_surface)),
+        roof_tint: scale_tint_rgb(st.roof_rgb, surface_mean_albedo_scale(st.roof_surface)),
+        trim_tint: scale_tint_rgb(st.trim_rgb, 0.76),
+        roof_grammar,
+        is_podium: b.typology == NonGridTypology::SteppedPodiumTower,
+        party_sides: b.party_sides,
+    }
+}
+
+fn mul_tint(t: Tint, f: f32) -> Tint {
+    [t[0] * f, t[1] * f, t[2] * f, t[3]]
+}
+
+fn draw_projected_prism(
+    batch: &mut Batch,
+    lower: [Vec3; 4],
+    upper: [Vec3; 4],
+    tint: Tint,
+    surface: Surface,
+) {
+    let u_top = (upper[1] - upper[0]).normalize_or_zero();
+    let v_top = (upper[3] - upper[0]).normalize_or_zero();
+    if u_top.length_squared() > 0.5 && v_top.length_squared() > 0.5 {
+        projected_quad(batch, upper, u_top, v_top, tint, surface);
+    } else {
+        batch.face(upper, tint);
+    }
+    let eave_tint = mul_tint(tint, 0.78);
+    for i in 0..4 {
+        let next = (i + 1) % 4;
+        let a = lower[i];
+        let b = lower[next];
+        let c = upper[next];
+        let d = upper[i];
+        let u = (b - a).normalize_or_zero();
+        // Down-slope bitangent matches `surfaces.rs` wgpu UV convention (`v` increases downward).
+        let v = (a - d).normalize_or_zero();
+        if u.length_squared() > 0.5 && v.length_squared() > 0.5 {
+            batch.projected_surface_face_colors(
+                [a, b, c, d],
+                [eave_tint, eave_tint, tint, tint],
+                surface,
+                SurfaceProjection { origin: a, u, v },
+            );
+        } else {
+            batch.face_colors([a, b, c, d], [eave_tint, eave_tint, tint, tint]);
+        }
+    }
 }
 
 fn projected_quad(
@@ -254,6 +363,57 @@ fn projected_quad(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn draw_box_projected(
+    batch: &mut Batch,
+    center: Vec3,
+    rot: Quat,
+    size: Vec3,
+    tint: Tint,
+    surface: Surface,
+) {
+    let hx = size.x * 0.5;
+    let hy = size.y * 0.5;
+    let hz = size.z * 0.5;
+    let pt = |x: f32, y: f32, z: f32| center + rot * Vec3::new(x, y, z);
+    let rx = rot * Vec3::X;
+    let rz = rot * Vec3::Z;
+    projected_quad(
+        batch,
+        [
+            pt(-hx, hy, hz),
+            pt(hx, hy, hz),
+            pt(hx, hy, -hz),
+            pt(-hx, hy, -hz),
+        ],
+        rx,
+        rz,
+        tint,
+        surface,
+    );
+    let side_bot = mul_tint(tint, 0.82);
+    let side_top = mul_tint(tint, 0.96);
+    let walls = [
+        (pt(-hx, -hy, hz), pt(hx, -hy, hz), rx),
+        (pt(hx, -hy, -hz), pt(-hx, -hy, -hz), -rx),
+        (pt(hx, -hy, hz), pt(hx, -hy, -hz), -rz),
+        (pt(-hx, -hy, -hz), pt(-hx, -hy, hz), rz),
+    ];
+    let dy = Vec3::Y * size.y;
+    for (p0, p1, u) in walls {
+        batch.projected_surface_face_colors(
+            [p0, p1, p1 + dy, p0 + dy],
+            [side_bot, side_bot, side_top, side_top],
+            surface,
+            SurfaceProjection {
+                origin: p0,
+                u,
+                v: Vec3::NEG_Y,
+            },
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_wall_box_projected(
     batch: &mut Batch,
     center: Vec3,
@@ -269,45 +429,79 @@ fn draw_wall_box_projected(
     let rx = rot * Vec3::X;
     let rz = rot * Vec3::Z;
     let sides = [
-        (
-            [
-                pt(-hw, y0, hd),
-                pt(hw, y0, hd),
-                pt(hw, y1, hd),
-                pt(-hw, y1, hd),
-            ],
-            rx,
-        ),
-        (
-            [
-                pt(hw, y0, -hd),
-                pt(-hw, y0, -hd),
-                pt(-hw, y1, -hd),
-                pt(hw, y1, -hd),
-            ],
-            -rx,
-        ),
-        (
-            [
-                pt(hw, y0, hd),
-                pt(hw, y0, -hd),
-                pt(hw, y1, -hd),
-                pt(hw, y1, hd),
-            ],
-            -rz,
-        ),
-        (
-            [
-                pt(-hw, y0, -hd),
-                pt(-hw, y0, hd),
-                pt(-hw, y1, hd),
-                pt(-hw, y1, -hd),
-            ],
-            rz,
-        ),
+        (pt(-hw, y0, hd), pt(hw, y0, hd), rx),
+        (pt(hw, y0, -hd), pt(-hw, y0, -hd), -rx),
+        (pt(hw, y0, hd), pt(hw, y0, -hd), -rz),
+        (pt(-hw, y0, -hd), pt(-hw, y0, hd), rz),
     ];
-    for (quad, u) in sides {
-        projected_quad(batch, quad, u, Vec3::Y, tint, surface);
+    let h = y1 - y0;
+    // `v_dir = Vec3::NEG_Y` corrects upside-down albedo & OpenGL normal bitangents (`v12a`), and
+    // shares the base `origin` across plinth / mid / under-cornice AO bands so courses stay flush.
+    for (p0, p1, u) in sides {
+        let proj = SurfaceProjection {
+            origin: p0,
+            u,
+            v: Vec3::NEG_Y,
+        };
+        if h >= 2.2 {
+            let y_plinth = y0 + 1.15_f32.min(h * 0.34);
+            let y_eave = y1 - 0.55_f32.min(h * 0.22);
+            let bands = [
+                (y0, y_plinth, 0.66_f32, 0.97_f32),
+                (y_plinth, y_eave, 0.97_f32, 1.00_f32),
+                (y_eave, y1, 1.00_f32, 0.76_f32),
+            ];
+            for (ba, bb, ao0, ao1) in bands {
+                if bb - ba < 0.02 {
+                    continue;
+                }
+                let dy0 = Vec3::Y * (ba - y0);
+                let dy1 = Vec3::Y * (bb - y0);
+                let t0 = mul_tint(tint, ao0);
+                let t1 = mul_tint(tint, ao1);
+                batch.projected_surface_face_colors(
+                    [p0 + dy0, p1 + dy0, p1 + dy1, p0 + dy1],
+                    [t0, t0, t1, t1],
+                    surface,
+                    proj,
+                );
+            }
+        } else {
+            let dy = Vec3::Y * h;
+            let t0 = mul_tint(tint, 0.68);
+            let t1 = mul_tint(tint, 0.94);
+            batch.projected_surface_face_colors(
+                [p0, p1, p1 + dy, p0 + dy],
+                [t0, t0, t1, t1],
+                surface,
+                proj,
+            );
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FacadeGrammar {
+    Modernist,
+    Industrial,
+    ArtDeco,
+    TimberCraft,
+    HistoricClassical,
+}
+
+fn facade_grammar_for(genre: ArchitecturalGenre) -> FacadeGrammar {
+    match genre {
+        ArchitecturalGenre::BauhausModern
+        | ArchitecturalGenre::JapaneseMinimalConcrete
+        | ArchitecturalGenre::MassTimberContemporary => FacadeGrammar::Modernist,
+        ArchitecturalGenre::IndustrialHeritage => FacadeGrammar::Industrial,
+        ArchitecturalGenre::ArtDeco => FacadeGrammar::ArtDeco,
+        ArchitecturalGenre::MachiyaTimber
+        | ArchitecturalGenre::NordicTimberBrick
+        | ArchitecturalGenre::ArtsAndCrafts => FacadeGrammar::TimberCraft,
+        ArchitecturalGenre::BeauxArtsHaussmann | ArchitecturalGenre::PrairieChicago => {
+            FacadeGrammar::HistoricClassical
+        }
     }
 }
 
@@ -323,13 +517,42 @@ fn draw_facade_openings(
     storey_h: f32,
     front_side: usize,
     use_kind: ParcelUse,
+    genre: ArchitecturalGenre,
+    trim: Tint,
     accent: Tint,
+    skip_sides: u8,
+    style_hash: u64,
+    lamp_bulbs: &mut Batch,
 ) {
-    let glass = color([0.13, 0.20, 0.27], 1.0);
-    let mullion = color([0.84, 0.83, 0.78], 1.0);
-    let sill = color([0.74, 0.72, 0.67], 1.0);
-    let door_tint = color([0.32, 0.21, 0.14], 1.0);
-    let stoop = color([0.68, 0.67, 0.63], 1.0);
+    let grammar = facade_grammar_for(genre);
+    let win_palette = [
+        color([0.05, 0.09, 0.15], 1.0),
+        color([0.08, 0.14, 0.21], 1.0),
+        color([0.04, 0.06, 0.09], 1.0),
+        color([0.07, 0.11, 0.17], 1.0),
+        color([0.14, 0.18, 0.23], 1.0),
+        color([0.06, 0.10, 0.14], 1.0),
+        color([0.34, 0.25, 0.14], 1.0),
+    ];
+    let shop_glass = color([0.05, 0.09, 0.14], 1.0);
+    let shop_transom = color([0.36, 0.28, 0.17], 1.0);
+    let frame_dark = match grammar {
+        FacadeGrammar::TimberCraft => mul_tint(trim, 0.62),
+        FacadeGrammar::Industrial => color([0.12, 0.14, 0.16], 1.0),
+        _ => color([0.16, 0.18, 0.21], 1.0),
+    };
+    let mullion = match grammar {
+        FacadeGrammar::Modernist | FacadeGrammar::Industrial => color([0.18, 0.20, 0.23], 1.0),
+        FacadeGrammar::TimberCraft => trim,
+        FacadeGrammar::ArtDeco => mul_tint(trim, 0.88),
+        FacadeGrammar::HistoricClassical => color([0.76, 0.74, 0.69], 1.0),
+    };
+    let sill = trim;
+    let spandrel = color([0.16, 0.19, 0.22], 1.0);
+    let iron = color([0.15, 0.17, 0.20], 1.0);
+    let stoop = color([0.69, 0.67, 0.63], 1.0);
+    let sconce = color([0.88, 0.78, 0.48], 1.0);
+    let awning_alt = color([0.83, 0.80, 0.73], 1.0);
     let faces = [
         (0usize, FRAC_PI_2, hw, hd * 2.0),
         (1, -FRAC_PI_2, hw, hd * 2.0),
@@ -337,20 +560,190 @@ fn draw_facade_openings(
         (3, std::f32::consts::PI, hd, hw * 2.0),
     ];
     for (side, yaw, depth_off, span) in faces {
+        if (skip_sides & (1 << side)) != 0 {
+            continue;
+        }
         let frot = rot * Quat::from_rotation_y(yaw);
         let is_front = side == front_side;
         let place = |batch: &mut Batch, lx: f32, ly: f32, lz: f32, size: Vec3, tint: Tint| {
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 center + frot * Vec3::new(lx, base_y + ly, depth_off + lz),
                 size,
                 frot,
                 tint,
+             Surface::ResidentialLimestone,);
+        };
+        let place_pbr = |batch: &mut Batch,
+                         lx: f32,
+                         ly: f32,
+                         lz: f32,
+                         size: Vec3,
+                         tint: Tint,
+                         surf: Surface| {
+            draw_box_projected(
+                batch,
+                center + frot * Vec3::new(lx, base_y + ly, depth_off + lz),
+                frot,
+                size,
+                tint,
+                surf,
             );
         };
-        let pitch = if use_kind == ParcelUse::Commercial {
-            2.35
-        } else {
-            2.65
+        // Genre-authentic facade articulation (`v12c`/`v12e`): classical/deco stone pilasters,
+        // belt courses, and crown cornices carry dressed limestone PBR relief.
+        let full_h = storeys as f32 * storey_h;
+        match grammar {
+            FacadeGrammar::HistoricClassical => {
+                for sx in [-span * 0.5 + 0.16, span * 0.5 - 0.16] {
+                    place_pbr(
+                        batch,
+                        sx,
+                        full_h * 0.5,
+                        0.045,
+                        Vec3::new(0.32, full_h, 0.11),
+                        sill,
+                        Surface::ResidentialLimestone,
+                    );
+                }
+                if storeys >= 2 {
+                    place_pbr(
+                        batch,
+                        0.0,
+                        storey_h,
+                        0.075,
+                        Vec3::new(span + 0.26, 0.20, 0.18),
+                        sill,
+                        Surface::ResidentialLimestone,
+                    );
+                }
+                place_pbr(
+                    batch,
+                    0.0,
+                    full_h - 0.10,
+                    0.10,
+                    Vec3::new(span + 0.34, 0.24, 0.24),
+                    sill,
+                    Surface::ResidentialLimestone,
+                );
+                let dentils = ((span - 0.6) / 0.85).floor().max(2.0) as i32;
+                for di in 0..=dentils {
+                    let dx = -(span - 0.7) * 0.5 + (span - 0.7) * (di as f32 / dentils as f32);
+                    place(
+                        batch,
+                        dx,
+                        full_h - 0.26,
+                        0.08,
+                        Vec3::new(0.16, 0.14, 0.16),
+                        mullion,
+                    );
+                }
+            }
+            FacadeGrammar::ArtDeco => {
+                for sx in [-span * 0.5 + 0.22, span * 0.5 - 0.22] {
+                    place_pbr(
+                        batch,
+                        sx,
+                        full_h * 0.5 + 0.12,
+                        0.07,
+                        Vec3::new(0.42, full_h + 0.24, 0.16),
+                        sill,
+                        Surface::ResidentialLimestone,
+                    );
+                }
+                if storeys >= 2 {
+                    place_pbr(
+                        batch,
+                        0.0,
+                        storey_h,
+                        0.085,
+                        Vec3::new(span + 0.22, 0.24, 0.18),
+                        sill,
+                        Surface::ResidentialLimestone,
+                    );
+                }
+                place_pbr(
+                    batch,
+                    0.0,
+                    full_h - 0.08,
+                    0.09,
+                    Vec3::new(span + 0.24, 0.22, 0.20),
+                    sill,
+                    Surface::ResidentialLimestone,
+                );
+            }
+            FacadeGrammar::Industrial => {
+                for sx in [-span * 0.5 + 0.20, span * 0.5 - 0.20] {
+                    place(
+                        batch,
+                        sx,
+                        full_h * 0.5,
+                        0.05,
+                        Vec3::new(0.38, full_h, 0.12),
+                        frame_dark,
+                    );
+                }
+                place(
+                    batch,
+                    0.0,
+                    full_h - 0.09,
+                    0.075,
+                    Vec3::new(span + 0.20, 0.18, 0.16),
+                    frame_dark,
+                );
+            }
+            FacadeGrammar::TimberCraft => {
+                if storeys >= 2 {
+                    place(
+                        batch,
+                        0.0,
+                        storey_h,
+                        0.065,
+                        Vec3::new(span + 0.20, 0.16, 0.14),
+                        sill,
+                    );
+                }
+                place(
+                    batch,
+                    0.0,
+                    full_h - 0.07,
+                    0.075,
+                    Vec3::new(span + 0.24, 0.16, 0.18),
+                    sill,
+                );
+            }
+            FacadeGrammar::Modernist => {
+                for st_i in 1..storeys {
+                    place(
+                        batch,
+                        0.0,
+                        st_i as f32 * storey_h,
+                        0.055,
+                        Vec3::new(span + 0.12, 0.14, 0.13),
+                        sill,
+                    );
+                }
+                place(
+                    batch,
+                    0.0,
+                    full_h - 0.05,
+                    0.06,
+                    Vec3::new(span + 0.14, 0.12, 0.14),
+                    frame_dark,
+                );
+            }
+        }
+        place(
+            batch,
+            0.0,
+            0.34,
+            0.032,
+            Vec3::new(span + 0.08, 0.68, 0.08),
+            frame_dark,
+        );
+        let pitch = match grammar {
+            FacadeGrammar::Industrial => 2.55,
+            _ if use_kind == ParcelUse::Commercial => 2.35,
+            _ => 2.65,
         };
         let cols = ((span - 1.4) / pitch).floor().max(1.0) as i32;
         let step = if cols > 1 {
@@ -360,41 +753,153 @@ fn draw_facade_openings(
         };
         for st in 0..storeys {
             let fy = st as f32 * storey_h;
-            if st == 0 && is_front && use_kind == ParcelUse::Commercial {
-                let bay_w = (span - 1.5).max(1.8);
-                place(batch, 0.0, 1.38, 0.04, Vec3::new(bay_w, 2.25, 0.08), glass);
+            if st == 0
+                && use_kind == ParcelUse::Commercial
+                && (is_front || (storeys >= 3 && side < 2))
+            {
+                let bay_w = (span - 1.4).max(1.8);
+                let u_f = frot * Vec3::X;
+                let place_glass =
+                    |batch: &mut Batch, lx: f32, ly: f32, lz: f32, w: f32, h: f32, tint: Tint| {
+                        let ghw = w * 0.5;
+                        let ghh = h * 0.5;
+                        let p = |x: f32, y: f32| {
+                            center + frot * Vec3::new(lx + x, base_y + ly + y, depth_off + lz)
+                        };
+                        let bot = mul_tint(tint, 0.72);
+                        batch.projected_surface_face_colors(
+                            [p(-ghw, -ghh), p(ghw, -ghh), p(ghw, ghh), p(-ghw, ghh)],
+                            [bot, bot, tint, tint],
+                            Surface::FacadeGlass,
+                            SurfaceProjection {
+                                origin: p(-ghw, ghh),
+                                u: u_f,
+                                v: Vec3::NEG_Y,
+                            },
+                        );
+                    };
+                // Masonry stallriser kickplate + deep reflective `FacadeGlass` bay + subtle transom.
+                place_pbr(
+                    batch,
+                    0.0,
+                    0.22,
+                    0.06,
+                    Vec3::new(bay_w + 0.22, 0.44, 0.12),
+                    color([0.48, 0.49, 0.50], 1.0),
+                    Surface::TowerDressedStone,
+                );
                 place(
                     batch,
                     0.0,
-                    2.68,
-                    0.10,
-                    Vec3::new(bay_w + 0.35, 0.34, 0.20),
+                    1.46,
+                    0.032,
+                    Vec3::new(bay_w + 0.18, 2.20, 0.10),
+                    frame_dark,
+                );
+                place_glass(
+                    batch,
+                    0.0,
+                    1.20,
+                    0.086,
+                    bay_w,
+                    1.46,
+                    if is_front {
+                        shop_glass
+                    } else {
+                        mul_tint(shop_glass, 0.85)
+                    },
+                );
+                place_glass(
+                    batch,
+                    0.0,
+                    2.20,
+                    0.086,
+                    bay_w,
+                    0.44,
+                    if is_front { shop_transom } else { shop_glass },
+                );
+                place(
+                    batch,
+                    0.0,
+                    1.96,
+                    0.095,
+                    Vec3::new(bay_w + 0.08, 0.09, 0.12),
+                    frame_dark,
+                );
+                place(
+                    batch,
+                    0.0,
+                    2.70,
+                    0.11,
+                    Vec3::new(bay_w + 0.36, 0.36, 0.22),
+                    frame_dark,
+                );
+                place(
+                    batch,
+                    0.0,
+                    2.70,
+                    0.145,
+                    Vec3::new(bay_w + 0.08, 0.22, 0.18),
                     accent,
                 );
-                place(
-                    batch,
-                    0.0,
-                    2.40,
-                    0.62,
-                    Vec3::new(bay_w + 0.15, 0.14, 1.15),
-                    accent,
-                );
-                place(
-                    batch,
-                    0.0,
-                    1.10,
-                    0.07,
-                    Vec3::new(1.05, 2.15, 0.09),
-                    door_tint,
-                );
+                let stripes = ((bay_w / 0.58).round() as usize).clamp(4, 14);
+                let sw = (bay_w + 0.16) / stripes as f32;
+                let awning_rot = frot * Quat::from_rotation_x(0.36);
+                for si in 0..stripes {
+                    let sx = -(bay_w + 0.16) * 0.5 + (si as f32 + 0.5) * sw;
+                    let sc = if si.is_multiple_of(2) {
+                        accent
+                    } else {
+                        awning_alt
+                    };
+                    batch.surface_oriented_box(
+                        center + frot * Vec3::new(sx, base_y + 2.38, depth_off + 0.62),
+                        Vec3::new(sw * 0.99, 0.09, 1.24),
+                        awning_rot,
+                        sc,
+                     Surface::ResidentialLimestone,);
+                    place(batch, sx, 2.09, 1.18, Vec3::new(sw * 0.99, 0.18, 0.06), sc);
+                }
+                if is_front {
+                    place(
+                        batch,
+                        0.0,
+                        1.10,
+                        0.08,
+                        Vec3::new(1.18, 2.18, 0.10),
+                        frame_dark,
+                    );
+                    place_pbr(
+                        batch,
+                        0.0,
+                        1.08,
+                        0.095,
+                        Vec3::new(0.98, 2.02, 0.09),
+                        color([0.62, 0.48, 0.36], 1.0),
+                        Surface::DoorTimber,
+                    );
+                    place_pbr(
+                        batch,
+                        0.0,
+                        0.08,
+                        0.58,
+                        Vec3::new(1.85, 0.16, 1.12),
+                        stoop,
+                        Surface::TowerDressedStone,
+                    );
+                }
                 for c in 0..=cols {
                     let lx = -bay_w * 0.5 + bay_w * (c as f32 / cols as f32);
-                    place(batch, lx, 1.38, 0.08, Vec3::new(0.14, 2.30, 0.12), mullion);
+                    place(batch, lx, 1.38, 0.09, Vec3::new(0.14, 2.30, 0.12), mullion);
                 }
                 continue;
             }
             for c in 0..cols {
-                let lx = if cols == 1 {
+                let lx = if grammar == FacadeGrammar::Modernist {
+                    let m_span = (span - 0.76).max(1.1);
+                    let m_bay = m_span / cols as f32;
+                    -m_span * 0.5 + (c as f32 + 0.5) * m_bay
+                } else if cols == 1 {
                     0.0
                 } else {
                     -(span - 2.0) * 0.5 + c as f32 * step
@@ -413,21 +918,23 @@ fn draw_facade_openings(
                         Vec3::new(dw + 0.22, dh + 0.12, 0.09),
                         mullion,
                     );
-                    place(
+                    place_pbr(
                         batch,
                         lx,
                         dh * 0.5,
                         0.08,
                         Vec3::new(dw, dh, 0.08),
-                        door_tint,
+                        color([0.62, 0.48, 0.36], 1.0),
+                        Surface::DoorTimber,
                     );
-                    place(
+                    place_pbr(
                         batch,
                         lx,
                         0.12,
                         0.56,
                         Vec3::new(dw + 0.9, 0.24, 1.05),
                         stoop,
+                        Surface::TowerDressedStone,
                     );
                     if use_kind == ParcelUse::Civic {
                         place(
@@ -457,33 +964,261 @@ fn draw_facade_openings(
                             Vec3::new(dw + 0.72, 0.13, 0.88),
                             accent,
                         );
+                        for sx in [-1.0_f32, 1.0] {
+                            place(
+                                lamp_bulbs,
+                                lx + sx * (dw * 0.5 + 0.26),
+                                dh * 0.76,
+                                0.12,
+                                Vec3::new(0.12, 0.20, 0.12),
+                                sconce,
+                            );
+                        }
                     }
                     continue;
                 }
-                let (ww, wh) = match use_kind {
-                    ParcelUse::Civic => (1.18, 1.72),
-                    ParcelUse::Commercial => (1.12, 1.48),
-                    _ => (0.98, 1.24),
+                let max_ww = ((span * 0.5 - lx.abs() - 0.28) * 2.0).max(0.62);
+                let (ww_raw, wh) = match grammar {
+                    FacadeGrammar::Modernist => {
+                        let m_span = (span - 0.76).max(1.1);
+                        let m_bay = m_span / cols as f32;
+                        (
+                            (m_bay - 0.14).clamp(0.84, 2.55),
+                            (storey_h * 0.44).clamp(1.10, 1.38),
+                        )
+                    }
+                    FacadeGrammar::Industrial => (1.38_f32.min(span - 1.0), 1.62),
+                    FacadeGrammar::ArtDeco => (1.06, (storey_h * 0.56).clamp(1.38, 1.72)),
+                    FacadeGrammar::TimberCraft => (1.06, 1.30),
+                    FacadeGrammar::HistoricClassical => match use_kind {
+                        ParcelUse::Civic => (1.22, 1.78),
+                        ParcelUse::Commercial => (1.16, 1.54),
+                        _ => (1.06, 1.42),
+                    },
                 };
-                let wy = fy + storey_h * 0.54;
+                let ww = ww_raw.min(max_ww);
+                let wy = fy + storey_h * 0.53;
                 place(
                     batch,
                     lx,
                     wy,
-                    0.04,
-                    Vec3::new(ww + 0.14, wh + 0.14, 0.07),
-                    mullion,
+                    0.032,
+                    Vec3::new((ww + 0.16).min(max_ww + 0.12), wh + 0.18, 0.10),
+                    frame_dark,
                 );
-                place(batch, lx, wy, 0.065, Vec3::new(ww, wh, 0.06), glass);
-                place(batch, lx, wy, 0.082, Vec3::new(ww, 0.06, 0.03), mullion);
-                place(
-                    batch,
-                    lx,
-                    wy - wh * 0.5 - 0.08,
-                    0.10,
-                    Vec3::new(ww + 0.26, 0.11, 0.17),
-                    sill,
+                let wi = ((style_hash as usize)
+                    .wrapping_add(side * 13)
+                    .wrapping_add(st as usize * 31)
+                    .wrapping_add(c as usize * 7))
+                    % win_palette.len();
+                let pane_top = win_palette[wi];
+                let pane_bot = mul_tint(pane_top, 0.68);
+                let ghw = ww * 0.5;
+                let ghh = wh * 0.5;
+                let gp = |x: f32, y: f32| {
+                    center + frot * Vec3::new(lx + x, base_y + wy + y, depth_off + 0.085)
+                };
+                batch.projected_surface_face_colors(
+                    [gp(-ghw, -ghh), gp(ghw, -ghh), gp(ghw, ghh), gp(-ghw, ghh)],
+                    [pane_bot, pane_bot, pane_top, pane_top],
+                    Surface::FacadeGlass,
+                    SurfaceProjection {
+                        origin: gp(-ghw, ghh),
+                        u: frot * Vec3::X,
+                        v: Vec3::NEG_Y,
+                    },
                 );
+                match grammar {
+                    FacadeGrammar::Modernist => {
+                        // Flush horizontal ribbon frame clamped strictly inside building corners (`v12d`).
+                        let rib_w = (ww + 0.10).min(max_ww + 0.14);
+                        place(
+                            batch,
+                            lx,
+                            wy - ghh - 0.04,
+                            0.085,
+                            Vec3::new(rib_w, 0.07, 0.12),
+                            frame_dark,
+                        );
+                        place(
+                            batch,
+                            lx,
+                            wy + ghh + 0.04,
+                            0.085,
+                            Vec3::new(rib_w, 0.07, 0.12),
+                            frame_dark,
+                        );
+                        place(batch, lx, wy, 0.094, Vec3::new(0.045, wh, 0.032), mullion);
+                    }
+                    FacadeGrammar::Industrial => {
+                        // Tall steel-sash 3x3 factory grid muntins + flat header/sill.
+                        for f in [-0.17_f32, 0.17] {
+                            place(
+                                batch,
+                                lx + ww * f,
+                                wy,
+                                0.094,
+                                Vec3::new(0.038, wh, 0.030),
+                                mullion,
+                            );
+                            place(
+                                batch,
+                                lx,
+                                wy + wh * f,
+                                0.094,
+                                Vec3::new(ww, 0.038, 0.030),
+                                mullion,
+                            );
+                        }
+                        place(
+                            batch,
+                            lx,
+                            wy - ghh - 0.07,
+                            0.10,
+                            Vec3::new(ww + 0.22, 0.11, 0.16),
+                            sill,
+                        );
+                        place(
+                            batch,
+                            lx,
+                            wy + ghh + 0.09,
+                            0.10,
+                            Vec3::new(ww + 0.26, 0.15, 0.17),
+                            color([0.48, 0.48, 0.46], 1.0),
+                        );
+                    }
+                    FacadeGrammar::ArtDeco => {
+                        // Dark recessed spandrel tying vertical windows + projecting vertical piers.
+                        if st >= 1 && st + 1 < storeys {
+                            place(
+                                batch,
+                                lx,
+                                fy + storey_h,
+                                0.052,
+                                Vec3::new(ww + 0.04, (storey_h - wh).max(0.25), 0.07),
+                                spandrel,
+                            );
+                        }
+                        for ps in [-ghw - 0.16, ghw + 0.16] {
+                            place(
+                                batch,
+                                lx + ps,
+                                wy,
+                                0.075,
+                                Vec3::new(0.18, storey_h, 0.14),
+                                sill,
+                            );
+                        }
+                        place(batch, lx, wy, 0.094, Vec3::new(0.045, wh, 0.032), mullion);
+                    }
+                    FacadeGrammar::TimberCraft => {
+                        place(
+                            batch,
+                            lx,
+                            wy + wh * 0.12,
+                            0.094,
+                            Vec3::new(ww, 0.052, 0.032),
+                            mullion,
+                        );
+                        place(batch, lx, wy, 0.094, Vec3::new(0.050, wh, 0.032), mullion);
+                        if genre == ArchitecturalGenre::MachiyaTimber && st == 0 {
+                            for ki in -2..=2 {
+                                place(
+                                    batch,
+                                    lx + ki as f32 * (ww * 0.18),
+                                    wy,
+                                    0.105,
+                                    Vec3::new(0.032, wh, 0.032),
+                                    frame_dark,
+                                );
+                            }
+                        }
+                        place(
+                            batch,
+                            lx,
+                            wy - ghh - 0.07,
+                            0.105,
+                            Vec3::new(ww + 0.26, 0.10, 0.18),
+                            sill,
+                        );
+                        place(
+                            batch,
+                            lx,
+                            wy + ghh + 0.08,
+                            0.105,
+                            Vec3::new(ww + 0.26, 0.11, 0.17),
+                            sill,
+                        );
+                    }
+                    FacadeGrammar::HistoricClassical => {
+                        place(
+                            batch,
+                            lx,
+                            wy + wh * 0.06,
+                            0.094,
+                            Vec3::new(ww, 0.055, 0.032),
+                            mullion,
+                        );
+                        place(batch, lx, wy, 0.094, Vec3::new(0.052, wh, 0.032), mullion);
+                        place(
+                            batch,
+                            lx,
+                            wy - ghh - 0.08,
+                            0.11,
+                            Vec3::new(ww + 0.30, 0.12, 0.20),
+                            sill,
+                        );
+                        place(
+                            batch,
+                            lx,
+                            wy + ghh + 0.10,
+                            0.11,
+                            Vec3::new(ww + 0.28, 0.14, 0.19),
+                            sill,
+                        );
+                    }
+                }
+                // Cantilevered stone & wrought-iron Juliet balconies strictly on historic styles.
+                let balcony = grammar == FacadeGrammar::HistoricClassical
+                    && st >= 1
+                    && storeys >= 3
+                    && (c as usize + st as usize).is_multiple_of(2)
+                    && (is_front || side == 0 || side == 2);
+                if balcony {
+                    let by = fy + 0.22;
+                    let bw = ww + 0.48;
+                    let bd = 0.62;
+                    place(batch, lx, by, bd * 0.5, Vec3::new(bw, 0.12, bd), sill);
+                    place(
+                        batch,
+                        lx,
+                        by + 0.86,
+                        bd - 0.04,
+                        Vec3::new(bw, 0.06, 0.06),
+                        iron,
+                    );
+                    for s_end in [-bw * 0.48, bw * 0.48] {
+                        place(
+                            batch,
+                            lx + s_end,
+                            by + 0.86,
+                            bd * 0.5,
+                            Vec3::new(0.06, 0.06, bd),
+                            iron,
+                        );
+                    }
+                    for bi in 0..=4 {
+                        let bx = lx - bw * 0.46 + bw * 0.92 * (bi as f32 / 4.0);
+                        place(
+                            batch,
+                            bx,
+                            by + 0.44,
+                            bd - 0.04,
+                            Vec3::new(0.045, 0.82, 0.045),
+                            iron,
+                        );
+                    }
+                }
             }
         }
     }
@@ -517,8 +1252,9 @@ fn draw_gable_roof(
     let ey = eave_y - ridge_h * (ov_z / rd.max(0.5));
     let ry = eave_y + ridge_h;
     let slope_len = rd.hypot(ridge_h).max(0.1);
-    let v_pos = (rrot * Vec3::new(0.0, ridge_h, -rd)) / slope_len;
-    let v_neg = (rrot * Vec3::new(0.0, ridge_h, rd)) / slope_len;
+    // Down-slope v vectors match `surfaces.rs` wgpu UV orientation (`v12a`).
+    let v_pos = (rrot * Vec3::new(0.0, -ridge_h, rd)) / slope_len;
+    let v_neg = (rrot * Vec3::new(0.0, -ridge_h, -rd)) / slope_len;
     projected_quad(
         batch,
         [
@@ -554,7 +1290,7 @@ fn draw_gable_roof(
             pt(rw, ry, 0.0),
         ],
         -rz,
-        Vec3::Y,
+        Vec3::NEG_Y,
         wall_tint,
         wall_surface,
     );
@@ -567,31 +1303,43 @@ fn draw_gable_roof(
             pt(-rw, ry, 0.0),
         ],
         rz,
-        Vec3::Y,
+        Vec3::NEG_Y,
         wall_tint,
         wall_surface,
     );
+    batch.surface_oriented_box(
+        pt(0.0, ry + 0.03, 0.0),
+        Vec3::new((rw + ov_x) * 2.0, 0.10, 0.22),
+        rrot,
+        mul_tint(roof_tint, 0.62),
+     Surface::Slate,);
     let side_sign = if (h >> 12) & 1 == 0 { 1.0_f32 } else { -1.0 };
     let cx = side_sign * (rw * 0.45);
     let cz = -rd * 0.36;
     let stack_h = ridge_h + 0.95;
-    batch.oriented_box(
+    draw_box_projected(
+        batch,
         pt(cx, eave_y + stack_h * 0.5, cz),
+        rrot,
         Vec3::new(0.62, stack_h, 0.62),
-        rrot,
-        color([0.54, 0.31, 0.25], 1.0),
+        color([0.72, 0.54, 0.46], 1.0),
+        Surface::MillBrick,
     );
-    batch.oriented_box(
+    draw_box_projected(
+        batch,
         pt(cx, eave_y + stack_h + 0.07, cz),
-        Vec3::new(0.76, 0.14, 0.76),
         rrot,
-        color([0.70, 0.69, 0.64], 1.0),
+        Vec3::new(0.76, 0.14, 0.76),
+        color([0.78, 0.76, 0.71], 1.0),
+        Surface::ResidentialLimestone,
     );
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_flat_parapet_roof(
     batch: &mut Batch,
+    imports: &mut Vec<ImportedFixture>,
+    use_glb_hvac: bool,
     center: Vec3,
     rot: Quat,
     hw: f32,
@@ -617,47 +1365,328 @@ fn draw_flat_parapet_roof(
     );
     let t = 0.28_f32;
     let py = roof_y + parapet_h * 0.5;
-    batch.oriented_box(
+    draw_box_projected(
+        batch,
         pt(0.0, py, hd - t * 0.5),
-        Vec3::new(hw * 2.0 + 0.16, parapet_h, t),
         rot,
+        Vec3::new(hw * 2.0 + 0.16, parapet_h, t),
         trim_tint,
+        Surface::ResidentialLimestone,
     );
-    batch.oriented_box(
+    draw_box_projected(
+        batch,
         pt(0.0, py, -hd + t * 0.5),
+        rot,
         Vec3::new(hw * 2.0 + 0.16, parapet_h, t),
-        rot,
         trim_tint,
+        Surface::ResidentialLimestone,
     );
-    batch.oriented_box(
+    draw_box_projected(
+        batch,
         pt(hw - t * 0.5, py, 0.0),
-        Vec3::new(t, parapet_h, hd * 2.0),
         rot,
+        Vec3::new(t, parapet_h, hd * 2.0),
         trim_tint,
+        Surface::ResidentialLimestone,
     );
-    batch.oriented_box(
+    draw_box_projected(
+        batch,
         pt(-hw + t * 0.5, py, 0.0),
-        Vec3::new(t, parapet_h, hd * 2.0),
         rot,
+        Vec3::new(t, parapet_h, hd * 2.0),
         trim_tint,
+        Surface::ResidentialLimestone,
     );
+    if hw >= 2.2 && hd >= 2.0 && (hw < 3.4 || hd < 3.0) && use_glb_hvac {
+        let sx = if (h >> 15) & 1 == 0 { 0.30 } else { -0.30 };
+        let hvac_rot =
+            rot * Quat::from_rotation_y(if (h >> 25) & 1 == 0 { 0.0 } else { FRAC_PI_2 });
+        imports.push(ImportedFixture {
+            path: "kits/models/courtyard-condenser.glb",
+            pose: Transform::from_translation(pt(hw * sx, roof_y + 0.02, -hd * 0.22))
+                .with_rotation(hvac_rot),
+        });
+    }
     if hw >= 3.4 && hd >= 3.0 {
         let sx = if (h >> 15) & 1 == 0 { 0.34 } else { -0.34 };
-        batch.oriented_box(
-            pt(hw * sx, roof_y + 0.52, -hd * 0.25),
-            Vec3::new(1.55, 1.04, 1.25),
+        let jz = if (h >> 22) & 1 == 0 { -0.24_f32 } else { 0.20 };
+        draw_box_projected(
+            batch,
+            pt(hw * sx, roof_y + 0.92, hd * jz),
             rot,
-            color([0.62, 0.65, 0.67], 1.0),
+            Vec3::new(2.05, 1.84, 1.65),
+            color([0.64, 0.63, 0.60], 1.0),
+            Surface::Concrete,
+        );
+        draw_box_projected(
+            batch,
+            pt(hw * sx, roof_y + 1.88, hd * jz),
+            rot,
+            Vec3::new(2.25, 0.14, 1.85),
+            color([0.42, 0.44, 0.47], 1.0),
+            Surface::Sheet,
+        );
+        batch.surface_oriented_box(
+            pt(hw * sx, roof_y + 0.80, hd * jz + 0.84),
+            Vec3::new(0.76, 1.56, 0.06),
+            rot,
+            color([0.22, 0.24, 0.27], 1.0),
+         Surface::ResidentialLimestone,);
+        let hvac_z = hd * (-jz * 1.12);
+        let hvac_rot =
+            rot * Quat::from_rotation_y(if (h >> 25) & 1 == 0 { 0.0 } else { FRAC_PI_2 });
+        for (hi, hx) in [-hw * 0.36, -hw * 0.10].into_iter().enumerate() {
+            if hi == 1 && (h >> 27) & 3 == 0 {
+                continue;
+            }
+            let hp = pt(-hx * sx.signum(), roof_y + 0.02, hvac_z);
+            if use_glb_hvac {
+                imports.push(ImportedFixture {
+                    path: "kits/models/courtyard-condenser.glb",
+                    pose: Transform::from_translation(hp).with_rotation(hvac_rot),
+                });
+            } else {
+                batch.surface_oriented_box(
+                    hp + Vec3::Y * 0.36,
+                    Vec3::new(0.92, 0.72, 0.78),
+                    hvac_rot,
+                    color([0.52, 0.55, 0.58], 1.0),
+                 Surface::ResidentialLimestone,);
+                batch.surface_oriented_box(
+                    hp + Vec3::Y * 0.74,
+                    Vec3::new(0.62, 0.06, 0.62),
+                    hvac_rot,
+                    color([0.22, 0.24, 0.26], 1.0),
+                 Surface::ResidentialLimestone,);
+            }
+        }
+        let sw = (hw * 0.55).clamp(1.2, 2.6);
+        let sd = (hd * 0.42).clamp(1.0, 2.1);
+        batch.surface_oriented_box(
+            pt(0.0, roof_y + 0.20, 0.08),
+            Vec3::new(sw + 0.16, 0.28, sd + 0.16),
+            rot,
+            color([0.24, 0.26, 0.29], 1.0),
+         Surface::ResidentialLimestone,);
+        let sy = roof_y + 0.355;
+        let sp = |x: f32, z: f32| pt(x, sy, 0.08 + z);
+        projected_quad(
+            batch,
+            [
+                sp(-sw * 0.5, sd * 0.5),
+                sp(sw * 0.5, sd * 0.5),
+                sp(sw * 0.5, -sd * 0.5),
+                sp(-sw * 0.5, -sd * 0.5),
+            ],
+            rot * Vec3::X,
+            -(rot * Vec3::Z),
+            color([0.11, 0.17, 0.24], 1.0),
+            Surface::FacadeGlass,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_roof_railing(batch: &mut Batch, center: Vec3, rot: Quat, hw: f32, hd: f32, roof_y: f32) {
+    let iron = color([0.18, 0.20, 0.23], 1.0);
+    let rx = (hw - 0.16).max(0.4);
+    let rz = (hd - 0.16).max(0.4);
+    let top_y = roof_y + 1.02;
+    let mid_y = roof_y + 0.56;
+    for ry in [mid_y, top_y] {
+        batch.surface_oriented_box(
+            center + rot * Vec3::new(0.0, ry, -rz),
+            Vec3::new(rx * 2.0, 0.07, 0.07),
+            rot,
+            iron,
+         Surface::Sheet,);
+        batch.surface_oriented_box(
+            center + rot * Vec3::new(0.0, ry, rz),
+            Vec3::new(rx * 2.0, 0.07, 0.07),
+            rot,
+            iron,
+         Surface::Sheet,);
+        batch.surface_oriented_box(
+            center + rot * Vec3::new(-rx, ry, 0.0),
+            Vec3::new(0.07, 0.07, rz * 2.0),
+            rot,
+            iron,
+         Surface::Sheet,);
+        batch.surface_oriented_box(
+            center + rot * Vec3::new(rx, ry, 0.0),
+            Vec3::new(0.07, 0.07, rz * 2.0),
+            rot,
+            iron,
+         Surface::Sheet,);
+    }
+    let posts_x = ((rx * 2.0) / 2.8).round().max(2.0) as i32;
+    for i in 0..=posts_x {
+        let px = -rx + (rx * 2.0) * (i as f32 / posts_x as f32);
+        for sz in [-rz, rz] {
+            batch.surface_oriented_box(
+                center + rot * Vec3::new(px, roof_y + 0.52, sz),
+                Vec3::new(0.07, 1.02, 0.07),
+                rot,
+                iron,
+             Surface::Sheet,);
+        }
+    }
+    let posts_z = ((rz * 2.0) / 2.8).round().max(2.0) as i32;
+    for j in 1..posts_z {
+        let pz = -rz + (rz * 2.0) * (j as f32 / posts_z as f32);
+        for sx in [-rx, rx] {
+            batch.surface_oriented_box(
+                center + rot * Vec3::new(sx, roof_y + 0.52, pz),
+                Vec3::new(0.07, 1.02, 0.07),
+                rot,
+                iron,
+             Surface::Sheet,);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_front_stoop(
+    batch: &mut Batch,
+    center: Vec3,
+    rot: Quat,
+    front_z: f32,
+    base_y: f32,
+    trim_tint: Tint,
+) {
+    let rail = color([0.16, 0.18, 0.21], 1.0);
+    // Landing + 3 stepped limestone treads projecting gently outward toward `-Z`.
+    for (si, (dz, h, w)) in [
+        (-0.50_f32, 0.62_f32, 1.95_f32),
+        (-0.98, 0.44, 1.72),
+        (-1.28, 0.28, 1.72),
+        (-1.56, 0.14, 1.72),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let depth = if si == 0 { 0.96 } else { 0.30 };
+        draw_box_projected(
+            batch,
+            center + rot * Vec3::new(0.0, base_y + h * 0.5, front_z + dz),
+            rot,
+            Vec3::new(w, h, depth),
+            trim_tint,
+            Surface::TowerDressedStone,
+        );
+    }
+    for side in [-0.84_f32, 0.84] {
+        batch.surface_oriented_box(
+            center + rot * Vec3::new(side, base_y + 0.88, front_z - 0.86),
+            Vec3::new(0.07, 0.07, 1.48),
+            rot,
+            rail,
+         Surface::Sheet,);
+        for pz in [-0.28_f32, -1.52] {
+            batch.surface_oriented_box(
+                center + rot * Vec3::new(side, base_y + 0.50, front_z + pz),
+                Vec3::new(0.07, 0.84, 0.07),
+                rot,
+                rail,
+             Surface::Sheet,);
+        }
+    }
+}
+
+fn emit_courtyard_tree(
+    _batch: &mut Batch,
+    _pos: Vec3,
+    _rot: Quat,
+    _scale: f32,
+    _kit: &super::Kit,
+    _lod: Lod,
+) {
+    // Mature GPU-instanced deciduous birches & elms are spawned in `outdoors.rs` (`v11b`).
+}
+
+struct NgSinks<'a> {
+    batch: &'a mut Batch,
+    bulbs: &'a mut Batch,
+    imports: &'a mut Vec<ImportedFixture>,
+    use_glb_hvac: bool,
+    genre: ArchitecturalGenre,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_volume_box(
+    sinks: &mut NgSinks<'_>,
+    center: Vec3,
+    rot: Quat,
+    hw: f32,
+    hd: f32,
+    y0: f32,
+    storeys: u32,
+    storey_h: f32,
+    front_side: usize,
+    use_kind: ParcelUse,
+    st: &GenreStyle,
+    wall_tint: Tint,
+    trim_tint: Tint,
+    accent_tint: Tint,
+    parapet_roof: bool,
+    skip_sides: u8,
+    h: u64,
+) -> f32 {
+    let eave_y = y0 + storeys as f32 * storey_h;
+    draw_wall_box_projected(
+        sinks.batch,
+        center,
+        rot,
+        hw,
+        hd,
+        y0,
+        eave_y,
+        wall_tint,
+        st.wall_surface,
+    );
+    draw_facade_openings(
+        sinks.batch,
+        center,
+        rot,
+        hw,
+        hd,
+        y0,
+        storeys,
+        storey_h,
+        front_side,
+        use_kind,
+        sinks.genre,
+        trim_tint,
+        accent_tint,
+        skip_sides,
+        h,
+        sinks.bulbs,
+    );
+    if parapet_roof {
+        draw_flat_parapet_roof(
+            sinks.batch,
+            sinks.imports,
+            sinks.use_glb_hvac,
+            center,
+            rot,
+            hw,
+            hd,
+            eave_y,
+            0.46,
+            trim_tint,
+            h,
+        );
+    }
+    eave_y
 }
 
 pub(super) fn emit_non_grid_buildings(
     geom: &mut ChunkGeometry,
     region: &RegionalWorld,
     coord: ChunkCoord,
-    _lod: Lod,
+    lod: Lod,
     pinned_legacy: Option<Point>,
+    kit: &super::Kit,
 ) {
     let origin = coord.origin();
     let ox = f64::from(origin.x);
@@ -668,6 +1697,9 @@ pub(super) fn emit_non_grid_buildings(
         if pinned_legacy.is_some_and(|id| region.non_grid_building_overlaps_legacy(&b, id)) {
             continue;
         }
+        if b.use_kind == ParcelUse::PocketPark {
+            continue;
+        }
         let cx = (b.obb.center[0] - ox) as f32;
         let cz = (b.obb.center[1] - oz) as f32;
         let base_y = geom
@@ -676,84 +1708,1047 @@ pub(super) fn emit_non_grid_buildings(
             .map_or(0.0, |r| terrain_surface_y(r, cx, cz))
             + 0.032;
         let center = Vec3::new(cx, 0.0, cz);
-        let rot = Quat::from_rotation_y(-(b.obb.angle_rad as f32));
-        let hw = b.obb.half_extents[0] as f32;
-        let hd = b.obb.half_extents[1] as f32;
+        // Canonicalize local OBB basis so `front_side == 3` (`-Z`) across all 4 street headings
+        // (`v12c`), activating compound L/U wings, stoops, rear ells, civic porticos & porches everywhere.
+        let (rot, hw, hd, front_side, party_sides) = {
+            let raw_rot = Quat::from_rotation_y(-(b.obb.angle_rad as f32));
+            let raw_hw = b.obb.half_extents[0] as f32;
+            let raw_hd = b.obb.half_extents[1] as f32;
+            let remap = |m: u8, map: [usize; 4]| -> u8 {
+                let mut out = 0u8;
+                for (ns, os) in map.into_iter().enumerate() {
+                    if (m & (1 << os)) != 0 {
+                        out |= 1 << ns;
+                    }
+                }
+                out
+            };
+            match b.front_side {
+                0 => (
+                    raw_rot * Quat::from_rotation_y(-FRAC_PI_2),
+                    raw_hd,
+                    raw_hw,
+                    3usize,
+                    remap(b.party_sides, [2, 3, 1, 0]),
+                ),
+                1 => (
+                    raw_rot * Quat::from_rotation_y(FRAC_PI_2),
+                    raw_hd,
+                    raw_hw,
+                    3usize,
+                    remap(b.party_sides, [3, 2, 0, 1]),
+                ),
+                2 => (
+                    raw_rot * Quat::from_rotation_y(std::f32::consts::PI),
+                    raw_hw,
+                    raw_hd,
+                    3usize,
+                    remap(b.party_sides, [1, 0, 3, 2]),
+                ),
+                _ => (raw_rot, raw_hw, raw_hd, 3usize, b.party_sides),
+            }
+        };
         let h = b.style_hash;
         let storeys = u32::from(b.storeys.max(1));
-        let front_side = usize::from(b.front_side);
-        let batch = &mut geom.foundation;
-
-        let plinth_h = 0.28 + relief_skirt;
-        batch.oriented_box(
-            center + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
-            Vec3::new(hw * 2.0 + 0.14, plinth_h, hd * 2.0 + 0.14),
-            rot,
-            color([0.46, 0.46, 0.44], 1.0),
-        );
-        let wall_y0 = base_y + 0.24;
-
-        if b.use_kind == ParcelUse::PocketPark {
-            continue;
-        }
         let st = genre_style(&b);
         let wall_tint = color(st.wall_rgb, 1.0);
+        let wing_tint = color(
+            [
+                (st.wall_rgb[0] * 0.94).clamp(0.0, 1.0),
+                (st.wall_rgb[1] * 0.94).clamp(0.0, 1.0),
+                (st.wall_rgb[2] * 0.94).clamp(0.0, 1.0),
+            ],
+            1.0,
+        );
         let roof_tint = color(st.roof_rgb, 1.0);
         let trim_tint = color(st.trim_rgb, 1.0);
         let accent_tint = color(st.accent_rgb, 1.0);
-        let storey_h = datum_storey_height(&b);
-        let eave_y = wall_y0 + storeys as f32 * storey_h;
+        let jitter_sh = (((h >> 19) & 0x1f) as f32 / 31.0 - 0.5) * 0.16;
+        let storey_h = (datum_storey_height(&b) + jitter_sh).clamp(2.62, 3.30);
+        let wall_y0 = base_y + 0.24;
+        let plinth_h = 0.28 + relief_skirt;
+        let patio_tint = color([0.82, 0.78, 0.72], 1.0);
+        let court_lawn = color([0.73, 0.75, 0.71], 1.0);
+        let plinth_tint = color([0.62, 0.61, 0.58], 1.0);
+        let f_dir = match front_side {
+            0 => Vec3::X,
+            1 => -Vec3::X,
+            2 => Vec3::Z,
+            _ => -Vec3::Z,
+        };
+        let r_dir = Vec3::new(-f_dir.z, 0.0, f_dir.x);
+        let to_world = |lx: f32, ly: f32, lz: f32| center + rot * Vec3::new(lx, ly, lz);
 
-        draw_wall_box_projected(
-            batch,
+        let mut sinks = NgSinks {
+            batch: &mut geom.foundation,
+            bulbs: &mut geom.lamp_bulbs,
+            imports: &mut geom.outdoor_imports,
+            use_glb_hvac: geom.habitat_trees && lod != Lod::Far,
+            genre: b.identity.genre,
+        };
+        match b.typology {
+            NonGridTypology::SteppedPodiumTower if storeys >= 4 && hw >= 4.4 && hd >= 4.2 => {
+                // Full-lot `2F` glazed commercial podium + setback tower shaft + OG-style iron roof rail + crown.
+                draw_box_projected(
+                    sinks.batch,
+                    center + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                    rot,
+                    Vec3::new(hw * 2.0 + 0.10, plinth_h, hd * 2.0 + 0.10),
+                    plinth_tint,
+                    Surface::TowerDressedStone,
+                );
+                let pod_st = if storeys >= 8 { 2 } else { 1 }.max(2);
+                let pod_y = emit_volume_box(
+                    &mut sinks,
+                    center,
+                    rot,
+                    hw,
+                    hd,
+                    wall_y0,
+                    pod_st,
+                    storey_h + 0.18,
+                    front_side,
+                    ParcelUse::Commercial,
+                    &st,
+                    wall_tint,
+                    trim_tint,
+                    accent_tint,
+                    true,
+                    party_sides,
+                    h,
+                );
+                // Crisp projecting podium cornice terrace ledge.
+                sinks.batch.surface_oriented_box(
+                    center + Vec3::Y * (pod_y + 0.14),
+                    Vec3::new(hw * 2.0 + 0.58, 0.32, hd * 2.0 + 0.58),
+                    rot,
+                    trim_tint,
+                 Surface::ResidentialLimestone,);
+                let tw = (hw * 0.74).max(3.2);
+                let td = (hd * 0.74).max(3.0);
+                let shaft_st = storeys.saturating_sub(pod_st).max(2);
+                let shaft_y = emit_volume_box(
+                    &mut sinks,
+                    center,
+                    rot,
+                    tw,
+                    td,
+                    pod_y + 0.24,
+                    shaft_st,
+                    storey_h,
+                    front_side,
+                    ParcelUse::Residential,
+                    &st,
+                    wing_tint,
+                    trim_tint,
+                    accent_tint,
+                    true,
+                    0,
+                    h ^ 0x55,
+                );
+                emit_roof_railing(sinks.batch, center, rot, tw, td, shaft_y + 0.42);
+                if storeys >= 6 && tw >= 3.8 && td >= 3.5 {
+                    let cw = tw * 0.54;
+                    let cd = td * 0.54;
+                    let crown_h = 2.45;
+                    let crown_tint = if (h >> 25).is_multiple_of(2) {
+                        color([0.32, 0.44, 0.42], 1.0) // muted patinated copper
+                    } else {
+                        roof_tint
+                    };
+                    draw_wall_box_projected(
+                        sinks.batch,
+                        center,
+                        rot,
+                        cw,
+                        cd,
+                        shaft_y + 0.26,
+                        shaft_y + 0.26 + crown_h,
+                        trim_tint,
+                        st.wall_surface,
+                    );
+                    draw_flat_parapet_roof(
+                        sinks.batch,
+                        sinks.imports,
+                        sinks.use_glb_hvac,
+                        center,
+                        rot,
+                        cw,
+                        cd,
+                        shaft_y + 0.26 + crown_h,
+                        0.34,
+                        crown_tint,
+                        h ^ 0xaa,
+                    );
+                }
+            }
+            NonGridTypology::CornerAnchor => {
+                draw_box_projected(
+                    sinks.batch,
+                    center + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                    rot,
+                    Vec3::new(hw * 2.0 + 0.10, plinth_h, hd * 2.0 + 0.10),
+                    plinth_tint,
+                    Surface::TowerDressedStone,
+                );
+                let eave_y = emit_volume_box(
+                    &mut sinks,
+                    center,
+                    rot,
+                    hw,
+                    hd,
+                    wall_y0,
+                    storeys,
+                    storey_h,
+                    front_side,
+                    ParcelUse::Commercial,
+                    &st,
+                    wall_tint,
+                    trim_tint,
+                    accent_tint,
+                    false,
+                    party_sides,
+                    h,
+                );
+                let anchor_genre = if (h >> 22).is_multiple_of(2) {
+                    ArchitecturalGenre::BeauxArtsHaussmann
+                } else {
+                    ArchitecturalGenre::ArtDeco
+                };
+                emit_genre_roof_and_motifs(
+                    sinks.batch,
+                    sinks.imports,
+                    sinks.use_glb_hvac,
+                    center,
+                    rot,
+                    hw,
+                    hd,
+                    wall_y0,
+                    eave_y,
+                    storeys,
+                    storey_h,
+                    front_side,
+                    anchor_genre,
+                    b.identity.adaptive_reuse,
+                    &st,
+                    wall_tint,
+                    roof_tint,
+                    trim_tint,
+                    accent_tint,
+                    h,
+                );
+                // Proud corner turret/belvedere framing the avenue intersection.
+                if hw >= 4.2 && hd >= 4.0 && storeys >= 4 {
+                    let side_x = if (h >> 26).is_multiple_of(2) {
+                        1.0_f32
+                    } else {
+                        -1.0
+                    };
+                    let p_off = rot * (f_dir * (hd - 1.95) + r_dir * side_x * (hw - 1.95));
+                    let pc = center + Vec3::new(p_off.x, 0.0, p_off.z);
+                    let ph = 1.65;
+                    draw_wall_box_projected(
+                        sinks.batch,
+                        pc,
+                        rot,
+                        1.92,
+                        1.92,
+                        eave_y - 0.1,
+                        eave_y + ph,
+                        wall_tint,
+                        st.wall_surface,
+                    );
+                    let cap_b = [
+                        pc + rot * Vec3::new(-2.12, eave_y + ph, -2.12),
+                        pc + rot * Vec3::new(-2.12, eave_y + ph, 2.12),
+                        pc + rot * Vec3::new(2.12, eave_y + ph, 2.12),
+                        pc + rot * Vec3::new(2.12, eave_y + ph, -2.12),
+                    ];
+                    let cap_t = [
+                        pc + rot * Vec3::new(-0.35, eave_y + ph + 1.9, -0.35),
+                        pc + rot * Vec3::new(-0.35, eave_y + ph + 1.9, 0.35),
+                        pc + rot * Vec3::new(0.35, eave_y + ph + 1.9, 0.35),
+                        pc + rot * Vec3::new(0.35, eave_y + ph + 1.9, -0.35),
+                    ];
+                    draw_projected_prism(sinks.batch, cap_b, cap_t, roof_tint, st.roof_surface);
+                }
+            }
+            NonGridTypology::PerimeterL if front_side == 3 && hw >= 4.6 && hd >= 4.2 => {
+                // Flush streetfront main bar + perpendicular rear wing wrapping a sheltered corner patio & tree.
+                let bar_hd = hd * 0.56;
+                let bar_c = to_world(0.0, 0.0, -hd + bar_hd);
+                let wing_side = if (h >> 17).is_multiple_of(2) {
+                    -1.0_f32
+                } else {
+                    1.0
+                };
+                let wing_hw = hw * 0.45;
+                let wing_hd = hd - bar_hd + 0.15;
+                let wing_c = to_world(wing_side * (hw - wing_hw), 0.0, hd - wing_hd);
+                for (wc, whw, whd) in [(bar_c, hw, bar_hd), (wing_c, wing_hw, wing_hd)] {
+                    draw_box_projected(
+                        sinks.batch,
+                        wc + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                        rot,
+                        Vec3::new(whw * 2.0 + 0.08, plinth_h, whd * 2.0 + 0.08),
+                        plinth_tint,
+                        Surface::TowerDressedStone,
+                    );
+                }
+                let eave_main = emit_volume_box(
+                    &mut sinks,
+                    bar_c,
+                    rot,
+                    hw,
+                    bar_hd,
+                    wall_y0,
+                    storeys,
+                    storey_h,
+                    3,
+                    b.use_kind,
+                    &st,
+                    wall_tint,
+                    trim_tint,
+                    accent_tint,
+                    false,
+                    party_sides,
+                    h,
+                );
+                emit_genre_roof_and_motifs(
+                    sinks.batch,
+                    sinks.imports,
+                    sinks.use_glb_hvac,
+                    bar_c,
+                    rot,
+                    hw,
+                    bar_hd,
+                    wall_y0,
+                    eave_main,
+                    storeys,
+                    storey_h,
+                    3,
+                    b.identity.genre,
+                    b.identity.adaptive_reuse,
+                    &st,
+                    wall_tint,
+                    roof_tint,
+                    trim_tint,
+                    accent_tint,
+                    h,
+                );
+                let wing_st = storeys.saturating_sub(1).max(2);
+                let wing_skip = (1 << 3)
+                    | if wing_side > 0.0 {
+                        party_sides & 1
+                    } else {
+                        party_sides & 2
+                    };
+                emit_volume_box(
+                    &mut sinks,
+                    wing_c,
+                    rot,
+                    wing_hw,
+                    wing_hd,
+                    wall_y0,
+                    wing_st,
+                    storey_h,
+                    3,
+                    ParcelUse::Residential,
+                    &st,
+                    wing_tint,
+                    trim_tint,
+                    accent_tint,
+                    true,
+                    wing_skip,
+                    h ^ 0x31,
+                );
+                // Sheltered rear patio nook + lush garden tree.
+                let nook_hw = (hw - wing_hw).max(1.2);
+                let nook_hd = (hd - bar_hd).max(1.2);
+                let nook_c = to_world(-wing_side * (hw - nook_hw), base_y + 0.02, hd - nook_hd);
+                draw_box_projected(
+                    sinks.batch,
+                    nook_c,
+                    rot,
+                    Vec3::new(nook_hw * 1.90, 0.04, nook_hd * 1.90),
+                    patio_tint,
+                    Surface::CornerClaySetts,
+                );
+                draw_box_projected(
+                    sinks.batch,
+                    nook_c + Vec3::Y * 0.02,
+                    rot,
+                    Vec3::new(nook_hw * 1.38, 0.03, nook_hd * 1.38),
+                    court_lawn,
+                    Surface::CutTurf,
+                );
+                super::site_frontage::emit_layered_shrub(
+                    sinks.batch,
+                    nook_c + rot * Vec3::new(nook_hw * 0.35, 0.04, -nook_hd * 0.30),
+                    0.56,
+                );
+                if nook_hw >= 2.2 && nook_hd >= 2.0 {
+                    emit_courtyard_tree(
+                        &mut geom.decor,
+                        nook_c + Vec3::Y * 0.05,
+                        rot,
+                        0.62,
+                        kit,
+                        lod,
+                    );
+                }
+            }
+            NonGridTypology::PerimeterU if front_side == 3 && hw >= 5.8 && hd >= 4.4 => {
+                // Flush streetfront bar + twin flanking rear wings embracing a private green courtyard.
+                let bar_hd = hd * 0.48;
+                let bar_c = to_world(0.0, 0.0, -hd + bar_hd);
+                let wing_hw = hw * 0.31;
+                let wing_hd = hd - bar_hd + 0.15;
+                let left_c = to_world(-hw + wing_hw, 0.0, hd - wing_hd);
+                let right_c = to_world(hw - wing_hw, 0.0, hd - wing_hd);
+                for (wc, whw, whd) in [
+                    (bar_c, hw, bar_hd),
+                    (left_c, wing_hw, wing_hd),
+                    (right_c, wing_hw, wing_hd),
+                ] {
+                    draw_box_projected(
+                        sinks.batch,
+                        wc + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                        rot,
+                        Vec3::new(whw * 2.0 + 0.08, plinth_h, whd * 2.0 + 0.08),
+                        plinth_tint,
+                        Surface::TowerDressedStone,
+                    );
+                }
+                let eave_main = emit_volume_box(
+                    &mut sinks,
+                    bar_c,
+                    rot,
+                    hw,
+                    bar_hd,
+                    wall_y0,
+                    storeys,
+                    storey_h,
+                    3,
+                    b.use_kind,
+                    &st,
+                    wall_tint,
+                    trim_tint,
+                    accent_tint,
+                    false,
+                    party_sides,
+                    h,
+                );
+                emit_genre_roof_and_motifs(
+                    sinks.batch,
+                    sinks.imports,
+                    sinks.use_glb_hvac,
+                    bar_c,
+                    rot,
+                    hw,
+                    bar_hd,
+                    wall_y0,
+                    eave_main,
+                    storeys,
+                    storey_h,
+                    3,
+                    b.identity.genre,
+                    b.identity.adaptive_reuse,
+                    &st,
+                    wall_tint,
+                    roof_tint,
+                    trim_tint,
+                    accent_tint,
+                    h,
+                );
+                let wing_st = storeys.saturating_sub(1).max(2);
+                emit_volume_box(
+                    &mut sinks,
+                    left_c,
+                    rot,
+                    wing_hw,
+                    wing_hd,
+                    wall_y0,
+                    wing_st,
+                    storey_h,
+                    0,
+                    ParcelUse::Residential,
+                    &st,
+                    wing_tint,
+                    trim_tint,
+                    accent_tint,
+                    true,
+                    (1 << 3) | (party_sides & 2),
+                    h ^ 0x19,
+                );
+                emit_volume_box(
+                    &mut sinks,
+                    right_c,
+                    rot,
+                    wing_hw,
+                    wing_hd,
+                    wall_y0,
+                    wing_st,
+                    storey_h,
+                    1,
+                    ParcelUse::Residential,
+                    &st,
+                    wing_tint,
+                    trim_tint,
+                    accent_tint,
+                    true,
+                    (1 << 3) | (party_sides & 1),
+                    h ^ 0x47,
+                );
+                let inner_hw = (hw - wing_hw * 2.0).max(1.4);
+                let inner_hd = (hd - bar_hd).max(1.4);
+                let court_c = to_world(0.0, base_y + 0.02, hd - inner_hd);
+                draw_box_projected(
+                    sinks.batch,
+                    court_c,
+                    rot,
+                    Vec3::new(inner_hw * 1.94, 0.04, inner_hd * 1.92),
+                    patio_tint,
+                    Surface::CornerClaySetts,
+                );
+                draw_box_projected(
+                    sinks.batch,
+                    court_c + Vec3::Y * 0.02,
+                    rot,
+                    Vec3::new(inner_hw * 1.48, 0.03, inner_hd * 1.44),
+                    court_lawn,
+                    Surface::CutTurf,
+                );
+                for sx in [-inner_hw * 0.48, inner_hw * 0.48] {
+                    super::site_frontage::emit_layered_shrub(
+                        sinks.batch,
+                        court_c + rot * Vec3::new(sx, 0.04, inner_hd * 0.42),
+                        0.50,
+                    );
+                }
+                emit_courtyard_tree(
+                    &mut geom.decor,
+                    court_c + Vec3::Y * 0.05,
+                    rot,
+                    0.66,
+                    kit,
+                    lod,
+                );
+            }
+            NonGridTypology::RowhouseBay => {
+                // Party-wall terraced brownstone/greystone with limestone front stoop & recessed rear ell.
+                let main_hd = hd * 0.78;
+                let main_c = if front_side == 3 {
+                    to_world(0.0, 0.0, -hd + main_hd)
+                } else {
+                    center
+                };
+                draw_box_projected(
+                    sinks.batch,
+                    main_c + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                    rot,
+                    Vec3::new(hw * 2.0 + 0.04, plinth_h, main_hd * 2.0 + 0.06),
+                    plinth_tint,
+                    Surface::TowerDressedStone,
+                );
+                let eave_y = emit_volume_box(
+                    &mut sinks,
+                    main_c,
+                    rot,
+                    hw,
+                    main_hd,
+                    wall_y0 + 0.24,
+                    storeys,
+                    storey_h,
+                    front_side,
+                    ParcelUse::Residential,
+                    &st,
+                    wall_tint,
+                    trim_tint,
+                    accent_tint,
+                    false,
+                    party_sides,
+                    h,
+                );
+                let bay_roof = match (h >> 20) % 3 {
+                    0 => ArchitecturalGenre::BeauxArtsHaussmann,
+                    1 => ArchitecturalGenre::ArtsAndCrafts,
+                    _ => ArchitecturalGenre::ArtDeco,
+                };
+                emit_genre_roof_and_motifs(
+                    sinks.batch,
+                    sinks.imports,
+                    sinks.use_glb_hvac,
+                    main_c,
+                    rot,
+                    hw,
+                    main_hd,
+                    wall_y0 + 0.24,
+                    eave_y,
+                    storeys,
+                    storey_h,
+                    front_side,
+                    bay_roof,
+                    false,
+                    &st,
+                    wall_tint,
+                    roof_tint,
+                    trim_tint,
+                    accent_tint,
+                    h,
+                );
+                // Raised basement masonry rustication & protruding stone front stoop.
+                draw_box_projected(
+                    sinks.batch,
+                    main_c + Vec3::Y * (wall_y0 + 0.12),
+                    rot,
+                    Vec3::new(hw * 2.0 + 0.06, 0.34, main_hd * 2.0 + 0.06),
+                    color([0.66, 0.64, 0.60], 1.0),
+                    Surface::TowerDressedStone,
+                );
+                if front_side == 3 {
+                    emit_front_stoop(sinks.batch, center, rot, -hd, base_y, trim_tint);
+                    let ell_hw = hw * 0.58;
+                    let ell_hd = (hd - main_hd + 0.15).max(1.0);
+                    let ell_side = if (h >> 14).is_multiple_of(2) {
+                        -1.0_f32
+                    } else {
+                        1.0
+                    };
+                    let ell_c = to_world(ell_side * (hw - ell_hw), 0.0, hd - ell_hd);
+                    emit_volume_box(
+                        &mut sinks,
+                        ell_c,
+                        rot,
+                        ell_hw,
+                        ell_hd,
+                        wall_y0,
+                        storeys.saturating_sub(1).max(1),
+                        storey_h,
+                        2,
+                        ParcelUse::Residential,
+                        &st,
+                        wing_tint,
+                        trim_tint,
+                        accent_tint,
+                        true,
+                        1 << 3,
+                        h ^ 0x77,
+                    );
+                }
+            }
+            NonGridTypology::CivicHall => {
+                // Dressed-stone civic landmark with grand entry steps, portico pilasters & cupola lantern.
+                draw_box_projected(
+                    sinks.batch,
+                    center + Vec3::Y * (base_y + 0.24 - relief_skirt * 0.5),
+                    rot,
+                    Vec3::new(hw * 2.0 + 0.28, plinth_h + 0.24, hd * 2.0 + 0.28),
+                    trim_tint,
+                    Surface::TowerDressedStone,
+                );
+                let stone_tint = color([0.85, 0.82, 0.75], 1.0);
+                let eave_y = emit_volume_box(
+                    &mut sinks,
+                    center,
+                    rot,
+                    hw,
+                    hd,
+                    wall_y0 + 0.22,
+                    storeys,
+                    storey_h + 0.22,
+                    front_side,
+                    ParcelUse::Civic,
+                    &st,
+                    stone_tint,
+                    trim_tint,
+                    accent_tint,
+                    false,
+                    party_sides,
+                    h,
+                );
+                emit_genre_roof_and_motifs(
+                    sinks.batch,
+                    sinks.imports,
+                    sinks.use_glb_hvac,
+                    center,
+                    rot,
+                    hw,
+                    hd,
+                    wall_y0 + 0.22,
+                    eave_y,
+                    storeys,
+                    storey_h + 0.22,
+                    front_side,
+                    ArchitecturalGenre::BeauxArtsHaussmann,
+                    false,
+                    &st,
+                    stone_tint,
+                    color([0.28, 0.34, 0.40], 1.0),
+                    trim_tint,
+                    accent_tint,
+                    h,
+                );
+                if front_side == 3 && hw >= 4.5 {
+                    let col_h = (storey_h + 0.22) * 2.0;
+                    for ci in -2..=2 {
+                        let px = ci as f32 * (hw * 0.30).min(1.85);
+                        draw_box_projected(
+                            sinks.batch,
+                            to_world(px, wall_y0 + 0.22 + col_h * 0.5, -hd - 0.38),
+                            rot,
+                            Vec3::new(0.42, col_h, 0.42),
+                            color([0.83, 0.80, 0.74], 1.0),
+                            Surface::ResidentialLimestone,
+                        );
+                    }
+                    draw_box_projected(
+                        sinks.batch,
+                        to_world(0.0, wall_y0 + 0.34 + col_h, -hd - 0.36),
+                        rot,
+                        Vec3::new((hw * 1.38).min(8.4), 0.52, 0.96),
+                        trim_tint,
+                        Surface::ResidentialLimestone,
+                    );
+                }
+                // Central crowning clock cupola.
+                let cup_y = eave_y + 1.92;
+                draw_wall_box_projected(
+                    sinks.batch,
+                    center,
+                    rot,
+                    1.55,
+                    1.55,
+                    cup_y,
+                    cup_y + 2.35,
+                    stone_tint,
+                    Surface::ResidentialLimestone,
+                );
+                let cb = [
+                    to_world(-1.72, cup_y + 2.35, -1.72),
+                    to_world(-1.72, cup_y + 2.35, 1.72),
+                    to_world(1.72, cup_y + 2.35, 1.72),
+                    to_world(1.72, cup_y + 2.35, -1.72),
+                ];
+                let ct = [
+                    to_world(-0.22, cup_y + 4.25, -0.22),
+                    to_world(-0.22, cup_y + 4.25, 0.22),
+                    to_world(0.22, cup_y + 4.25, 0.22),
+                    to_world(0.22, cup_y + 4.25, -0.22),
+                ];
+                draw_projected_prism(
+                    sinks.batch,
+                    cb,
+                    ct,
+                    color([0.34, 0.48, 0.45], 1.0),
+                    Surface::Sheet,
+                );
+            }
+            NonGridTypology::DetachedLCottage if hw >= 3.8 && hd >= 3.4 => {
+                // Cozy outer-ring cross-gable L-house with covered front porch, low hedge & yard tree.
+                let main_hd = hd * 0.64;
+                let main_c = to_world(0.0, 0.0, -hd * 0.12);
+                draw_box_projected(
+                    sinks.batch,
+                    main_c + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                    rot,
+                    Vec3::new(hw * 2.0 + 0.12, plinth_h, main_hd * 2.0 + 0.12),
+                    plinth_tint,
+                    Surface::TowerDressedStone,
+                );
+                let eave_y = emit_volume_box(
+                    &mut sinks,
+                    main_c,
+                    rot,
+                    hw,
+                    main_hd,
+                    wall_y0,
+                    storeys.min(2),
+                    storey_h,
+                    front_side,
+                    ParcelUse::Residential,
+                    &st,
+                    wall_tint,
+                    trim_tint,
+                    accent_tint,
+                    false,
+                    0,
+                    h,
+                );
+                draw_gable_roof(
+                    sinks.batch,
+                    main_c,
+                    rot,
+                    hw + 0.24,
+                    main_hd + 0.24,
+                    eave_y,
+                    (main_hd * 0.56).clamp(1.3, 2.5),
+                    wall_tint,
+                    st.wall_surface,
+                    roof_tint,
+                    st.roof_surface,
+                    h,
+                );
+                // Perpendicular side rear gable wing.
+                let side = if (h >> 18).is_multiple_of(2) {
+                    -1.0_f32
+                } else {
+                    1.0
+                };
+                let whw = hw * 0.46;
+                let whd = hd * 0.44;
+                let wc = to_world(side * (hw - whw), 0.0, hd - whd);
+                let we = emit_volume_box(
+                    &mut sinks,
+                    wc,
+                    rot,
+                    whw,
+                    whd,
+                    wall_y0,
+                    1,
+                    storey_h,
+                    front_side,
+                    ParcelUse::Residential,
+                    &st,
+                    wing_tint,
+                    trim_tint,
+                    accent_tint,
+                    false,
+                    1 << 3,
+                    h ^ 0x13,
+                );
+                draw_gable_roof(
+                    sinks.batch,
+                    wc,
+                    rot * Quat::from_rotation_y(FRAC_PI_2),
+                    whd + 0.18,
+                    whw + 0.18,
+                    we,
+                    (whw * 0.52).clamp(1.1, 2.0),
+                    wing_tint,
+                    st.wall_surface,
+                    roof_tint,
+                    st.roof_surface,
+                    h ^ 0x29,
+                );
+                // Covered front porch + trimmed low garden hedge.
+                if front_side == 3 {
+                    let pz = -hd * 0.12 - main_hd - 0.85;
+                    let pw = (hw * 0.96).min(3.8);
+                    draw_box_projected(
+                        sinks.batch,
+                        to_world(0.0, base_y + 0.18, pz),
+                        rot,
+                        Vec3::new(pw, 0.28, 1.65),
+                        color([0.74, 0.68, 0.60], 1.0),
+                        Surface::DoorTimber,
+                    );
+                    draw_box_projected(
+                        sinks.batch,
+                        to_world(0.0, wall_y0 + 2.65, pz - 0.08),
+                        rot,
+                        Vec3::new(pw + 0.30, 0.16, 1.85),
+                        roof_tint,
+                        st.roof_surface,
+                    );
+                    for px in [-pw * 0.42, pw * 0.42] {
+                        sinks.batch.surface_oriented_box(
+                            to_world(px, wall_y0 + 1.38, pz - 0.68),
+                            Vec3::new(0.14, 2.55, 0.14),
+                            rot,
+                            color([0.83, 0.81, 0.76], 1.0),
+                         Surface::ResidentialLimestone,);
+                    }
+                    let hedge = color([0.22, 0.39, 0.20], 1.0);
+                    for hs in [-1.0_f32, 1.0] {
+                        sinks.batch.surface_oriented_box(
+                            to_world(hs * (hw * 0.56 + 0.55), base_y + 0.44, -hd - 2.1),
+                            Vec3::new((hw * 0.78).max(1.2), 0.78, 0.58),
+                            rot,
+                            hedge,
+                         Surface::Grass,);
+                    }
+                }
+                let tree_p = to_world(-side * (hw * 0.46), base_y + 0.04, hd * 0.54);
+                emit_courtyard_tree(&mut geom.decor, tree_p, rot, 0.70, kit, lod);
+            }
+            _ => {
+                // `StreetwallShop` or compact angled wedge infill.
+                draw_box_projected(
+                    sinks.batch,
+                    center + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+                    rot,
+                    Vec3::new(hw * 2.0 + 0.08, plinth_h, hd * 2.0 + 0.08),
+                    plinth_tint,
+                    Surface::TowerDressedStone,
+                );
+                let eave_y = emit_volume_box(
+                    &mut sinks,
+                    center,
+                    rot,
+                    hw,
+                    hd,
+                    wall_y0,
+                    storeys,
+                    storey_h,
+                    front_side,
+                    b.use_kind,
+                    &st,
+                    wall_tint,
+                    trim_tint,
+                    accent_tint,
+                    false,
+                    party_sides,
+                    h,
+                );
+                emit_genre_roof_and_motifs(
+                    sinks.batch,
+                    sinks.imports,
+                    sinks.use_glb_hvac,
+                    center,
+                    rot,
+                    hw,
+                    hd,
+                    wall_y0,
+                    eave_y,
+                    storeys,
+                    storey_h,
+                    front_side,
+                    b.identity.genre,
+                    b.identity.adaptive_reuse,
+                    &st,
+                    wall_tint,
+                    roof_tint,
+                    trim_tint,
+                    accent_tint,
+                    h,
+                );
+            }
+        }
+        let edges_here = region.non_grid_road_edges_in_chunk(coord);
+        emit_building_frontage_walk(
+            &mut geom.foundation,
+            &edges_here,
+            ox,
+            oz,
             center,
             rot,
             hw,
             hd,
-            wall_y0,
-            eave_y,
-            wall_tint,
-            st.wall_surface,
-        );
-        emit_genre_roof_and_motifs(
-            batch,
-            center,
-            rot,
-            hw,
-            hd,
-            wall_y0,
-            eave_y,
-            storeys,
-            storey_h,
+            base_y,
             front_side,
-            b.identity.genre,
-            b.identity.adaptive_reuse,
-            &st,
-            wall_tint,
-            roof_tint,
-            trim_tint,
-            accent_tint,
-            h,
+            b.typology.is_streetwall(),
         );
-        draw_facade_openings(
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_building_frontage_walk(
+    batch: &mut Batch,
+    edges: &[worldgen::regional::NonGridRoadEdge],
+    ox: f64,
+    oz: f64,
+    center: Vec3,
+    rot: Quat,
+    hw: f32,
+    hd: f32,
+    base_y: f32,
+    front_side: usize,
+    is_streetwall: bool,
+) {
+    let apron = color([0.74, 0.72, 0.67], 1.0);
+    let curb = color([0.84, 0.82, 0.77], 1.0);
+    let runner = color([0.62, 0.45, 0.35], 1.0);
+    let (yaw, span_w, depth_off) = match front_side {
+        0 => (FRAC_PI_2, hd * 2.0, hw),
+        1 => (-FRAC_PI_2, hd * 2.0, hw),
+        2 => (0.0, hw * 2.0, hd),
+        _ => (std::f32::consts::PI, hw * 2.0, hd),
+    };
+    let frot = rot * Quat::from_rotation_y(yaw);
+    let fwd = frot * Vec3::Z;
+    if is_streetwall {
+        // Flush full-width sidewalk seam apron filling the narrow setback straight to the curb
+        // with zero bulky 4-sided collar or awkward skinny bridge across neighbors (`v11a`/`v12d`).
+        let start_local = center + frot * Vec3::new(0.0, 0.0, depth_off);
+        let strip_d = 1.65_f32;
+        draw_box_projected(
             batch,
-            center,
-            rot,
-            hw,
-            hd,
-            wall_y0,
-            storeys,
-            storey_h,
-            front_side,
-            b.use_kind,
-            accent_tint,
+            start_local + fwd * (strip_d * 0.5) + Vec3::Y * (base_y + 0.018),
+            frot,
+            Vec3::new(span_w + 0.35, 0.036, strip_d),
+            apron,
+            Surface::FrontageBroomConcrete,
         );
+        return;
+    }
+    let start_local = center + frot * Vec3::new(0.0, 0.0, depth_off + 0.9);
+    let swx = ox + f64::from(start_local.x);
+    let swz = oz + f64::from(start_local.z);
+    let mut walk_len = 2.6_f32;
+    let mut best_d = f64::INFINITY;
+    for edge in edges {
+        let ehw = f64::from(edge.tier.half_width_m()) + 0.6;
+        for seg in edge.points.windows(2) {
+            let ax = seg[0][0] - swx;
+            let az = seg[0][1] - swz;
+            let bx = seg[1][0] - swx;
+            let bz = seg[1][1] - swz;
+            let vx = bx - ax;
+            let vz = bz - az;
+            let denom = f64::from(fwd.x) * vz - f64::from(fwd.z) * vx;
+            if denom.abs() < 1e-4 {
+                continue;
+            }
+            let t = (ax * vz - az * vx) / denom;
+            let u = (ax * f64::from(fwd.z) - az * f64::from(fwd.x)) / denom;
+            if t > 0.2 && t <= 8.5 && (-0.05..=1.05).contains(&u) {
+                let d_curb = (t - ehw).max(0.8);
+                if d_curb < best_d {
+                    best_d = d_curb;
+                }
+            }
+        }
+    }
+    if best_d.is_finite() {
+        walk_len = best_d as f32;
+    }
+    let mid = start_local + fwd * (walk_len * 0.5) + Vec3::Y * (base_y + 0.020);
+    draw_box_projected(
+        batch,
+        mid,
+        frot,
+        Vec3::new(1.85, 0.032, walk_len + 0.4),
+        apron,
+        Surface::FrontageBroomConcrete,
+    );
+    draw_box_projected(
+        batch,
+        mid + Vec3::Y * 0.010,
+        frot,
+        Vec3::new(0.96, 0.024, walk_len + 0.25),
+        runner,
+        Surface::CornerClaySetts,
+    );
+    for side in [-1.0_f32, 1.0] {
+        draw_box_projected(
+            batch,
+            mid + frot * Vec3::new(side * 1.32, 0.020, 0.0),
+            frot,
+            Vec3::new(0.14, 0.052, walk_len + 0.6),
+            curb,
+            Surface::Concrete,
+        );
+        let shrub_p = start_local + frot * Vec3::new(side * 2.15, base_y + 0.03, 0.45);
+        super::site_frontage::emit_layered_shrub(batch, shrub_p, 0.48);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn emit_genre_roof_and_motifs(
     batch: &mut Batch,
+    imports: &mut Vec<ImportedFixture>,
+    use_glb_hvac: bool,
     center: Vec3,
     rot: Quat,
     hw: f32,
@@ -796,21 +2791,21 @@ fn emit_genre_roof_and_motifs(
                 h,
             );
             // Exposed knee brackets (Arts & Crafts) or crisp warm eave trim fascia (Nordic).
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 center + Vec3::Y * (eave_y - 0.08),
                 Vec3::new(hw * 2.0 + 0.34, 0.16, hd * 2.0 + 0.34),
                 rot,
                 trim_tint,
-            );
+             Surface::ResidentialLimestone,);
             if genre == ArchitecturalGenre::ArtsAndCrafts {
                 for sx in [-hw * 0.72, 0.0, hw * 0.72] {
                     for sz in [-hd - 0.12, hd + 0.12] {
-                        batch.oriented_box(
+                        batch.surface_oriented_box(
                             center + rot * Vec3::new(sx, eave_y - 0.32, sz),
                             Vec3::new(0.16, 0.42, 0.24),
                             rot,
                             trim_tint,
-                        );
+                         Surface::ResidentialLimestone,);
                     }
                 }
             }
@@ -820,91 +2815,137 @@ fn emit_genre_roof_and_motifs(
             let hip_h = (min_half * 0.38).clamp(1.05, 1.85);
             let eave_w = hw * 2.0 + 1.35;
             let eave_d = hd * 2.0 + 1.35;
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 center + Vec3::Y * (eave_y + 0.08),
                 Vec3::new(eave_w, 0.22, eave_d),
                 rot,
                 trim_tint,
-            );
+             Surface::ResidentialLimestone,);
             let b_corners = [
                 center + rot * Vec3::new(-eave_w * 0.5, eave_y + 0.19, -eave_d * 0.5),
-                center + rot * Vec3::new(eave_w * 0.5, eave_y + 0.19, -eave_d * 0.5),
-                center + rot * Vec3::new(eave_w * 0.5, eave_y + 0.19, eave_d * 0.5),
                 center + rot * Vec3::new(-eave_w * 0.5, eave_y + 0.19, eave_d * 0.5),
+                center + rot * Vec3::new(eave_w * 0.5, eave_y + 0.19, eave_d * 0.5),
+                center + rot * Vec3::new(eave_w * 0.5, eave_y + 0.19, -eave_d * 0.5),
             ];
             let rw = (hw - min_half * 0.58).max(0.45);
             let rd = (hd - min_half * 0.58).max(0.45);
             let t_corners = [
                 center + rot * Vec3::new(-rw, eave_y + hip_h, -rd),
-                center + rot * Vec3::new(rw, eave_y + hip_h, -rd),
-                center + rot * Vec3::new(rw, eave_y + hip_h, rd),
                 center + rot * Vec3::new(-rw, eave_y + hip_h, rd),
+                center + rot * Vec3::new(rw, eave_y + hip_h, rd),
+                center + rot * Vec3::new(rw, eave_y + hip_h, -rd),
             ];
-            batch.prism(b_corners, t_corners, roof_tint);
+            draw_projected_prism(batch, b_corners, t_corners, roof_tint, st.roof_surface);
             for s in 1..storeys {
-                batch.oriented_box(
+                batch.surface_oriented_box(
                     center + Vec3::Y * (wall_y0 + s as f32 * storey_h),
                     Vec3::new(hw * 2.0 + 0.32, 0.22, hd * 2.0 + 0.32),
                     rot,
                     trim_tint,
-                );
+                 Surface::ResidentialLimestone,);
             }
         }
         RoofGrammar::SteppedDeco => {
             // Art Deco stepped limestone setback crown, fluted corner piers & brass accent ribs.
-            draw_flat_parapet_roof(batch, center, rot, hw, hd, eave_y, 0.62, roof_tint, h);
-            batch.oriented_box(
-                center + Vec3::Y * (eave_y + 0.72),
-                Vec3::new(hw * 2.0 + 0.26, 0.22, hd * 2.0 + 0.26),
+            draw_flat_parapet_roof(
+                batch,
+                imports,
+                use_glb_hvac,
+                center,
                 rot,
-                trim_tint,
-            );
-            batch.oriented_box(
-                center + Vec3::Y * (eave_y + 0.98),
-                Vec3::new(hw * 1.48, 0.68, hd * 1.48),
-                rot,
-                wall_tint,
-            );
-            batch.oriented_box(
-                center + Vec3::Y * (eave_y + 1.40),
-                Vec3::new(hw * 1.02, 0.44, hd * 1.02),
-                rot,
+                hw,
+                hd,
+                eave_y,
+                0.62,
                 roof_tint,
+                h,
+            );
+            draw_box_projected(
+                batch,
+                center + Vec3::Y * (eave_y + 0.72),
+                rot,
+                Vec3::new(hw * 2.0 + 0.26, 0.22, hd * 2.0 + 0.26),
+                trim_tint,
+                Surface::TowerDressedStone,
+            );
+            draw_box_projected(
+                batch,
+                center + Vec3::Y * (eave_y + 0.98),
+                rot,
+                Vec3::new(hw * 1.48, 0.68, hd * 1.48),
+                wall_tint,
+                Surface::TowerDressedStone,
+            );
+            draw_box_projected(
+                batch,
+                center + Vec3::Y * (eave_y + 1.40),
+                rot,
+                Vec3::new(hw * 1.02, 0.44, hd * 1.02),
+                roof_tint,
+                Surface::TowerDressedStone,
             );
             let h_mid = (wall_y0 + eave_y) * 0.5;
             let h_span = eave_y - wall_y0 + 0.48;
             for sx in [-hw, 0.0, hw] {
                 for sz in [-hd, hd] {
-                    batch.oriented_box(
+                    draw_box_projected(
+                        batch,
                         center + rot * Vec3::new(sx, h_mid + 0.24, sz),
-                        Vec3::new(0.36, h_span, 0.28),
                         rot,
+                        Vec3::new(0.36, h_span, 0.28),
                         roof_tint,
+                        Surface::TowerDressedStone,
                     );
                 }
             }
         }
         RoofGrammar::FlatCantilever => {
             // Bauhaus floating overhanging thin slab + sleek dark horizontal cornice/belt ribbons.
-            draw_flat_parapet_roof(batch, center, rot, hw, hd, eave_y, 0.28, trim_tint, h);
-            batch.oriented_box(
-                center + Vec3::Y * (eave_y + 0.14),
-                Vec3::new(hw * 2.0 + 1.05, 0.24, hd * 2.0 + 1.05),
+            draw_flat_parapet_roof(
+                batch,
+                imports,
+                use_glb_hvac,
+                center,
                 rot,
+                hw,
+                hd,
+                eave_y,
+                0.28,
+                trim_tint,
+                h,
+            );
+            draw_box_projected(
+                batch,
+                center + Vec3::Y * (eave_y + 0.14),
+                rot,
+                Vec3::new(hw * 2.0 + 1.05, 0.24, hd * 2.0 + 1.05),
                 wall_tint,
+                Surface::Concrete,
             );
             for s in 1..storeys {
-                batch.oriented_box(
+                batch.surface_oriented_box(
                     center + Vec3::Y * (wall_y0 + s as f32 * storey_h - 0.05),
                     Vec3::new(hw * 2.0 + 0.36, 0.18, hd * 2.0 + 0.36),
                     rot,
                     trim_tint,
-                );
+                 Surface::ResidentialLimestone,);
             }
         }
         RoofGrammar::Sawtooth => {
             // Industrial Heritage multi-bay north-light sawtooth monitor roof + brick pilasters.
-            draw_flat_parapet_roof(batch, center, rot, hw, hd, eave_y, 0.42, roof_tint, h);
+            draw_flat_parapet_roof(
+                batch,
+                imports,
+                use_glb_hvac,
+                center,
+                rot,
+                hw,
+                hd,
+                eave_y,
+                0.42,
+                roof_tint,
+                h,
+            );
             let bays = 3usize;
             let span_x = (hw * 1.84) / bays as f32;
             let glaze = if adaptive_reuse {
@@ -917,77 +2958,88 @@ fn emit_genre_roof_and_motifs(
                 let x1 = x0 + span_x;
                 let xm = 0.5 * (x0 + x1);
                 let slope_rot = rot * Quat::from_rotation_z(0.42);
-                batch.oriented_box(
+                draw_box_projected(
+                    batch,
                     center + rot * Vec3::new(xm, eave_y + 0.62, 0.0),
-                    Vec3::new(span_x * 1.04, 0.18, hd * 1.80),
                     slope_rot,
+                    Vec3::new(span_x * 1.04, 0.18, hd * 1.80),
                     roof_tint,
+                    st.roof_surface,
                 );
-                batch.oriented_box(
-                    center + rot * Vec3::new(x1 - 0.06, eave_y + 0.62, 0.0),
-                    Vec3::new(0.14, 1.12, hd * 1.76),
-                    rot,
+                let gp = |y: f32, z: f32| center + rot * Vec3::new(x1, y, z);
+                let gz = hd * 0.88;
+                projected_quad(
+                    batch,
+                    [
+                        gp(eave_y + 0.08, gz),
+                        gp(eave_y + 0.08, -gz),
+                        gp(eave_y + 1.18, -gz),
+                        gp(eave_y + 1.18, gz),
+                    ],
+                    -(rot * Vec3::Z),
+                    Vec3::NEG_Y,
                     glaze,
+                    Surface::FacadeGlass,
                 );
             }
             let h_mid = (wall_y0 + eave_y) * 0.5;
             for sx in [-hw, hw] {
                 for sz in [-hd, 0.0, hd] {
-                    batch.oriented_box(
+                    batch.surface_oriented_box(
                         center + rot * Vec3::new(sx, h_mid, sz),
                         Vec3::new(0.38, eave_y - wall_y0 + 0.32, 0.38),
                         rot,
                         trim_tint,
-                    );
+                     Surface::ResidentialLimestone,);
                 }
             }
         }
         RoofGrammar::Mansard => {
             // Beaux-Arts Haussmann stone cornice, sloped slate-zinc mansard frustum & dormers.
             let mh = 1.92_f32;
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 center + Vec3::Y * (eave_y + 0.06),
                 Vec3::new(hw * 2.0 + 0.56, 0.28, hd * 2.0 + 0.56),
                 rot,
                 trim_tint,
-            );
+             Surface::ResidentialLimestone,);
             let b_corners = [
                 center + rot * Vec3::new(-hw - 0.08, eave_y + 0.20, -hd - 0.08),
-                center + rot * Vec3::new(hw + 0.08, eave_y + 0.20, -hd - 0.08),
-                center + rot * Vec3::new(hw + 0.08, eave_y + 0.20, hd + 0.08),
                 center + rot * Vec3::new(-hw - 0.08, eave_y + 0.20, hd + 0.08),
+                center + rot * Vec3::new(hw + 0.08, eave_y + 0.20, hd + 0.08),
+                center + rot * Vec3::new(hw + 0.08, eave_y + 0.20, -hd - 0.08),
             ];
             let inset = (min_half * 0.28).clamp(0.75, 1.45);
             let t_corners = [
                 center + rot * Vec3::new(-hw + inset, eave_y + mh, -hd + inset),
-                center + rot * Vec3::new(hw - inset, eave_y + mh, -hd + inset),
-                center + rot * Vec3::new(hw - inset, eave_y + mh, hd - inset),
                 center + rot * Vec3::new(-hw + inset, eave_y + mh, hd - inset),
+                center + rot * Vec3::new(hw - inset, eave_y + mh, hd - inset),
+                center + rot * Vec3::new(hw - inset, eave_y + mh, -hd + inset),
             ];
-            batch.prism(b_corners, t_corners, roof_tint);
+            draw_projected_prism(batch, b_corners, t_corners, roof_tint, st.roof_surface);
             // Projecting limestone dormer cheeks on long sides + iron ground belt course.
             for sx in [-hw * 0.48, hw * 0.48] {
                 for sz in [-hd + 0.26, hd - 0.26] {
-                    batch.oriented_box(
+                    batch.surface_oriented_box(
                         center + rot * Vec3::new(sx, eave_y + 0.96, sz),
                         Vec3::new(0.95, 1.05, 0.72),
                         rot,
                         wall_tint,
-                    );
-                    batch.oriented_box(
+                     Surface::UpperLimewash,);
+                    batch.surface_oriented_box(
                         center + rot * Vec3::new(sx, eave_y + 1.54, sz),
                         Vec3::new(1.08, 0.14, 0.84),
                         rot,
                         accent_tint,
-                    );
+                     Surface::ResidentialLimestone,);
                 }
             }
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 center + Vec3::Y * (wall_y0 + storey_h),
                 Vec3::new(hw * 2.0 + 0.28, 0.20, hd * 2.0 + 0.28),
                 rot,
                 trim_tint,
-            );
+             Surface::ResidentialLimestone,);
         }
         RoofGrammar::MachiyaEave => {
             // East Asian Machiya: charred yakisugi base, projecting tiled hisashi eave, koshi slats & noren.
@@ -1008,12 +3060,12 @@ fn emit_genre_roof_and_motifs(
             );
             // Deep tiled pent canopy (hisashi) & charred timber ground base band.
             let pent_y = wall_y0 + storey_h;
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 center + Vec3::Y * pent_y,
                 Vec3::new(hw * 2.0 + 1.15, 0.20, hd * 2.0 + 1.15),
                 rot,
                 roof_tint,
-            );
+             Surface::Slate,);
             let slat_tint = color([0.46, 0.34, 0.23], 1.0);
             let (f_rot, f_half, f_depth) = match front_side {
                 0 => (Quat::from_rotation_y(FRAC_PI_2), hd, hw),
@@ -1025,28 +3077,40 @@ fn emit_genre_roof_and_motifs(
             let mut u = -f_half + 0.45;
             while u < f_half - 0.40 {
                 if u.abs() > 0.85 {
-                    batch.oriented_box(
+                    batch.surface_oriented_box(
                         center + srot * Vec3::new(u, wall_y0 + 1.25, f_depth + 0.08),
                         Vec3::new(0.08, 2.25, 0.09),
                         srot,
                         slat_tint,
-                    );
+                     Surface::ResidentialLimestone,);
                 }
                 u += 0.28;
             }
             // Split dyed fabric noren curtain banner framed beneath the pent canopy.
             for nx in [-0.46_f32, 0.0, 0.46] {
-                batch.oriented_box(
+                batch.surface_oriented_box(
                     center + srot * Vec3::new(nx, wall_y0 + 2.08, f_depth + 0.22),
                     Vec3::new(0.40, 0.62, 0.04),
                     srot,
                     accent_tint,
-                );
+                 Surface::ResidentialLimestone,);
             }
         }
         RoofGrammar::MinimalMonolith => {
             // Japanese Minimal Concrete: crisp knife-edge flush roof reveal + warm recessed cedar portal.
-            draw_flat_parapet_roof(batch, center, rot, hw, hd, eave_y, 0.24, roof_tint, h);
+            draw_flat_parapet_roof(
+                batch,
+                imports,
+                use_glb_hvac,
+                center,
+                rot,
+                hw,
+                hd,
+                eave_y,
+                0.24,
+                roof_tint,
+                h,
+            );
             let (f_rot, f_depth) = match front_side {
                 0 => (Quat::from_rotation_y(FRAC_PI_2), hw),
                 1 => (Quat::from_rotation_y(-FRAC_PI_2), hw),
@@ -1054,47 +3118,64 @@ fn emit_genre_roof_and_motifs(
                 _ => (Quat::from_rotation_y(std::f32::consts::PI), hd),
             };
             let srot = rot * f_rot;
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 center + srot * Vec3::new(0.0, wall_y0 + 1.42, f_depth + 0.09),
                 Vec3::new(2.25, 2.75, 0.20),
                 srot,
                 trim_tint,
-            );
-            batch.oriented_box(
+             Surface::ResidentialLimestone,);
+            batch.surface_oriented_box(
                 center + srot * Vec3::new(hw * 0.48, (wall_y0 + eave_y) * 0.5, f_depth + 0.14),
                 Vec3::new(0.20, eave_y - wall_y0 - 0.3, 0.34),
                 srot,
                 accent_tint,
-            );
+             Surface::ResidentialLimestone,);
         }
         RoofGrammar::GreenTerrace => {
-            // Mass-Timber Contemporary: thick warm CLT slab bands, timber louvers & lush green roof terrace.
-            draw_flat_parapet_roof(batch, center, rot, hw, hd, eave_y, 0.52, trim_tint, h);
-            batch.oriented_box(
-                center + Vec3::Y * (eave_y + 0.36),
-                Vec3::new(hw * 1.72, 0.42, hd * 1.72),
+            // Mass-Timber Contemporary (`v11a`): dark gravel terrace with muted olive-sage sedum
+            // planter beds & subtle cedar timber stringcourses (replacing flat bright green slabs).
+            draw_flat_parapet_roof(
+                batch,
+                imports,
+                use_glb_hvac,
+                center,
                 rot,
-                color([0.27, 0.46, 0.26], 1.0),
+                hw,
+                hd,
+                eave_y,
+                0.50,
+                trim_tint,
+                h,
             );
-            for (px, pz) in [
-                (-hw * 0.55, -hd * 0.45),
-                (hw * 0.52, hd * 0.42),
-                (0.0, -hd * 0.32),
-            ] {
-                batch.oriented_box(
-                    center + rot * Vec3::new(px, eave_y + 0.78, pz),
-                    Vec3::new(1.35, 0.58, 1.15),
+            let planter_rim = color([0.58, 0.55, 0.50], 1.0);
+            let sedum = color([0.58, 0.68, 0.54], 1.0);
+            for sx in [-hw * 0.44, hw * 0.44] {
+                let bw = (hw * 0.58).clamp(1.2, 3.8);
+                let bd = (hd * 1.18).clamp(1.6, 5.2);
+                draw_box_projected(
+                    batch,
+                    center + rot * Vec3::new(sx, eave_y + 0.24, 0.0),
                     rot,
-                    color([0.21, 0.40, 0.22], 1.0),
+                    Vec3::new(bw + 0.24, 0.28, bd + 0.24),
+                    planter_rim,
+                    Surface::Concrete,
+                );
+                draw_box_projected(
+                    batch,
+                    center + rot * Vec3::new(sx, eave_y + 0.36, 0.0),
+                    rot,
+                    Vec3::new(bw, 0.22, bd),
+                    sedum,
+                    Surface::CutTurf,
                 );
             }
             for s in 1..=storeys {
-                batch.oriented_box(
+                batch.surface_oriented_box(
                     center + Vec3::Y * (wall_y0 + s as f32 * storey_h),
-                    Vec3::new(hw * 2.0 + 0.52, 0.30, hd * 2.0 + 0.52),
+                    Vec3::new(hw * 2.0 + 0.32, 0.18, hd * 2.0 + 0.32),
                     rot,
                     trim_tint,
-                );
+                 Surface::ResidentialLimestone,);
             }
         }
     }

@@ -8,7 +8,9 @@ use bevy::{
     camera::Exposure,
     light::AtmosphereEnvironmentMapLight,
     pbr::{DistanceFog, FogFalloff},
+    post_process::bloom::Bloom,
     prelude::*,
+    render::view::ColorGrading,
 };
 use sandbox_world::{
     PrecipitationState, Season, WeatherKind, WeatherState, WorldSource, clock::WorldClock,
@@ -21,10 +23,10 @@ use crate::{
     ground, native_movie,
 };
 
-const MAX_STREET_LAMPS: usize = 24;
+const MAX_STREET_LAMPS: usize = 32;
 const STREET_LAMP_HEIGHT: f32 = 3.30;
-const STREET_LAMP_LUMENS: f32 = 38_000.0;
-const STREET_LAMP_RANGE: f32 = 16.0;
+const STREET_LAMP_LUMENS: f32 = 46_000.0;
+const STREET_LAMP_RANGE: f32 = 19.5;
 
 #[derive(Component, Clone, Copy, Debug)]
 pub struct StreetLamp {
@@ -242,35 +244,37 @@ pub fn compute_circadian_lighting(
         WeatherKind::Rain | WeatherKind::Storm => {
             lerp_rgb([0.58, 0.65, 0.77], [0.76, 0.83, 0.93], solar_presence)
         }
-        _ => lerp_rgb([0.58, 0.67, 0.84], [0.80, 0.89, 0.99], solar_presence),
+        _ => lerp_rgb([0.60, 0.72, 0.90], [0.74, 0.86, 1.00], solar_presence),
     };
     let ambient_color = Color::srgb(ambient_rgb[0], ambient_rgb[1], ambient_rgb[2]);
-    let ambient_brightness = lerp(375.0, 1_520.0, solar_presence)
+    // v17 Photographic sky fill: restrained ambient lets directional sun, GTAO room crevices,
+    // and warm architectural lamps carve rich contrast instead of washing rooms pale.
+    let ambient_brightness = lerp(165.0, 560.0, solar_presence)
         * match weather.kind {
-            WeatherKind::Storm => lerp(1.12, 1.82, solar_presence),
-            WeatherKind::Rain => lerp(1.22, 2.18, solar_presence),
-            WeatherKind::Fog => lerp(1.22, 2.18, solar_presence),
-            WeatherKind::Overcast => lerp(1.22, 2.18, solar_presence),
-            _ => lerp(1.08, 1.35, solar_presence),
+            WeatherKind::Storm => lerp(1.08, 1.48, solar_presence),
+            WeatherKind::Rain | WeatherKind::Fog | WeatherKind::Overcast => {
+                lerp(1.12, 1.56, solar_presence)
+            }
+            _ => lerp(1.02, 1.14, solar_presence),
         };
 
     let ibl_cloud_boost = match weather.kind {
-        WeatherKind::Overcast | WeatherKind::Fog => lerp(1.0, 1.30, solar_presence),
-        WeatherKind::Rain => lerp(1.0, 1.28, solar_presence),
-        WeatherKind::Storm => lerp(1.0, 1.15, solar_presence),
+        WeatherKind::Overcast | WeatherKind::Fog => lerp(1.0, 1.28, solar_presence),
+        WeatherKind::Rain => lerp(1.0, 1.25, solar_presence),
+        WeatherKind::Storm => lerp(1.0, 1.14, solar_presence),
         _ => 1.0,
     };
-    let atmosphere_ibl_intensity = lerp(0.52, 1.52, solar_presence) * ibl_cloud_boost;
+    let atmosphere_ibl_intensity = lerp(0.46, 1.30, solar_presence) * ibl_cloud_boost;
 
-    // Couple EV100 smoothly to effective scene luminance so overcast dawn/midday lift ~1.1-1.3 EV
-    // out of flat grey washout while clear noon stays airy and nights avoid over-bright interiors.
+    // Couple EV100 smoothly to effective scene luminance so overcast dawn/midday lift cleanly
+    // while clear noon preserves texture relief on bright sunlit limestone and concrete.
     let peak_lux = tier.sun_illuminance().max(1.0);
     let effective_lux = (day_lux + ambient_brightness * 2.15).max(160.0);
-    let lux_ev_offset = (effective_lux / (peak_lux + 1_520.0 * 1.35 * 2.15))
+    let lux_ev_offset = (effective_lux / (peak_lux + 840.0 * 1.20 * 2.15))
         .clamp(0.05, 1.0)
         .log2()
         * 0.56;
-    let clear_noon_ev = tier.sun_exposure_ev100() - 0.52;
+    let clear_noon_ev = tier.sun_exposure_ev100() - 0.24;
     let night_ev = 7.98;
     let target_day_ev = (clear_noon_ev + lux_ev_offset).clamp(night_ev + 0.85, clear_noon_ev);
     let exposure_ev100 = lerp(night_ev, target_day_ev, solar_presence.powf(0.45));
@@ -350,7 +354,7 @@ pub(crate) fn sync(
     view_assets: Option<Res<crate::ViewAssets>>,
     mut materials: Option<ResMut<Assets<StandardMaterial>>>,
     mut state: ResMut<CircadianLightingState>,
-    mut applied: Local<Option<CircadianLightingState>>,
+    mut applied: Local<Option<(CircadianLightingState, bool, bool)>>,
     mut applied_bulb_gain: Local<Option<f32>>,
     mut sun_query: Query<
         (&mut DirectionalLight, &mut Transform),
@@ -361,17 +365,23 @@ pub(crate) fn sync(
             Option<&mut Exposure>,
             Option<&mut DistanceFog>,
             Option<&mut AtmosphereEnvironmentMapLight>,
+            Option<&mut ColorGrading>,
+            Option<&mut Bloom>,
         ),
         With<Camera3d>,
     >,
     mut ambient: Option<ResMut<GlobalAmbientLight>>,
     mut street_lamps: Query<(&StreetLamp, &mut PointLight), Without<NightWindowLamp>>,
     mut window_lamps: Query<(&NightWindowLamp, &mut PointLight), Without<StreetLamp>>,
+    added_street_lamps: Query<(), Added<StreetLamp>>,
+    added_window_lamps: Query<(), Added<NightWindowLamp>>,
 ) {
     let world = &expedition.world;
     let tier = quality.as_deref().copied().unwrap_or_default();
     let studio_sunlight = visuals.as_deref().and_then(|v| v.studio_sunlight);
     let below_street = subway::below_street(world);
+    let indoors = world.active_building_plan().is_some();
+    let archviz = expedition.is_archviz();
     let power_on = world.district_utilities_at(world.player()).power_on;
 
     let next = compute_circadian_lighting(
@@ -384,12 +394,14 @@ pub(crate) fn sync(
     );
     let street_ev_scale = 2.0_f32.powf(next.exposure_ev100 - 5.5).clamp(1.0, 48.0);
     let desired_bulb_gain = next.street_lamp_factor * street_ev_scale;
-    if applied.as_ref() == Some(&next)
+    if applied.as_ref() == Some(&(next, indoors, archviz))
         && applied_bulb_gain.is_some_and(|prev| (prev - desired_bulb_gain).abs() < 1e-2)
+        && added_street_lamps.is_empty()
+        && added_window_lamps.is_empty()
     {
         return;
     }
-    *applied = Some(next);
+    *applied = Some((next, indoors, archviz));
     *state = next;
 
     if let Ok((mut light, mut transform)) = sun_query.single_mut()
@@ -435,17 +447,58 @@ pub(crate) fn sync(
             },
         );
         // Orthographic camera sits ~68.9 m from the player focus plane; start fog past the
-        // foreground so close interiors and streets stay crisp while distant LOD fades naturally.
-        let fog_start = 108.0;
+        // foreground in ortho mode, push far out inside enclosed ArchViz rooms, and use natural
+        // perspective aerial haze outdoors in ArchViz mode.
+        let geology_v3 = matches!(
+            world.worldgen(),
+            WorldSource::Region(r) if r.features().geology_v3
+        );
+        let (fog_start, fog_end) = if archviz && indoors {
+            (5_000.0, 10_000.0)
+        } else if geology_v3 && archviz {
+            // Long-range alpine/desert clarity so distant peaks, badlands mesas, and canyon walls read sharply.
+            (380.0, 4_400.0)
+        } else if geology_v3 {
+            // Elevated geology ortho camera sits ~305 m from target; keep foreground crisp with soft alpine haze.
+            (680.0, 5_200.0)
+        } else if archviz {
+            (55.0, 55.0 + next.fog_visibility_m * 1.8)
+        } else {
+            (108.0, 108.0 + next.fog_visibility_m * 1.4)
+        };
         let next_falloff = FogFalloff::Linear {
             start: fog_start,
-            end: fog_start + next.fog_visibility_m * 1.4,
+            end: fog_end,
         };
-        for (exposure, fog, ibl) in &mut camera_query {
+        let dusk = (1.0 - next.daylight_factor).clamp(0.0, 1.0);
+        let golden = (1.0 - ((next.sun_elevation_deg - 10.0).abs() / 12.0)).clamp(0.0, 1.0)
+            * (1.0 - dusk * 0.45);
+        let wet_overcast = matches!(
+            next.weather_kind,
+            WeatherKind::Overcast | WeatherKind::Rain | WeatherKind::Storm | WeatherKind::Fog
+        );
+        // Gentle indoor cutaway midday exposure lift (-0.32 EV) keeps timber, terrazzo, and
+        // domestic furniture rich and luminous without washing out sunlit exterior masonry.
+        let target_ev = if indoors && !below_street {
+            next.exposure_ev100 - 0.32 * next.daylight_factor
+        } else {
+            next.exposure_ev100
+        };
+        let target_temp =
+            0.012 + 0.030 * golden + if indoors { 0.018 * dusk } else { -0.022 * dusk }
+                - if wet_overcast { 0.010 } else { 0.0 };
+        let target_sat = 1.09 + 0.04 * golden
+            - if wet_overcast { 0.04 } else { 0.0 }
+            - if indoors { 0.0 } else { 0.03 * dusk };
+        let target_mid_contrast =
+            1.14 + 0.04 * golden + 0.03 * dusk - if wet_overcast { 0.02 } else { 0.0 };
+        let target_shadow_sat = 1.03 + 0.04 * dusk;
+        let target_bloom = 0.10 + 0.020 * golden + 0.035 * dusk;
+        for (exposure, fog, ibl, grading, bloom) in &mut camera_query {
             if let Some(mut exp) = exposure
-                && (exp.ev100 - next.exposure_ev100).abs() > 1e-3
+                && (exp.ev100 - target_ev).abs() > 1e-3
             {
-                exp.ev100 = next.exposure_ev100;
+                exp.ev100 = target_ev;
             }
             if let Some(mut fog) = fog {
                 fog.color = next.fog_color;
@@ -456,6 +509,17 @@ pub(crate) fn sync(
                 && (env_ibl.intensity - next.atmosphere_ibl_intensity).abs() > 1e-3
             {
                 env_ibl.intensity = next.atmosphere_ibl_intensity;
+            }
+            if let Some(mut grade) = grading {
+                grade.global.temperature = target_temp;
+                grade.global.post_saturation = target_sat;
+                grade.midtones.contrast = target_mid_contrast;
+                grade.shadows.saturation = target_shadow_sat;
+            }
+            if let Some(mut bloom) = bloom
+                && (bloom.intensity - target_bloom).abs() > 1e-3
+            {
+                bloom.intensity = target_bloom;
             }
         }
     }

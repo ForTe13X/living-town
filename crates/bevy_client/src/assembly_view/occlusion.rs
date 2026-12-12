@@ -156,8 +156,12 @@ pub(crate) fn update_occlusion_cue(
     }
     cache.last_key = Some(key);
 
+    let hide_for_exterior = expedition.as_ref().is_some_and(|e| {
+        e.is_archviz() || (e.force_exterior && e.world.active_building_plan().is_some())
+    });
     let (ray, distance, transform) = orthographic_occlusion_view(viewer_pos, camera);
-    let blocked = distance > CUE_CAMERA_DEPTH
+    let blocked = !hide_for_exterior
+        && distance > CUE_CAMERA_DEPTH
         && exteriors.iter().any(|(visibility, root, bounds, mesh)| {
             if *visibility == Visibility::Hidden {
                 return false;

@@ -398,41 +398,41 @@ fn tiled_wall(
         turn,
         color(WALL, 1.),
     );
-    trim.oriented_box(
+    trim.surface_oriented_box(
         front + Vec3::Y * 0.095,
         Vec3::new(1.002, 0.19, 0.028),
         turn,
         color(GRAPHITE, 1.),
-    );
+     Surface::Terrazzo,);
     if height > 1. {
         let across = along([-direction[1], direction[0]]);
         let mut y = 0.34;
         while y < height - 0.20 {
-            trim.oriented_box(
+            trim.surface_oriented_box(
                 front + Vec3::Y * y,
                 Vec3::new(1.002, 0.010, 0.011),
                 turn,
                 color(JOINT, 1.),
-            );
+             Surface::Terrazzo,);
             for offset in [-0.25, 0.25] {
                 let seam = front + Vec3::Y * (y + 0.13) + across * offset;
-                trim.oriented_box(seam, Vec3::new(0.009, 0.26, 0.012), turn, color(JOINT, 1.));
+                trim.surface_oriented_box(seam, Vec3::new(0.009, 0.26, 0.012), turn, color(JOINT, 1.), Surface::Terrazzo);
             }
             y += 0.26;
         }
-        trim.oriented_box(
+        trim.surface_oriented_box(
             front + Vec3::Y * 1.36,
             Vec3::new(1.002, 0.19, 0.028),
             turn,
             color(ENAMEL, 1.),
-        );
+         Surface::Terrazzo,);
     }
-    trim.oriented_box(
+    trim.surface_oriented_box(
         front + Vec3::Y * height,
         Vec3::new(1.002, 0.04, 0.11),
         turn,
         color(GRAPHITE, 1.),
-    );
+     Surface::Terrazzo,);
 }
 
 fn stairs(batch: &mut Batch, station: &SubwayStation, flight: StairFlight, origin: Point) {
@@ -454,25 +454,25 @@ fn stairs(batch: &mut Batch, station: &SubwayStation, flight: StairFlight, origi
     for i in 0..count {
         let at = start + heading * (i as f32 + 0.5) * tread;
         let y = low + (i + 1) as f32 * rise;
-        batch.oriented_box(
+        batch.surface_oriented_box(
             at + Vec3::Y * (y - rise * 0.5),
             Vec3::new(0.94, rise, tread + 0.009),
             face,
             color(WALL, 0.95),
-        );
-        batch.oriented_box(
+         Surface::UpperLimewash,);
+        batch.surface_oriented_box(
             at + Vec3::Y * (y + 0.006) - heading * (tread * 0.33),
             Vec3::new(0.93, 0.013, tread * 0.25),
             face,
             color(ENAMEL, 0.73),
-        );
+         Surface::Terrazzo,);
         for side in [-1., 1.] {
             if i % 2 == 0 || i == count - 1 {
-                batch.box_at(
+                batch.surface_box(
                     at + right * 0.45 * side + Vec3::Y * (y + 0.41),
                     Vec3::new(0.036, 0.84, 0.036),
                     color(GRAPHITE, 1.),
-                );
+                 Surface::Terrazzo,);
             }
         }
     }
@@ -484,36 +484,36 @@ fn stairs(batch: &mut Batch, station: &SubwayStation, flight: StairFlight, origi
     let mid_xz = start.lerp(end, 0.5);
     let mid_y = (low + high) * 0.5;
     // Solid underside soffit slab so steps read as an anchored concrete flight rather than floating blocks.
-    batch.oriented_box(
+    batch.surface_oriented_box(
         mid_xz + Vec3::Y * (mid_y - rise * 0.65),
         Vec3::new(0.96, 0.16, diag_len),
         frame,
         color(WALL, 0.72),
-    );
+     Surface::UpperLimewash,);
     let _ = pitch_dir;
     for side in [-1., 1.] {
         let edge = mid_xz + right * side * 0.46;
         // Closed side carriage stringer beam.
-        batch.oriented_box(
+        batch.surface_oriented_box(
             edge + Vec3::Y * (mid_y - 0.02),
             Vec3::new(0.075, 0.34, diag_len),
             frame,
             color(GRAPHITE, 0.92),
-        );
+         Surface::Terrazzo,);
         // Intermediate guard rail.
-        batch.oriented_box(
+        batch.surface_oriented_box(
             edge + Vec3::Y * (mid_y + 0.45),
             Vec3::new(0.028, 0.028, diag_len),
             frame,
             color(GRAPHITE, 1.),
-        );
+         Surface::Terrazzo,);
         // Top enamel handrail.
-        batch.oriented_box(
+        batch.surface_oriented_box(
             edge + Vec3::Y * (mid_y + 0.84),
             Vec3::new(0.056, 0.056, diag_len),
             frame,
             color(ENAMEL, 1.),
-        );
+         Surface::Terrazzo,);
     }
 }
 
@@ -667,29 +667,29 @@ fn dress_section(
             }
             let backing = pose.translation - facing * 0.025;
             let post = rotation(fixture.facing);
-            trim.oriented_box(
+            trim.surface_oriented_box(
                 backing + Vec3::Y * 1.78,
                 Vec3::new(2.01, 0.41, 0.11),
                 post,
                 color(GRAPHITE, 1.),
-            );
+             Surface::Terrazzo,);
             if floor.level == -1 {
                 let right = along([fixture.facing[1], -fixture.facing[0]]);
                 let ceiling_y = ROOM_HEIGHT + 0.10;
                 let ceiling = backing + Vec3::Y * ceiling_y;
-                trim.oriented_box(
+                trim.surface_oriented_box(
                     ceiling,
                     Vec3::new(2.24, 0.11, 0.28),
                     post,
                     color(WALL, 0.86),
-                );
+                 Surface::UpperLimewash,);
                 let rod_h = (ceiling_y - 1.985).max(0.2);
                 for side in [-1., 1.] {
-                    trim.box_at(
+                    trim.surface_box(
                         ceiling + right * side * 0.77 - Vec3::Y * (rod_h * 0.5),
                         Vec3::new(0.04, rod_h, 0.04),
                         color(GRAPHITE, 1.),
-                    );
+                     Surface::Terrazzo,);
                 }
             }
         }
@@ -707,12 +707,12 @@ fn dress_section(
     }
     for (idx, (position, toward)) in lights.into_iter().enumerate() {
         let lamp = position + Vec3::Y * (ROOM_HEIGHT - 0.21);
-        trim.oriented_box(
+        trim.surface_oriented_box(
             lamp,
             Vec3::new(0.82, 0.092, 0.09),
             rotation(toward),
             color([1., 0.94, 0.73], 1.),
-        );
+         Surface::Terrazzo,);
         let light_pos = lamp + along(toward) * 0.38 - Vec3::Y * 0.25;
         commands.spawn((
             PointLight {
@@ -753,39 +753,39 @@ fn lift_frame(batch: &mut Batch, center: Vec3, stop: worldgen::regional::SubwayL
     let front = center + along(outward) * 0.61;
     for side in [-1., 1.] {
         let jamb = front + along(across) * side * 0.57 + Vec3::Y * 1.06;
-        batch.oriented_box(jamb, Vec3::new(0.09, 2.12, 0.11), face, color(GRAPHITE, 1.));
+        batch.surface_oriented_box(jamb, Vec3::new(0.09, 2.12, 0.11), face, color(GRAPHITE, 1.), Surface::Terrazzo);
     }
-    batch.oriented_box(
+    batch.surface_oriented_box(
         front + Vec3::Y * 2.12,
         Vec3::new(1.22, 0.14, 0.12),
         face,
         color(GRAPHITE, 1.),
-    );
-    batch.oriented_box(
+     Surface::Terrazzo,);
+    batch.surface_oriented_box(
         front + Vec3::Y * 2.12 + along(outward) * 0.065,
         Vec3::new(0.31, 0.065, 0.024),
         face,
         color([0.76, 0.89, 0.72], 1.),
-    );
-    batch.oriented_box(
+     Surface::Terrazzo,);
+    batch.surface_oriented_box(
         front + Vec3::Y * 0.008,
         Vec3::new(1.18, 0.016, 0.18),
         face,
         color([0.49, 0.55, 0.53], 1.),
-    );
+     Surface::Terrazzo,);
     let control = front + along(across) * -0.63 + along(outward) * 0.075 + Vec3::Y;
-    batch.oriented_box(
+    batch.surface_oriented_box(
         control,
         Vec3::new(0.14, 0.27, 0.057),
         face,
         color([0.55, 0.62, 0.61], 1.),
-    );
-    batch.oriented_box(
+     Surface::Terrazzo,);
+    batch.surface_oriented_box(
         control + along(outward) * 0.031,
         Vec3::new(0.046, 0.045, 0.012),
         face,
         color([0.84, 0.81, 0.68], 1.),
-    );
+     Surface::Terrazzo,);
 }
 
 struct CarView {
@@ -798,32 +798,32 @@ impl CarView {
     fn spawn(commands: &mut Commands, meshes: &mut Assets<Mesh>, assets: &ViewAssets) -> Self {
         let body = root(commands, Vec3::ZERO);
         let mut cab = Batch::default();
-        cab.box_at(
+        cab.surface_box(
             Vec3::new(0., -0.065, 0.),
             Vec3::new(1.16, 0.13, 1.14),
             color(GRAPHITE, 1.),
-        );
-        cab.box_at(
+         Surface::Terrazzo,);
+        cab.surface_box(
             Vec3::new(0., 0.93, 0.56),
             Vec3::new(1.15, 1.86, 0.046),
             color(WALL, 1.),
-        );
-        cab.box_at(
+         Surface::UpperLimewash,);
+        cab.surface_box(
             Vec3::new(0., 0.92, 0.52),
             Vec3::new(1.03, 0.05, 0.062),
             color(ENAMEL, 1.),
-        );
+         Surface::Terrazzo,);
         for side in [-1., 1.] {
-            cab.box_at(
+            cab.surface_box(
                 Vec3::new(side * 0.56, 0.52, 0.),
                 Vec3::new(0.07, 1.04, 1.15),
                 color(WALL, 1.),
-            );
-            cab.box_at(
+             Surface::UpperLimewash,);
+            cab.surface_box(
                 Vec3::new(side * 0.56, 1.15, -0.55),
                 Vec3::new(0.065, 2.3, 0.065),
                 color(GRAPHITE, 1.),
-            );
+             Surface::Terrazzo,);
         }
         spawn_batch(commands, meshes, assets, body, cab);
         let leaves = [-1., 1.].map(|side| {
@@ -831,16 +831,16 @@ impl CarView {
                 .spawn((Transform::IDENTITY, Visibility::Inherited, ChildOf(body)))
                 .id();
             let mut leaf = Batch::default();
-            leaf.box_at(
+            leaf.surface_box(
                 Vec3::new(0., 0.65, 0.),
                 Vec3::new(0.48, 1.30, 0.048),
                 color([0.48, 0.55, 0.55], 1.),
-            );
-            leaf.box_at(
+             Surface::Terrazzo,);
+            leaf.surface_box(
                 Vec3::new(side * 0.22, 0.65, -0.025),
                 Vec3::new(0.025, 1.30, 0.018),
                 color(GRAPHITE, 1.),
-            );
+             Surface::Terrazzo,);
             spawn_batch(commands, meshes, assets, entity, leaf);
             entity
         });

@@ -11,6 +11,10 @@ const WIDTHS: [i32; 15] = [
 const MAX_DETAIL: i32 = 132;
 const MAX_BANK: i32 = 58;
 const SHORE_APRON: i32 = 512;
+const MACRO_MAX_DETAIL: i32 = 4_800;
+const MACRO_SHORE_A: u64 = 0x91d4_72ab_3c18_e055;
+const MACRO_SHORE_B: u64 = 0x3b6e_09fc_8142_7d19;
+const MACRO_INLAND: u64 = 0xc482_5f1d_6e3a_b907;
 pub(super) const COASTAL_RELIEF_WIDTH: i32 = 256;
 const ROAD_SETBACK: i32 = 1_200;
 const PROFILE: u64 = 0x6fa8_1db4_c335_5fb2;
@@ -78,6 +82,28 @@ impl InlandWaterBody {
     fn effective_radius_m(&self, point: Point) -> i32 {
         let scale = (self.radius_m / 2).max(24);
         let wobble = noise(self.seed ^ u64::from(self.id), KETTLE_PERTURB, point, scale) - 128;
+        if self.radius_m >= 500 {
+            let fine = noise(
+                self.seed ^ u64::from(self.id).wrapping_mul(0x9e37),
+                COVE,
+                point,
+                (self.radius_m / 5).max(80),
+            ) - 128;
+            let dx = f64::from(point.x - self.center.x);
+            let dy = f64::from(point.y - self.center.y);
+            let ang =
+                ((self.seed ^ u64::from(self.id)) % 360) as f64 * std::f64::consts::TAU / 360.0;
+            let cos_a = ang.cos();
+            let sin_a = ang.sin();
+            let rx = dx * cos_a - dy * sin_a;
+            let ry = dx * sin_a + dy * cos_a;
+            let theta = ry.atan2(rx);
+            // Natural glacial lobe / dendritic valley-reservoir elongation without hurting bounds.
+            let lobe = 0.22 * (2.0 * theta).cos() + 0.09 * (3.0 * theta + 0.7).sin();
+            let base = (f64::from(self.radius_m) * (0.86 + lobe)).round() as i32;
+            let delta = wobble * self.radius_m / 440 + fine * self.radius_m / 980;
+            return (base + delta).clamp(48, self.radius_m + self.radius_m / 4);
+        }
         let delta = wobble * self.radius_m / 640;
         (self.radius_m + delta).max(12)
     }
@@ -116,6 +142,7 @@ pub struct Lake {
     pub(super) west_limit: i32,
     pub(super) widths: [i32; WIDTHS.len()],
     pub(super) area_square_metres: u64,
+    pub(super) fractal_macro: bool,
 }
 
 /// A camera position on the dry bank and a nearby water reference on its east.
@@ -146,12 +173,60 @@ impl Lake {
             west_limit: EAST_EDGE - widths.iter().max().copied().unwrap_or_default() - MAX_DETAIL,
             widths,
             area_square_metres: 0,
+            fractal_macro: false,
         };
         lake.area_square_metres = (lake.first_y..lake.last_y)
             .filter_map(|y| lake.shoreline_x(y))
             .map(|shore_x| (EAST_EDGE - shore_x) as u64)
             .sum();
         lake
+    }
+
+    /// Opt-in `v8e` (`macro_atlas_v2`) Great Lake basin with seed-varied latitude sweep, smooth
+    /// cubic profile interpolation, and 5-octave fBm coastal headlands/bays down to ~250 m detail.
+    pub(super) fn eastern_macro_v2(seed: u64) -> Self {
+        let lat_shift = (sample(seed, MACRO_SHORE_A, 0, 0) % 72_001) as i32 - 22_000;
+        let first_y = (-268_000 + lat_shift).clamp(-288_000, -196_000);
+        let bay_phase = (sample(seed, MACRO_SHORE_A, 1, 0) % 1_000) as f64 * 0.006_283_185;
+        let widths = std::array::from_fn(|index| {
+            let width = WIDTHS[index];
+            if width == 0 {
+                return 0;
+            }
+            let t = index as f64 / (WIDTHS.len() - 1) as f64;
+            let envelope = (t * std::f64::consts::PI).sin();
+            let sweep = ((t * 5.2 + bay_phase).sin() * 9_200.0 * envelope).round() as i32;
+            let jitter = (sample(seed, MACRO_SHORE_B, index as i32, 3) % 11_001) as i32 - 5_500;
+            (width + sweep + jitter).clamp(4_500, 48_000)
+        });
+        let mut lake = Self {
+            id: 1,
+            surface_elevation_m: 177,
+            seed,
+            first_y,
+            last_y: first_y + PROFILE_STEP * (WIDTHS.len() - 1) as i32,
+            west_limit: EAST_EDGE
+                - widths.iter().max().copied().unwrap_or_default()
+                - MACRO_MAX_DETAIL,
+            widths,
+            area_square_metres: 0,
+            fractal_macro: true,
+        };
+        lake.area_square_metres = (lake.first_y..lake.last_y)
+            .step_by(16)
+            .filter_map(|y| lake.shoreline_x(y))
+            .map(|shore_x| (EAST_EDGE - shore_x) as u64 * 16)
+            .sum();
+        lake
+    }
+
+    #[inline]
+    const fn max_detail(&self) -> i32 {
+        if self.fractal_macro {
+            MACRO_MAX_DETAIL
+        } else {
+            MAX_DETAIL
+        }
     }
 
     /// The enclosing rectangle, with an exclusive east and south limit.
@@ -171,9 +246,25 @@ impl Lake {
     pub fn shoreline_x(&self, y: i32) -> Option<i32> {
         let shore = self.profile_x(y)?;
         let width = EAST_EDGE - shore;
-        let broad = noise(self.seed, COVE, Point::new(shore, y), 790) - 128;
-        let fine = noise(self.seed, BANK, Point::new(shore, y), 102) - 128;
-        let detail = (broad * 15 / 16 + fine / 10).clamp(-width / 2, width / 2);
+        let detail = if self.fractal_macro {
+            let span = (self.last_y - self.first_y).max(1) as f64;
+            let t = (y - self.first_y) as f64 / span;
+            let taper = (t * std::f64::consts::PI).sin().clamp(0.0, 1.0);
+            let n1 = fbm_1d(self.seed ^ MACRO_SHORE_A, y, 13_500);
+            let n2 = fbm_1d(self.seed ^ MACRO_SHORE_B, y, 5_800);
+            let n3 = fbm_1d(self.seed ^ COVE, y, 2_400);
+            let n4 = fbm_1d(self.seed ^ BANK, y, 950);
+            let n5 = fbm_1d(self.seed ^ KETTLE_PERTURB, y, 320);
+            let raw = (n1 * 2_450.0 + n2 * 1_250.0 + n3 * 580.0 + n4 * 250.0 + n5 * 95.0) * taper;
+            (raw.round() as i32).clamp(
+                (-width / 2).max(-MACRO_MAX_DETAIL),
+                (width / 2).min(MACRO_MAX_DETAIL),
+            )
+        } else {
+            let broad = noise(self.seed, COVE, Point::new(shore, y), 790) - 128;
+            let fine = noise(self.seed, BANK, Point::new(shore, y), 102) - 128;
+            (broad * 15 / 16 + fine / 10).clamp(-width / 2, width / 2)
+        };
         let shore = shore + detail;
         (shore < EAST_EDGE).then_some(shore)
     }
@@ -182,9 +273,10 @@ impl Lake {
         if point.x < self.west_limit || point.x >= EAST_EDGE {
             return false;
         }
+        let md = self.max_detail();
         self.profile_x(point.y).is_some_and(|shore| {
-            point.x >= shore + MAX_DETAIL
-                || (point.x >= shore - MAX_DETAIL
+            point.x >= shore + md
+                || (point.x >= shore - md
                     && self.shoreline_x(point.y).is_some_and(|x| point.x >= x))
         })
     }
@@ -193,8 +285,9 @@ impl Lake {
         if point.x < self.west_limit - MAX_BANK || point.x >= EAST_EDGE {
             return false;
         }
+        let md = self.max_detail();
         self.profile_x(point.y).is_some_and(|shore| {
-            (shore - MAX_DETAIL - MAX_BANK..shore + MAX_DETAIL).contains(&point.x)
+            (shore - md - MAX_BANK..shore + md).contains(&point.x)
                 && self.shoreline_x(point.y).is_some_and(|x| {
                     let bank = 16 + (MAX_BANK - 16) * noise(self.seed, BANK, point, 400) / 255;
                     (1..=bank).contains(&(x - point.x))
@@ -226,8 +319,8 @@ impl Lake {
             west = west.min(line);
             east = east.max(line);
         }
-        (west - MAX_DETAIL - COASTAL_RELIEF_WIDTH - margin..=east + MAX_DETAIL + margin)
-            .contains(&p.x)
+        let md = self.max_detail();
+        (west - md - COASTAL_RELIEF_WIDTH - margin..=east + md + margin).contains(&p.x)
     }
 
     pub(super) fn shore_distance(&self, point: Point) -> i32 {
@@ -241,7 +334,7 @@ impl Lake {
         (nearest_row - 1..=nearest_row + 1)
             .filter_map(|y| {
                 let outline = self.profile_x(y)?;
-                if point.x < outline - MAX_DETAIL - SHORE_APRON {
+                if point.x < outline - self.max_detail() - SHORE_APRON {
                     return None;
                 }
                 let shore = self.shoreline_x(y)?;
@@ -296,12 +389,33 @@ impl Lake {
                 self.profile_rows()
                     .filter(|&y| (north..=south).contains(&y)),
             )
-            .any(|y| east >= self.profile_x(y).unwrap_or(EAST_EDGE) - MAX_DETAIL)
+            .any(|y| east >= self.profile_x(y).unwrap_or(EAST_EDGE) - self.max_detail())
+    }
+
+    pub(super) fn keep_point_dry(&self, point: Point, extra_pad: i32) -> Point {
+        let shore = if self.fractal_macro {
+            self.shoreline_x(point.y)
+        } else {
+            self.profile_x(point.y)
+        };
+        let safe_x = shore.unwrap_or(EAST_EDGE) - ROAD_SETBACK - extra_pad;
+        Point::new(point.x.min(safe_x), point.y)
     }
 
     pub(super) fn constrain_road(&self, points: &mut Vec<Point>) {
+        let safe_pad = ROAD_SETBACK
+            + if self.fractal_macro {
+                MACRO_MAX_DETAIL
+            } else {
+                0
+            };
         let keep_dry = |point: Point| {
-            let safe_x = self.profile_x(point.y).unwrap_or(EAST_EDGE) - ROAD_SETBACK;
+            let shore = if self.fractal_macro {
+                self.shoreline_x(point.y)
+            } else {
+                self.profile_x(point.y)
+            };
+            let safe_x = shore.unwrap_or(EAST_EDGE) - ROAD_SETBACK;
             Point::new(point.x.min(safe_x), point.y)
         };
         let mut routed = Vec::with_capacity(points.len());
@@ -312,7 +426,7 @@ impl Lake {
             let south = from.y.max(to.y);
             if south > self.first_y
                 && north < self.last_y
-                && from.x.max(to.x) >= self.west_limit - ROAD_SETBACK
+                && from.x.max(to.x) >= self.west_limit - safe_pad
             {
                 let indices = 0..WIDTHS.len();
                 let breaks = indices
@@ -361,6 +475,22 @@ impl Lake {
         }
         let offset = y - self.first_y;
         let index = (offset / PROFILE_STEP) as usize;
+        if self.fractal_macro {
+            let u = f64::from(offset % PROFILE_STEP) / f64::from(PROFILE_STEP);
+            let w0 = f64::from(self.widths[index.saturating_sub(1)]);
+            let w1 = f64::from(self.widths[index]);
+            let w2 = f64::from(self.widths[(index + 1).min(WIDTHS.len() - 1)]);
+            let w3 = f64::from(self.widths[(index + 2).min(WIDTHS.len() - 1)]);
+            let u2 = u * u;
+            let u3 = u2 * u;
+            // Catmull-Rom cubic interpolation eliminating linear profile creases.
+            let width = 0.5
+                * ((2.0 * w1)
+                    + (-w0 + w2) * u
+                    + (2.0 * w0 - 5.0 * w1 + 4.0 * w2 - w3) * u2
+                    + (-w0 + 3.0 * w1 - 3.0 * w2 + w3) * u3);
+            return Some(EAST_EDGE - width.round().max(0.0) as i32);
+        }
         let left = self.widths[index];
         let right = self.widths[index + 1];
         let width = left + (right - left) * (offset % PROFILE_STEP) / PROFILE_STEP;
@@ -370,6 +500,140 @@ impl Lake {
     fn profile_rows(&self) -> impl Iterator<Item = i32> + '_ {
         (0..WIDTHS.len()).map(|index| self.first_y + PROFILE_STEP * index as i32)
     }
+}
+
+fn fbm_1d(seed: u64, y: i32, wavelength: i32) -> f64 {
+    let w = wavelength.max(1);
+    let g = y.div_euclid(w);
+    let t = f64::from(y.rem_euclid(w)) / f64::from(w);
+    let u = t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
+    let v =
+        |k: i32| ((sample(seed, MACRO_SHORE_A ^ 0x55aa, k, 17) & 0xffff) as f64 / 32_767.5) - 1.0;
+    v(g) + (v(g + 1) - v(g)) * u
+}
+
+/// Seed 36 distinct northern glacial moraine lakes/kettles and river-valley reservoirs for
+/// opt-in `v8e` (`macro_atlas_v2`), avoiding the Great Lake shoreline and extreme map borders.
+pub(super) fn seed_macro_inland_lakes(
+    seed: u64,
+    eastern: &Lake,
+    reaches: &[super::RiverReachV2],
+    dem_cm: impl Fn(Point) -> i32,
+    start_id: u32,
+) -> Vec<InlandWaterBody> {
+    let mut out = Vec::new();
+    let mut next_id = start_id.max(1);
+    let mut try_add = |center: Point, radius_m: i32, kind: WaterBodyKind, salt: u64| -> bool {
+        if center.x < REGION_MIN_X + 18_000
+            || center.x > EAST_EDGE - 18_000
+            || center.y < super::REGION_MIN_Y + 18_000
+            || center.y > super::REGION_MIN_Y + super::REGION_HEIGHT - 18_000
+        {
+            return false;
+        }
+        if eastern.reaches_catchment(center, radius_m + 4_500) {
+            return false;
+        }
+        if out.iter().any(|b: &InlandWaterBody| {
+            let gap = i64::from(b.radius_m + radius_m + 6_500);
+            distance_squared(b.center, center) < gap * gap
+        }) {
+            return false;
+        }
+        let surface_cm = dem_cm(center);
+        let depth_cm = 480 + (sample(seed, salt, next_id as i32, 9) % 820) as i32;
+        let area_m2 =
+            (std::f64::consts::PI * f64::from(radius_m) * f64::from(radius_m) * 0.82) as u64;
+        out.push(InlandWaterBody {
+            id: next_id,
+            kind,
+            center,
+            radius_m,
+            raw_floor_cm: (surface_cm - depth_cm).max(200),
+            spill_cm: surface_cm,
+            pool_stage_cm: surface_cm.saturating_sub(40).max(200),
+            area_m2,
+            seed: seed ^ salt ^ u64::from(next_id).wrapping_mul(0x517c_c1b7_2722_0a95),
+        });
+        next_id += 1;
+        true
+    };
+
+    // 1. Northern moraine kettle lake cluster (target 18 glacial lakes).
+    let mut kettles = 0usize;
+    for attempt in 0..240i32 {
+        if kettles >= 18 {
+            break;
+        }
+        let h = sample(seed, MACRO_INLAND, attempt, 1);
+        let x = REGION_MIN_X + 20_000 + (h % 192_000) as i32;
+        let y = super::REGION_MIN_Y + 22_000 + ((h >> 22) % 210_000) as i32;
+        let radius_m = 1_150 + ((h >> 44) % 1_950) as i32;
+        let kind = if radius_m >= 2_000 {
+            WaterBodyKind::InlandLake
+        } else {
+            WaterBodyKind::GlacialKettle
+        };
+        if try_add(Point::new(x, y), radius_m, kind, MACRO_INLAND) {
+            kettles += 1;
+        }
+    }
+
+    // 2. Mid- and southern-basin Strahler >= 2 river-valley reservoirs (target 18 lakes).
+    let mut candidates: Vec<&super::RiverReachV2> =
+        reaches.iter().filter(|r| r.strahler_order >= 2).collect();
+    candidates.sort_by_key(|r| {
+        (
+            std::cmp::Reverse(r.strahler_order),
+            sample(
+                seed,
+                MACRO_INLAND ^ 0x22,
+                r.segment.from.x,
+                r.segment.from.y,
+            ),
+        )
+    });
+    let mut reservoirs = 0usize;
+    for (idx, reach) in candidates.iter().enumerate() {
+        if reservoirs >= 18 {
+            break;
+        }
+        let mid = Point::new(
+            (reach.segment.from.x + reach.segment.to.x) / 2,
+            (reach.segment.from.y + reach.segment.to.y) / 2,
+        );
+        let h = sample(seed, MACRO_INLAND ^ 0x77, idx as i32, mid.x ^ mid.y);
+        let radius_m = 1_250 + (h % 1_900) as i32 + i32::from(reach.strahler_order) * 240;
+        if try_add(
+            mid,
+            radius_m,
+            WaterBodyKind::InlandLake,
+            MACRO_INLAND ^ 0x77,
+        ) {
+            reservoirs += 1;
+        }
+    }
+
+    // 3. Fallback wetlands/lakes in central/south lowlands if river count is low.
+    let mut total_added = kettles + reservoirs;
+    for attempt in 0..160i32 {
+        if total_added >= 36 {
+            break;
+        }
+        let h = sample(seed, MACRO_INLAND ^ 0xbb, attempt, 5);
+        let x = REGION_MIN_X + 24_000 + (h % 192_000) as i32;
+        let y = -80_000 + ((h >> 22) % 340_000) as i32;
+        let radius_m = 1_100 + ((h >> 44) % 1_750) as i32;
+        if try_add(
+            Point::new(x, y),
+            radius_m,
+            WaterBodyKind::InlandLake,
+            MACRO_INLAND ^ 0xbb,
+        ) {
+            total_added += 1;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

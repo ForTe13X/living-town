@@ -10,7 +10,10 @@ use serde::{Deserialize, Serialize};
 use crate::{BuildingKind, BuildingPlan, Point, PropRole, PropSlot, RoomKind};
 use topology::{cardinal, flood_fill};
 
-pub use topology::{RoomConnection, RoomConnectionKind, RoomNode, RoomNodeKind, RoomTopology};
+pub use topology::{
+    RoomConnection, RoomConnectionKind, RoomNode, RoomNodeKind, RoomTopology, SpatialEdge,
+    SpatialEdgeKind, SpatialGraph, SpatialZone,
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 pub struct StoreyPosition {
@@ -23,6 +26,75 @@ pub struct DwellingPlan {
     pub entrance: StoreyPosition,
     /// Sorted private room cells on the entrance level, excluding the threshold.
     pub cells: Vec<Point>,
+}
+
+/// Fine-grained vertical sub-deck datum mapping cleanly onto `FloorPlan.level: i8`.
+/// Enables vertically overlapping split-plinths, box-in-box roofs, sunken cooling courts,
+/// and subterranean cellars over identical `(x, y)` coordinates without colliding.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[repr(i8)]
+pub enum SubDeckLayer {
+    /// `-2.20 m` subterranean root cellar / cold larder / rainwater vault.
+    Cellar = -2,
+    /// `-0.55 m` sunken courtyard / cooling cistern / listening pit.
+    Sunken = -1,
+    /// `0.00 m` step-free main entry datum.
+    Ground = 0,
+    /// `+1.05 m` split-plinth raised deck (under-plinth storage or pull-out bay underneath).
+    Plinth = 1,
+    /// `+2.15 m` sleeping loft atop acoustic booth, masonry oven flue, or workshop gantry.
+    Mezzanine = 2,
+    /// `+3.20 m` full second architectural storey.
+    Upper = 4,
+}
+
+pub const MIN_STANDING_HEADROOM_M: f32 = 2.05;
+pub const MIN_LOFT_SLEEP_HEADROOM_M: f32 = 1.15;
+pub const MIN_UNDERPLINTH_STORAGE_M: f32 = 0.90;
+
+impl SubDeckLayer {
+    pub const fn level(self) -> i8 {
+        self as i8
+    }
+
+    pub const fn elevation_m(self) -> f32 {
+        match self {
+            Self::Cellar => -2.20,
+            Self::Sunken => -0.55,
+            Self::Ground => 0.00,
+            Self::Plinth => 1.05,
+            Self::Mezzanine => 2.15,
+            Self::Upper => 3.20,
+        }
+    }
+
+    pub const fn from_level(level: i8) -> Option<Self> {
+        match level {
+            -2 => Some(Self::Cellar),
+            -1 => Some(Self::Sunken),
+            0 => Some(Self::Ground),
+            1 => Some(Self::Plinth),
+            2 => Some(Self::Mezzanine),
+            4 => Some(Self::Upper),
+            _ => None,
+        }
+    }
+}
+
+/// Non-stair vertical access portal connecting sub-deck layers (`Ladder`, `TrapdoorHatch`, `PlinthStep`).
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+pub enum VerticalPortalKind {
+    Ladder,
+    TrapdoorHatch,
+    PlinthStep,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct VerticalPortal {
+    pub from: StoreyPosition,
+    pub to: StoreyPosition,
+    pub kind: VerticalPortalKind,
+    pub bidirectional: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -43,6 +43,9 @@ pub fn should_render_rain(
         && terrain != Terrain::Floor
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct RainSyncSet;
+
 #[derive(Default)]
 pub struct RainPlugin;
 
@@ -50,8 +53,10 @@ impl Plugin for RainPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<RainState>().add_systems(
             Update,
-            sync.in_set(SimSet::SyncViews)
+            sync.in_set(RainSyncSet)
+                .in_set(SimSet::SyncViews)
                 .after(SyncParallelViews)
+                .after(crate::lighting_cycle::sync)
                 .run_if(resource_exists::<Expedition>),
         );
     }

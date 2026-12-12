@@ -196,6 +196,14 @@ pub(crate) fn update_location(
                     worldgen::config::CivicArchetypeKind::Cemetery => "Cemetery grounds",
                     worldgen::config::CivicArchetypeKind::Substation => "Power substation",
                 }
+            } else if let sandbox_world::WorldSource::Region(region) = world.worldgen()
+                && let Some(tp) = region.third_place_at_building(building.id)
+            {
+                tp.kind.title()
+            } else if let sandbox_world::WorldSource::Region(region) = world.worldgen()
+                && let Some(mv) = region.modular_variant_at_building(building.id)
+            {
+                mv.variant.title.as_str()
             } else {
                 match building.civic_venue() {
                     Some(worldgen::regional::CivicVenue::Bank) => "Neighborhood bank",
@@ -211,7 +219,15 @@ pub(crate) fn update_location(
             Some(FactorySector::Metalworking) => "Machine shop",
             None => "Workshop",
         },
-        BuildingKind::Hotel => "Hotel",
+        BuildingKind::Hotel => {
+            if let sandbox_world::WorldSource::Region(region) = world.worldgen()
+                && let Some(mv) = region.modular_variant_at_building(building.id)
+            {
+                mv.variant.title.as_str()
+            } else {
+                "Hotel"
+            }
+        }
         BuildingKind::Hospital if building.is_outpatient_clinic() => "Outpatient clinic",
         BuildingKind::Hospital => "Community hospital",
         BuildingKind::Motel => "Motel",
@@ -219,17 +235,29 @@ pub(crate) fn update_location(
             "Pottery workshop"
         }
         BuildingKind::Shop if crate::library_print::active_room(world).is_some() => "Print & Copy",
-        BuildingKind::Shop => match world.tract_shop_kind(building.id) {
-            Some(TractShopKind::Produce) => "Produce cooperative",
-            Some(TractShopKind::Stationery) => "Stationery and repair",
-            Some(TractShopKind::Hardware) => "Hardware and building supplies",
-            None => match world.shop_goods_at(building.id) {
-                ShopGoods::Books => "Bookshop",
-                ShopGoods::Groceries => "Grocery",
-                ShopGoods::Clothing => "Clothing shop",
-                ShopGoods::Hardware => "Hardware shop",
-            },
-        },
+        BuildingKind::Shop => {
+            if let sandbox_world::WorldSource::Region(region) = world.worldgen()
+                && let Some(tp) = region.third_place_at_building(building.id)
+            {
+                tp.kind.title()
+            } else if let sandbox_world::WorldSource::Region(region) = world.worldgen()
+                && let Some(mv) = region.modular_variant_at_building(building.id)
+            {
+                mv.variant.title.as_str()
+            } else {
+                match world.tract_shop_kind(building.id) {
+                    Some(TractShopKind::Produce) => "Produce cooperative",
+                    Some(TractShopKind::Stationery) => "Stationery and repair",
+                    Some(TractShopKind::Hardware) => "Hardware and building supplies",
+                    None => match world.shop_goods_at(building.id) {
+                        ShopGoods::Books => "Bookshop",
+                        ShopGoods::Groceries => "Grocery",
+                        ShopGoods::Clothing => "Clothing shop",
+                        ShopGoods::Hardware => "Hardware shop",
+                    },
+                }
+            }
+        }
         BuildingKind::Outpost(OutpostKind::FieldStation) => "Field station",
         BuildingKind::Outpost(OutpostKind::Storehouse) => "Storehouse",
     };
@@ -374,10 +402,10 @@ fn setup_panel(mut commands: Commands, state: Res<InventoryPanel>, hud: Res<HudV
                 position_type: PositionType::Absolute,
                 right: px(18),
                 top: px(16),
-                width: px(286),
+                width: px(274),
                 padding: UiRect {
-                    left: px(14),
-                    right: px(14),
+                    left: px(15),
+                    right: px(15),
                     top: px(11),
                     bottom: px(11),
                 },
@@ -387,7 +415,7 @@ fn setup_panel(mut commands: Commands, state: Res<InventoryPanel>, hud: Res<HudV
                     top: px(1),
                     bottom: px(1),
                 },
-                border_radius: BorderRadius::all(px(10)),
+                border_radius: BorderRadius::all(px(12)),
                 row_gap: px(5),
                 flex_direction: FlexDirection::Column,
                 display: if state.open {
@@ -415,8 +443,8 @@ fn setup_panel(mut commands: Commands, state: Res<InventoryPanel>, hud: Res<HudV
             panel.spawn((label("", 12.5, INK), Field::Neighbor));
             panel.spawn(divider());
             panel.spawn(label(
-                "[Tab] Fixture  [ [ ] ] Stock  [T] Take\n[, .] Bag  [R] Return  [C] Eat  [G] Share  [I] Close",
-                10.5,
+                "[Tab] Fixture  [T] Take  [R] Return\n[C] Eat  [G] Share  [I] Close",
+                10.0,
                 MUTED,
             ));
         });
@@ -629,9 +657,9 @@ fn update_panel(
         return;
     };
     let world = &expedition.world;
-    // Auto-hide the shelf/stock panel outdoors when riding or when empty and away from shelves/plots.
+    // Auto-hide the shelf/stock panel outdoors when away from shelves, plots & plants
+    // so carrying a bought item outdoors does not leave an empty "Nearby stock" card open.
     let outdoors_relevant = world.active_building_plan().is_some()
-        || !world.inventory().is_empty()
         || world.carried_plant().is_some()
         || !world.stock_within_reach().is_empty()
         || !world.nearby_plots(world.player(), 1).is_empty();

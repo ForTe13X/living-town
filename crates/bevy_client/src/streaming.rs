@@ -660,7 +660,7 @@ fn capture_outdoor_snapshot(
                     let in_ng = ng_mask
                         .as_ref()
                         .is_some_and(|(r, pa)| assembly_view::point_inside_non_grid(p, r, pa));
-                    if region.residential_front_garden_at(p).is_some()
+                    if assembly_view::outdoors::tile_is_paved_hardscape(region, p)
                         || in_ng
                         || assembly_view::point_inside_rv_pad(region, p)
                     {
@@ -963,9 +963,12 @@ pub fn chunk_distance(coord: ChunkCoord, focus: Vec3) -> f32 {
 pub fn chunk_lod(distance: f32, scale: f32, previous: Option<Lod>) -> Lod {
     let near = previous == Some(Lod::Near);
     let mid = previous == Some(Lod::Mid);
+    // Extend `Lod::Mid` across the streamed Ring-1 ring at zoomed-out aerial scales (`v12a`) so
+    // boulevard elms, park paths, and road markings stay continuous up to the Ring-2 handoff.
+    let zoom_boost = ((scale - 1.5).max(0.0) * 18.0).min(72.0);
     if distance <= if near { 16.0 } else { 12.0 } && scale <= if near { 1.52 } else { 1.35 } {
         Lod::Near
-    } else if distance <= if mid { 33.0 } else { 29.0 } {
+    } else if distance <= if mid { 33.0 } else { 29.0 } + zoom_boost {
         Lod::Mid
     } else {
         Lod::Far

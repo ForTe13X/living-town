@@ -113,7 +113,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let f0 = select(0.02, water.wave_params.z, water.wave_params.z > 0.0);
     let fresnel = f0 + (1.0 - f0) * pow(1.0 - ndotv, 5.0);
 
-    // Animated shoreline / pier foam (depth < 0.28 m) + organically warped wet-bank feather
+    // Animated shoreline / pier foam (depth < 0.28 m) + organically warped wet-bank feather.
+    // Architectural pools & fountains pass `shallow_color.a` in `(0.005, 0.05)` to opt out of
+    // muddy river-bank foam & depth-fade edge clipping while retaining dual-ripple wave shimmer.
+    let is_pool = water.shallow_color.a > 0.005 && water.shallow_color.a < 0.05;
     let shore_warp = (foam_noise(world_xz * 1.15) - 0.5) * 0.14
                    + (foam_noise(world_xz * 2.9 + vec2(4.1, -2.7)) - 0.5) * 0.06;
     let organic_depth = max(water_depth + shore_warp, 0.0);
@@ -124,19 +127,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
               + foam_noise(world_xz * 9.5 - flow_dir * (t * 0.85)) * 0.35;
     let foam_mask = smoothstep(0.42, 0.78, f_tex + wave_lap * 0.35) * shore_factor;
     let wet_splash = smoothstep(0.085, 0.0, organic_depth) * (0.24 + 0.22 * f_tex);
-    let foam = clamp(foam_mask + wet_splash, 0.0, 1.0);
+    let foam = select(clamp(foam_mask + wet_splash, 0.0, 1.0), 0.0, is_pool);
+
+    let caustic_raw = pow(clamp(1.0 - abs(n_ts.x - n_ts.y) * 2.4, 0.0, 1.0), 5.0)
+                    * (0.55 + 0.45 * foam_noise(world_xz * 2.4 + flow_dir * (t * 0.42)));
+    let pool_tint = mix(water.shallow_color.rgb, water.deep_color.rgb, clamp(water_depth * 1.15, 0.15, 0.68));
+    let pool_albedo = mix(water_body, pool_tint, 0.74) + vec3(0.04, 0.16, 0.19) * caustic_raw;
 
     let foam_albedo = vec3(0.84, 0.86, 0.85);
-    let final_albedo = mix(water_body, foam_albedo, foam * 0.78);
+    let final_albedo = select(mix(water_body, foam_albedo, foam * 0.78), pool_albedo, is_pool);
     let base_alpha = clamp(mix(0.42 + 0.52 * (1.0 - transmittance.r), 0.96, fresnel * 0.6 + foam * 0.75), 0.18, 0.98);
     let raw_vertex_feather = clamp(pbr.material.base_color.a, 0.0, 1.0);
     let vertex_feather = smoothstep(0.06, 0.94, clamp(raw_vertex_feather + shore_warp * 1.35, 0.0, 1.0));
     let edge_feather = smoothstep(0.0, 0.18, organic_depth) * vertex_feather;
-    let alpha = clamp(base_alpha * mix(0.08 * vertex_feather, 1.0, edge_feather) + foam * 0.24 * edge_feather, 0.0, 0.98);
+    let natural_alpha = clamp(base_alpha * mix(0.08 * vertex_feather, 1.0, edge_feather) + foam * 0.24 * edge_feather, 0.0, 0.98);
+    let alpha = select(natural_alpha, clamp(mix(0.76, 0.92, fresnel * 0.55), 0.74, 0.94), is_pool);
 
     pbr.material.base_color = vec4(final_albedo, alpha);
-    pbr.material.perceptual_roughness = mix(0.06, 0.72, foam);
-    pbr.material.reflectance = vec3(clamp(0.48 + fresnel * 0.52, 0.0, 1.0));
+    pbr.material.perceptual_roughness = select(mix(0.06, 0.72, foam), 0.07, is_pool);
+    pbr.material.reflectance = select(vec3(clamp(0.48 + fresnel * 0.52, 0.0, 1.0)), vec3(0.26 + fresnel * 0.28), is_pool);
 
     var out: FragmentOutput;
     out.color = main_pass_post_lighting_processing(pbr, apply_pbr_lighting(pbr));

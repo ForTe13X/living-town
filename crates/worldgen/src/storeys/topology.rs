@@ -26,6 +26,131 @@ pub enum RoomConnectionKind {
     Stair,
 }
 
+/// Phase 5 (`v20`) Stormveil-grade compound 3D spatial traversal edge kinds supporting
+/// multi-level verticality, interlocking shortcuts, gated loops, and asymmetrical drop-downs.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+pub enum SpatialEdgeKind {
+    OpenArchway,
+    Door,
+    /// Heavy iron portcullis raised once the player reaches `lever_zone`.
+    Portcullis {
+        lever_zone: usize,
+    },
+    /// Classic Stormveil one-way barred gate: impassable from `from` until opened from `unlock_side`.
+    OneWayBarredGate {
+        unlock_side: usize,
+    },
+    GrandStair,
+    SpiralTowerStair,
+    Ladder,
+    TrapdoorHatch,
+    SplitPlinthStep,
+    CounterweightLift,
+    /// Unidirectional drop from an elevated rampart or ledge down to a lower terrace/courtyard.
+    DropDownLedge,
+}
+
+impl SpatialEdgeKind {
+    /// True when the edge can be traversed without climbing steps or ladders (mobility-accessible).
+    pub const fn is_step_free(self) -> bool {
+        matches!(self, Self::OpenArchway | Self::Door | Self::CounterweightLift)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct SpatialZone {
+    pub id: usize,
+    pub name: &'static str,
+    pub floor_level: i8,
+    pub elevation_m: f32,
+    pub ceiling_height_m: f32,
+    pub is_atrium_void: bool,
+    /// Local axis-aligned footprint `[min_x, min_z, max_x, max_z]` relative to compound anchor.
+    pub footprint_m: [f32; 4],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SpatialEdge {
+    pub from: usize,
+    pub to: usize,
+    pub kind: SpatialEdgeKind,
+    pub bidirectional: bool,
+}
+
+/// Directed compound 3D spatial graph modeling castles, citadels, and interlocking megastructures.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SpatialGraph {
+    pub zones: Vec<SpatialZone>,
+    pub edges: Vec<SpatialEdge>,
+}
+
+impl SpatialGraph {
+    /// Compute all reachable zone indices from `start` given the set of currently unlocked
+    /// edge indices (`Portcullis` / `OneWayBarredGate`).
+    pub fn reachable_from(
+        &self,
+        start: usize,
+        unlocked_edges: &BTreeSet<usize>,
+    ) -> BTreeSet<usize> {
+        if start >= self.zones.len() {
+            return BTreeSet::new();
+        }
+        let mut reached = BTreeSet::from([start]);
+        let mut queue = VecDeque::from([start]);
+        while let Some(u) = queue.pop_front() {
+            for (edge_idx, edge) in self.edges.iter().enumerate() {
+                let traversable = match edge.kind {
+                    SpatialEdgeKind::Portcullis { .. } => unlocked_edges.contains(&edge_idx),
+                    SpatialEdgeKind::OneWayBarredGate { unlock_side } => {
+                        unlocked_edges.contains(&edge_idx) || u == unlock_side
+                    }
+                    SpatialEdgeKind::DropDownLedge => u == edge.from,
+                    _ => true,
+                };
+                if !traversable {
+                    continue;
+                }
+                if edge.from == u && reached.insert(edge.to) {
+                    queue.push_back(edge.to);
+                } else if edge.bidirectional && edge.to == u && reached.insert(edge.from) {
+                    queue.push_back(edge.from);
+                }
+            }
+        }
+        reached
+    }
+
+    /// Simulates progressive Stormveil exploration from `start`: whenever a zone containing a
+    /// `Portcullis { lever_zone }` or `OneWayBarredGate { unlock_side }` is reached, that shortcut
+    /// unlocks permanently, continuing until fixed-point reachability. Returns `(unlocked, reached)`.
+    pub fn explore_and_unlock_shortcuts(&self, start: usize) -> (BTreeSet<usize>, BTreeSet<usize>) {
+        let mut unlocked = BTreeSet::new();
+        loop {
+            let reached = self.reachable_from(start, &unlocked);
+            let mut newly_unlocked = false;
+            for (edge_idx, edge) in self.edges.iter().enumerate() {
+                if unlocked.contains(&edge_idx) {
+                    continue;
+                }
+                let can_unlock = match edge.kind {
+                    SpatialEdgeKind::Portcullis { lever_zone } => reached.contains(&lever_zone),
+                    SpatialEdgeKind::OneWayBarredGate { unlock_side } => {
+                        reached.contains(&unlock_side)
+                    }
+                    _ => false,
+                };
+                if can_unlock {
+                    unlocked.insert(edge_idx);
+                    newly_unlocked = true;
+                }
+            }
+            if !newly_unlocked {
+                return (unlocked, reached);
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct RoomConnection {
     /// Two indices into the topology's node slice, in ascending order.

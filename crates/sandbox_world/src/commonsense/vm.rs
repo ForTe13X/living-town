@@ -50,6 +50,12 @@ pub struct EvalInput<'a> {
     pub actor_carrying_visible_bag: bool,
     pub actor_wet: bool,
     pub emergency_active: bool,
+    pub actor_is_youth: bool,
+    pub actor_is_retiree: bool,
+    pub has_household_bond: bool,
+    pub has_friend_present: bool,
+    pub venue_open_now: bool,
+    pub school_in_session: bool,
 }
 
 /// Packed bit positions returned by `EvalInput::flag_bits` for branchless/SIMD matching.
@@ -86,6 +92,17 @@ impl EvalInput<'_> {
             | (u16::from(self.actor_wet) << 10)
             | (u16::from(night) << 11)
     }
+
+    /// Pack the 6 Report 16 `v8d` demographic/social/temporal booleans without widening `flag_bits`.
+    #[inline(always)]
+    pub fn social_flag_bits(&self) -> u8 {
+        u8::from(self.actor_is_youth)
+            | (u8::from(self.actor_is_retiree) << 1)
+            | (u8::from(self.has_household_bond) << 2)
+            | (u8::from(self.has_friend_present) << 3)
+            | (u8::from(self.venue_open_now) << 4)
+            | (u8::from(self.school_in_session) << 5)
+    }
 }
 
 /// Declarative boolean AST parsed from `commonsense_v1.json` and lowered to `Vec<PredOp>`.
@@ -113,6 +130,12 @@ pub enum RuleExpr {
     ActorCarryingVisibleBag,
     ActorWet,
     NightSleepWindow,
+    ActorIsYouth,
+    ActorIsRetiree,
+    HasHouseholdBond,
+    HasFriendPresent,
+    VenueOpenNow,
+    SchoolInSession,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -139,6 +162,12 @@ pub enum PredOp {
     ActorCarryingVisibleBag,
     ActorWet,
     NightSleepWindow,
+    ActorIsYouth,
+    ActorIsRetiree,
+    HasHouseholdBond,
+    HasFriendPresent,
+    VenueOpenNow,
+    SchoolInSession,
 }
 
 /// Flat compiled postfix predicate program.
@@ -196,6 +225,12 @@ impl CompiledPred {
                 PredOp::ActorCarryingVisibleBag => input.actor_carrying_visible_bag,
                 PredOp::ActorWet => input.actor_wet,
                 PredOp::NightSleepWindow => !(6 * 60..22 * 60 + 30).contains(&input.minute_of_day),
+                PredOp::ActorIsYouth => input.actor_is_youth,
+                PredOp::ActorIsRetiree => input.actor_is_retiree,
+                PredOp::HasHouseholdBond => input.has_household_bond,
+                PredOp::HasFriendPresent => input.has_friend_present,
+                PredOp::VenueOpenNow => input.venue_open_now,
+                PredOp::SchoolInSession => input.school_in_session,
             };
             stack.push(val);
         }
@@ -261,6 +296,12 @@ fn emit(expr: &RuleExpr, out: &mut Vec<PredOp>) -> Result<(), String> {
         RuleExpr::ActorCarryingVisibleBag => out.push(PredOp::ActorCarryingVisibleBag),
         RuleExpr::ActorWet => out.push(PredOp::ActorWet),
         RuleExpr::NightSleepWindow => out.push(PredOp::NightSleepWindow),
+        RuleExpr::ActorIsYouth => out.push(PredOp::ActorIsYouth),
+        RuleExpr::ActorIsRetiree => out.push(PredOp::ActorIsRetiree),
+        RuleExpr::HasHouseholdBond => out.push(PredOp::HasHouseholdBond),
+        RuleExpr::HasFriendPresent => out.push(PredOp::HasFriendPresent),
+        RuleExpr::VenueOpenNow => out.push(PredOp::VenueOpenNow),
+        RuleExpr::SchoolInSession => out.push(PredOp::SchoolInSession),
     }
     Ok(())
 }

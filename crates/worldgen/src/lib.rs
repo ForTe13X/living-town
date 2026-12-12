@@ -4,6 +4,7 @@
 //! `-WORLD_LIMIT..=WORLD_LIMIT` on each axis, with no special seam at the origin.
 
 mod cellar;
+pub mod citadel;
 pub mod config;
 pub mod design;
 mod district;
@@ -11,7 +12,9 @@ pub mod ecology;
 pub mod furnishing;
 pub mod geom;
 pub mod hall_hotel;
+pub mod heuristic_engine;
 pub mod hotel;
+pub mod interior_program;
 mod landscape;
 pub mod motel;
 pub mod region;

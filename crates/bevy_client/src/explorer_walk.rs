@@ -34,7 +34,7 @@ impl WalkCycle {
         let travel = at - last;
         let movement = Vec2::new(travel.x, travel.z);
         let distance = movement.length();
-        if distance > 1.85 || travel.y.abs() > 0.12 {
+        if distance > 1.85 || travel.y.abs() > 0.26 {
             self.phase = 0.;
             self.blend = 0.;
             return;

@@ -106,7 +106,21 @@ impl Sandbox {
             .map(|plot| plot.anchor)
             .collect();
         let atlas = region.atlas();
+        let geology_v3 = atlas.is_geology_v3();
         HabitatCover::generate_for_version(self.seed(), coord, &canopy, region.version(), |point| {
+            if geology_v3 {
+                let g = worldgen::region::geology::sample_geology(self.seed(), point);
+                if g.elevation_m > 1_360.0
+                    || matches!(
+                        g.biome,
+                        worldgen::region::geology::WhittakerBiome::AlpineGlacier
+                            | worldgen::region::geology::WhittakerBiome::SandDesert
+                            | worldgen::region::geology::WhittakerBiome::RedrockBadlands
+                    )
+                {
+                    return None;
+                }
+            }
             let climate = atlas.climate_at(point)?;
             let tile = self.habitat_tile(point)?;
             let address = point.chunk();

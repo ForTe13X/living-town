@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 use worldgen::storeys::StoreyPosition;
 #[path = "site_observation/daily_showcase.rs"]
 pub(crate) mod daily_showcase;
+#[path = "site_observation/lifetime_track.rs"]
+pub(crate) mod lifetime_track;
 #[path = "site_observation/patient_poses.rs"]
 mod patient_poses;
 #[path = "site_observation/route.rs"]
@@ -204,12 +206,23 @@ pub(super) fn install(
     seconds: Option<u32>,
     profile_route: bool,
     routine_act: Option<daily_showcase::RoutineAct>,
+    lifetime_track_count: Option<usize>,
 ) {
     if profile_route
         && app.is_plugin_added::<bevy::render::RenderPlugin>()
         && !app.is_plugin_added::<RenderDiagnosticsPlugin>()
     {
         app.add_plugins(RenderDiagnosticsPlugin);
+    }
+    if let Some(count) = lifetime_track_count {
+        app.insert_resource(lifetime_track::LifetimeTrackDriver::new(count))
+            .add_systems(
+                Update,
+                lifetime_track::drive
+                    .in_set(gameplay::ObserveWorld)
+                    .before(record)
+                    .run_if(|observer: Res<Observation>| observer.render_ready()),
+            );
     }
     if let Some(seconds) = seconds {
         app.insert_resource(walk::Walk::new(seconds)).add_systems(
@@ -455,6 +468,7 @@ fn record(
     walk: Option<Res<walk::Walk>>,
     itinerary: Option<Res<route::Itinerary>>,
     routine: Option<Res<daily_showcase::RoutineShowcase>>,
+    lifetime: Option<Res<lifetime_track::LifetimeTrackDriver>>,
     telemetry: Option<Res<telemetry::ShowcaseTelemetry>>,
     view: ObservationView,
     mut commands: Commands,
@@ -535,6 +549,9 @@ fn record(
         if itinerary
             .as_ref()
             .is_none_or(|i| i.shots_ready(&exp.capture_dir, obs.started))
+            && lifetime
+                .as_ref()
+                .is_none_or(|lt| lt.shots_ready(&exp.capture_dir, obs.started))
             && [ARRIVAL, LATER]
                 .iter()
                 .all(|s| finished_demo_capture(&exp.capture_dir.join(s), obs.started))
@@ -566,8 +583,15 @@ fn record(
     } else if obs.arrival.is_some()
         && itinerary.as_ref().map_or_else(
             || {
-                routine.as_ref().is_some_and(|r| r.finished())
-                    || walk.as_ref().map_or(elapsed >= 14, |w| w.finished())
+                lifetime.as_ref().map_or_else(
+                    || {
+                        routine.as_ref().map_or_else(
+                            || walk.as_ref().map_or(elapsed >= 14, |w| w.finished()),
+                            |r| r.finished() || walk.as_ref().is_some_and(|w| w.finished()),
+                        )
+                    },
+                    |lt| lt.finished(),
+                )
             },
             |i| i.finished(),
         )
@@ -575,7 +599,7 @@ fn record(
         let after = sample(world, section);
         let result = (|| -> Result<(), String> {
             let saved = world.to_json().map_err(|e| e.to_string())?;
-            let restored = Sandbox::from_json(&saved).map_err(|e| e.to_string())?;
+            let restored = world.restore_json(&saved).map_err(|e| e.to_string())?;
             if restored.to_json().map_err(|e| e.to_string())? != saved
                 || sample(&restored, section) != after
             {
@@ -584,6 +608,9 @@ fn record(
             let report = json!({"seed":world.seed(),"generator":world.generation_version(),"arrival":obs.arrival,"later":after,"save_round_trip":true,"shots":[ARRIVAL,LATER]});
             if let Some(walk) = &walk {
                 walk.write_report(&exp.capture_dir)?;
+            }
+            if let Some(lt) = &lifetime {
+                lt.write_report(&exp.capture_dir)?;
             }
             if let Some(telemetry) = &telemetry
                 && !telemetry.samples.is_empty()

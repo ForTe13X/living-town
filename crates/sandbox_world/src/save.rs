@@ -190,6 +190,12 @@ pub(crate) struct SavedWorldFeatures {
     pub(crate) megaprojects: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) nts_micro: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) urban_planning_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) modular_variants_v1: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) macro_atlas_v2: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -500,6 +506,9 @@ impl Sandbox {
                         features.non_grid_towns = overrides.non_grid_towns;
                         features.megaprojects = overrides.megaprojects;
                         features.nts_micro = overrides.nts_micro;
+                        features.urban_planning_v1 = overrides.urban_planning_v1;
+                        features.modular_variants_v1 = overrides.modular_variants_v1;
+                        features.macro_atlas_v2 = overrides.macro_atlas_v2;
                         Self::new_region_with_features(snapshot.seed, version, features)
                     } else {
                         Self::new_region_version(snapshot.seed, version)

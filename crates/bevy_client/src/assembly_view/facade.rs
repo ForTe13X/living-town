@@ -133,10 +133,16 @@ impl BuildingGeometry {
         sites: (Option<IndustrialSite>, Option<FringeSite>),
         reserve: Option<&worldgen::regional::RetailReservePlan>,
     ) -> Self {
-        if let WorldSource::Region(region) = world.worldgen()
-            && let Some(unit) = region.nts_micro_at_building(plan.id)
-        {
-            return super::nts_micro::build_unit_geometry(world, unit, coord);
+        if let WorldSource::Region(region) = world.worldgen() {
+            if let Some(unit) = region.nts_micro_at_building(plan.id) {
+                return super::nts_micro::build_unit_geometry(world, unit, coord);
+            }
+            if let Some(site) = region.third_place_at_building(plan.id) {
+                return super::third_places::build_site_geometry(world, site, coord);
+            }
+            if let Some(site) = region.modular_variant_at_building(plan.id) {
+                return super::modular_venues::build_variant_geometry(world, site, coord);
+            }
         }
         let (industry_site, fringe_site) = sites;
         let kit = &cfg.kit;
@@ -773,14 +779,16 @@ impl BuildingGeometry {
                     shell.cap(&bounds, cap, point, base, column, lod);
                 }
                 if let Some(service) = service {
+                    let mut roof_imports = Vec::new();
                     roof_service::dress(
                         cap,
-                        &mut output.exterior_imports,
+                        &mut roof_imports,
                         service,
                         point,
                         base + Vec3::Y * storey_elevation(plan.kind, service.deck.level),
                         (origin, kit),
                     );
+                    cap.imported_fittings.extend(roof_imports);
                 }
             } else if let Some(column) = column.filter(|_| gallery.is_some()) {
                 if column.floors == 2 {
@@ -1799,18 +1807,33 @@ pub(in crate::assembly_view) fn cutaway_partition(
                     let size = Vec3::new(0.18, HALF_WALL_H, 0.18) + axis.abs() * 0.74;
                     let skirt_size = Vec3::new(0.202, SKIRT_H, 0.202) + axis.abs() * 0.74;
                     let cap_size = Vec3::new(0.194, CAP_H, 0.194) + axis.abs() * 0.74;
-                    batch.box_at(center - axis * 0.04, size, tint);
-                    batch.box_at(skirt_center - axis * 0.04, skirt_size, skirt);
-                    batch.box_at(cap_center - axis * 0.04, cap_size, cap);
+                    batch.surface_box(center - axis * 0.04, size, tint, Surface::UpperLimewash);
+                    batch.surface_box(skirt_center - axis * 0.04, skirt_size, skirt, Surface::Oak);
+                    batch.surface_box(cap_center - axis * 0.04, cap_size, cap, Surface::Concrete);
                 }
             }
         }
         return;
     }
 
-    batch.box_at(center, Vec3::new(0.18, HALF_WALL_H, 0.18), tint);
-    batch.box_at(skirt_center, Vec3::new(0.202, SKIRT_H, 0.202), skirt);
-    batch.box_at(cap_center, Vec3::new(0.194, CAP_H, 0.194), cap);
+    batch.surface_box(
+        center,
+        Vec3::new(0.18, HALF_WALL_H, 0.18),
+        tint,
+        Surface::UpperLimewash,
+    );
+    batch.surface_box(
+        skirt_center,
+        Vec3::new(0.202, SKIRT_H, 0.202),
+        skirt,
+        Surface::Oak,
+    );
+    batch.surface_box(
+        cap_center,
+        Vec3::new(0.194, CAP_H, 0.194),
+        cap,
+        Surface::Concrete,
+    );
     for (dx, dy) in SIDES {
         if matches!(
             neighbor(dx, dy),
@@ -1820,9 +1843,9 @@ pub(in crate::assembly_view) fn cutaway_partition(
             let size = Vec3::new(0.18, HALF_WALL_H, 0.18) + axis.abs() * 0.32;
             let skirt_size = Vec3::new(0.202, SKIRT_H, 0.202) + axis.abs() * 0.32;
             let cap_size = Vec3::new(0.194, CAP_H, 0.194) + axis.abs() * 0.32;
-            batch.box_at(center + axis * 0.25, size, tint);
-            batch.box_at(skirt_center + axis * 0.25, skirt_size, skirt);
-            batch.box_at(cap_center + axis * 0.25, cap_size, cap);
+            batch.surface_box(center + axis * 0.25, size, tint, Surface::UpperLimewash);
+            batch.surface_box(skirt_center + axis * 0.25, skirt_size, skirt, Surface::Oak);
+            batch.surface_box(cap_center + axis * 0.25, cap_size, cap, Surface::Concrete);
         }
     }
 }
@@ -2374,20 +2397,23 @@ impl RegionalFacade {
         let skirt = color([0.87, 0.84, 0.79], 0.98);
         let cap = color(self.skin, 0.44);
         if !outer.into_iter().any(|edge| edge) {
-            batch.box_at(
+            batch.surface_box(
                 base + Vec3::Y * (EXT_WALL_H * 0.5),
                 Vec3::new(1.0, EXT_WALL_H, 0.18),
                 plaster,
+                Surface::UpperLimewash,
             );
-            batch.box_at(
+            batch.surface_box(
                 base + Vec3::Y * (SKIRT_H * 0.5),
                 Vec3::new(1.0, SKIRT_H, 0.202),
                 skirt,
+                Surface::Oak,
             );
-            batch.box_at(
+            batch.surface_box(
                 base + Vec3::Y * (EXT_WALL_H + CAP_H * 0.5),
                 Vec3::new(1.0, CAP_H, 0.196),
                 cap,
+                Surface::Concrete,
             );
         }
         for (side, edge) in outer.into_iter().enumerate() {
@@ -2398,15 +2424,34 @@ impl RegionalFacade {
                 let skirt_pos = base + rotation * Vec3::new(0.0, SKIRT_H * 0.5, -0.296);
                 let cap_pos = base + rotation * Vec3::new(0.0, EXT_WALL_H + CAP_H * 0.5, -0.405);
                 let width = if side % 2 == 0 { 1.0 } else { 0.98 };
-                batch.oriented_box(position, Vec3::new(width, EXT_WALL_H, 0.19), rotation, tint);
-                batch.oriented_box(
+                batch.surface_oriented_box(
+                    position,
+                    Vec3::new(width, EXT_WALL_H, 0.19),
+                    rotation,
+                    tint,
+                    Surface::ResidentialLimestone,
+                );
+                batch.surface_oriented_box(
                     inner_pos,
                     Vec3::new(width, EXT_WALL_H - 0.008, 0.018),
                     rotation,
                     plaster,
+                    Surface::UpperLimewash,
                 );
-                batch.oriented_box(skirt_pos, Vec3::new(width, SKIRT_H, 0.018), rotation, skirt);
-                batch.oriented_box(cap_pos, Vec3::new(width, CAP_H, 0.212), rotation, cap);
+                batch.surface_oriented_box(
+                    skirt_pos,
+                    Vec3::new(width, SKIRT_H, 0.018),
+                    rotation,
+                    skirt,
+                    Surface::Oak,
+                );
+                batch.surface_oriented_box(
+                    cap_pos,
+                    Vec3::new(width, CAP_H, 0.212),
+                    rotation,
+                    cap,
+                    Surface::Concrete,
+                );
             }
         }
     }
@@ -2435,8 +2480,15 @@ pub(crate) struct ExteriorDetailFacing(pub(in crate::assembly_view) Vec3);
 
 pub(crate) fn face_exterior_detail(
     camera: Single<&Transform, With<Camera3d>>,
+    expedition: Option<Res<crate::Expedition>>,
     mut details: Query<(&ExteriorDetailFacing, &mut Visibility)>,
 ) {
+    if expedition.is_some_and(|e| e.is_archviz()) {
+        for (_, mut visible) in &mut details {
+            visible.set_if_neq(Visibility::Inherited);
+        }
+        return;
+    }
     let toward_viewer = camera.back().as_vec3();
     for (normal, mut visible) in &mut details {
         visible.set_if_neq(if normal.0.dot(toward_viewer) > 0.0001 {
@@ -2512,11 +2564,11 @@ pub(super) fn wall_tile(
     detail: u64,
 ) {
     let height = style.size[1];
-    batch.box_at(
+    batch.surface_box(
         base + Vec3::Y * height * 0.5,
         Vec3::new(1.0, height, 1.0),
         color(style.color, 1.0),
-    );
+     Surface::ResidentialLimestone,);
     if lod == Lod::Far {
         return;
     }
@@ -2529,12 +2581,12 @@ pub(super) fn wall_tile(
         let rotation = Quat::from_rotation_y(-FRAC_PI_2 * turn as f32);
         let face = |x, y, z| base + rotation * Vec3::new(x, y, z);
         let mut panel = |x, y, z, width, height, thickness, shade| {
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 face(x, y, z),
                 Vec3::new(width, height, thickness),
                 rotation,
                 shade,
-            );
+             Surface::ResidentialLimestone,);
         };
         panel(0.0, 0.1, -0.507, 1.0, 0.19, 0.022, frame);
         panel(0.0, height - 0.04, -0.511, 1.0, 0.10, 0.033, frame);
@@ -2610,51 +2662,51 @@ impl Entry<'_> {
             0.22
         };
         for x in [-0.445, 0.445] {
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 base + rotation * Vec3::new(x, height * 0.5, recess),
                 Vec3::new(0.11, height, jamb_depth),
                 rotation,
                 frame,
-            );
+             Surface::Sheet,);
             // Protruding interior/exterior architrave casing trim flanking each jamb.
             let trim_x = x + x.signum() * 0.022;
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 base + rotation * Vec3::new(trim_x, height * 0.5, recess),
                 Vec3::new(0.062, height, jamb_depth + 0.032),
                 rotation,
                 casing,
-            );
+             Surface::ResidentialLimestone,);
             if height <= 1.45 {
-                batch.oriented_box(
+                batch.surface_oriented_box(
                     base + rotation * Vec3::new(x, height + 0.022, recess),
                     Vec3::new(0.128, 0.044, jamb_depth + 0.038),
                     rotation,
                     cut_cap,
-                );
+                 Surface::ResidentialLimestone,);
             }
         }
         // Jamb-depth door sill bar replacing the oversized 0.84 x 0.84 m flat threshold square.
-        batch.oriented_box(
+        batch.surface_oriented_box(
             base + rotation * Vec3::new(0.0, 0.009, recess),
             Vec3::new(0.82, 0.018, jamb_depth + 0.028),
             rotation,
             color(self.door.accent, 0.68),
-        );
+         Surface::Oak,);
         // Only cap full-height portals with an overhead lintel; sliced cutaway doorways stay open
         // above with clean waist-height jambs and a slender hinged leaf panel.
         if height > 1.45 {
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 base + rotation * Vec3::new(0.0, height - 0.08, recess),
                 Vec3::new(0.83, 0.16, jamb_depth),
                 rotation,
                 frame,
-            );
-            batch.oriented_box(
+             Surface::Sheet,);
+            batch.surface_oriented_box(
                 base + rotation * Vec3::new(0.0, height - 0.036, recess),
                 Vec3::new(0.99, 0.072, jamb_depth + 0.036),
                 rotation,
                 casing,
-            );
+             Surface::ResidentialLimestone,);
         }
 
         let leaf_height = if height > 1.45 {
@@ -2674,19 +2726,19 @@ impl Entry<'_> {
         };
         let hinge = base + rotation * Vec3::new(-0.39, 0.0, hinge_z);
         let thickness = self.door.size[2].min(0.075);
-        batch.oriented_box(
+        batch.surface_oriented_box(
             hinge + leaf_rotation * Vec3::new(0.39, leaf_height * 0.5, 0.0),
             Vec3::new(0.78, leaf_height, thickness),
             leaf_rotation,
             skin,
-        );
+         Surface::ResidentialLimestone,);
         if height <= 1.45 {
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 hinge + leaf_rotation * Vec3::new(0.39, leaf_height + 0.016, 0.0),
                 Vec3::new(0.785, 0.032, thickness + 0.010),
                 leaf_rotation,
                 cut_cap,
-            );
+             Surface::ResidentialLimestone,);
         }
         if lod != Lod::Far {
             let paint = [
@@ -2696,7 +2748,7 @@ impl Entry<'_> {
                 1.,
             ];
             let block = |b: &mut Batch, p: Vec3, size, t| {
-                b.oriented_box(hinge + leaf_rotation * p, size, leaf_rotation, t)
+                b.surface_oriented_box(hinge + leaf_rotation * p, size, leaf_rotation, t, Surface::ResidentialLimestone)
             };
             if self.exterior && height > 1.0 {
                 let face = -(thickness * 0.5 + 0.007);
@@ -2795,17 +2847,17 @@ pub(super) fn supply(batch: &mut Batch, base: Vec3, style: &Style, lod: Lod) {
     let size = Vec3::from_array(style.size);
     let body = color(style.color, 1.0);
     let trim = color(style.accent, 1.15);
-    batch.box_at(base + Vec3::Y * (size.y * 0.5), size, body);
+    batch.surface_box(base + Vec3::Y * (size.y * 0.5), size, body, Surface::ResidentialLimestone);
     if lod != Lod::Far {
-        batch.box_at(
+        batch.surface_box(
             base + Vec3::Y * (size.y * 0.94),
             Vec3::new(size.x * 1.06, size.y * 0.18, size.z * 1.06),
             trim,
-        );
-        batch.box_at(
+         Surface::ResidentialLimestone,);
+        batch.surface_box(
             base + Vec3::new(0.0, size.y * 0.64, size.z * 0.52),
             Vec3::new(size.x * 0.20, size.y * 0.27, 0.04),
             trim,
-        );
+         Surface::ResidentialLimestone,);
     }
 }

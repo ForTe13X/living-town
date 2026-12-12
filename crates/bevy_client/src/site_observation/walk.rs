@@ -106,7 +106,7 @@ pub(super) fn drive(
     if walk.finished() {
         return;
     }
-    if walk.elapsed == 0.0 && exp.zoom >= crate::WIDE_OVERVIEW_ZOOM - 0.1 {
+    if walk.elapsed == 0.0 && exp.zoom >= 1.4 {
         walk.locked_overview_zoom = Some(exp.zoom);
     }
     walk.elapsed += time.delta_secs();

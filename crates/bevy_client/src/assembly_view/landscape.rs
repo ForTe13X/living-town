@@ -70,10 +70,11 @@ impl Landscaping {
     ) -> Self {
         if let Some(atlas) = atlas {
             let origin = self.origin;
-            self.substrate = Some(substrate::Field::sample(
+            self.substrate = Some(substrate::Field::sample_with_geology(
                 origin,
                 atlas.seed(),
                 version,
+                atlas.is_geology_v3(),
                 |p| atlas.climate_at(p),
                 |p| {
                     let x = p.x - origin.x;
@@ -141,7 +142,7 @@ impl Cell<'_> {
         let Some(field) = &self.land.substrate else {
             return false;
         };
-        if !substrate::supports(tile) {
+        if !substrate::supports_geology(tile, field.is_geology_v3()) {
             return false;
         }
         let profile = self.profile();

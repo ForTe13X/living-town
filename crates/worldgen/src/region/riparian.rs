@@ -182,6 +182,8 @@ mod tests {
         let mut atlas = RegionAtlas {
             seed: 42,
             pcg_v2: false,
+            macro_v2: false,
+            geology_v3: false,
             settlements: Vec::new(),
             road_links: Vec::new(),
             road_segments: Vec::new(),

@@ -170,6 +170,15 @@ impl Sandbox {
         true
     }
 
+    /// Relocate the observer/player directly onto a valid indoor or outdoor storey position.
+    pub fn teleport_to_storey(&mut self, position: StoreyPosition) -> bool {
+        let moved = self.restore_position(position);
+        if moved {
+            self.update_hall_sight(true);
+        }
+        moved
+    }
+
     pub(super) fn restore_position(&mut self, position: StoreyPosition) -> bool {
         if self.flying() {
             return false;

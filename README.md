@@ -5,7 +5,7 @@ Public showcase repository for a deterministic, procedural living-world and life
 Start anywhere in a single-seed **144,000 km²** region, drop smoothly from regional roads and rivers into organic non-grid or gridded towns, step inside furnished multi-storey homes, shops, supermarkets, civic halls, hospitals, hotels, and working factories, ride inside cutaway buses, metros, trains, ferries, and airliners, and follow citizens through continuous 24-hour routines backed by conserved physical supply chains.
 
 <p align="center">
-  <img src="docs/media/showcase-hero.gif" alt="Living Town in-engine highlight reel: cooking breakfast with radio, cutaway city bus commute, cutaway Boeing 737-800 airliner, and translucent-canopy woodland trail" width="820" />
+  <img src="docs/media/showcase-hero.gif" alt="Living Town in-engine highlight reel: 24-hour breakfast routine, cutaway city bus commute, de-Lego Alpine Peak Castle Hotel arrival, and golden-hour photoreal city skyline" width="820" />
 </p>
 
 <p align="center">
@@ -23,15 +23,29 @@ Start anywhere in a single-seed **144,000 km²** region, drop smoothly from regi
 
 ## Showcase
 
-All loops below are direct, in-engine Vulkan captures recorded from the playable Rust/Bevy client (no pre-rendered cinematics). **Full-length HD videos with audio** are attached to the latest release ([`10m 30s` 10-chapter showcase](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-10/living-town-showcase-10m30s.mp4) · [`5m 36s` continuous 24h day](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-10/living-town-24h-full-day.mp4) · [release notes & chapters](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-10)):
+All loops below are direct, in-engine Vulkan captures recorded from the playable Rust/Bevy client (no pre-rendered cinematics). **Full-length HD videos with audio** are attached to our releases ([**`v24` Castle Hotel & Procedural Interiors `1m 42s`**](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-12/living-town-v24-castle-hotel-and-interiors.mp4) · [**`v22` ArchViz & Photoreal City `42s`**](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-12/living-town-v22-archviz-photoreal-city.mp4) · [**`v22` Real Geology & Peak Castle `1m 18s`**](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-12/living-town-v22-geology-peak-castle.mp4) · [`v7b` `10m 30s` 10-chapter showcase](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-10/living-town-showcase-10m30s.mp4) · [`v7b` `5m 36s` continuous 24h day](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-10/living-town-24h-full-day.mp4) · [latest release notes](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-12)):
 
 <table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/media/showcase-castle-archviz.gif" alt="Alpine Peak Castle Hotel arrival porte-cochere, candlelit Great Hall, rock-cut subterranean thermal spa, and golden-hour photoreal city skyline" width="100%" />
+      <br />
+      <strong>Alpine Peak Castle Hotel &amp; Golden Photoreal City (<code>v22–v24</code>)</strong><br />
+      De-Lego Alpine Castle Heritage Hotel (12-sided tapered towers, conical slate spires, Porte-Cochère motor court, candlelit ribbed-vault Great Hall, vaulted turquoise Undercroft Thermal Spa, hollow Keep Tower Suite) verified end-to-end across a 14-stage motoring vacation journey, alongside golden-hour PBR city skylines and 4-way street-fronted mansions.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/media/showcase-geology-interiors.gif" alt="Real-geology conifer forest under Rayleigh sky, redrock desert badlands strata, two-point perspective ArchViz living room, and double-pincer procedural PBR interior" width="100%" />
+      <br />
+      <strong>Real Geology Biomes, ArchViz &amp; Procedural Interiors (<code>v16–v24</code>)</strong><br />
+      10 Whittaker biomes with real lithology &amp; altitude lapse rates (conifers, desert badlands strata, glaciated alpine peaks, Rayleigh sky dome + clouds), two-point perspective Real-Estate ArchViz interiors, modular packs (9/9 typologies), and double-pincer constraint-driven 3D PBR procedural interior synthesis.
+    </td>
+  </tr>
   <tr>
     <td width="50%" valign="top">
       <img src="docs/media/showcase-daily-routine.gif" alt="Continuous 24-hour citizen routine: waking, showering, cooking breakfast, watching TV, and sleeping to Day 2" width="100%" />
       <br />
       <strong>Continuous 24-Hour Daily Routine</strong><br />
-      Wake-up stretch, bathroom &amp; glass shower enclosure, drip coffee / moka pot &amp; stove breakfast with radio, sofa TV lounge, wardrobe outfit swaps, evening bedtime, and Day 2 dawn wakeup.
+      Wake-up stretch, bathroom &amp; glass shower enclosure, drip coffee / moka pot &amp; stove breakfast with radio, sofa TV lounge, wardrobe outfit swaps, evening bedtime, and Day 2 dawn wakeup—paired with 20 procedural foley/ambience cues and multi-cohort annual aging rollover.
     </td>
     <td width="50%" valign="top">
       <img src="docs/media/showcase-transit-cutaways.gif" alt="Walkable vehicle cutaways: New Flyer Xcelsior XD40 bus, CTA 5000 metro subway, Boeing 737-800 airliner, and Incat 26 m harbor ferry" width="100%" />
@@ -57,9 +71,11 @@ All loops below are direct, in-engine Vulkan captures recorded from the playable
 </table>
 
 <details>
-<summary><strong>More screenshots:</strong> 20-panel showcase sheet, architectural micro-interior, and regional sites</summary>
+<summary><strong>More screenshots:</strong> <code>v24</code> Castle Hotel &amp; Procedural Interiors sheet, 20-panel gameplay sheet, micro-interior, and regional sites</summary>
 
 <br />
+
+![v24 12-panel overview covering de-Lego Alpine Peak Castle Hotel arrival, Great Hall, Undercroft Thermal Spa, Keep Tower Suite, procedural PBR interiors, alpine peaks, and 4-way street-fronted mansion](docs/media/showcase-v24-sheet.jpg)
 
 ![20-panel in-engine contact sheet spanning 24-hour routines, 7 vehicle cutaways, 1,050-resident crowds, evening venues, and natural biomes](docs/media/showcase-contact-sheet.jpg)
 
@@ -73,7 +89,9 @@ All loops below are direct, in-engine Vulkan captures recorded from the playable
 
 ## Highlights
 
-- **Full 24-hour life-cycle simulation:** Residents move autonomously through unbroken multi-day cycles—waking, toilet & shower hygiene, drip coffee or moka-pot espresso, frying breakfast, listening to radio / watching TV, walking to the wardrobe before changing outfits (including cold-weather coats in rain/winter), sheltered bus-stop waits (reading, headphones, handhelds), commuting, work shifts with coffee/lunch breaks, socializing, paid retail shopping (wallet balance & carried shopping bag custody), evening leisure venues, and nightlight sleep.
+- **De-Lego Alpine Peak Castle Hotel & functional procedural PBR interiors (`v20–v24`):** Stormveil-inspired 3D `SpatialGraph` Alpine Citadel transformed via double-pincer adaptive reuse into a themed Castle Heritage Hotel (12-sided tapered drum towers, conical slate spires, Porte-Cochère motor court, candlelit ribbed-vault Great Hall, vaulted turquoise Undercroft Thermal Spa `L-2`, and hollow Keep Four-Poster Tower Suite `L+3`) with an executable 14-stage motoring vacation journey passing `14/14` commonsense + `v9c` overlay rules, alongside functional constraint-driven procedural PBR interiors (alpine lodge, desert courtyard, cellist studio, railway arch) and 9/9 modular typology packs.
+- **Real geology, 10 Whittaker biomes & photoreal ArchViz rendering (`v13–v22`):** Real-geology altitude/lapse-rate/lithology terrain (`0–2,400 m`), 10 Whittaker biomes (conifers, desert badlands strata, alpine peaks), Rayleigh sky dome + procedural sky clouds, two-point perspective Real-Estate ArchViz camera, parallax modular glazing, dynamic circadian color grading + warm `NightWindowLamp` pools, editorial frosted glassmorphism HUD, 20 procedural routine foley/ambience cues, 10-FACS hero character rig (`hero_vivid_27j_10facs.glb`), and multi-cohort lifetime-track aging QA.
+- **Full 24-hour life-cycle simulation:** Residents move autonomously through unbroken multi-day cycles—waking, polite doorway yielding, toilet & shower hygiene, drip coffee or moka-pot espresso, frying breakfast, listening to radio / watching TV, walking to the wardrobe before changing outfits (including cold-weather coats in rain/winter), sheltered bus-stop waits (reading, headphones, handhelds), commuting, work shifts with coffee/lunch breaks, socializing, paid retail shopping (wallet balance & carried shopping bag custody), evening leisure venues, and nightlight sleep.
 - **Walkable transit & commercial fleet:** Instead of fading agents out at street edges, transit operates with real cutaway bodies and interior layouts—city shuttle buses, surface railcars, subterranean metro stations and subway shuttles, regional commuter & airliner aircraft linked to double-height airport terminals, ATC towers, and jetbridges, harbor ferries and docks, plus street-mix sedans, crossover wagons, compact hatchbacks, cargo vans, and camper RVs.
 - **Seed-generated 144,000 km² regions & organic non-grid towns:** Unified procedural generation covers climate, hydrology, continuous half-metre terrain relief, 24 m riparian setbacks, riverfront streets ending in rounded pedestrian aprons, dense woodland/meadow/wetland ecology, both gridded urban blocks and authoritative oriented non-grid buildings (`NonGridBuilding`), multiple architectural genres, supermarkets, megaprojects, and detailed micro-interiors.
 - **End-to-end conserved supply chains:** Agricultural estates, livestock barns, grain elevators, feed mills, oilseed presses, corrugated boxworks, warehouses, public markets, and retail shops generate, haul, unpack, and sell **finite conserved stock** tied to signed fixture addresses, surviving save/reload cycles intact.

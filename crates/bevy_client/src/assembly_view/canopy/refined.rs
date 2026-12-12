@@ -819,3 +819,222 @@ pub(super) fn street_elm(variant: usize, lod: Lod) -> (Mesh, Mesh, f32) {
         .fold(f32::INFINITY, f32::min);
     (bark.mesh(), leaves.mesh(), crown_floor)
 }
+
+/// v18 Whittaker biome evergreen conifers (`style`: `0` = MontanePine, `1` = Spruce, `2` = AlpineFir).
+/// Straight tapered reddish-brown trunk with whorled conical evergreen needle boughs.
+pub(super) fn conifer_model(style: u8, variant: usize, lod: Lod) -> (Mesh, Mesh) {
+    let spread = (variant as f32 - 1.0) * 0.14;
+    let (height, base_r, crown_start, crown_r, tiers, bough_droop): (
+        f32,
+        f32,
+        f32,
+        f32,
+        usize,
+        f32,
+    ) = match style {
+        0 => (
+            8.8 + spread * 1.4,
+            0.22,
+            0.24,
+            2.55 + spread * 0.32,
+            if lod == Lod::Near {
+                11
+            } else if lod == Lod::Mid {
+                7
+            } else {
+                4
+            },
+            -0.16_f32,
+        ), // MontanePine (tall timber trunk, dense interlocking upper crown)
+        2 => (
+            7.6 + spread * 1.1,
+            0.18,
+            0.12,
+            1.65 + spread * 0.18,
+            if lod == Lod::Near {
+                13
+            } else if lod == Lod::Mid {
+                8
+            } else {
+                4
+            },
+            -0.36_f32,
+        ), // AlpineFir (full snow-shedding evergreen spire)
+        _ => (
+            8.2 + spread * 1.2,
+            0.20,
+            0.15,
+            2.18 + spread * 0.25,
+            if lod == Lod::Near {
+                12
+            } else if lod == Lod::Mid {
+                8
+            } else {
+                4
+            },
+            -0.28_f32,
+        ), // Spruce (classic full mountain conifer pyramid)
+    };
+    let limits = Limits {
+        radius: crown_r * 1.25,
+        height: height + 0.6,
+    };
+    let mut bark = Bark::default();
+    let mut leaves = Sprays::default();
+    let lean_x = (variant as f32 - 1.0) * 0.08;
+    let lean_z = if variant == 1 { -0.06 } else { 0.05 };
+    let sides = match lod {
+        Lod::Near => 7,
+        Lod::Mid => 5,
+        Lod::Far => 4,
+    };
+    bark.tube(
+        &[
+            (Vec3::ZERO, base_r * 1.28),
+            (
+                Vec3::new(lean_x * 0.25, height * 0.18, lean_z * 0.25),
+                base_r * 0.88,
+            ),
+            (
+                Vec3::new(lean_x * 0.55, height * 0.52, lean_z * 0.55),
+                base_r * 0.52,
+            ),
+            (
+                Vec3::new(lean_x * 0.85, height * 0.84, lean_z * 0.85),
+                base_r * 0.22,
+            ),
+            (Vec3::new(lean_x, height, lean_z), 0.03),
+        ],
+        sides,
+        variant as f32 * 1.37,
+        0.92,
+        limits,
+    );
+
+    let per_whorl = match lod {
+        Lod::Near => 6usize,
+        Lod::Mid => 4,
+        Lod::Far => 3,
+    };
+    for tier in 0..tiers {
+        let f = tier as f32 / (tiers.saturating_sub(1).max(1)) as f32;
+        let y = height * (crown_start + f * (0.96 - crown_start));
+        // Conical taper: wide lower boughs narrowing cleanly to an apical leader spire.
+        let cone = (1.0 - f * 0.84).powf(0.88);
+        let reach = crown_r * cone;
+        let center = Vec3::new(lean_x * (y / height), y, lean_z * (y / height));
+        let whorl_phase = tier as f32 * 0.78 + variant as f32 * 0.61;
+        let count = if tier + 1 == tiers { 3 } else { per_whorl };
+        for i in 0..count {
+            let yaw = whorl_phase + i as f32 * TAU / count as f32;
+            let shade = 0.72 + 0.28 * f + 0.06 * (yaw + tier as f32).sin();
+            Spray {
+                root: center + direction(yaw) * (base_r * (1.0 - 0.6 * f)),
+                yaw,
+                width: (reach * 0.92).max(0.42),
+                reach: reach.max(0.36),
+                rise: bough_droop * reach + f * 0.28,
+                shade,
+            }
+            .draw(&mut leaves, limits);
+        }
+    }
+    // Warm reddish-brown conifer bark & deep forest evergreen needle tint.
+    for tint in &mut bark.surface.tints {
+        tint[0] *= 0.82;
+        tint[1] *= 0.68;
+        tint[2] *= 0.58;
+    }
+    let needle_rgb = match style {
+        0 => [0.54, 0.74, 0.46], // Montane pine warm emerald
+        2 => [0.42, 0.62, 0.56], // Cold blue-green alpine fir
+        _ => [0.44, 0.68, 0.48], // Deep spruce green
+    };
+    for tint in &mut leaves.tints {
+        tint[0] *= needle_rgb[0];
+        tint[1] *= needle_rgb[1];
+        tint[2] *= needle_rgb[2];
+    }
+    (bark.mesh(), leaves.mesh())
+}
+
+/// v18 biome specialty trees (`style`: `0` = gnarled desert Juniper, `1` = weeping riparian Willow).
+pub(super) fn arid_tree_model(style: u8, variant: usize, lod: Lod) -> (Mesh, Mesh) {
+    let spread = (variant as f32 - 1.0) * 0.16;
+    let is_willow = style == 1;
+    let height = if is_willow { 6.2 } else { 3.1 } + spread * 0.7;
+    let radius = if is_willow { 2.65 } else { 1.45 } + spread * 0.22;
+    let limits = Limits {
+        radius: radius * 1.25,
+        height: height + 0.5,
+    };
+    let mut bark = Bark::default();
+    let mut leaves = Sprays::default();
+    let sides = if lod == Lod::Near { 6 } else { 4 };
+    let twist = (variant as f32 - 0.5) * 0.42;
+    bark.tube(
+        &[
+            (Vec3::ZERO, if is_willow { 0.24 } else { 0.16 }),
+            (
+                Vec3::new(twist * 0.4, height * 0.28, -twist * 0.3),
+                if is_willow { 0.17 } else { 0.11 },
+            ),
+            (
+                Vec3::new(-twist * 0.2, height * 0.62, twist * 0.4),
+                if is_willow { 0.10 } else { 0.065 },
+            ),
+        ],
+        sides,
+        variant as f32,
+        0.90,
+        limits,
+    );
+    let branches = if lod == Lod::Near { 5 } else { 3 };
+    for i in 0..branches {
+        let yaw = i as f32 * TAU / branches as f32 + variant as f32 * 0.85;
+        let root = Vec3::new(0.0, height * if is_willow { 0.46 } else { 0.38 }, 0.0);
+        let tip = root
+            + direction(yaw) * (radius * 0.62)
+            + Vec3::Y * (height * if is_willow { 0.38 } else { 0.42 });
+        bark.tube(
+            &[
+                (root, 0.08),
+                (root.lerp(tip, 0.55) + Vec3::Y * 0.18, 0.045),
+                (tip, 0.018),
+            ],
+            if lod == Lod::Near { 4 } else { 3 },
+            yaw,
+            0.85,
+            limits,
+        );
+        let sprays = if lod == Lod::Near { 3 } else { 2 };
+        for s in 0..sprays {
+            let syaw = yaw + (s as f32 - 1.0) * 0.68;
+            Spray {
+                root: root.lerp(tip, 0.55 + 0.2 * s as f32),
+                yaw: syaw,
+                width: if is_willow { 1.35 } else { 0.88 },
+                reach: if is_willow { 1.45 } else { 0.78 },
+                rise: if is_willow { -0.82 } else { 0.18 },
+                shade: 0.86 + 0.10 * (s as f32),
+            }
+            .draw(&mut leaves, limits);
+        }
+    }
+    let (bark_rgb, leaf_rgb) = if is_willow {
+        ([0.74, 0.70, 0.62], [0.76, 0.92, 0.66]) // Pale grey-brown bark, silvery-sage willow fronds
+    } else {
+        ([0.78, 0.66, 0.54], [0.58, 0.68, 0.44]) // Weathered desert cedar bark, muted sage juniper
+    };
+    for tint in &mut bark.surface.tints {
+        tint[0] *= bark_rgb[0];
+        tint[1] *= bark_rgb[1];
+        tint[2] *= bark_rgb[2];
+    }
+    for tint in &mut leaves.tints {
+        tint[0] *= leaf_rgb[0];
+        tint[1] *= leaf_rgb[1];
+        tint[2] *= leaf_rgb[2];
+    }
+    (bark.mesh(), leaves.mesh())
+}

@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, path::Path};
 use worldgen::RoomKind;
 
 #[path = "scene_kit/fixture_catalog.rs"]
-mod fixture_catalog;
+pub(crate) mod fixture_catalog;
 pub(crate) use fixture_catalog::{FixtureFamily, FixtureTier};
 
 const KIT_SCHEMA_VERSION: u32 = 1;

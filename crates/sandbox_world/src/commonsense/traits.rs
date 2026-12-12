@@ -99,6 +99,22 @@ impl SpaceTraits {
     pub const FORMAL_VENUE: u64 = 1 << 21;
     pub const ATHLETIC_VENUE: u64 = 1 << 22;
     pub const SANITARY_HAZARD: u64 = 1 << 23;
+    pub const THIRD_PLACE: u64 = 1 << 24;
+    pub const CIVIC_COMMONS: u64 = 1 << 25;
+    pub const TRANSIT_WAIT: u64 = 1 << 26;
+    pub const SCHOOL_ZONE: u64 = 1 << 27;
+    pub const CO_DINING: u64 = 1 << 28;
+    pub const QUIET_RESIDENTIAL: u64 = 1 << 29;
+    pub const LIVE_MUSIC: u64 = 1 << 30;
+    pub const STAGE_VIEW: u64 = 1 << 31;
+    pub const DANCE_FLOOR: u64 = 1 << 32;
+    pub const DRIVE_THRU: u64 = 1 << 33;
+    pub const MOBILE_VENDOR: u64 = 1 << 34;
+    pub const OUTDOOR_PATIO: u64 = 1 << 35;
+    pub const POOL_SPA: u64 = 1 << 36;
+    pub const VALET_ARRIVAL: u64 = 1 << 37;
+    pub const LATE_NIGHT: u64 = 1 << 38;
+    pub const DRESS_SMART: u64 = 1 << 39;
 
     pub const TABLE: &[(&str, u64)] = &[
         ("OVERHEAD_SHELTER", Self::OVERHEAD_SHELTER),
@@ -125,6 +141,22 @@ impl SpaceTraits {
         ("FORMAL_VENUE", Self::FORMAL_VENUE),
         ("ATHLETIC_VENUE", Self::ATHLETIC_VENUE),
         ("SANITARY_HAZARD", Self::SANITARY_HAZARD),
+        ("THIRD_PLACE", Self::THIRD_PLACE),
+        ("CIVIC_COMMONS", Self::CIVIC_COMMONS),
+        ("TRANSIT_WAIT", Self::TRANSIT_WAIT),
+        ("SCHOOL_ZONE", Self::SCHOOL_ZONE),
+        ("CO_DINING", Self::CO_DINING),
+        ("QUIET_RESIDENTIAL", Self::QUIET_RESIDENTIAL),
+        ("LIVE_MUSIC", Self::LIVE_MUSIC),
+        ("STAGE_VIEW", Self::STAGE_VIEW),
+        ("DANCE_FLOOR", Self::DANCE_FLOOR),
+        ("DRIVE_THRU", Self::DRIVE_THRU),
+        ("MOBILE_VENDOR", Self::MOBILE_VENDOR),
+        ("OUTDOOR_PATIO", Self::OUTDOOR_PATIO),
+        ("POOL_SPA", Self::POOL_SPA),
+        ("VALET_ARRIVAL", Self::VALET_ARRIVAL),
+        ("LATE_NIGHT", Self::LATE_NIGHT),
+        ("DRESS_SMART", Self::DRESS_SMART),
     ];
 
     pub fn from_name(name: &str) -> Option<u64> {

@@ -532,6 +532,27 @@ pub(super) fn step(
     occupied: &super::OccupiedGrid,
 ) {
     let slot = shift.slot;
+    let player_close = plan.key.level == world.player_level()
+        && ((p.point.x - world.player().x).abs() + (p.point.y - world.player().y).abs())
+            <= if duty.household { 6 } else { 2 };
+    let can_yield = duty.household
+        && !p.lounge_seated
+        && p.home_activity.is_none()
+        && p.portion.is_none()
+        && !matches!(p.activity, Activity::Eating);
+    let blocking_doorway = can_yield && plan.is_doorway_tile(p.point);
+    if blocking_doorway
+        && player_close
+        && matches!(p.activity, Activity::Waiting | Activity::Resting)
+    {
+        p.hold = 0;
+        if let Some((yield_pt, facing)) = plan.yield_doorway_step(world, p.point, occupied) {
+            p.point = yield_pt;
+            p.facing = facing;
+            p.activity = Activity::Walking;
+            return;
+        }
+    }
     if p.hold > 0 && !plan.key.visitor_here(world, p.point) {
         p.hold -= 1;
         return;
@@ -680,6 +701,14 @@ pub(super) fn step(
         if duty.household && p.hunger >= 65 && p.portion.is_none() {
             p.hunger = p.hunger.saturating_sub(50);
         }
+        if blocking_doorway
+            && let Some((yield_pt, facing)) = plan.yield_doorway_step(world, p.point, occupied)
+        {
+            p.point = yield_pt;
+            p.facing = facing;
+            p.activity = Activity::Walking;
+            return;
+        }
         p.activity = if household_night {
             p.hold = p.hold.max(4);
             Activity::Resting
@@ -733,6 +762,16 @@ pub(super) fn step(
             || occupied.contains(&plan.key.at(next))
             || plan.key.visitor_here(world, next)
         {
+            if can_yield
+                && (blocking_doorway || player_close)
+                && let Some((yield_pt, facing)) = plan.yield_doorway_step(world, p.point, occupied)
+            {
+                p.point = yield_pt;
+                p.facing = facing;
+                p.hold = if bath_busy { 6 } else { 3 };
+                p.activity = Activity::Waiting;
+                return;
+            }
             p.facing = job.first;
             p.activity = Activity::Waiting;
             return;

@@ -222,6 +222,9 @@ impl InteractPanelState {
     }
 }
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct InteractHudSet;
+
 pub fn install(app: &mut App) {
     app.init_resource::<InteractPanelState>()
         .allow_ambiguous_component::<Text>()
@@ -233,6 +236,7 @@ pub fn install(app: &mut App) {
             Update,
             (interact_controls, setup_interact_hud, sync_interact_hud)
                 .chain()
+                .in_set(InteractHudSet)
                 .in_set(SimSet::Hud)
                 .after(crate::hud::update_hud)
                 .after(crate::household_desk::DeskHudSet)
@@ -736,6 +740,7 @@ pub fn interact_controls(
         let next = expedition.world.time_scale().next();
         expedition.world.set_time_scale(next);
         expedition.status = format!("Simulation speed set to {}.", time_scale_label(next));
+        crate::sound(&mut expedition, crate::footfall_audio::Cue::UiTick);
     }
 
     let nearby = expedition.world.nearby_interactable_npcs(INTERACT_RADIUS_M);
@@ -755,6 +760,7 @@ pub fn interact_controls(
         let next_idx = (current_idx + 1) % nearby.len();
         state.selected_npc = Some(nearby[next_idx].0);
         state.selected_action = 0;
+        crate::sound(&mut expedition, crate::footfall_audio::Cue::UiTick);
     }
 
     let Some((menu, entries)) = active_npc_menu(&expedition.world, &state) else {
@@ -768,11 +774,22 @@ pub fn interact_controls(
 
     if keys.just_pressed(KeyCode::KeyO) {
         state.selected_action = (state.selected_action + 1) % entries.len();
+        crate::sound(&mut expedition, crate::footfall_audio::Cue::UiTick);
     }
 
     if keys.just_pressed(KeyCode::KeyK) {
         let action = entries[state.selected_action].action;
         let outcome = expedition.world.execute_dialogue_action(menu.npc, action);
+        let cue = match action {
+            DialogueAction::BuyItem { .. } | DialogueAction::SellItem { .. } => {
+                crate::footfall_audio::Cue::TradeChime
+            }
+            DialogueAction::Converse | DialogueAction::AskRumors => {
+                crate::footfall_audio::Cue::DialogueMurmur
+            }
+            _ => crate::footfall_audio::Cue::UiConfirm,
+        };
+        crate::sound(&mut expedition, cue);
         if !outcome.rumors.is_empty() {
             state.rumor_feed.extend(outcome.rumors);
             if state.rumor_feed.len() > 4 {
@@ -852,8 +869,8 @@ fn setup_interact_hud(
             wrap.spawn((
                 Node {
                     padding: UiRect {
-                        left: px(14),
-                        right: px(14),
+                        left: px(16),
+                        right: px(16),
                         top: px(8),
                         bottom: px(8),
                     },
@@ -865,10 +882,25 @@ fn setup_interact_hud(
                     ..default()
                 },
                 BackgroundColor(PANEL),
-                BorderColor::all(PANEL_BORDER),
+                BorderColor {
+                    top: Color::srgba(0.84, 0.92, 0.98, 0.28),
+                    left: PANEL_BORDER,
+                    right: PANEL_BORDER,
+                    bottom: PANEL_BORDER,
+                },
                 card_shadow(),
             ))
             .with_children(|bar| {
+                let vsep = || {
+                    (
+                        Node {
+                            width: px(1),
+                            height: px(14),
+                            ..default()
+                        },
+                        BackgroundColor(PANEL_DIVIDER),
+                    )
+                };
                 bar.spawn((
                     Node {
                         width: px(9),
@@ -879,11 +911,12 @@ fn setup_interact_hud(
                     BackgroundColor(ACCENT_WARM),
                     VisualStyle::ClockDot,
                 ));
-                bar.spawn((label("07:00", 17.0, INK), VisualText::ClockTime));
+                bar.spawn((label("07:00", 17.5, INK), VisualText::ClockTime));
                 bar.spawn((
-                    label("Day 1 | Winter | Clear 6.0C", 11.5, MUTED),
+                    label("Day 1 / Winter / Clear 6.0C", 11.5, MUTED),
                     VisualText::ClockMeta,
                 ));
+                bar.spawn(vsep());
                 let speed_id = spawn_pill(bar, CHIP_BG, PANEL_BORDER, VisualStyle::SpeedPill);
                 bar.commands_mut().entity(speed_id).with_children(|p| {
                     p.spawn((label("1x", 11.0, ACCENT_WARM), VisualText::SpeedChip));
@@ -906,8 +939,9 @@ fn setup_interact_hud(
                 bar.commands_mut().entity(h2o_id).with_children(|p| {
                     p.spawn((label("H2O", 10.0, OK_COLOR), VisualText::WaterChip));
                 });
+                bar.spawn(vsep());
                 bar.spawn((
-                    label("$0.00 | Rep 0", 11.5, ACCENT_WARM),
+                    label("$0.00 / Rep 0", 11.5, ACCENT_WARM),
                     VisualText::CashChip,
                 ));
                 bar.spawn((label("Public", 10.5, MUTED), VisualText::ZoneChip));
@@ -920,13 +954,13 @@ fn setup_interact_hud(
             Node {
                 position_type: PositionType::Absolute,
                 left: px(18),
-                top: px(120),
-                width: px(344),
+                top: px(114),
+                width: px(332),
                 padding: UiRect {
-                    left: px(14),
-                    right: px(14),
-                    top: px(11),
-                    bottom: px(11),
+                    left: px(15),
+                    right: px(15),
+                    top: px(12),
+                    bottom: px(12),
                 },
                 border: UiRect {
                     left: px(3),
@@ -934,9 +968,9 @@ fn setup_interact_hud(
                     top: px(1),
                     bottom: px(1),
                 },
-                border_radius: BorderRadius::all(px(10)),
+                border_radius: BorderRadius::all(px(12)),
                 flex_direction: FlexDirection::Column,
-                row_gap: px(8),
+                row_gap: px(9),
                 ..default()
             },
             BackgroundColor(PANEL),
@@ -1015,13 +1049,13 @@ fn setup_interact_hud(
                                     ..default()
                                 })
                                 .with_children(|hdr| {
-                                    hdr.spawn(label(slot.title(), 9.5, MUTED));
-                                    hdr.spawn((label("50", 9.5, INK), VisualText::NeedVal(slot)));
+                                    hdr.spawn(label(slot.title(), 10.0, MUTED));
+                                    hdr.spawn((label("50", 10.0, INK), VisualText::NeedVal(slot)));
                                 });
                                 col.spawn((
                                     Node {
                                         width: percent(100),
-                                        height: px(6),
+                                        height: px(7),
                                         border_radius: BorderRadius::all(px(999)),
                                         overflow: Overflow::clip(),
                                         ..default()
@@ -1154,28 +1188,26 @@ fn setup_interact_hud(
                                 seg.spawn((
                                     Node {
                                         width: percent(100),
-                                        height: px(3),
-                                        border_radius: BorderRadius::all(px(2)),
+                                        height: px(4),
+                                        border_radius: BorderRadius::all(px(999)),
                                         ..default()
                                     },
                                     BackgroundColor(PANEL_DIVIDER),
                                     VisualStyle::StageSeg(i),
                                 ));
-                                seg.spawn(label(caption, 7.5, MUTED));
+                                seg.spawn(label(caption, 9.0, MUTED));
                             });
                         }
                     });
-                    // Compact Report 12 Phase P2 commonsense DecisionTrace attribution
-                    rc.spawn((
-                        label("CS: OK | +0 mL", 8.5, MUTED),
-                        VisualText::CommonsenseTrace,
-                    ));
+                    // Compact commonsense verification badge (clean "CS: OK", warns only on violation)
+                    rc.spawn((label("CS: OK", 9.5, OK_COLOR), VisualText::CommonsenseTrace));
                 });
 
-            // Idle NPC hint (shown when nobody within 4 m)
+            // Idle NPC hint (hidden by default so card remains airy & uncluttered when solo)
             panel
                 .spawn((
                     Node {
+                        display: Display::None,
                         width: percent(100),
                         padding: UiRect::horizontal(px(2)),
                         ..default()
@@ -1265,11 +1297,11 @@ fn setup_interact_hud(
                                 ..default()
                             })
                             .with_children(|r| {
-                                r.spawn(label(tag, 8.5, MUTED));
+                                r.spawn(label(tag, 9.5, MUTED));
                                 r.spawn((
                                     Node {
                                         flex_grow: 1.0,
-                                        height: px(4),
+                                        height: px(5),
                                         border_radius: BorderRadius::all(px(999)),
                                         overflow: Overflow::clip(),
                                         ..default()
@@ -1365,7 +1397,7 @@ fn setup_interact_hud(
                 position_type: PositionType::Absolute,
                 left: px(0),
                 right: px(0),
-                bottom: px(76),
+                bottom: px(84),
                 justify_content: JustifyContent::Center,
                 padding: UiRect::horizontal(px(40)),
                 ..default()
@@ -1390,12 +1422,12 @@ fn setup_interact_hud(
                         top: px(1),
                         bottom: px(1),
                     },
-                    border_radius: BorderRadius::all(px(10)),
+                    border_radius: BorderRadius::all(px(12)),
                     flex_direction: FlexDirection::Column,
                     row_gap: px(2),
                     ..default()
                 },
-                BackgroundColor(Color::srgba(0.068, 0.105, 0.116, 0.94)),
+                BackgroundColor(Color::srgba(0.068, 0.094, 0.118, 0.92)),
                 card_border(ACCENT_WARM),
                 card_shadow(),
                 VisualStyle::SpeechBanner,
@@ -1523,7 +1555,7 @@ fn sync_interact_hud(
     let cash_str = format_cents(world.player_cents());
     let hhmm = clock.format_hh_mm();
     let meta = format!(
-        "Day {} | {} | {} {:.1}C",
+        "Day {} / {} / {} {:.1}C",
         clock.day_of_year + 1,
         clock.season().label(),
         weather.kind.label(),
@@ -1688,14 +1720,14 @@ fn sync_interact_hud(
                 color.0 = if boosted { ACCENT_WARM } else { INK };
             }
             VisualText::PowerChip => {
-                **text = if util.power_on { "PWR ON" } else { "PWR OFF" }.into();
+                **text = if util.power_on { "PWR" } else { "PWR OFF" }.into();
                 color.0 = pwr_col;
             }
             VisualText::WaterChip => {
-                **text = if util.water_on { "H2O ON" } else { "H2O OFF" }.into();
+                **text = if util.water_on { "H2O" } else { "H2O OFF" }.into();
                 color.0 = h2o_col;
             }
-            VisualText::CashChip => **text = format!("{cash_str} | Rep {rep}"),
+            VisualText::CashChip => **text = format!("{cash_str} / Rep {rep}"),
             VisualText::ZoneChip => **text = ownership_label(zone).into(),
             VisualText::NeedVal(slot) => {
                 let (_, val, col) = slot.eval(need_raw(slot));
@@ -1707,8 +1739,12 @@ fn sync_interact_hud(
             VisualText::ClothingChip => **text = clothing_str.into(),
             VisualText::RoutineStep => **text = step_text.clone(),
             VisualText::CommonsenseTrace => {
-                **text = cs_text.clone();
-                color.0 = if cs_ok { MUTED } else { WARN_COLOR };
+                **text = if cs_ok {
+                    "Commonsense OK".into()
+                } else {
+                    cs_text.clone()
+                };
+                color.0 = if cs_ok { OK_COLOR } else { WARN_COLOR };
             }
             VisualText::MediaChip => {
                 **text = media_str.clone();
@@ -1725,12 +1761,8 @@ fn sync_interact_hud(
             }
             VisualText::NpcStats => {
                 if let Some((menu, _)) = &active_npc {
-                    let cs_suffix = world
-                        .resident_commonsense_summary(menu.npc_stable_id)
-                        .map(|(s, _)| format!(" | {s}"))
-                        .unwrap_or_default();
                     **text = format!(
-                        "{} | {} | Rel {:+} | Fam {}{cs_suffix}",
+                        "{} / {} / Rel {:+} / Fam {}",
                         menu.role,
                         format_cents(menu.npc_cents),
                         rel_score,
@@ -1840,11 +1872,7 @@ fn sync_interact_hud(
                 }
             }
             VisualStyle::NpcIdleHint => {
-                node.display = if active_npc.is_some() {
-                    Display::None
-                } else {
-                    Display::Flex
-                };
+                node.display = Display::None;
             }
             VisualStyle::NpcCard => {
                 node.display = if active_npc.is_some() {

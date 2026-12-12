@@ -143,7 +143,7 @@ impl Fabrics {
             let arm = load("arm", false);
             materials.add(StandardMaterial {
                 // Retain cloth dyes under the same interior lighting as the old linen.
-                base_color: Color::linear_rgb(1.24, 1.24, 1.24),
+                base_color: Color::linear_rgb(0.94, 0.94, 0.94),
                 base_color_texture: Some(load("Diffuse", true)),
                 normal_map_texture: Some(load("nor_gl", false)),
                 metallic_roughness_texture: Some(arm.clone()),
@@ -173,7 +173,7 @@ impl Fabrics {
             Paint::Scrub => Some(&self.cloth[2]),
             Paint::Denim => Some(&self.cloth[3]),
             Paint::Leather => Some(&self.cloth[4]),
-            Paint::Linen => None,
+            Paint::Linen => Some(&self.cloth[1]),
         }
     }
 

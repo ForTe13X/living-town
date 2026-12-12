@@ -10,12 +10,14 @@ pub mod adapter;
 pub mod assembly_view;
 pub mod audio;
 pub mod bank_service;
+pub mod clouds;
 pub mod construction;
 pub mod corrugated;
 pub mod demos;
 pub mod explorer_figure;
 pub mod footfall_audio;
 pub mod gameplay;
+pub mod hero_v2_showcase;
 pub mod home_activity;
 pub mod hotel_reception;
 pub mod household_desk;
@@ -31,6 +33,7 @@ pub mod oilseed;
 pub mod pottery;
 pub mod preserves_market;
 pub mod rain;
+pub mod region_map_ui;
 pub mod room_probes;
 pub mod save;
 pub mod scene_kit;
@@ -159,16 +162,16 @@ pub const CAMERA_OFFSET: Vec3 = Vec3::new(36.0, 43.0, 40.0);
 pub const CELLAR_CAMERA_OFFSET: Vec3 = Vec3::new(18.0, 60.0, 20.0);
 pub const CAPTURE_WIDTH: u32 = 1440;
 pub const CAPTURE_HEIGHT: u32 = 900;
-pub const ACCENT: Color = Color::srgb(0.47, 0.90, 0.73);
-pub const ACCENT_WARM: Color = Color::srgb(0.96, 0.78, 0.42);
-pub const ACCENT_COOL: Color = Color::srgb(0.45, 0.78, 0.96);
-pub const INK: Color = Color::srgb(0.93, 0.96, 0.95);
-pub const MUTED: Color = Color::srgb(0.60, 0.71, 0.70);
-pub const PANEL: Color = Color::srgba(0.052, 0.086, 0.098, 0.88);
-pub const PANEL_ELEVATED: Color = Color::srgba(0.086, 0.136, 0.152, 0.92);
-pub const PANEL_BORDER: Color = Color::srgba(0.42, 0.66, 0.61, 0.34);
-pub const PANEL_DIVIDER: Color = Color::srgba(0.46, 0.66, 0.62, 0.18);
-pub const PANEL_SHADOW: Color = Color::srgba(0.01, 0.02, 0.03, 0.48);
+pub const ACCENT: Color = Color::srgb(0.36, 0.88, 0.69);
+pub const ACCENT_WARM: Color = Color::srgb(0.96, 0.77, 0.38);
+pub const ACCENT_COOL: Color = Color::srgb(0.42, 0.78, 0.98);
+pub const INK: Color = Color::srgb(0.95, 0.97, 0.99);
+pub const MUTED: Color = Color::srgb(0.64, 0.71, 0.78);
+pub const PANEL: Color = Color::srgba(0.055, 0.072, 0.092, 0.84);
+pub const PANEL_ELEVATED: Color = Color::srgba(0.088, 0.114, 0.144, 0.90);
+pub const PANEL_BORDER: Color = Color::srgba(0.66, 0.78, 0.86, 0.24);
+pub const PANEL_DIVIDER: Color = Color::srgba(0.64, 0.76, 0.84, 0.16);
+pub const PANEL_SHADOW: Color = Color::srgba(0.01, 0.015, 0.025, 0.54);
 pub const DEMO_SHOTS: [&str; 5] = [
     "01-generated-junction.png",
     "02-generated-outpost.png",
@@ -385,15 +388,37 @@ impl Plugin for ClientPlugins {
                 AssemblyViewPlugin,
                 lighting_cycle::CircadianLightingPlugin,
                 rain::RainPlugin,
+                clouds::CloudsPlugin,
+                hero_v2_showcase::HeroV2ShowcasePlugin,
+                assembly_view::proc_interior::ProcInteriorShowcasePlugin,
                 HudPlugin {
                     hidden: self.hide_hud,
                 },
+                region_map_ui::RegionMapPlugin,
                 AudioPlugin {
                     enable_sound_bank: self.enable_sound_bank,
                 },
                 SavePlugin,
             ));
     }
+}
+
+/// Active primary 3D camera projection & framing mode.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum CameraMode {
+    #[default]
+    Orthographic,
+    ArchVizPerspective,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CastleVisitFocus {
+    Bridge,
+    Arrival,
+    Courtyard,
+    GreatHall,
+    Spa,
+    Suite,
 }
 
 #[derive(Resource)]
@@ -426,7 +451,13 @@ pub struct Expedition {
     pub camera_turn_override: Option<u8>,
     pub camera_orbit_deg: f32,
     pub camera_orbit_elapsed: f32,
+    pub camera_mode: CameraMode,
+    pub archviz_fov_deg: f32,
+    pub archviz_eye_height_m: f32,
+    pub archviz_yaw_deg: Option<f32>,
+    pub archviz_pitch_deg: f32,
     pub foreground_cutaways_enabled: bool,
+    pub force_exterior: bool,
     pub(crate) stair_motion: Option<StairMotion>,
     pub(crate) door_transfer: Option<transit::DoorTransfer>,
     pub distance_walked: u32,
@@ -435,9 +466,15 @@ pub struct Expedition {
     pub render_origin: Point,
     pub origin_shifts: u32,
     pub camera_snap: bool,
+    pub proc_interior: Option<assembly_view::proc_interior::ProcInteriorShowcaseConfig>,
+    pub castle_focus: Option<CastleVisitFocus>,
 }
 
 impl Expedition {
+    pub fn is_archviz(&self) -> bool {
+        self.camera_mode == CameraMode::ArchVizPerspective
+    }
+
     pub fn uses_world_fxaa(&self) -> bool {
         false
     }
@@ -771,6 +808,15 @@ impl Expedition {
             return Some(offset);
         }
         if self.room_camera_turn == 0 {
+            if self.studio_camera_offset.is_none()
+                && self.world.active_building_plan().is_none()
+                && matches!(
+                    self.world.worldgen(),
+                    sandbox_world::WorldSource::Region(r) if r.features().geology_v3
+                )
+            {
+                return Some(CAMERA_OFFSET * 4.5);
+            }
             return self.studio_camera_offset;
         }
         if self.world.on_service_roof() {
@@ -907,30 +953,540 @@ impl Expedition {
             camera_turn_override: None,
             camera_orbit_deg: 0.0,
             camera_orbit_elapsed: 0.0,
+            camera_mode: CameraMode::Orthographic,
+            archviz_fov_deg: 46.0,
+            archviz_eye_height_m: 1.55,
+            archviz_yaw_deg: None,
+            archviz_pitch_deg: 0.0,
             foreground_cutaways_enabled: true,
+            force_exterior: false,
             stair_motion: None,
             door_transfer: None,
             distance_walked: 0,
             evictions: 0,
             origin_shifts: 0,
             camera_snap: true,
+            proc_interior: None,
+            castle_focus: None,
         }
     }
 }
 
 pub fn shadow_cascade_config(zoom: f32) -> CascadeShadowConfig {
-    let factor = (zoom / STANDARD_ZOOM).clamp(0.6, 2.5);
-    let minimum_distance = (68.88 - 33.88 * factor).clamp(15.0, 48.0);
-    let first_cascade_far_bound = (68.88 + 13.12 * factor).max(76.0);
-    let maximum_distance = (68.88 + 66.12 * factor).clamp(first_cascade_far_bound + 25.0, 175.0);
+    let factor = (zoom / STANDARD_ZOOM).clamp(0.6, 6.0);
+    let minimum_distance = (68.88 - 33.88 * factor).clamp(1.5, 48.0);
+    let first_cascade_far_bound = (68.88 + 14.0 * factor).clamp(58.0, 138.0);
+    let maximum_distance = (68.88 + 52.0 * factor).clamp(first_cascade_far_bound + 40.0, 340.0);
     CascadeShadowConfigBuilder {
-        num_cascades: 3,
+        num_cascades: 4,
         minimum_distance,
         first_cascade_far_bound,
         maximum_distance,
         ..default()
     }
     .build()
+}
+
+/// Tight perspective shadow cascades for eye-level Real-Estate ArchViz and pedestrian views.
+pub fn perspective_shadow_cascade_config() -> CascadeShadowConfig {
+    CascadeShadowConfigBuilder {
+        num_cascades: 4,
+        minimum_distance: 0.10,
+        first_cascade_far_bound: 14.0,
+        maximum_distance: 220.0,
+        ..default()
+    }
+    .build()
+}
+
+/// Computes a real-estate / architectural-digest two-point perspective camera pose (`pitch = 0°`
+/// default so wall corners and doorframes stay razor-vertical). Indoors, automatically frames
+/// diagonally from the deepest clear corner of the player's room toward its center; outdoors,
+/// frames at pedestrian eye height (`1.55 m`) along the street/facade.
+pub fn archviz_camera_pose(expedition: &Expedition, cam_anchor: Vec3) -> Transform {
+    if let Some(proc_cfg) = expedition.proc_interior {
+        return assembly_view::proc_interior::proc_interior_archviz_pose(proc_cfg, expedition);
+    }
+    let render_offset = ground(expedition.render_origin);
+    let eye_h = expedition.archviz_eye_height_m.clamp(0.6, 3.2);
+    let pitch = expedition.archviz_pitch_deg.clamp(-45.0, 45.0).to_radians();
+    let orbit_rad = if expedition.camera_orbit_deg.abs() > 0.01 {
+        let t = (expedition.camera_orbit_elapsed / 12.0).clamp(0.0, 1.0);
+        let smooth = t * t * (3.0 - 2.0 * t);
+        smooth * expedition.camera_orbit_deg.to_radians()
+    } else {
+        0.0
+    };
+
+    let (eye, yaw) = if !expedition.force_exterior
+        && let Some(plan) = expedition.world.active_building_plan()
+        && let Some(storeys) = expedition.world.active_interior()
+        && let Some(floor) = storeys.floor(expedition.world.player_level())
+    {
+        let player_tile = expedition.world.player();
+        let room_kind = floor.cell(player_tile);
+        let is_stair_or_prop = |pt: Point| -> bool {
+            floor.props.iter().any(|p| p.point == pt)
+                || storeys.stairs.iter().any(|s| {
+                    (s.lower.level == floor.level
+                        && (s.lower.point.x - pt.x)
+                            .abs()
+                            .max((s.lower.point.y - pt.y).abs())
+                            <= 1)
+                        || (s.upper.level == floor.level
+                            && (s.upper.point.x - pt.x)
+                                .abs()
+                                .max((s.upper.point.y - pt.y).abs())
+                                <= 1)
+                        || s.treads.iter().any(|t| {
+                            (t.x - pt.x).abs().max((t.y - pt.y).abs()) <= 1
+                        })
+                })
+        };
+        // Gather walkable tiles in the player's room (or within 7 m of player on this floor).
+        // If the resident stands inside a cramped kitchen/stair alcove (<= 14 tiles) while a
+        // spacious primary room (>= 16 tiles) sits nearby on the same floor, prefer the open
+        // showcase room so real-estate ArchViz never stares into shelves or clips stair risers.
+        let mut cells: Vec<Point> = floor
+            .cells
+            .iter()
+            .filter(|c| {
+                let near = (c.point.x - player_tile.x).abs() <= 7
+                    && (c.point.y - player_tile.y).abs() <= 7;
+                if !near {
+                    return false;
+                }
+                match room_kind {
+                    Some(worldgen::storeys::FloorCellKind::Room(k)) => {
+                        c.kind == worldgen::storeys::FloorCellKind::Room(k)
+                    }
+                    _ => matches!(
+                        c.kind,
+                        worldgen::storeys::FloorCellKind::Room(_)
+                            | worldgen::storeys::FloorCellKind::Door
+                    ),
+                }
+            })
+            .map(|c| c.point)
+            .collect();
+        if cells.len() <= 14 {
+            let mut by_kind: Vec<(worldgen::RoomKind, Vec<Point>)> = Vec::new();
+            for c in &floor.cells {
+                if let worldgen::storeys::FloorCellKind::Room(k) = c.kind
+                    && (c.point.x - player_tile.x).abs() <= 12
+                    && (c.point.y - player_tile.y).abs() <= 12
+                {
+                    if let Some((_, pts)) = by_kind.iter_mut().find(|(rk, _)| *rk == k) {
+                        pts.push(c.point);
+                    } else {
+                        by_kind.push((k, vec![c.point]));
+                    }
+                }
+            }
+            if let Some((_, best_alt)) = by_kind.into_iter().max_by_key(|(_, pts)| pts.len())
+                && best_alt.len() >= 16
+            {
+                cells = best_alt;
+            }
+        }
+        if cells.is_empty() {
+            cells.push(player_tile);
+        }
+        let n = cells.len() as f32;
+        let cx = cells.iter().map(|p| p.x as f32).sum::<f32>() / n;
+        let cz = cells.iter().map(|p| p.y as f32).sum::<f32>() / n;
+        let center_xz = Vec2::new(cx, cz);
+
+        // Pick a clear walkable corner cell whose sightline toward the room centroid does not
+        // immediately graze a wall pillar, prop, or stairwell, maximizing wide-angle ArchViz depth.
+        let is_clear_cell = |pt: Point| {
+            matches!(
+                floor.cell(pt),
+                Some(
+                    worldgen::storeys::FloorCellKind::Room(_)
+                        | worldgen::storeys::FloorCellKind::Door
+                )
+            )
+        };
+        let sightline_score = |pt: Point| -> f32 {
+            let p_xz = Vec2::new(pt.x as f32, pt.y as f32);
+            let delta = center_xz - p_xz;
+            let dist = delta.length();
+            if dist < 0.4 {
+                return 0.0;
+            }
+            let dir = delta / dist;
+            // Verify 1 m and 2 m along the view ray stay inside open room cells.
+            let mut open = 0.0_f32;
+            for step in [0.85_f32, 1.70, 2.55] {
+                if step >= dist {
+                    open += 1.0;
+                    continue;
+                }
+                let q = p_xz + dir * step;
+                let qp = Point::new(q.x.round() as i32, q.y.round() as i32);
+                if is_clear_cell(qp) && !is_stair_or_prop(qp) {
+                    open += 1.0;
+                }
+            }
+            // Prefer open neighbors around the camera eye so walls never graze the lens edge.
+            let adj_open = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                .into_iter()
+                .filter(|&(dx, dy)| {
+                    let np = Point::new(pt.x + dx, pt.y + dy);
+                    is_clear_cell(np) && !is_stair_or_prop(np)
+                })
+                .count() as f32;
+            let prop_penalty = if is_stair_or_prop(pt) { -8.0 } else { 0.0 };
+            open * 3.0 + adj_open * 0.8 + dist.min(6.0) + prop_penalty
+        };
+        let chosen = if let Some(yaw_deg) = expedition.archviz_yaw_deg {
+            let look_dir = Vec2::new(-(yaw_deg.to_radians()).sin(), -(yaw_deg.to_radians()).cos());
+            cells
+                .iter()
+                .copied()
+                .max_by(|a, b| {
+                    let da = (center_xz - Vec2::new(a.x as f32, a.y as f32)).dot(look_dir)
+                        + sightline_score(*a) * 0.35;
+                    let db = (center_xz - Vec2::new(b.x as f32, b.y as f32)).dot(look_dir)
+                        + sightline_score(*b) * 0.35;
+                    da.total_cmp(&db)
+                })
+                .unwrap_or(player_tile)
+        } else {
+            cells
+                .iter()
+                .copied()
+                .max_by(|a, b| sightline_score(*a).total_cmp(&sightline_score(*b)))
+                .unwrap_or(player_tile)
+        };
+        let mut eye_xz = Vec2::new(chosen.x as f32, chosen.y as f32);
+        let to_center = center_xz - eye_xz;
+        if to_center.length_squared() > 0.36 {
+            eye_xz += to_center.normalize() * 0.50;
+        }
+        let floor_h = (assembly_view::storey_elevation(plan.kind, floor.level + 1)
+            - assembly_view::storey_elevation(plan.kind, floor.level))
+        .clamp(2.36, 3.85);
+        let clamped_eye_h = eye_h.min(floor_h - 0.35);
+        let eye_pos = Vec3::new(
+            eye_xz.x - render_offset.x,
+            cam_anchor.y + clamped_eye_h,
+            eye_xz.y - render_offset.z,
+        );
+        let base_yaw = if let Some(yaw_deg) = expedition.archviz_yaw_deg {
+            yaw_deg.to_radians()
+        } else if to_center.length_squared() > 0.04 {
+            (-to_center.x).atan2(-to_center.y)
+        } else {
+            std::f32::consts::FRAC_PI_4
+        };
+        (eye_pos, base_yaw + orbit_rad)
+    } else if expedition.force_exterior
+        && let Some(storeys) = expedition.world.active_interior()
+        && let Some(floor) = storeys.floor(0)
+        && !floor.cells.is_empty()
+    {
+        // Step cleanly outside the exterior building footprint onto the nearest open
+        // `Terrain::Road` tile so `--exterior --camera-mode archviz` always captures an
+        // unobstructed pedestrian street view of the storefront facade (never facing a neighbor wall).
+        let min_x = floor.cells.iter().map(|c| c.point.x).min().unwrap_or(0) as f32;
+        let max_x = floor.cells.iter().map(|c| c.point.x).max().unwrap_or(0) as f32;
+        let min_z = floor.cells.iter().map(|c| c.point.y).min().unwrap_or(0) as f32;
+        let max_z = floor.cells.iter().map(|c| c.point.y).max().unwrap_or(0) as f32;
+        let b_cx = (min_x + max_x) * 0.5;
+        let b_cz = (min_z + max_z) * 0.5;
+        let mut best_road: Option<(f32, Vec2)> = None;
+        let pad_min_x = min_x as i32 - 14;
+        let pad_max_x = max_x as i32 + 14;
+        let pad_min_z = min_z as i32 - 14;
+        let pad_max_z = max_z as i32 + 14;
+        for rx in (pad_min_x..=pad_max_x).step_by(2) {
+            for rz in (pad_min_z..=pad_max_z).step_by(2) {
+                let pt = Point::new(rx, rz);
+                if expedition.world.tile(pt).terrain != worldgen::Terrain::Road {
+                    continue;
+                }
+                // Require an open multi-tile street lane around the eye so it never grazes a wall.
+                let open_road = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+                    .into_iter()
+                    .all(|(dx, dz)| {
+                        expedition.world.tile(Point::new(rx + dx, rz + dz)).terrain
+                            == worldgen::Terrain::Road
+                    });
+                let open_wide = [(-3, 0), (3, 0), (0, -3), (0, 3)]
+                    .into_iter()
+                    .all(|(dx, dz)| {
+                        matches!(
+                            expedition.world.tile(Point::new(rx + dx, rz + dz)).terrain,
+                            worldgen::Terrain::Road
+                                | worldgen::Terrain::Pavement
+                                | worldgen::Terrain::Grass
+                        )
+                    });
+                if !open_road || !open_wide {
+                    continue;
+                }
+                let p = Vec2::new(rx as f32, rz as f32);
+                let dist = p.distance(Vec2::new(b_cx, b_cz));
+                if !(10.0..=22.0).contains(&dist) {
+                    continue;
+                }
+                let frontage_bonus = if p.y > b_cz { -3.5 } else { 0.0 }
+                    + if p.x > max_x + 2.0 { -4.5 } else { 0.0 };
+                let score = (dist - 14.5).abs() + frontage_bonus;
+                if best_road.is_none_or(|(bs, _)| score < bs) {
+                    best_road = Some((score, p));
+                }
+            }
+        }
+        let (eye_world_x, eye_world_z) = if let Some((_, road_pt)) = best_road {
+            (road_pt.x, road_pt.y)
+        } else {
+            let radius = ((max_x - min_x).hypot(max_z - min_z) * 0.5 + 8.5).clamp(11.0, 26.0);
+            let approach_angle =
+                expedition.archviz_yaw_deg.unwrap_or(-32.0).to_radians() + orbit_rad;
+            (
+                b_cx + approach_angle.sin() * radius,
+                b_cz + approach_angle.cos() * radius,
+            )
+        };
+        let eye_pos = Vec3::new(
+            eye_world_x - render_offset.x,
+            cam_anchor.y + eye_h,
+            eye_world_z - render_offset.z,
+        );
+        let to_bldg = Vec2::new(b_cx - eye_world_x, b_cz - eye_world_z);
+        let yaw = (-to_bldg.x).atan2(-to_bldg.y) + orbit_rad;
+        (eye_pos, yaw)
+    } else {
+        // v20 Alpine Peak Castle Citadel bespoke ArchViz camera framing (Viaduct Approach,
+        // Outer Bailey Courtyard, and Double-Height Ribbed-Vault Great Hall interior!).
+        if let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
+            && region.features().geology_v3
+        {
+            let castle = worldgen::citadel::peak_castle_for_seed(region.seed());
+            let p0 = expedition.world.player();
+            let dist_hall = (p0.x - castle.great_hall_center.x)
+                .abs()
+                .max((p0.y - castle.great_hall_center.y).abs());
+            let dist_court = (p0.x - castle.courtyard_center.x)
+                .abs()
+                .max((p0.y - castle.courtyard_center.y).abs());
+            let dist_bridge = (p0.x - castle.approach_bridge_start.x)
+                .abs()
+                .max((p0.y - castle.approach_bridge_start.y).abs());
+            let dist_motor = (p0.x - castle.motor_court_center.x)
+                .abs()
+                .max((p0.y - castle.motor_court_center.y).abs());
+            let dist_spa = (p0.x - castle.spa_undercroft_center.x)
+                .abs()
+                .max((p0.y - castle.spa_undercroft_center.y).abs());
+            let dist_suite = (p0.x - castle.tower_suite_center.x)
+                .abs()
+                .max((p0.y - castle.tower_suite_center.y).abs());
+            let focus = expedition.castle_focus.or({
+                if dist_suite <= 8 && dist_suite < dist_hall && dist_suite < dist_spa {
+                    Some(CastleVisitFocus::Suite)
+                } else if dist_spa <= 6 && dist_spa < dist_hall && dist_spa < dist_court {
+                    Some(CastleVisitFocus::Spa)
+                } else if dist_hall <= 18 && dist_hall <= dist_court {
+                    Some(CastleVisitFocus::GreatHall)
+                } else if dist_court <= 20 && dist_court <= dist_bridge && dist_court <= dist_motor
+                {
+                    Some(CastleVisitFocus::Courtyard)
+                } else if dist_motor <= 14 && dist_motor <= dist_bridge {
+                    Some(CastleVisitFocus::Arrival)
+                } else if dist_bridge <= 20 {
+                    Some(CastleVisitFocus::Bridge)
+                } else {
+                    None
+                }
+            });
+            if matches!(focus, Some(CastleVisitFocus::Suite)) {
+                // Keep Heritage Four-Poster Tower Suite (`L+3`, Stages 6, 9, 12) — clean diagonal
+                // real-estate interior lens framing the four-poster bed, wardrobe, fireplace & armchairs!
+                let eye = Vec3::new(
+                    castle.anchor.x as f32 + 5.6 - render_offset.x,
+                    castle.suite_floor_y + eye_h,
+                    (castle.anchor.y as f32 - 25.0) - render_offset.z,
+                );
+                let target = Vec3::new(
+                    castle.anchor.x as f32 - 2.8 - render_offset.x,
+                    castle.suite_floor_y + 1.35,
+                    (castle.anchor.y as f32 - 31.2) - render_offset.z,
+                );
+                let delta = target - eye;
+                let auto_yaw = (-delta.x).atan2(-delta.z);
+                let yaw = expedition
+                    .archviz_yaw_deg
+                    .map_or(auto_yaw, |d| d.to_radians())
+                    + orbit_rad;
+                let rot = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+                return Transform::from_translation(eye).with_rotation(rot);
+            } else if matches!(focus, Some(CastleVisitFocus::Spa)) {
+                // Rock-Cut Undercroft Vaulted Alpine Thermal Spa (`L-2`, Stage 8 `POOL_SPA`)!
+                let eye = Vec3::new(
+                    castle.anchor.x as f32 - 8.4 - render_offset.x,
+                    castle.spa_floor_y + eye_h,
+                    (castle.anchor.y as f32 - 6.4) - render_offset.z,
+                );
+                let target = Vec3::new(
+                    castle.anchor.x as f32 - 1.2 - render_offset.x,
+                    castle.spa_floor_y + 1.35,
+                    (castle.anchor.y as f32 - 11.8) - render_offset.z,
+                );
+                let delta = target - eye;
+                let auto_yaw = (-delta.x).atan2(-delta.z);
+                let yaw = expedition
+                    .archviz_yaw_deg
+                    .map_or(auto_yaw, |d| d.to_radians())
+                    + orbit_rad;
+                let rot = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+                return Transform::from_translation(eye).with_rotation(rot);
+            } else if matches!(focus, Some(CastleVisitFocus::GreatHall)) {
+                let eye = Vec3::new(
+                    castle.anchor.x as f32 - 9.8 - render_offset.x,
+                    castle.great_hall_floor_y + eye_h,
+                    (castle.anchor.y as f32 - 15.8) - render_offset.z,
+                );
+                let target = Vec3::new(
+                    castle.anchor.x as f32 + 10.5 - render_offset.x,
+                    castle.great_hall_floor_y + 4.4,
+                    (castle.anchor.y as f32 - 19.6) - render_offset.z,
+                );
+                let delta = target - eye;
+                let auto_yaw = (-delta.x).atan2(-delta.z);
+                let yaw = expedition
+                    .archviz_yaw_deg
+                    .map_or(auto_yaw, |d| d.to_radians())
+                    + orbit_rad;
+                let rot = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+                return Transform::from_translation(eye).with_rotation(rot);
+            } else if matches!(focus, Some(CastleVisitFocus::Courtyard)) {
+                // Stand cleanly inside the open Outer Bailey flagstone courtyard looking up the
+                // Grand Stair toward the Flying-Buttress Great Hall & Alpine Summit Keep!
+                let eye = Vec3::new(
+                    castle.anchor.x as f32 + 6.2 - render_offset.x,
+                    castle.base_elevation_m + 2.0 + eye_h,
+                    (castle.anchor.y as f32 + 5.8) - render_offset.z,
+                );
+                let target = Vec3::new(
+                    castle.anchor.x as f32 - 0.5 - render_offset.x,
+                    castle.base_elevation_m + 14.5,
+                    (castle.anchor.y as f32 - 20.0) - render_offset.z,
+                );
+                let delta = target - eye;
+                let auto_yaw = (-delta.x).atan2(-delta.z);
+                let yaw = expedition
+                    .archviz_yaw_deg
+                    .map_or(auto_yaw, |d| d.to_radians())
+                    + orbit_rad;
+                let rot = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+                return Transform::from_translation(eye).with_rotation(rot);
+            } else if matches!(focus, Some(CastleVisitFocus::Arrival)) {
+                // Porte-Cochere Motor Court & Valet Arrival (`Stage 4`): clear unobstructed view
+                // of touring sedan, luggage trolley, arched viaduct, and smooth conical towers!
+                let eye = Vec3::new(
+                    castle.anchor.x as f32 + 3.2 - render_offset.x,
+                    castle.base_elevation_m + 2.0 + eye_h + 0.55,
+                    (castle.anchor.y as f32 + 54.4) - render_offset.z,
+                );
+                let target = Vec3::new(
+                    castle.anchor.x as f32 - 0.6 - render_offset.x,
+                    castle.base_elevation_m + 12.2,
+                    (castle.anchor.y as f32 + 4.0) - render_offset.z,
+                );
+                let delta = target - eye;
+                let auto_yaw = (-delta.x).atan2(-delta.z);
+                let yaw = expedition
+                    .archviz_yaw_deg
+                    .map_or(auto_yaw, |d| d.to_radians())
+                    + orbit_rad;
+                let rot = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+                return Transform::from_translation(eye).with_rotation(rot);
+            } else if matches!(focus, Some(CastleVisitFocus::Bridge)) {
+                let eye = Vec3::new(
+                    castle.anchor.x as f32 + 2.2 - render_offset.x,
+                    castle.base_elevation_m + 2.0 + eye_h,
+                    (castle.anchor.y as f32 + 49.0) - render_offset.z,
+                );
+                let target = Vec3::new(
+                    castle.anchor.x as f32 - render_offset.x,
+                    castle.base_elevation_m + 15.0,
+                    (castle.anchor.y as f32 - 18.0) - render_offset.z,
+                );
+                let delta = target - eye;
+                let auto_yaw = (-delta.x).atan2(-delta.z);
+                let yaw = expedition
+                    .archviz_yaw_deg
+                    .map_or(auto_yaw, |d| d.to_radians())
+                    + orbit_rad;
+                let rot = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+                return Transform::from_translation(eye).with_rotation(rot);
+            }
+        }
+        let base_yaw = if let Some(yaw_deg) = expedition.archviz_yaw_deg {
+            yaw_deg.to_radians() + orbit_rad
+        } else if let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
+            && region.features().geology_v3
+        {
+            // Automatically aim across the most open dramatic terrain vista (clear near sightline,
+            // rich mid-distance relief) rather than staring into an uphill hillside.
+            let p0 = expedition.world.player();
+            let h0 = region.height_cm(p0) as f32 * 0.01;
+            let mut best_yaw = -32.0_f32.to_radians();
+            let mut best_score = f32::NEG_INFINITY;
+            for step in 0..12 {
+                let yaw = (step as f32 * 30.0).to_radians();
+                let fx = -yaw.sin();
+                let fz = -yaw.cos();
+                let h_near = region.height_cm(Point::new(
+                    p0.x + (fx * 28.0).round() as i32,
+                    p0.y + (fz * 28.0).round() as i32,
+                )) as f32
+                    * 0.01;
+                let h_mid = region.height_cm(Point::new(
+                    p0.x + (fx * 160.0).round() as i32,
+                    p0.y + (fz * 160.0).round() as i32,
+                )) as f32
+                    * 0.01;
+                let h_far = region.height_cm(Point::new(
+                    p0.x + (fx * 480.0).round() as i32,
+                    p0.y + (fz * 480.0).round() as i32,
+                )) as f32
+                    * 0.01;
+                // Penalize close uphill wall right in front of the lens; reward open valley/ridge contrast.
+                let near_wall_penalty = (h_near - (h0 + 3.5)).max(0.0) * 8.0;
+                let horizon_drama =
+                    (h_far - h_mid).abs() * 0.8 + (h0 - h_near).clamp(-5.0, 25.0) * 1.5;
+                let score = horizon_drama - near_wall_penalty;
+                if score > best_score {
+                    best_score = score;
+                    best_yaw = yaw;
+                }
+            }
+            best_yaw + orbit_rad
+        } else {
+            -32.0_f32.to_radians() + orbit_rad
+        };
+        let forward = Vec3::new(-base_yaw.sin(), 0.0, -base_yaw.cos());
+        let mut eye_pos = cam_anchor + Vec3::Y * eye_h - forward * 2.8;
+        if let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
+            && region.features().geology_v3
+        {
+            let eye_pt = Point::new(
+                (eye_pos.x + render_offset.x).round() as i32,
+                (eye_pos.z + render_offset.z).round() as i32,
+            );
+            let eye_ground_y = region.height_cm(eye_pt) as f32 * 0.01;
+            eye_pos.y = eye_pos.y.max(eye_ground_y + eye_h);
+        }
+        (eye_pos, base_yaw)
+    };
+
+    let rot = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+    Transform::from_translation(eye).with_rotation(rot)
 }
 
 pub struct StairMotion {
@@ -1034,7 +1590,10 @@ pub enum StartSite {
     R2Venue(worldgen::config::R2VenueKind),
     CivicVenue(worldgen::config::CivicArchetypeKind),
     NtsMicro(worldgen::regional::NtsMicroKind),
+    ThirdPlace(worldgen::regional::ThirdPlaceKind),
+    ModularVariant(&'static str),
     CableBridge,
+    MegaWonder(worldgen::regional::MegaKind),
     VehicleCutaway(sandbox_world::VehicleCutawayKind),
     GrainElevator,
     FeedMill,
@@ -1043,6 +1602,7 @@ pub enum StartSite {
     CartonWorks,
     LivestockFarm,
     PublicMarket,
+    PublicMarketInside,
     MarketReceiving,
     Airport,
     AirportLink,
@@ -1052,12 +1612,22 @@ pub enum StartSite {
     Postal,
     LibraryPrint,
     Laundry(worldgen::hall_hotel::HallHotelProgram),
+    HotelLobby(worldgen::hall_hotel::HallHotelProgram),
     HomeAt(Point),
     ParkedSample(worldgen::regional::ParkedBody, u8, u8),
     AirportApron(worldgen::regional::AirportTier, bool),
     FactoryDockV217,
+    FactoryInsideV217,
     SubwayCutawayV217,
     CoachAtVehicle,
+    GeologyShowcase(worldgen::region::GeologyShowcaseKind),
+    PeakCastle,
+    PeakCastleArrival,
+    PeakCastleCourtyard,
+    PeakCastleHall,
+    PeakCastleSpa,
+    PeakCastleSuite,
+    ProcInterior(assembly_view::proc_interior::ProcInteriorPreset),
 }
 
 impl StartSite {
@@ -1084,7 +1654,76 @@ impl StartSite {
                     worldgen::regional::NtsMicroKind::SplitPlinthFlat,
                 ));
             }
+            "adaptive-loft" => {
+                return Some(Self::NtsMicro(
+                    worldgen::regional::NtsMicroKind::AdaptiveLoft,
+                ));
+            }
+            "third-cafe" => {
+                return Some(Self::ThirdPlace(worldgen::regional::ThirdPlaceKind::Cafe));
+            }
+            "third-tavern" => {
+                return Some(Self::ThirdPlace(
+                    worldgen::regional::ThirdPlaceKind::TavernPub,
+                ));
+            }
+            "civic-plaza" => {
+                return Some(Self::ThirdPlace(
+                    worldgen::regional::ThirdPlaceKind::CivicPlaza,
+                ));
+            }
+            other if other.starts_with("var-") => {
+                let slug = &other[4..];
+                if let Some(&(matched, _, _)) = worldgen::regional::SHOWCASE_RECIPES
+                    .iter()
+                    .find(|&&(s, _, _)| s == slug)
+                {
+                    return Some(Self::ModularVariant(matched));
+                }
+            }
             "cable-bridge" => return Some(Self::CableBridge),
+            "grand-station" => {
+                return Some(Self::MegaWonder(
+                    worldgen::regional::MegaKind::GrandCentralStation,
+                ));
+            }
+            "cathedral-cistern" => {
+                return Some(Self::MegaWonder(
+                    worldgen::regional::MegaKind::CathedralCistern,
+                ));
+            }
+            "alpine-peak" => {
+                return Some(Self::GeologyShowcase(
+                    worldgen::region::GeologyShowcaseKind::AlpinePeak,
+                ));
+            }
+            "desert-badlands" => {
+                return Some(Self::GeologyShowcase(
+                    worldgen::region::GeologyShowcaseKind::DesertBadlands,
+                ));
+            }
+            "river-canyon" => {
+                return Some(Self::GeologyShowcase(
+                    worldgen::region::GeologyShowcaseKind::RiverCanyon,
+                ));
+            }
+            "conifer-forest" => {
+                return Some(Self::GeologyShowcase(
+                    worldgen::region::GeologyShowcaseKind::ConiferForest,
+                ));
+            }
+            "peak-castle" => return Some(Self::PeakCastle),
+            "peak-castle-arrival" => return Some(Self::PeakCastleArrival),
+            "peak-castle-courtyard" => return Some(Self::PeakCastleCourtyard),
+            "peak-castle-hall" => return Some(Self::PeakCastleHall),
+            "peak-castle-spa" => return Some(Self::PeakCastleSpa),
+            "peak-castle-suite" => return Some(Self::PeakCastleSuite),
+            other if assembly_view::proc_interior::ProcInteriorPreset::from_visit_name(other)
+                .is_some() =>
+            {
+                return assembly_view::proc_interior::ProcInteriorPreset::from_visit_name(other)
+                    .map(Self::ProcInterior);
+            }
             "bus-cutaway" => return Some(Self::VehicleCutaway(VehicleCutawayKind::Bus)),
             "train-cutaway" => return Some(Self::VehicleCutaway(VehicleCutawayKind::SurfaceRail)),
             "subway-cutaway" => return Some(Self::VehicleCutaway(VehicleCutawayKind::Subway)),
@@ -1099,6 +1738,7 @@ impl StartSite {
             "carton-works" => return Some(Self::CartonWorks),
             "livestock-farm" => return Some(Self::LivestockFarm),
             "public-market" => return Some(Self::PublicMarket),
+            "public-market-int" => return Some(Self::PublicMarketInside),
             "market-receiving" => return Some(Self::MarketReceiving),
             "airport" => return Some(Self::Airport),
             "airport-link" => return Some(Self::AirportLink),
@@ -1114,6 +1754,16 @@ impl StartSite {
             }
             "dining-laundry" => {
                 return Some(Self::Laundry(
+                    worldgen::hall_hotel::HallHotelProgram::Dining34,
+                ));
+            }
+            "hotel-lobby" => {
+                return Some(Self::HotelLobby(
+                    worldgen::hall_hotel::HallHotelProgram::Compact32,
+                ));
+            }
+            "dining-lobby" => {
+                return Some(Self::HotelLobby(
                     worldgen::hall_hotel::HallHotelProgram::Dining34,
                 ));
             }
@@ -1172,6 +1822,7 @@ impl StartSite {
                 ));
             }
             "factory-v217" => return Some(Self::FactoryDockV217),
+            "factory-v217-int" => return Some(Self::FactoryInsideV217),
             "subway-cutaway-v217" => return Some(Self::SubwayCutawayV217),
             "j4500-coach" => return Some(Self::CoachAtVehicle),
             _ => {}
@@ -1282,15 +1933,60 @@ impl StartSite {
                 Sandbox::from_region_at(region, entry_pt)
             }
             Self::NtsMicro(kind) => {
-                let region =
-                    build_region_world_ext(seed, pcg_v2, venues_v2, non_grid_towns, false, true)?;
+                let region = build_region_world_ext(
+                    seed,
+                    pcg_v2,
+                    venues_v2,
+                    non_grid_towns,
+                    false,
+                    true,
+                    false,
+                    false,
+                )?;
                 let spawn_pt = region.nts_micro_by_kind(kind)?.spawn_point;
                 Sandbox::from_region_at(region, spawn_pt)
             }
+            Self::ThirdPlace(kind) => {
+                let region = build_region_world_ext(
+                    seed,
+                    pcg_v2,
+                    venues_v2,
+                    non_grid_towns,
+                    false,
+                    false,
+                    true,
+                    false,
+                )?;
+                let spawn_pt = region.first_third_place(kind)?.spawn_point;
+                Sandbox::from_region_at(region, spawn_pt)
+            }
+            Self::ModularVariant(slug) => {
+                let region = build_region_world_ext(
+                    seed,
+                    pcg_v2,
+                    venues_v2,
+                    non_grid_towns,
+                    false,
+                    false,
+                    false,
+                    true,
+                )?;
+                let spawn_pt = region.modular_variant_by_slug(slug)?.spawn_point;
+                Sandbox::from_region_at(region, spawn_pt)
+            }
             Self::CableBridge => {
-                let region =
-                    build_region_world_ext(seed, pcg_v2, venues_v2, non_grid_towns, true, false)?;
-                let plan = region.megaprojects().first()?;
+                let region = build_region_world_ext(
+                    seed,
+                    pcg_v2,
+                    venues_v2,
+                    non_grid_towns,
+                    true,
+                    false,
+                    false,
+                    false,
+                )?;
+                let plan = region
+                    .megaproject_of_kind(worldgen::regional::MegaKind::CableStayedCrossing)?;
                 let anchor = plan.anchor;
                 let mut chosen = plan.portals[0].point;
                 let mut best_d = i32::MAX;
@@ -1324,6 +2020,20 @@ impl StartSite {
                     }
                 }
                 Sandbox::from_region_at(region, chosen)
+            }
+            Self::MegaWonder(kind) => {
+                let region = build_region_world_ext(
+                    seed,
+                    pcg_v2,
+                    venues_v2,
+                    non_grid_towns,
+                    true,
+                    false,
+                    false,
+                    false,
+                )?;
+                let anchor = region.megaproject_of_kind(kind)?.anchor;
+                Sandbox::from_region_near_outdoor(region, anchor, 24)
             }
             Self::VehicleCutaway(kind) => {
                 use sandbox_world::VehicleCutawayKind;
@@ -1499,6 +2209,20 @@ impl StartSite {
                 let target = Point::new(site.loading_door.x - dx * 4, site.loading_door.y - dz * 4);
                 Sandbox::from_region_near_outdoor(region, target, 12)
             }
+            Self::FactoryInsideV217 => {
+                let region = worldgen::regional::RegionalWorld::load_or_build_cached(
+                    seed,
+                    worldgen::regional::REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION,
+                )?;
+                let start = region.spawn();
+                let link = region
+                    .corrugated_links()
+                    .min_by_key(|link| (manhattan(link.converter, start), link.converter))?;
+                let site = region.industrial_site_at(link.converter)?;
+                let [dx, dz] = site.forward;
+                let inside = Point::new(site.loading_door.x + dx * 4, site.loading_door.y + dz * 4);
+                Sandbox::from_region_at(region, inside)
+            }
             Self::SubwayCutawayV217 => {
                 let region = worldgen::regional::RegionalWorld::load_or_build_cached(
                     seed,
@@ -1557,6 +2281,127 @@ impl StartSite {
                 }
                 Some(world)
             }
+            Self::GeologyShowcase(kind) => {
+                let region = build_region_world_full(
+                    seed,
+                    true,
+                    venues_v2,
+                    non_grid_towns,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                )?;
+                let raw_target = worldgen::region::geology::find_showcase_site(seed, kind);
+                // Offset AlpinePeak onto the natural glaciated ridge shoulder (~190 m SE of the
+                // Peak Castle anchor) so `--visit alpine-peak` frames pristine snow peaks and
+                // glacial valleys rather than staring into the castle's masonry basement.
+                let target = if kind == worldgen::region::GeologyShowcaseKind::AlpinePeak {
+                    Point::new(raw_target.x + 150, raw_target.y + 115)
+                } else {
+                    raw_target
+                };
+                Sandbox::from_region_near_outdoor(region, target, 48)
+            }
+            Self::PeakCastle => {
+                let region = build_region_world_full(
+                    seed,
+                    true,
+                    venues_v2,
+                    non_grid_towns,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                )?;
+                let plan = worldgen::citadel::peak_castle_for_seed(seed);
+                Sandbox::from_region_near_outdoor(region, plan.approach_bridge_start, 48)
+            }
+            Self::PeakCastleCourtyard => {
+                let region = build_region_world_full(
+                    seed,
+                    true,
+                    venues_v2,
+                    non_grid_towns,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                )?;
+                let plan = worldgen::citadel::peak_castle_for_seed(seed);
+                Sandbox::from_region_near_outdoor(region, plan.courtyard_center, 48)
+            }
+            Self::PeakCastleHall => {
+                let region = build_region_world_full(
+                    seed,
+                    true,
+                    venues_v2,
+                    non_grid_towns,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                )?;
+                let plan = worldgen::citadel::peak_castle_for_seed(seed);
+                Sandbox::from_region_near_outdoor(region, plan.great_hall_center, 48)
+            }
+            Self::PeakCastleArrival => {
+                let region = build_region_world_full(
+                    seed,
+                    true,
+                    venues_v2,
+                    non_grid_towns,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                )?;
+                let plan = worldgen::citadel::peak_castle_for_seed(seed);
+                Sandbox::from_region_near_outdoor(region, plan.motor_court_center, 48)
+            }
+            Self::PeakCastleSpa => {
+                let region = build_region_world_full(
+                    seed,
+                    true,
+                    venues_v2,
+                    non_grid_towns,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                )?;
+                let plan = worldgen::citadel::peak_castle_for_seed(seed);
+                Sandbox::from_region_near_outdoor(region, plan.spa_undercroft_center, 48)
+            }
+            Self::PeakCastleSuite => {
+                let region = build_region_world_full(
+                    seed,
+                    true,
+                    venues_v2,
+                    non_grid_towns,
+                    false,
+                    false,
+                    false,
+                    false,
+                    false,
+                    true,
+                )?;
+                let plan = worldgen::citadel::peak_castle_for_seed(seed);
+                Sandbox::from_region_near_outdoor(region, plan.tower_suite_center, 48)
+            }
+            Self::ProcInterior(_) => Some(Sandbox::new(seed)),
             Self::Postal => Sandbox::new_region_at(seed, |region| {
                 let start = region.spawn();
                 region
@@ -1574,7 +2419,30 @@ impl StartSite {
             Self::Laundry(program) => Sandbox::new_region_at(seed, |region| {
                 let hotel = region.first_hall_hotel(program)?;
                 hotel.laundry()?;
-                Some(hotel.sidewalk)
+                // Step 3 m clear of the overhanging front marquee (`lowrise.rs:93`) so default
+                // arrival reveals the complete 3-storey HallHotel facade without `--exterior`.
+                let clear = Point::new(
+                    hotel.sidewalk.x - hotel.site.inward.x * 3,
+                    hotel.sidewalk.y - hotel.site.inward.y * 3,
+                );
+                let tile = region.tile(clear);
+                if clear.in_bounds()
+                    && tile.terrain != worldgen::Terrain::Water
+                    && tile.feature.is_none()
+                    && region.building_id_at(clear).is_none()
+                {
+                    Some(clear)
+                } else {
+                    Some(hotel.sidewalk)
+                }
+            }),
+            Self::HotelLobby(program) => Sandbox::new_region_at(seed, |region| {
+                let hotel = region.first_hall_hotel(program)?;
+                let inside = Point::new(
+                    hotel.site.entrance.x + hotel.site.inward.x * 2,
+                    hotel.site.entrance.y + hotel.site.inward.y * 2,
+                );
+                Some(inside)
             }),
             Self::HomeAt(door) => Sandbox::new_region_at(seed, |region| {
                 use worldgen::{
@@ -1615,6 +2483,15 @@ impl StartSite {
                     }
                 }
                 Some(plan.door)
+            }),
+            Self::PublicMarketInside => Sandbox::new_region_at(seed, |region| {
+                let start = region.spawn();
+                let pav = region
+                    .market_pavilions()
+                    .iter()
+                    .min_by_key(|site| (manhattan(site.min, start), site.min))?;
+                let mid = Point::new((pav.min.x + pav.max.x) / 2, (pav.min.y + pav.max.y) / 2);
+                Some(mid)
             }),
             Self::MarketReceiving => Sandbox::new_region_at(seed, |region| {
                 let start = region.spawn();
@@ -1714,13 +2591,16 @@ pub struct Options {
     pub(crate) record_rate: Option<native_movie::FrameRate>,
     pub capture_fixed: bool,
     pub hide_hud: bool,
+    pub hero_v2_clip: Option<usize>,
     pub overview: bool,
+    pub exterior: bool,
     pub resume: bool,
     pub market: Option<MarketMode>,
     pub visit: Option<StartSite>,
     pub observe: bool,
     pub walkthrough: Option<u32>,
     pub routine_act: Option<site_observation::daily_showcase::RoutineAct>,
+    pub lifetime_track: Option<usize>,
     pub observe_route: Option<PathBuf>,
     pub dump_commonsense_trace: Option<PathBuf>,
     pub profile_route: bool,
@@ -1730,10 +2610,22 @@ pub struct Options {
     pub non_grid_towns: bool,
     pub megaprojects: bool,
     pub nts_micro: bool,
+    pub urban_planning: bool,
+    pub modular_variants: bool,
+    pub macro_atlas_v2: bool,
+    pub geology_v3: bool,
+    pub region_map: bool,
+    pub map_zoom: u8,
+    pub extension_dirs: Vec<PathBuf>,
     pub start_hour: Option<f32>,
     pub camera_turn: Option<u8>,
     pub camera_zoom: Option<f32>,
     pub camera_orbit: f32,
+    pub camera_mode: CameraMode,
+    pub archviz_fov: f32,
+    pub archviz_eye_height: f32,
+    pub archviz_yaw: Option<f32>,
+    pub archviz_pitch: f32,
     pub crowd: Option<usize>,
     pub kit: String,
     pub(crate) fixture_tier: FixtureTier,
@@ -1830,13 +2722,16 @@ impl Options {
             record_rate: None,
             capture_fixed: false,
             hide_hud: false,
+            hero_v2_clip: None,
             overview: false,
+            exterior: false,
             resume: false,
             market: None,
             visit: None,
             observe: false,
             walkthrough: None,
             routine_act: None,
+            lifetime_track: None,
             observe_route: None,
             dump_commonsense_trace: None,
             profile_route: false,
@@ -1846,10 +2741,22 @@ impl Options {
             non_grid_towns: false,
             megaprojects: false,
             nts_micro: false,
+            urban_planning: false,
+            modular_variants: false,
+            macro_atlas_v2: false,
+            geology_v3: false,
+            region_map: false,
+            map_zoom: 0,
+            extension_dirs: Vec::new(),
             start_hour: None,
             camera_turn: None,
             camera_zoom: None,
             camera_orbit: 0.0,
+            camera_mode: CameraMode::Orthographic,
+            archviz_fov: 46.0,
+            archviz_eye_height: 1.55,
+            archviz_yaw: None,
+            archviz_pitch: 0.0,
             crowd: None,
             kit: "coastal".into(),
             fixture_tier: FixtureTier::default(),
@@ -1935,7 +2842,20 @@ impl Options {
                     options.capture = iter.next().ok_or("--capture requires a path")?.into()
                 }
                 "--hide-hud" => options.hide_hud = true,
+                "--hero-v2" => {
+                    let clip = if let Some(next) = iter.peek()
+                        && !next.starts_with('-')
+                        && let Ok(parsed) = next.parse::<usize>()
+                    {
+                        let _ = iter.next();
+                        parsed.min(7)
+                    } else {
+                        0
+                    };
+                    options.hero_v2_clip = Some(clip);
+                }
                 "--overview" => options.overview = true,
+                "--exterior" => options.exterior = true,
                 "--camera-turn" => {
                     let raw = iter.next().ok_or("--camera-turn expects 0, 1, 2, or 3")?;
                     let turns: u8 = raw
@@ -1972,6 +2892,64 @@ impl Options {
                     }
                     options.camera_orbit = deg;
                 }
+                "--camera-mode" => {
+                    let raw = iter
+                        .next()
+                        .ok_or("--camera-mode expects ortho or archviz")?;
+                    options.camera_mode = match raw.to_ascii_lowercase().as_str() {
+                        "ortho" | "orthographic" => CameraMode::Orthographic,
+                        "archviz" | "perspective" | "realestate" => CameraMode::ArchVizPerspective,
+                        _ => {
+                            return Err(format!(
+                                "Invalid --camera-mode {raw}; expected ortho or archviz"
+                            ));
+                        }
+                    };
+                }
+                "--fov" => {
+                    let raw = iter.next().ok_or("--fov expects degrees in 20..=90")?;
+                    let deg: f32 = raw.parse().map_err(|_| format!("Invalid --fov {raw}"))?;
+                    if !deg.is_finite() || !(20.0..=90.0).contains(&deg) {
+                        return Err(format!("Invalid --fov {deg}; expected 20..=90"));
+                    }
+                    options.archviz_fov = deg;
+                }
+                "--eye-height" => {
+                    let raw = iter
+                        .next()
+                        .ok_or("--eye-height expects metres in 0.6..=3.2")?;
+                    let h: f32 = raw
+                        .parse()
+                        .map_err(|_| format!("Invalid --eye-height {raw}"))?;
+                    if !h.is_finite() || !(0.6..=3.2).contains(&h) {
+                        return Err(format!("Invalid --eye-height {h}; expected 0.6..=3.2"));
+                    }
+                    options.archviz_eye_height = h;
+                }
+                "--camera-yaw" => {
+                    let raw = iter
+                        .next()
+                        .ok_or("--camera-yaw expects degrees in -360..=360")?;
+                    let deg: f32 = raw
+                        .parse()
+                        .map_err(|_| format!("Invalid --camera-yaw {raw}"))?;
+                    if !deg.is_finite() || !(-360.0..=360.0).contains(&deg) {
+                        return Err(format!("Invalid --camera-yaw {deg}; expected -360..=360"));
+                    }
+                    options.archviz_yaw = Some(deg);
+                }
+                "--camera-pitch" => {
+                    let raw = iter
+                        .next()
+                        .ok_or("--camera-pitch expects degrees in -45..=45")?;
+                    let deg: f32 = raw
+                        .parse()
+                        .map_err(|_| format!("Invalid --camera-pitch {raw}"))?;
+                    if !deg.is_finite() || !(-45.0..=45.0).contains(&deg) {
+                        return Err(format!("Invalid --camera-pitch {deg}; expected -45..=45"));
+                    }
+                    options.archviz_pitch = deg;
+                }
                 "--capture-fixed" => options.capture_fixed = true,
                 "--allow-adapter-fallback" => options.allow_adapter_fallback = true,
                 "--record-fps" => {
@@ -2005,6 +2983,20 @@ impl Options {
                     }
                 }
                 "--observe" => options.observe = true,
+                "--lifetime-track" => {
+                    let count = if let Some(next) = iter.peek()
+                        && !next.starts_with('-')
+                        && let Ok(parsed) = next.parse::<usize>()
+                    {
+                        let _ = iter.next();
+                        parsed.clamp(1, 16)
+                    } else {
+                        8
+                    };
+                    options.lifetime_track = Some(count);
+                    options.observe = true;
+                    options.region = true;
+                }
                 "--observe-route" => {
                     let path = iter
                         .next()
@@ -2045,6 +3037,33 @@ impl Options {
                 "--non-grid-towns" => options.non_grid_towns = true,
                 "--megaprojects" => options.megaprojects = true,
                 "--nts-micro" => options.nts_micro = true,
+                "--urban-planning" => options.urban_planning = true,
+                "--modular-variants" => options.modular_variants = true,
+                "--macro-atlas-v2" => {
+                    options.macro_atlas_v2 = true;
+                    options.pcg_v2 = true;
+                }
+                "--geology-v3" => {
+                    options.geology_v3 = true;
+                    options.pcg_v2 = true;
+                }
+                "--region-map" => options.region_map = true,
+                "--map-zoom" => {
+                    let raw = iter.next().ok_or("--map-zoom requires 1, 2, 3, or 4")?;
+                    let parsed = raw
+                        .parse::<u8>()
+                        .map_err(|_| format!("Invalid --map-zoom value: {raw}"))?;
+                    if !(1..=4).contains(&parsed) {
+                        return Err("--map-zoom must be in 1..=4".into());
+                    }
+                    options.map_zoom = parsed - 1;
+                }
+                "--extension-dir" => {
+                    let raw = iter
+                        .next()
+                        .ok_or("--extension-dir requires a directory path")?;
+                    options.extension_dirs.push(PathBuf::from(raw));
+                }
                 "--hour" => {
                     let raw = iter.next().ok_or("--hour requires a value in 0..24")?;
                     let parsed = raw
@@ -2662,15 +3681,47 @@ fn ordinary_status(options: &Options) -> &'static str {
     }
 }
 
+fn preferred_visit_camera_turn(world: &Sandbox, visit: Option<StartSite>) -> Option<u8> {
+    let Some(StartSite::Laundry(program) | StartSite::HotelLobby(program)) = visit else {
+        return None;
+    };
+    let sandbox_world::WorldSource::Region(region) = world.worldgen() else {
+        return None;
+    };
+    let hotel = region.first_hall_hotel(program)?;
+    let outward = Vec2::new(-hotel.site.inward.x as f32, -hotel.site.inward.y as f32);
+    (0u8..4).max_by(|&a, &b| {
+        let da = (Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 * f32::from(a))
+            * CAMERA_OFFSET)
+            .xz()
+            .dot(outward);
+        let db = (Quat::from_rotation_y(std::f32::consts::FRAC_PI_2 * f32::from(b))
+            * CAMERA_OFFSET)
+            .xz()
+            .dot(outward);
+        da.total_cmp(&db)
+    })
+}
+
 fn build_region_world(
     seed: u64,
     pcg_v2: bool,
     venues_v2: bool,
     non_grid_towns: bool,
 ) -> Option<worldgen::regional::RegionalWorld> {
-    build_region_world_ext(seed, pcg_v2, venues_v2, non_grid_towns, false, false)
+    build_region_world_ext(
+        seed,
+        pcg_v2,
+        venues_v2,
+        non_grid_towns,
+        false,
+        false,
+        false,
+        false,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_region_world_ext(
     seed: u64,
     pcg_v2: bool,
@@ -2678,18 +3729,56 @@ fn build_region_world_ext(
     non_grid_towns: bool,
     megaprojects: bool,
     nts_micro: bool,
+    urban_planning: bool,
+    modular_variants: bool,
+) -> Option<worldgen::regional::RegionalWorld> {
+    build_region_world_full(
+        seed,
+        pcg_v2,
+        venues_v2,
+        non_grid_towns,
+        megaprojects,
+        nts_micro,
+        urban_planning,
+        modular_variants,
+        false,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_region_world_full(
+    seed: u64,
+    pcg_v2: bool,
+    venues_v2: bool,
+    non_grid_towns: bool,
+    megaprojects: bool,
+    nts_micro: bool,
+    urban_planning: bool,
+    modular_variants: bool,
+    macro_atlas_v2: bool,
+    geology_v3: bool,
 ) -> Option<worldgen::regional::RegionalWorld> {
     use worldgen::regional::{
         PCG_V2_REGION_GENERATOR_VERSION, PCG_V3_REGION_GENERATOR_VERSION, REGION_GENERATOR_VERSION,
         RegionalWorld, WorldFeatures,
     };
 
-    if !pcg_v2 && !venues_v2 && !non_grid_towns && !megaprojects && !nts_micro {
+    if !pcg_v2
+        && !venues_v2
+        && !non_grid_towns
+        && !megaprojects
+        && !nts_micro
+        && !urban_planning
+        && !modular_variants
+        && !macro_atlas_v2
+        && !geology_v3
+    {
         return RegionalWorld::new(seed);
     }
     let version = if pcg_v2 && non_grid_towns {
         PCG_V3_REGION_GENERATOR_VERSION
-    } else if pcg_v2 {
+    } else if pcg_v2 || geology_v3 {
         PCG_V2_REGION_GENERATOR_VERSION
     } else {
         REGION_GENERATOR_VERSION
@@ -2706,6 +3795,20 @@ fn build_region_world_ext(
     }
     if nts_micro {
         features.nts_micro = true;
+    }
+    if urban_planning {
+        features.urban_planning_v1 = true;
+    }
+    if modular_variants {
+        features.modular_variants_v1 = true;
+    }
+    if macro_atlas_v2 {
+        features.macro_atlas_v2 = true;
+        features.pcg_v2 = true;
+    }
+    if geology_v3 {
+        features.geology_v3 = true;
+        features.pcg_v2 = true;
     }
     RegionalWorld::load_or_build_cached_with_features(seed, version, features, "local/cache")
 }
@@ -2743,14 +3846,24 @@ fn build_ordinary_expedition(options: &Options) -> Result<Expedition, String> {
         load_world(&options.save)
             .map_err(|error| format!("Cannot resume {}: {error}", options.save.display()))?
     } else if options.region {
-        if options.megaprojects || options.nts_micro {
-            let region = build_region_world_ext(
+        if options.megaprojects
+            || options.nts_micro
+            || options.urban_planning
+            || options.modular_variants
+            || options.macro_atlas_v2
+            || options.geology_v3
+        {
+            let region = build_region_world_full(
                 options.seed,
                 options.pcg_v2,
                 options.venues_v2,
                 options.non_grid_towns,
                 options.megaprojects,
                 options.nts_micro,
+                options.urban_planning,
+                options.modular_variants,
+                options.macro_atlas_v2,
+                options.geology_v3,
             )
             .ok_or_else(|| {
                 format!(
@@ -2804,6 +3917,7 @@ fn build_ordinary_expedition(options: &Options) -> Result<Expedition, String> {
     });
     let render_origin = world.player().chunk().origin();
     let visited = [world.player().chunk()].into();
+    let initial_turn = preferred_visit_camera_turn(&world, options.visit);
     Ok(Expedition {
         view_restore_epoch: u64::from(options.resume),
         desk_draft: None,
@@ -2830,17 +3944,43 @@ fn build_ordinary_expedition(options: &Options) -> Result<Expedition, String> {
         camera_scale: zoom,
         camera_focus: None,
         studio_camera_offset: None,
-        room_camera_turn: 0,
-        camera_turn_override: options.camera_turn,
+        room_camera_turn: initial_turn.unwrap_or(0),
+        camera_turn_override: options.camera_turn.or(initial_turn),
         camera_orbit_deg: options.camera_orbit,
         camera_orbit_elapsed: 0.0,
-        foreground_cutaways_enabled: true,
+        camera_mode: options.camera_mode,
+        archviz_fov_deg: options.archviz_fov,
+        archviz_eye_height_m: options.archviz_eye_height,
+        archviz_yaw_deg: options.archviz_yaw,
+        archviz_pitch_deg: options.archviz_pitch,
+        foreground_cutaways_enabled: !options.exterior
+            && options.camera_mode != CameraMode::ArchVizPerspective,
+        force_exterior: options.exterior,
         stair_motion: None,
         door_transfer: None,
         distance_walked: 0,
         evictions: 0,
         origin_shifts: 0,
         camera_snap: true,
+        proc_interior: match options.starting_site() {
+            Some(StartSite::ProcInterior(preset)) => {
+                Some(assembly_view::proc_interior::ProcInteriorShowcaseConfig {
+                    preset,
+                    anchor: Point::new(0, 0),
+                    base_y: 0.45,
+                })
+            }
+            _ => None,
+        },
+        castle_focus: match options.starting_site() {
+            Some(StartSite::PeakCastle) => Some(CastleVisitFocus::Bridge),
+            Some(StartSite::PeakCastleArrival) => Some(CastleVisitFocus::Arrival),
+            Some(StartSite::PeakCastleCourtyard) => Some(CastleVisitFocus::Courtyard),
+            Some(StartSite::PeakCastleHall) => Some(CastleVisitFocus::GreatHall),
+            Some(StartSite::PeakCastleSpa) => Some(CastleVisitFocus::Spa),
+            Some(StartSite::PeakCastleSuite) => Some(CastleVisitFocus::Suite),
+            _ => None,
+        },
     })
 }
 
@@ -3008,6 +4148,7 @@ pub fn run_sandbox(options: Options) -> AppExit {
                 options.walkthrough,
                 options.profile_route,
                 options.routine_act,
+                options.lifetime_track,
             );
         }
     } else {
@@ -3036,6 +4177,7 @@ pub fn run_sandbox(options: Options) -> AppExit {
                     options.walkthrough,
                     options.profile_route,
                     options.routine_act,
+                    options.lifetime_track,
                 );
             }
             app.insert_resource(expedition);
@@ -3062,13 +4204,41 @@ pub fn run_sandbox(options: Options) -> AppExit {
                     options.walkthrough,
                     options.profile_route,
                     options.routine_act,
+                    options.lifetime_track,
                 );
             }
             app.insert_resource(expedition);
         }
     }
 
+    if !options.extension_dirs.is_empty() {
+        let refs: Vec<&Path> = options
+            .extension_dirs
+            .iter()
+            .map(PathBuf::as_path)
+            .collect();
+        match worldgen::regional::VariantRegistry::load_with_extension_dirs(&refs) {
+            Ok(reg) => {
+                eprintln!(
+                    "[worldgen] loaded {} extension packs ({} tiers, {} themes, {} modules)",
+                    reg.packs().len(),
+                    reg.tiers().len(),
+                    reg.themes().len(),
+                    reg.modules().len(),
+                );
+                worldgen::regional::install_active_variant_registry(reg);
+            }
+            Err(err) => {
+                eprintln!("Invalid --extension-dir pack: {err}");
+                return AppExit::error();
+            }
+        }
+    }
     configure_sim_sets(&mut app);
+    app.insert_resource(region_map_ui::RegionMapLaunch {
+        open_on_start: options.region_map,
+        zoom_tier: options.map_zoom,
+    });
     app.add_plugins(ClientPlugins {
         open_inventory,
         hide_hud: options.hide_hud,
@@ -3076,6 +4246,9 @@ pub fn run_sandbox(options: Options) -> AppExit {
     });
     if let Some(target) = options.crowd {
         app.insert_resource(assembly_view::crowd::CrowdTargetCount(target));
+    }
+    if let Some(clip_index) = options.hero_v2_clip {
+        app.insert_resource(hero_v2_showcase::HeroV2ShowcaseConfig { clip_index });
     }
     #[cfg(feature = "demos")]
     app.add_plugins(DemosPlugin);
@@ -3102,10 +4275,22 @@ struct AsyncOrdinarySeed {
     pcg_v2: bool,
     venues_v2: bool,
     non_grid_towns: bool,
+    megaprojects: bool,
+    nts_micro: bool,
+    urban_planning: bool,
+    modular_variants: bool,
+    macro_atlas_v2: bool,
+    geology_v3: bool,
     overview: bool,
+    exterior: bool,
     camera_turn: Option<u8>,
     camera_zoom: Option<f32>,
     camera_orbit: f32,
+    camera_mode: CameraMode,
+    archviz_fov: f32,
+    archviz_eye_height: f32,
+    archviz_yaw: Option<f32>,
+    archviz_pitch: f32,
     observe: bool,
     capture_fixed: bool,
     observe_route: bool,
@@ -3124,10 +4309,22 @@ impl From<&Options> for AsyncOrdinarySeed {
             pcg_v2: options.pcg_v2,
             venues_v2: options.venues_v2,
             non_grid_towns: options.non_grid_towns,
+            megaprojects: options.megaprojects,
+            nts_micro: options.nts_micro,
+            urban_planning: options.urban_planning,
+            modular_variants: options.modular_variants,
+            macro_atlas_v2: options.macro_atlas_v2,
+            geology_v3: options.geology_v3,
             overview: options.overview,
+            exterior: options.exterior,
             camera_turn: options.camera_turn,
             camera_zoom: options.camera_zoom,
             camera_orbit: options.camera_orbit,
+            camera_mode: options.camera_mode,
+            archviz_fov: options.archviz_fov,
+            archviz_eye_height: options.archviz_eye_height,
+            archviz_yaw: options.archviz_yaw,
+            archviz_pitch: options.archviz_pitch,
             observe: options.observe,
             capture_fixed: options.capture_fixed,
             observe_route: options.observe_route.is_some(),
@@ -3151,8 +4348,46 @@ impl AsyncOrdinarySeed {
             load_world(&self.save)
                 .map_err(|error| format!("Cannot resume {}: {error}", self.save.display()))?
         } else if self.region {
-            start_region_with_options(self.seed, self.pcg_v2, self.venues_v2, self.non_grid_towns)
+            if self.megaprojects
+                || self.nts_micro
+                || self.urban_planning
+                || self.modular_variants
+                || self.macro_atlas_v2
+                || self.geology_v3
+            {
+                let region = build_region_world_full(
+                    self.seed,
+                    self.pcg_v2,
+                    self.venues_v2,
+                    self.non_grid_towns,
+                    self.megaprojects,
+                    self.nts_micro,
+                    self.urban_planning,
+                    self.modular_variants,
+                    self.macro_atlas_v2,
+                    self.geology_v3,
+                )
                 .ok_or_else(|| {
+                    format!(
+                        "No expedition site is available for regional seed {}",
+                        self.seed
+                    )
+                })?;
+                let start = if self.non_grid_towns {
+                    region.non_grid_start_point()
+                } else {
+                    region.spawn()
+                };
+                Sandbox::from_region_at(region, start)
+            } else {
+                start_region_with_options(
+                    self.seed,
+                    self.pcg_v2,
+                    self.venues_v2,
+                    self.non_grid_towns,
+                )
+            }
+            .ok_or_else(|| {
                 format!(
                     "No expedition site is available for regional seed {}",
                     self.seed
@@ -3190,6 +4425,7 @@ impl AsyncOrdinarySeed {
         });
         let render_origin = world.player().chunk().origin();
         let visited = [world.player().chunk()].into();
+        let initial_turn = preferred_visit_camera_turn(&world, self.visit);
         Ok(Expedition {
             view_restore_epoch: u64::from(self.resume),
             desk_draft: None,
@@ -3216,17 +4452,26 @@ impl AsyncOrdinarySeed {
             camera_scale: STANDARD_ZOOM,
             camera_focus: None,
             studio_camera_offset: None,
-            room_camera_turn: 0,
-            camera_turn_override: self.camera_turn,
+            room_camera_turn: initial_turn.unwrap_or(0),
+            camera_turn_override: self.camera_turn.or(initial_turn),
             camera_orbit_deg: self.camera_orbit,
             camera_orbit_elapsed: 0.0,
-            foreground_cutaways_enabled: true,
+            camera_mode: self.camera_mode,
+            archviz_fov_deg: self.archviz_fov,
+            archviz_eye_height_m: self.archviz_eye_height,
+            archviz_yaw_deg: self.archviz_yaw,
+            archviz_pitch_deg: self.archviz_pitch,
+            foreground_cutaways_enabled: !self.exterior
+                && self.camera_mode != CameraMode::ArchVizPerspective,
+            force_exterior: self.exterior,
             stair_motion: None,
             door_transfer: None,
             distance_walked: 0,
             evictions: 0,
             origin_shifts: 0,
             camera_snap: true,
+            proc_interior: None,
+            castle_focus: None,
         })
     }
 }
@@ -3672,13 +4917,21 @@ fn setup_demo_world(app: &mut App, options: &Options) -> Option<AppExit> {
         camera_turn_override: None,
         camera_orbit_deg: 0.0,
         camera_orbit_elapsed: 0.0,
-        foreground_cutaways_enabled: true,
+        camera_mode: options.camera_mode,
+        archviz_fov_deg: options.archviz_fov,
+        archviz_eye_height_m: options.archviz_eye_height,
+        archviz_yaw_deg: options.archviz_yaw,
+        archviz_pitch_deg: options.archviz_pitch,
+        foreground_cutaways_enabled: options.camera_mode != CameraMode::ArchVizPerspective,
+        force_exterior: false,
         stair_motion: None,
         door_transfer: None,
         distance_walked: 0,
         evictions: 0,
         origin_shifts: 0,
         camera_snap: true,
+        proc_interior: None,
+        castle_focus: None,
     };
 
     let visuals = LaunchVisuals {
@@ -3822,6 +5075,41 @@ pub fn setup(
     let player = vehicle_rider_position(&expedition.world, expedition.render_origin)
         .unwrap_or_else(|| explorer_position(&expedition.world) - render_offset);
     commands.insert_resource(ViewAssets::new(&kit.0, &mut materials, &asset_server));
+    let init_projection = if expedition.is_archviz() {
+        Projection::Perspective(PerspectiveProjection {
+            fov: expedition.archviz_fov_deg.clamp(20.0, 90.0).to_radians(),
+            near: 0.10,
+            far: 16_000.0,
+            ..default()
+        })
+    } else {
+        let geo_ortho = matches!(
+            expedition.world.worldgen(),
+            sandbox_world::WorldSource::Region(r) if r.features().geology_v3
+        );
+        Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::FixedVertical {
+                viewport_height: VIEW_HEIGHT,
+            },
+            scale: if studio_camera || expedition.zoom > 3.0 {
+                expedition.zoom
+            } else {
+                STANDARD_ZOOM
+            },
+            near: if geo_ortho { 0.10 } else { -1000.0 },
+            far: if geo_ortho { 12_000.0 } else { 2400.0 },
+            ..OrthographicProjection::default_3d()
+        })
+    };
+    let init_pose = if expedition.is_archviz() {
+        archviz_camera_pose(&expedition, player)
+    } else {
+        camera_pose(
+            camera_subject(&expedition, player),
+            expedition.world.player_level(),
+            expedition.view_offset(),
+        )
+    };
     let camera = commands
         .spawn((
             Camera3d::default(),
@@ -3833,28 +5121,8 @@ pub fn setup(
                 .map_or_else(RenderTarget::default, |image| {
                     RenderTarget::Image(image.clone().into())
                 }),
-            Projection::Orthographic(OrthographicProjection {
-                scaling_mode: ScalingMode::FixedVertical {
-                    viewport_height: VIEW_HEIGHT,
-                },
-                scale: if studio_camera || expedition.zoom > 3.0 {
-                    expedition.zoom
-                } else {
-                    STANDARD_ZOOM
-                },
-                near: if studio_camera || expedition.zoom >= OVERVIEW_ZOOM {
-                    -1000.0
-                } else {
-                    0.0
-                },
-                far: 2400.0,
-                ..OrthographicProjection::default_3d()
-            }),
-            camera_pose(
-                camera_subject(&expedition, player),
-                expedition.world.player_level(),
-                expedition.view_offset(),
-            ),
+            init_projection,
+            init_pose,
         ))
         .id();
     assembly_view::quality::configure_camera(
@@ -3869,11 +5137,15 @@ pub fn setup(
             subway::StreetSun,
             assembly_view::interior_light::light_layers(),
             DirectionalLight::default(),
-            shadow_cascade_config(if studio_camera || expedition.zoom > 3.0 {
-                expedition.zoom
+            if expedition.is_archviz() {
+                perspective_shadow_cascade_config()
             } else {
-                STANDARD_ZOOM
-            }),
+                shadow_cascade_config(if studio_camera || expedition.zoom > 3.0 {
+                    expedition.zoom
+                } else {
+                    STANDARD_ZOOM
+                })
+            },
             Transform::from_translation(
                 visuals
                     .studio_sunlight
@@ -4001,6 +5273,7 @@ pub(crate) fn input(
     visuals: Option<Res<LaunchVisuals>>,
     observer: Option<Res<site_observation::Observation>>,
     mut streaming: Option<ResMut<StreamingState>>,
+    mut region_map: Option<ResMut<region_map_ui::RegionMapState>>,
     mut expedition: ResMut<Expedition>,
 ) {
     if visuals.is_some_and(|v| v.demo_active) {
@@ -4009,17 +5282,17 @@ pub(crate) fn input(
     if household_desk::handle(&mut expedition, &context.keys, &mut context.text) {
         return;
     }
+    let keys = &context.keys;
+    if keys.just_pressed(KeyCode::KeyM) {
+        region_map_ui::handle_m_key(keys, &mut expedition, region_map.as_deref_mut());
+        return;
+    }
+    if region_map_ui::is_open(region_map.as_deref()) {
+        return;
+    }
     for event in context.wheel.read() {
         expedition.zoom = (expedition.zoom * (-event.y * 0.12).exp())
             .clamp(0.68, OVERVIEW_ZOOM.max(expedition.zoom));
-    }
-    let keys = &context.keys;
-    if keys.just_pressed(KeyCode::KeyM) {
-        expedition.zoom = if expedition.zoom > 1.65 {
-            STANDARD_ZOOM
-        } else {
-            OVERVIEW_ZOOM
-        };
     }
     if keys.just_pressed(KeyCode::F5) {
         save_expedition(&mut expedition);
@@ -4040,12 +5313,30 @@ pub(crate) fn input(
         expedition.status = "Screenshot requested.".into();
     }
     if keys.just_pressed(KeyCode::KeyQ) {
-        if let Some(turns) = expedition.camera_turn_override {
+        if expedition.is_archviz() {
+            let cur = expedition.archviz_yaw_deg.unwrap_or(0.0);
+            expedition.archviz_yaw_deg = Some((cur + 30.0) % 360.0);
+        } else if let Some(turns) = expedition.camera_turn_override {
             expedition.camera_turn_override = Some((turns + 1) % 4);
         } else {
             let turns = (expedition.room_camera_turn + 1) % 4;
             expedition.set_room_camera(turns);
         }
+    }
+    if keys.just_pressed(KeyCode::KeyV) {
+        expedition.camera_mode = match expedition.camera_mode {
+            CameraMode::Orthographic => CameraMode::ArchVizPerspective,
+            CameraMode::ArchVizPerspective => CameraMode::Orthographic,
+        };
+        expedition.foreground_cutaways_enabled =
+            !expedition.force_exterior && !expedition.is_archviz();
+        expedition.camera_snap = true;
+        expedition.status = if expedition.is_archviz() {
+            "ArchViz real-estate two-point perspective camera active ([Q] rotate, [V] isometric)."
+                .into()
+        } else {
+            "Isometric tactical camera active ([V] ArchViz perspective).".into()
+        };
     }
     if expedition.door_transfer.is_some() {
         return;
@@ -5332,60 +6623,136 @@ pub fn follow_explorer(
         {
             expedition.camera_orbit_elapsed += time.delta_secs();
         }
-        let focus = camera_subject(&expedition, cam_anchor);
-        let pose = camera_pose(
-            focus,
-            expedition.world.player_level(),
-            expedition.view_offset(),
-        );
-        transform.translation = if fixed_photo || orbiting {
-            pose.translation
-        } else {
-            (transform.translation + origin_shift).lerp(pose.translation, cam_amount)
-        };
-        transform.rotation = if fixed_photo
-            || orbiting
-            || expedition.camera_snap
-            || transform.rotation.dot(pose.rotation).abs() >= 0.999999
-        {
-            pose.rotation
-        } else {
-            transform.rotation.slerp(pose.rotation, cam_amount)
-        };
-        if let Projection::Orthographic(ortho) = &mut *projection {
-            let aspect = window
-                .single()
-                .map_or(1.6, |window| window.width() / window.height().max(1.0));
-            let pitch = transform.back().y;
-            let half_diagonal =
-                VIEW_HEIGHT * 0.5 * (aspect * aspect + 1.0 / (pitch * pitch)).sqrt();
-            let radius = if expedition.zoom > 3.0 {
-                if fixed_photo && expedition.hotel_camera {
-                    66.
-                } else {
-                    220.
+        if expedition.is_archviz() {
+            let pose = archviz_camera_pose(&expedition, cam_anchor);
+            let archviz_smooth = (time.delta_secs() * 3.2).clamp(0.02, 0.25);
+            transform.translation = if fixed_photo || expedition.camera_snap {
+                pose.translation
+            } else {
+                (transform.translation + origin_shift).lerp(pose.translation, archviz_smooth)
+            };
+            transform.rotation = if fixed_photo
+                || expedition.camera_snap
+                || transform.rotation.dot(pose.rotation).abs() >= 0.999999
+            {
+                pose.rotation
+            } else {
+                transform.rotation.slerp(pose.rotation, archviz_smooth)
+            };
+            let desired_fov = expedition.archviz_fov_deg.clamp(20.0, 90.0).to_radians();
+            match &mut *projection {
+                Projection::Perspective(persp) => {
+                    if (persp.fov - desired_fov).abs() > 1e-4 {
+                        persp.fov = desired_fov;
+                    }
+                    persp.near = 0.10;
+                    persp.far = 16_000.0;
                 }
-            } else {
-                (STREAM_RADIUS * CHUNK_SIZE - 7) as f32
-            };
-            let desired_scale = expedition.zoom.min(radius / half_diagonal);
-            if fixed_photo {
-                expedition.camera_scale = desired_scale;
-            } else {
-                expedition.camera_scale += (desired_scale - expedition.camera_scale) * cam_amount;
+                other => {
+                    *other = Projection::Perspective(PerspectiveProjection {
+                        fov: desired_fov,
+                        near: 0.10,
+                        far: 16_000.0,
+                        ..default()
+                    });
+                }
             }
-            ortho.scale = expedition.camera_scale.min(radius / half_diagonal);
-            ortho.near = if ortho.scale >= OVERVIEW_ZOOM {
-                -1000.0
-            } else {
-                0.0
-            };
-            let next_cascades = shadow_cascade_config(ortho.scale);
+            let next_cascades = perspective_shadow_cascade_config();
             for mut cascades in &mut shadow_cascades {
                 if cascades.bounds != next_cascades.bounds
                     || (cascades.minimum_distance - next_cascades.minimum_distance).abs() > 1e-4
                 {
                     *cascades = next_cascades.clone();
+                }
+            }
+            // Hide the explorer avatar if the eye-level real-estate/landscape lens sits near them
+            // (prevents a bobbing cap peeking into the bottom edge of scenic outdoor ArchViz shots).
+            let hide_radius = if expedition.proc_interior.is_some()
+                || expedition.world.active_building_plan().is_none()
+            {
+                24.0
+            } else {
+                1.15
+            };
+            if let Ok((ptf, Some(mut pvis))) = player.single_mut() {
+                let d_xz = (ptf.translation.xz() - transform.translation.xz()).length();
+                if d_xz < hide_radius {
+                    pvis.set_if_neq(Visibility::Hidden);
+                }
+            }
+        } else {
+            if expedition.proc_interior.is_some()
+                && let Ok((_, Some(mut pvis))) = player.single_mut()
+            {
+                pvis.set_if_neq(Visibility::Hidden);
+            }
+            if !matches!(*projection, Projection::Orthographic(_)) {
+                let geo_ortho = matches!(
+                    expedition.world.worldgen(),
+                    sandbox_world::WorldSource::Region(r) if r.features().geology_v3
+                );
+                *projection = Projection::Orthographic(OrthographicProjection {
+                    scaling_mode: ScalingMode::FixedVertical {
+                        viewport_height: VIEW_HEIGHT,
+                    },
+                    scale: expedition.zoom,
+                    near: if geo_ortho { 0.10 } else { -1000.0 },
+                    far: if geo_ortho { 12_000.0 } else { 2400.0 },
+                    ..OrthographicProjection::default_3d()
+                });
+            }
+            let focus = camera_subject(&expedition, cam_anchor);
+            let pose = camera_pose(
+                focus,
+                expedition.world.player_level(),
+                expedition.view_offset(),
+            );
+            transform.translation = if fixed_photo || orbiting {
+                pose.translation
+            } else {
+                (transform.translation + origin_shift).lerp(pose.translation, cam_amount)
+            };
+            transform.rotation = if fixed_photo
+                || orbiting
+                || expedition.camera_snap
+                || transform.rotation.dot(pose.rotation).abs() >= 0.999999
+            {
+                pose.rotation
+            } else {
+                transform.rotation.slerp(pose.rotation, cam_amount)
+            };
+            if let Projection::Orthographic(ortho) = &mut *projection {
+                let aspect = window
+                    .single()
+                    .map_or(1.6, |window| window.width() / window.height().max(1.0));
+                let pitch = transform.back().y;
+                let half_diagonal =
+                    VIEW_HEIGHT * 0.5 * (aspect * aspect + 1.0 / (pitch * pitch)).sqrt();
+                let radius = if expedition.zoom > 3.0 {
+                    if fixed_photo && expedition.hotel_camera {
+                        66.
+                    } else {
+                        220.
+                    }
+                } else {
+                    (STREAM_RADIUS * CHUNK_SIZE - 7) as f32
+                };
+                let desired_scale = expedition.zoom.min(radius / half_diagonal);
+                if fixed_photo {
+                    expedition.camera_scale = desired_scale;
+                } else {
+                    expedition.camera_scale +=
+                        (desired_scale - expedition.camera_scale) * cam_amount;
+                }
+                ortho.scale = expedition.camera_scale.min(radius / half_diagonal);
+                ortho.near = -1000.0;
+                let next_cascades = shadow_cascade_config(ortho.scale);
+                for mut cascades in &mut shadow_cascades {
+                    if cascades.bounds != next_cascades.bounds
+                        || (cascades.minimum_distance - next_cascades.minimum_distance).abs() > 1e-4
+                    {
+                        *cascades = next_cascades.clone();
+                    }
                 }
             }
         }

@@ -1,0 +1,23 @@
+[
+    // Stationary walk-up pavilion kiosk from Report 17 Section 2.3A.
+    TierSpec(
+        id: "dining.street_kiosk",
+        label: "Street Kiosk",
+        typology: Dining,
+        shell: KioskPavilion,
+        footprint_m: (10, 8),
+        storeys: (1, 1),
+        price_tier: 1,
+        capacity: 14,
+        transects: ["T4", "T5", "T6"],
+        requires_road_edge: true,
+        requires_waterfront: false,
+        is_mobile: false,
+        open_window_min: (450, 1260),
+        required_slots: [CoreService, FrontageApron],
+        optional_slots: [],
+        required_module_tags: ["walkup_kiosk", "kiosk_apron"],
+        granted_traits: ["PUBLIC_ZONE", "OVERHEAD_SHELTER", "OUTDOOR_PATIO"],
+        base_weight: 1.15,
+    ),
+]

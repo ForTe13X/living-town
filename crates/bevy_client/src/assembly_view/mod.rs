@@ -43,6 +43,7 @@ mod canopy;
 pub(crate) mod carton_works;
 mod cellar;
 mod chunk;
+mod citadel;
 mod civic;
 mod civic_interiors;
 pub(crate) mod cladding;
@@ -95,6 +96,7 @@ mod market_porter;
 pub(crate) mod market_receiving;
 mod megaprojects;
 mod mesh_lod;
+mod modular_venues;
 mod motel;
 mod neighborhood_hall;
 pub(crate) mod non_grid;
@@ -107,6 +109,7 @@ pub(crate) mod parking;
 pub(crate) mod postal;
 mod pottery;
 pub(crate) mod preserves_market;
+pub(crate) mod proc_interior;
 pub(crate) mod public_venue;
 pub mod quality;
 mod r2_props;
@@ -124,6 +127,7 @@ mod room_floors;
 mod row_edges;
 mod shop_merchandise;
 pub(crate) mod shop_service;
+mod site_frontage;
 #[cfg(feature = "solari")]
 pub mod solari;
 mod storefront;
@@ -134,6 +138,7 @@ pub mod subway;
 pub(crate) mod subway_transfer;
 pub(crate) mod surface_rail;
 pub(crate) mod surfaces;
+mod third_places;
 mod tower;
 mod tract;
 mod tract_trade;
@@ -348,6 +353,30 @@ pub(crate) fn update_vehicle_cutaways(
     }
 }
 
+fn active_megaproject_anchor(world: &Sandbox) -> Option<Point> {
+    let WorldSource::Region(region) = world.worldgen() else {
+        return None;
+    };
+    if !region.features().megaprojects {
+        return None;
+    }
+    let player = world.player();
+    let px = f64::from(player.x);
+    let pz = f64::from(player.y);
+    region.megaprojects().iter().find_map(|m| {
+        if !matches!(
+            m.kind,
+            worldgen::regional::MegaKind::GrandCentralStation
+                | worldgen::regional::MegaKind::CathedralCistern
+        ) {
+            return None;
+        }
+        let dx = (px - f64::from(m.anchor.x)).abs();
+        let dz = (pz - f64::from(m.anchor.y)).abs();
+        (dx <= m.bounds.half_extents[0] && dz <= m.bounds.half_extents[1]).then_some(m.anchor)
+    })
+}
+
 pub(crate) fn update_cutaway(
     expedition: Res<crate::Expedition>,
     foreground: Res<ForegroundCutaway>,
@@ -361,9 +390,18 @@ pub(crate) fn update_cutaway(
     )>,
     mut cellar_grades: Query<(&CellarGrade, &mut Visibility), Without<Cutaway>>,
 ) {
-    let active = crate::streaming::active_building(&expedition.world);
+    let active = if expedition.force_exterior {
+        None
+    } else {
+        crate::streaming::active_building(&expedition.world)
+            .or_else(|| active_megaproject_anchor(&expedition.world))
+    };
     let level = expedition.world.player_level();
-    let grocery = grocery_section.update(&expedition.world, active);
+    let grocery = if expedition.force_exterior {
+        None
+    } else {
+        grocery_section.update(&expedition.world, active)
+    };
     let above = active
         .filter(|_| level == 0)
         .and_then(|_| {
@@ -372,10 +410,13 @@ pub(crate) fn update_cutaway(
                 .compact_owner_at(expedition.world.player(), 1)
         })
         .filter(|&owner| Some(owner) != active);
-    let in_hotel = expedition.world.active_building_kind() == Some(BuildingKind::Hotel);
+    let in_hotel = !expedition.force_exterior
+        && expedition.world.active_building_kind() == Some(BuildingKind::Hotel);
     let mut changed = false;
     for (cutaway, layer, party, mut visibility) in &mut pieces {
-        let next = if (above == Some(cutaway.building)
+        let next = if expedition.force_exterior {
+            cutaway.visibility_at(None, level)
+        } else if (above == Some(cutaway.building)
             && layer.is_some_and(|layer| layer.level > level))
             || grocery
                 .zip(layer)
@@ -383,7 +424,8 @@ pub(crate) fn update_cutaway(
             || party.is_some_and(|p| {
                 active == Some(p.0) || above == Some(p.0) && layer.is_some_and(|l| l.level > level)
             })
-            || layer.is_some_and(|layer| foreground.hidden(cutaway.building, layer.level))
+            || (!expedition.is_archviz()
+                && layer.is_some_and(|layer| foreground.hidden(cutaway.building, layer.level)))
         {
             Visibility::Hidden
         } else if in_hotel
@@ -429,12 +471,16 @@ pub fn sync_storey_view(
     } else {
         None
     };
-    let storeys = expedition.world.active_storeys().filter(|_| {
-        !on_open_shop_stair(&expedition.world)
-            && !expedition.world.on_service_roof()
-            && expedition.world.active_subway_station().is_none()
-            && airport::active(&expedition.world).is_none()
-    });
+    let storeys = if expedition.force_exterior {
+        None
+    } else {
+        expedition.world.active_storeys().filter(|_| {
+            !on_open_shop_stair(&expedition.world)
+                && !expedition.world.on_service_roof()
+                && expedition.world.active_subway_station().is_none()
+                && airport::active(&expedition.world).is_none()
+        })
+    };
     let fringe = storeys.and_then(|plan| {
         expedition
             .world
@@ -663,6 +709,9 @@ pub(crate) fn install_room_view(app: &mut App) {
     if !app.is_plugin_added::<MaterialPlugin<surfaces::WaterMaterial>>() {
         app.add_plugins(MaterialPlugin::<surfaces::WaterMaterial>::default());
     }
+    if !app.is_plugin_added::<MaterialPlugin<surfaces::FacadeGlassMaterial>>() {
+        app.add_plugins(MaterialPlugin::<surfaces::FacadeGlassMaterial>::default());
+    }
     app.add_systems(
         PostStartup,
         inhabited::enable.run_if(resource_exists::<crate::Expedition>),
@@ -678,6 +727,7 @@ pub(crate) fn install_room_view(app: &mut App) {
         PostUpdate,
         (
             interior_light::update,
+            surfaces::sync_facade_glass_lighting,
             curtains::update,
             upper_windows::update,
             inhabited::sync,

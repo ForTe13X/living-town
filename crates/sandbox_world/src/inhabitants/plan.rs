@@ -967,6 +967,52 @@ impl Plan {
             .then_some(at)
     }
 
+    pub(super) fn is_doorway_tile(&self, point: Point) -> bool {
+        if self.doors.contains(&point) || self.suite_doors.contains(&point) {
+            return true;
+        }
+        (0..4).any(|f| {
+            let nb = offset(point, f);
+            matches!(
+                self.boundaries
+                    .get(&(point, nb))
+                    .or_else(|| self.boundaries.get(&(nb, point))),
+                Some(FloorEdgeKind::Door { .. })
+            )
+        })
+    }
+
+    pub(super) fn yield_doorway_step(
+        &self,
+        world: &Sandbox,
+        point: Point,
+        occupied: &super::OccupiedGrid,
+    ) -> Option<(Point, u8)> {
+        let player = world.player();
+        let player_pos = StoreyPosition {
+            point: player,
+            level: world.player_level(),
+        };
+        let mut best: Option<((bool, i32), Point, u8)> = None;
+        for f in 0..4 {
+            let q = offset(point, f);
+            if !self.cells.contains(&q)
+                || !self.can_cross(world, point, q)
+                || occupied.contains(&self.key.at(q))
+                || self.key.at(q) == player_pos
+            {
+                continue;
+            }
+            let clear_of_door = !self.is_doorway_tile(q);
+            let dist = (q.x - player.x).abs() + (q.y - player.y).abs();
+            let score = (clear_of_door, dist);
+            if best.is_none_or(|(bs, _, _)| score > bs) {
+                best = Some((score, q, f));
+            }
+        }
+        best.map(|(_, q, f)| (q, f))
+    }
+
     pub(super) fn free_neighbor(
         &self,
         world: &Sandbox,

@@ -161,6 +161,49 @@ impl Batch {
         }
     }
 
+    pub(super) fn surface_box(&mut self, center: Vec3, size: Vec3, tint: Tint, surface: Surface) {
+        self.surface_oriented_box(center, size, Quat::IDENTITY, tint, surface);
+    }
+
+    pub(super) fn surface_oriented_box(
+        &mut self,
+        center: Vec3,
+        size: Vec3,
+        rotate: Quat,
+        tint: Tint,
+        surface: Surface,
+    ) {
+        let half = size * 0.5;
+        let at = |x, y, z| center + rotate * (Vec3::new(x, y, z) * half);
+        let lower = [
+            at(-1.0, -1.0, -1.0),
+            at(-1.0, -1.0, 1.0),
+            at(1.0, -1.0, 1.0),
+            at(1.0, -1.0, -1.0),
+        ];
+        let upper = lower.map(|p| p + rotate * Vec3::Y * size.y);
+        self.surface_prism(lower, upper, tint, surface);
+    }
+
+    pub(super) fn surface_prism(
+        &mut self,
+        lower: [Vec3; 4],
+        upper: [Vec3; 4],
+        tint: Tint,
+        surface: Surface,
+    ) {
+        self.surface_face(upper, tint, surface);
+        self.surface_face([lower[3], lower[2], lower[1], lower[0]], tint, surface);
+        for i in 0..4 {
+            let next = (i + 1) % 4;
+            self.surface_face(
+                [lower[i], lower[next], upper[next], upper[i]],
+                tint,
+                surface,
+            );
+        }
+    }
+
     pub(super) fn has_geometry(&self) -> bool {
         !self.indices.is_empty()
             || self.prebuilt.is_some()

@@ -181,10 +181,17 @@ pub(crate) fn chunk_decal_specs(
     let origin = coord.origin();
     let seed = world.seed();
     let mut specs = Vec::new();
+    let ng_region = match world.worldgen() {
+        sandbox_world::WorldSource::Region(r) if r.features().non_grid_towns => Some(r),
+        _ => None,
+    };
 
     for dy in 0..worldgen::CHUNK_SIZE {
         for dx in 0..worldgen::CHUNK_SIZE {
             let point = Point::new(origin.x + dx, origin.y + dy);
+            if ng_region.is_some_and(|r| r.point_inside_non_grid_town_core(point)) {
+                continue;
+            }
             let tile = world.tile(point);
             let sample = visual_sample(seed ^ 0x88d4_5b3e, point);
             let local_x = (point.x - origin.x) as f32 + 0.5;
@@ -327,6 +334,163 @@ pub(crate) fn chunk_decal_specs(
                     scale: Vec3::new(1.6, 1.6, 0.35),
                     tag: (sample & 0xffff) as u32,
                 });
+            }
+        }
+    }
+    // `v12b`: project asphalt, curb-gutter & masonry plinth weathering decals onto live non-grid
+    // road edges and building footprints instead of the suppressed legacy grid.
+    if let Some(region) = ng_region {
+        use worldgen::regional::RoadTier;
+        let ox = f64::from(origin.x);
+        let oz = f64::from(origin.y);
+        let mut seen_edges = std::collections::HashSet::new();
+        for edge in region.non_grid_road_edges_in_chunk(coord) {
+            if !seen_edges.insert(edge.id) || edge.tier == RoadTier::Alley {
+                continue;
+            }
+            let hw = f64::from(edge.tier.half_width_m());
+            for (si, seg) in edge.points.windows(2).enumerate() {
+                let dx = seg[1][0] - seg[0][0];
+                let dz = seg[1][1] - seg[0][1];
+                let len = dx.hypot(dz);
+                if len < 3.0 {
+                    continue;
+                }
+                let tx = dx / len;
+                let tz = dz / len;
+                let nx = tz;
+                let nz = -tx;
+                let road_yaw = (tx as f32).atan2(tz as f32);
+                let mut d = 2.4_f64;
+                let mut step_i = 0_i32;
+                while d < len - 1.8 {
+                    let h = visual_sample(
+                        seed ^ 0x6e67_7264 ^ (edge.id as u64).wrapping_mul(37),
+                        Point::new(si as i32 * 128 + step_i, edge.id as i32),
+                    );
+                    let pick = (h >> 20) % 100;
+                    if pick < 42 {
+                        let lat_frac = (((h & 0xff) as f64 / 255.0) * 2.0 - 1.0) * 0.78;
+                        let near_end = d < 5.5 || d > len - 5.5;
+                        let near_curb = lat_frac.abs() > 0.56;
+                        let (id, sc, yaw) = if near_end && pick < 12 {
+                            ("crosswalk-wear-01", 2.1, road_yaw)
+                        } else if near_curb && pick < 22 {
+                            (
+                                if h & 1 == 0 {
+                                    "curb-gutter-dirt-01"
+                                } else {
+                                    "curb-gutter-dirt-02"
+                                },
+                                1.85,
+                                road_yaw,
+                            )
+                        } else if pick < 29 {
+                            (
+                                if h & 1 == 0 {
+                                    "asphalt-tar-crack-01"
+                                } else {
+                                    "asphalt-tar-crack-02"
+                                },
+                                2.3,
+                                road_yaw + (((h >> 8) & 0xff) as f32 / 255.0 - 0.5) * 0.8,
+                            )
+                        } else if pick < 34 {
+                            (
+                                if h & 2 == 0 {
+                                    "patched-tarmac-01"
+                                } else {
+                                    "patched-tarmac-02"
+                                },
+                                2.4,
+                                road_yaw,
+                            )
+                        } else if pick < 38 {
+                            (
+                                if h & 4 == 0 {
+                                    "tire-skid-01"
+                                } else {
+                                    "tire-skid-02"
+                                },
+                                2.2,
+                                road_yaw,
+                            )
+                        } else {
+                            (
+                                if h & 8 == 0 {
+                                    "oil-drip-01"
+                                } else {
+                                    "oil-drip-02"
+                                },
+                                1.45,
+                                (((h >> 8) & 0xff) as f32 / 255.0) * std::f32::consts::TAU,
+                            )
+                        };
+                        let wx = seg[0][0] + tx * d + nx * (lat_frac * (hw - 0.45).max(0.5));
+                        let wz = seg[0][1] + tz * d + nz * (lat_frac * (hw - 0.45).max(0.5));
+                        if Point::new(wx.floor() as i32, wz.floor() as i32).chunk() == coord {
+                            specs.push(DecalSpec {
+                                id,
+                                translation: Vec3::new((wx - ox) as f32, 0.085, (wz - oz) as f32),
+                                rotation: Quat::from_rotation_y(yaw)
+                                    * Quat::from_rotation_x(FRAC_PI_2),
+                                scale: Vec3::new(sc, sc, 0.42),
+                                tag: (h & 0xffff) as u32,
+                            });
+                        }
+                    }
+                    d += 4.6;
+                    step_i += 1;
+                }
+            }
+        }
+        for b in region.non_grid_buildings_in_chunk(coord) {
+            let ca = b.obb.angle_rad.cos();
+            let sa = b.obb.angle_rad.sin();
+            let hw = b.obb.half_extents[0];
+            let hd = b.obb.half_extents[1];
+            let sides: [(usize, f64, f64, f64, f64, f64); 4] = [
+                (0, hw + 0.42, 0.0, 0.0, 1.0, hd),
+                (1, -(hw + 0.42), 0.0, 0.0, 1.0, hd),
+                (2, 0.0, hd + 0.42, 1.0, 0.0, hw),
+                (3, 0.0, -(hd + 0.42), 1.0, 0.0, hw),
+            ];
+            for (side, bx, bz, tx, tz, half_span) in sides {
+                if (b.party_sides & (1 << side)) != 0 || half_span < 1.6 {
+                    continue;
+                }
+                let mut u = -half_span + 1.8;
+                let mut si = 0_i32;
+                while u <= half_span - 1.5 {
+                    let h = visual_sample(
+                        seed ^ 0x706c_6e74 ^ b.style_hash,
+                        Point::new(side as i32 * 32 + si, (b.id & 0xffff) as i32),
+                    );
+                    if (h % 100) < 28 {
+                        let lx = bx + tx * u;
+                        let lz = bz + tz * u;
+                        let wx = b.obb.center[0] + lx * ca - lz * sa;
+                        let wz = b.obb.center[1] + lx * sa + lz * ca;
+                        if Point::new(wx.floor() as i32, wz.floor() as i32).chunk() == coord {
+                            let id = match (h >> 4) % 4 {
+                                0 => "plinth-damp-01",
+                                1 => "plinth-damp-02",
+                                2 => "plinth-moss-01",
+                                _ => "plinth-moss-02",
+                            };
+                            specs.push(DecalSpec {
+                                id,
+                                translation: Vec3::new((wx - ox) as f32, 0.095, (wz - oz) as f32),
+                                rotation: Quat::from_rotation_y(-(b.obb.angle_rad as f32))
+                                    * Quat::from_rotation_x(FRAC_PI_2),
+                                scale: Vec3::new(1.45, 1.45, 0.36),
+                                tag: (h & 0xffff) as u32,
+                            });
+                        }
+                    }
+                    u += 5.4;
+                    si += 1;
+                }
             }
         }
     }

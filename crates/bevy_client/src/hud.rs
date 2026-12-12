@@ -77,14 +77,14 @@ pub fn label(value: &str, size: f32, color: Color) -> impl Bundle {
 pub fn card_border(accent: Color) -> BorderColor {
     BorderColor {
         left: accent,
-        top: PANEL_BORDER,
+        top: Color::srgba(0.84, 0.92, 0.98, 0.28),
         right: PANEL_BORDER,
         bottom: PANEL_BORDER,
     }
 }
 
 pub fn card_shadow() -> BoxShadow {
-    BoxShadow::new(PANEL_SHADOW, px(0), px(8), px(0), px(18))
+    BoxShadow::new(PANEL_SHADOW, px(0), px(10), px(0), px(22))
 }
 
 pub fn setup_hud(
@@ -104,12 +104,12 @@ pub fn setup_hud(
                 position_type: PositionType::Absolute,
                 left: px(18),
                 top: px(16),
-                width: px(344),
+                width: px(332),
                 padding: UiRect {
-                    left: px(14),
-                    right: px(14),
-                    top: px(11),
-                    bottom: px(11),
+                    left: px(15),
+                    right: px(15),
+                    top: px(10),
+                    bottom: px(10),
                 },
                 border: UiRect {
                     left: px(3),
@@ -117,9 +117,9 @@ pub fn setup_hud(
                     top: px(1),
                     bottom: px(1),
                 },
-                border_radius: BorderRadius::all(px(10)),
+                border_radius: BorderRadius::all(px(12)),
                 flex_direction: FlexDirection::Column,
-                row_gap: px(4),
+                row_gap: px(3),
                 ..default()
             },
             BackgroundColor(PANEL),
@@ -134,15 +134,15 @@ pub fn setup_hud(
                     if is_tour {
                         "REGIONAL ROAD SURVEY"
                     } else {
-                        "FIELD EXPEDITION"
+                        "LIVING WORLD"
                     },
-                    12.0,
-                    ACCENT,
+                    13.5,
+                    INK,
                 ),
                 gameplay::LocationHeading,
             ));
-            panel.spawn((label("", 18.5, INK), HudField::Objective));
-            panel.spawn((label("", 11.5, MUTED), HudField::Details));
+            panel.spawn((label("", 11.5, ACCENT), HudField::Objective));
+            panel.spawn((label("", 10.5, MUTED), HudField::Details));
         });
     let studio_walk = expedition.studio_camera_offset.is_some();
     commands
@@ -167,39 +167,36 @@ pub fn setup_hud(
             wrap.spawn((
                 Node {
                     padding: UiRect {
-                        left: px(16),
-                        right: px(16),
-                        top: px(8),
-                        bottom: px(8),
+                        left: px(18),
+                        right: px(18),
+                        top: px(7),
+                        bottom: px(7),
                     },
                     border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(10)),
+                    border_radius: BorderRadius::all(px(12)),
                     flex_direction: FlexDirection::Column,
                     align_items: AlignItems::Center,
-                    row_gap: px(4),
+                    row_gap: px(3),
                     ..default()
                 },
                 BackgroundColor(PANEL),
-                BorderColor::all(PANEL_BORDER),
+                BorderColor {
+                    top: Color::srgba(0.84, 0.92, 0.98, 0.28),
+                    left: PANEL_BORDER,
+                    right: PANEL_BORDER,
+                    bottom: PANEL_BORDER,
+                },
                 card_shadow(),
             ))
             .with_children(|panel| {
-                panel.spawn((label("", 13.5, INK), HudField::Status));
+                panel.spawn((label("", 13.0, INK), HudField::Status));
                 if !is_tour && !studio_walk {
-                    let controls = if expedition.world.generation_version()
-                        >= worldgen::regional::MEDICAL_STRETCHER_REGION_GENERATOR_VERSION
-                    {
-                        "[WASD] Move   [E] Use   [I] Bag   [K] Talk   [J] Rest   [G] Stretcher   [X] Speed   [Q] Turn   [Wheel] Zoom   [F5/F9] Save/Load   [F8] HUD"
-                    } else if expedition.world.generation_version()
-                        >= worldgen::regional::HOUSEPLANT_REGION_GENERATOR_VERSION
-                    {
-                        "[WASD] Move   [E] Use   [I] Bag   [K] Talk   [J] Rest   [P] Plant   [X] Speed   [Wheel] Zoom   [F5/F9] Save/Load   [F8] HUD"
-                    } else if expedition.world.atlas().is_some() {
-                        "[WASD] Move   [E] Use   [I] Bag   [J] Rest   [M] Overview   [X] Speed   [Wheel] Zoom   [F5/F9] Save/Load   [F8] HUD"
+                    let controls = if expedition.world.atlas().is_some() {
+                        "[WASD] Move   [E] Use   [I] Bag   [K] Talk   [J] Rest   [M] Map   [X] Speed   [Wheel] Zoom   [F8] HUD"
                     } else {
                         "[WASD] Move   [E] Use   [I] Bag   [M] Overview   [Wheel] Zoom   [F5/F9] Save/Load   [F8] HUD"
                     };
-                    panel.spawn((label(controls, 11.0, MUTED), HudField::Controls(controls)));
+                    panel.spawn((label(controls, 10.5, MUTED), HudField::Controls(controls)));
                 }
             });
         });
@@ -411,7 +408,13 @@ pub fn update_hud(
             HudField::Objective
                 if browsing || (expedition.ordinary_play && expedition.world.atlas().is_some()) =>
             {
-                "Explore the region".into()
+                if let Some(school) = design {
+                    format!("{school} Architecture")
+                } else if expedition.world.active_building_plan().is_some() {
+                    "Neighborhood Interior".into()
+                } else {
+                    format!("{} District", kit.0.name())
+                }
             }
             HudField::Objective if expedition.world.relay_active() => "Relay online".into(),
             HudField::Objective if expedition.world.supplies() > 0 => {
@@ -477,29 +480,21 @@ pub fn update_hud(
                     "Mill idle"
                 },
             ),
-            HudField::Details if let Some(school) = design => format!(
-                "{school}  /  {}\nSeed {}  /  Tile {}, {}",
-                kit.0.name(),
-                expedition.world.seed(),
-                player.x,
-                player.y
-            ),
-            HudField::Details if browsing || expedition.survey_label.is_some() => format!(
-                "{}   /   Seed {}\nTile {}, {}   /   {} chunks",
-                kit.0.name(),
-                expedition.world.seed(),
-                player.x,
-                player.y,
-                expedition.views.len()
-            ),
+            HudField::Details if design.is_some() => {
+                format!("{}  /  Seed {}", kit.0.name(), expedition.world.seed())
+            }
+            HudField::Details
+                if browsing
+                    || expedition.survey_label.is_some()
+                    || (expedition.ordinary_play && expedition.world.atlas().is_some()) =>
+            {
+                format!("{}  /  Seed {}", kit.0.name(), expedition.world.seed())
+            }
             HudField::Details => format!(
-                "{}   /   Seed {}\nTile {}, {}\nBattery {}   /   {} chunks",
+                "{}  /  Seed {}  /  Supplies {}",
                 kit.0.name(),
                 expedition.world.seed(),
-                player.x,
-                player.y,
                 expedition.world.supplies(),
-                expedition.views.len()
             ),
             HudField::Status
                 if let Some(lift) = expedition

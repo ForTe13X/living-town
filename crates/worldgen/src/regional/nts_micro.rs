@@ -18,22 +18,30 @@ pub enum NtsMicroKind {
     RailwayStudio,
     /// 10x8 m (~35 m^2 net clear zone) Split-Plinth Corner Flat — Melbourne Terrazzo & Gum palette.
     SplitPlinthFlat,
+    /// 14x10 m (~96 m^2 net clear zone) Adaptive-Reuse Brick Mill Roastery & Mezzanine Loft.
+    AdaptiveLoft,
 }
 
 impl NtsMicroKind {
-    pub const ALL: [Self; 2] = [Self::RailwayStudio, Self::SplitPlinthFlat];
+    pub const ALL: [Self; 3] = [
+        Self::RailwayStudio,
+        Self::SplitPlinthFlat,
+        Self::AdaptiveLoft,
+    ];
 
     pub const fn slug(self) -> &'static str {
         match self {
             Self::RailwayStudio => "nts-studio",
             Self::SplitPlinthFlat => "nts-plinth",
+            Self::AdaptiveLoft => "adaptive-loft",
         }
     }
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::RailwayStudio => "Micro-Studio 24 m\u{00b2}",
-            Self::SplitPlinthFlat => "Split-Plinth Flat 35 m\u{00b2}",
+            Self::RailwayStudio => "Micro-Studio 24 m2",
+            Self::SplitPlinthFlat => "Split-Plinth Flat 35 m2",
+            Self::AdaptiveLoft => "Mill Roastery Loft 96 m2",
         }
     }
 
@@ -41,6 +49,7 @@ impl NtsMicroKind {
         match self {
             Self::RailwayStudio => "Tokyo Hinoki & Lime",
             Self::SplitPlinthFlat => "Melbourne Terrazzo & Gum",
+            Self::AdaptiveLoft => "Weathered Mill Brick & Oiled Oak",
         }
     }
 
@@ -48,6 +57,7 @@ impl NtsMicroKind {
         match self {
             Self::RailwayStudio => (9, 6),
             Self::SplitPlinthFlat => (10, 8),
+            Self::AdaptiveLoft => (14, 10),
         }
     }
 }
@@ -86,6 +96,13 @@ impl NtsMicroUnit {
                 Point::new(self.min.x + 6, self.min.y + 5), // island espresso kitchen
                 Point::new(self.min.x + 3, self.min.y + 5), // sunken listening lounge
                 Point::new(self.min.x + 3, self.min.y + 3), // raised oak sleeping plinth
+            ],
+            NtsMicroKind::AdaptiveLoft => vec![
+                self.spawn_point,
+                Point::new(self.min.x + 3, self.min.y + 7), // west gallery lounge
+                Point::new(self.min.x + 6, self.min.y + 5), // central tasting aisle
+                Point::new(self.min.x + 9, self.min.y + 5), // espresso roastery bar front
+                Point::new(self.min.x + 5, self.min.y + 3), // under-mezzanine library passage
             ],
         };
         let is_open = |p: Point| {
@@ -235,8 +252,8 @@ fn find_clear_lot(
                 }
                 let min = Point::new(origin.x + dx, origin.y + dy);
                 let mut ok = true;
-                'lot: for py in (min.y - 6)..(min.y + d + 6) {
-                    for px in (min.x - 6)..(min.x + w + 6) {
+                'lot: for py in (min.y - 8)..(min.y + d + 16) {
+                    for px in (min.x - 8)..(min.x + w + 16) {
                         let p = Point::new(px, py);
                         let Some(sample) = world.atlas.sample(p) else {
                             ok = false;
@@ -300,6 +317,23 @@ fn build_unit(kind: NtsMicroKind, min: Point) -> NtsMicroUnit {
                 &[(6, 1), (7, 1), (8, 1), (7, 2), (8, 2), (8, 3), (8, 4)],
                 7.6,
             ),
+            NtsMicroKind::AdaptiveLoft => (
+                Point::new(min.x + 2, max.y - 1),
+                Point::new(min.x + 6, min.y + 6),
+                &[
+                    (1, 1),
+                    (2, 1),
+                    (10, 1),
+                    (11, 1),
+                    (12, 1),
+                    (11, 2),
+                    (12, 2),
+                    (11, 4),
+                    (11, 5),
+                    (11, 6),
+                ],
+                11.2,
+            ),
         };
     let blocked_tiles: BTreeSet<Point> = blocked_rel
         .iter()
@@ -330,6 +364,15 @@ fn build_unit(kind: NtsMicroKind, min: Point) -> NtsMicroUnit {
                         RoomKind::Kitchen
                     } else if y <= min.y + 4 {
                         RoomKind::Rest
+                    } else {
+                        RoomKind::Living
+                    }
+                }
+                NtsMicroKind::AdaptiveLoft => {
+                    if x >= min.x + 9 {
+                        RoomKind::Kitchen
+                    } else if y <= min.y + 3 {
+                        RoomKind::Reading
                     } else {
                         RoomKind::Living
                     }

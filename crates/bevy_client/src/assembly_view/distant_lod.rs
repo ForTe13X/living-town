@@ -36,8 +36,8 @@ pub const LOD_COMMIT_BUDGET: Duration = Duration::from_micros(600);
 
 const RING2_SUBDIV: usize = 8; // 12 m step inside 96 m cell
 const RING3_SUBDIV: usize = 8; // 48 m step inside 384 m cell
-const TERRAIN_Y_BIAS: f32 = -0.12;
-const ROAD_Y_BIAS: f32 = -0.04;
+const TERRAIN_Y_BIAS: f32 = -0.16;
+const ROAD_Y_BIAS: f32 = -0.09;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum LodRing {
@@ -93,6 +93,7 @@ pub struct BuiltDistantCell {
     pub key: DistantCellKey,
     pub world_origin: Point,
     pub mesh: Option<Mesh>,
+    pub building_mesh: Option<Mesh>,
     pub bounds: Option<Aabb>,
     pub vertex_count: usize,
     pub triangle_count: usize,
@@ -312,12 +313,14 @@ pub fn build_distant_cell_cpu(
     let mut is_water_node = vec![false; stride * stride];
     let atlas = region.atlas();
 
+    let geology_v3 = region.features().geology_v3;
+    let use_relief = region.features().pcg_v2 || geology_v3;
     for gz in 0..stride {
         let wz = cell_origin.y + gz as i32 * step;
         for gx in 0..stride {
             let wx = cell_origin.x + gx as i32 * step;
             let p = Point::new(wx, wz);
-            let h_cm = region.height_cm(p);
+            let h_cm = if use_relief { region.height_cm(p) } else { 0 };
             heights_m[gz * stride + gx] = h_cm as f32 * 0.01;
             is_water_node[gz * stride + gx] = atlas.sample(p).is_some_and(|s| s.water);
         }
@@ -356,12 +359,62 @@ pub fn build_distant_cell_cpu(
     }
 
     let mut batch = Batch::default();
-    let sample_terrain_tint = |p: Point| -> Tint {
+    let mut bldg_batch = Batch::default();
+    let seed = region.seed();
+    let sample_terrain_tint = |p: Point, h_m: f32, nrm_y: f32| -> Tint {
         let Some(s) = atlas.sample(p) else {
             return color([0.22, 0.29, 0.18], 1.0);
         };
         if s.water || s.land_use == LandUse::Water {
-            return color([0.16, 0.32, 0.36], 1.0);
+            return if geology_v3 {
+                color([0.16, 0.44, 0.48], 1.0)
+            } else {
+                color([0.29, 0.43, 0.41], 1.0)
+            };
+        }
+        if geology_v3 && s.settlement.is_none() && s.road.is_none() {
+            use worldgen::region::geology::{WhittakerBiome, sample_geology};
+            let g = sample_geology(seed, p);
+            let strata = 0.88 + 0.16 * g.strata_band;
+            // Steep alpine/canyon headwalls expose bare crystalline granite or sandstone strata.
+            if h_m >= 1_440.0 {
+                let snow_w = ((h_m - 1_420.0) / 280.0).clamp(0.0, 1.0)
+                    * ((nrm_y - 0.54) / 0.24).clamp(0.0, 1.0);
+                let rock = [0.36 * strata, 0.38 * strata, 0.42 * strata];
+                let snow = [0.90, 0.93, 0.97];
+                return color(
+                    [
+                        rock[0] + (snow[0] - rock[0]) * snow_w,
+                        rock[1] + (snow[1] - rock[1]) * snow_w,
+                        rock[2] + (snow[2] - rock[2]) * snow_w,
+                    ],
+                    1.0,
+                );
+            }
+            if nrm_y < 0.72 {
+                return match g.biome {
+                    WhittakerBiome::RedrockBadlands | WhittakerBiome::SandDesert => {
+                        let s2 = 0.84 + 0.24 * ((h_m * 0.19 + g.strata_band * 3.1).sin() * 0.5 + 0.5);
+                        color([0.66 * s2, 0.49 * s2, 0.35 * s2], 1.0)
+                    }
+                    _ => color([0.44 * strata, 0.43 * strata, 0.41 * strata], 1.0),
+                };
+            }
+            return match g.biome {
+                WhittakerBiome::AlpineGlacier => color([0.84, 0.88, 0.94], 1.0),
+                WhittakerBiome::SubalpineConifer => color([0.13, 0.25, 0.18], 1.0),
+                WhittakerBiome::MontanePine => color([0.17, 0.30, 0.19], 1.0),
+                WhittakerBiome::TemperateBroadleaf => color([0.22, 0.35, 0.18], 1.0),
+                WhittakerBiome::RiparianBottomland => color([0.25, 0.40, 0.22], 1.0),
+                WhittakerBiome::PrairieSavanna => color([0.48, 0.50, 0.27], 1.0),
+                WhittakerBiome::AridSteppe => color([0.56, 0.50, 0.33], 1.0),
+                WhittakerBiome::SandDesert => color([0.74, 0.65, 0.48], 1.0),
+                WhittakerBiome::RedrockBadlands => {
+                    let s2 = 0.86 + 0.22 * ((h_m * 0.19 + g.strata_band * 3.1).sin() * 0.5 + 0.5);
+                    color([0.69 * s2, 0.54 * s2, 0.39 * s2], 1.0)
+                }
+                WhittakerBiome::CoastalHeath => color([0.34, 0.41, 0.29], 1.0),
+            };
         }
         match s.terrain {
             Terrain::Rock => color([0.44, 0.43, 0.41], 1.0),
@@ -369,33 +422,25 @@ pub fn build_distant_cell_cpu(
             Terrain::Forest => color([0.19, 0.30, 0.17], 1.0),
             Terrain::Road | Terrain::Bridge => color([0.28, 0.29, 0.30], 1.0),
             _ => match s.land_use {
-                LandUse::Woodland => color([0.19, 0.30, 0.17], 1.0),
-                LandUse::Cropland => color([0.38, 0.34, 0.23], 1.0),
-                LandUse::Wetland => color([0.35, 0.39, 0.26], 1.0),
-                LandUse::Urban | LandUse::Suburban => color([0.35, 0.35, 0.33], 1.0),
-                LandUse::Town | LandUse::Village => color([0.32, 0.36, 0.25], 1.0),
-                LandUse::Pasture => color([0.27, 0.37, 0.21], 1.0),
-                LandUse::Water => color([0.16, 0.32, 0.36], 1.0),
+                LandUse::Woodland => color([0.23, 0.34, 0.19], 1.0),
+                LandUse::Cropland => color([0.45, 0.51, 0.29], 1.0),
+                LandUse::Wetland => color([0.36, 0.43, 0.27], 1.0),
+                LandUse::Urban | LandUse::Suburban => color([0.46, 0.54, 0.31], 1.0),
+                LandUse::Town | LandUse::Village => color([0.46, 0.54, 0.31], 1.0),
+                LandUse::Pasture => color([0.48, 0.55, 0.30], 1.0),
+                LandUse::Water => color([0.29, 0.43, 0.41], 1.0),
             },
         }
     };
 
-    // Precompute per-corner vertex colors on the (N+1)x(N+1) grid so adjoining cells share colors.
-    let mut corner_tints = Vec::with_capacity(stride * stride);
-    for gz in 0..stride {
-        let wz = cell_origin.y + gz as i32 * step;
-        for gx in 0..stride {
-            let wx = cell_origin.x + gx as i32 * step;
-            corner_tints.push(sample_terrain_tint(Point::new(wx, wz)));
-        }
-    }
-
-    // Emit shared-corner terrain grid.
+    // Emit shared-corner terrain grid (computing slope normal first so distant peaks & cliffs tint physically).
     let base_idx = batch.positions.len() as u32;
     for gz in 0..stride {
         let lz = (gz as i32 * step) as f32 - 0.5;
+        let wz = cell_origin.y + gz as i32 * step;
         for gx in 0..stride {
             let lx = (gx as i32 * step) as f32 - 0.5;
+            let wx = cell_origin.x + gx as i32 * step;
             let idx = gz * stride + gx;
             batch
                 .positions
@@ -424,16 +469,93 @@ pub fn build_distant_cell_cpu(
             let dz = if gz > 0 && gz + 1 < stride { 2.0 } else { 1.0 } * step as f32;
             let nrm = Vec3::new(-(hx1 - hx0) / dx, 1.0, -(hz1 - hz0) / dz).normalize_or_zero();
             batch.normals.push(nrm.to_array());
-            batch.colors.push(corner_tints[idx]);
+            batch.colors.push(sample_terrain_tint(
+                Point::new(wx, wz),
+                heights_m[idx],
+                nrm.y,
+            ));
         }
     }
+    let excluded_set: FxHashSet<ChunkCoord> = if key.ring == LodRing::Ring2 {
+        excluded_chunks.iter().copied().collect()
+    } else {
+        FxHashSet::default()
+    };
     for gz in 0..n {
+        let qz = cell_origin.y + gz as i32 * step + step / 2;
         for gx in 0..n {
+            let qx = cell_origin.x + gx as i32 * step + step / 2;
+            if !excluded_set.is_empty() && excluded_set.contains(&Point::new(qx, qz).chunk()) {
+                continue;
+            }
             let i00 = base_idx + (gz * stride + gx) as u32;
             let i10 = i00 + 1;
             let i01 = i00 + stride as u32;
             let i11 = i01 + 1;
             batch.indices.extend([i00, i01, i11, i00, i11, i10]);
+        }
+    }
+    // v20 Ring-2 steep-cliff seam skirt: drop a clean -14 m vertical bedrock lip along any edge
+    // bordering an excluded Ring-1 chunk in geology_v3 so 45 deg+ alpine/canyon seams stay sealed.
+    if geology_v3 && key.ring == LodRing::Ring2 && !excluded_set.is_empty() {
+        let is_excluded = |gx: i32, gz: i32| -> bool {
+            let qx = cell_origin.x + gx * step + step / 2;
+            let qz = cell_origin.y + gz * step + step / 2;
+            excluded_set.contains(&Point::new(qx, qz).chunk())
+        };
+        let mut emit_skirt_edge = |a_idx: usize, b_idx: usize| {
+            let pa = batch.positions[base_idx as usize + a_idx];
+            let pb = batch.positions[base_idx as usize + b_idx];
+            let ca = batch.colors[base_idx as usize + a_idx];
+            let cb = batch.colors[base_idx as usize + b_idx];
+            let na = batch.normals[base_idx as usize + a_idx];
+            let nb = batch.normals[base_idx as usize + b_idx];
+            let v0 = batch.positions.len() as u32;
+            batch.positions.extend([
+                pa,
+                pb,
+                [pb[0], pb[1] - 14.0, pb[2]],
+                [pa[0], pa[1] - 14.0, pa[2]],
+            ]);
+            batch.normals.extend([na, nb, nb, na]);
+            batch.colors.extend([ca, cb, cb, ca]);
+            batch.indices.extend([
+                v0,
+                v0 + 1,
+                v0 + 2,
+                v0,
+                v0 + 2,
+                v0 + 3,
+                v0,
+                v0 + 2,
+                v0 + 1,
+                v0,
+                v0 + 3,
+                v0 + 2,
+            ]);
+        };
+        for gz in 0..n {
+            for gx in 0..n {
+                if is_excluded(gx as i32, gz as i32) {
+                    continue;
+                }
+                let i00 = gz * stride + gx;
+                let i10 = i00 + 1;
+                let i01 = i00 + stride;
+                let i11 = i01 + 1;
+                if is_excluded(gx as i32, gz as i32 - 1) {
+                    emit_skirt_edge(i00, i10);
+                }
+                if is_excluded(gx as i32, gz as i32 + 1) {
+                    emit_skirt_edge(i01, i11);
+                }
+                if is_excluded(gx as i32 - 1, gz as i32) {
+                    emit_skirt_edge(i00, i01);
+                }
+                if is_excluded(gx as i32 + 1, gz as i32) {
+                    emit_skirt_edge(i10, i11);
+                }
+            }
         }
     }
 
@@ -457,6 +579,14 @@ pub fn build_distant_cell_cpu(
     match key.ring {
         LodRing::Ring2 => {
             emit_ring2_airports(&mut batch, region, cell_origin, cell_end, &sample_grid_y);
+            emit_ring2_urban_paving(
+                &mut batch,
+                region,
+                cell_origin,
+                cell_end,
+                &excluded_set,
+                &sample_grid_y,
+            );
             emit_ring2_roads(&mut batch, region, cell_origin, size, &sample_grid_y);
             if region.features().non_grid_towns {
                 emit_ring2_non_grid_roads(
@@ -464,17 +594,51 @@ pub fn build_distant_cell_cpu(
                     region,
                     cell_origin,
                     cell_end,
+                    &excluded_set,
                     &sample_grid_y,
                 );
             }
+            let mut ring2_buildings = Batch::default();
             emit_ring2_buildings(
-                &mut batch,
+                &mut ring2_buildings,
                 region,
                 cell_origin,
                 cell_end,
                 excluded_chunks,
                 &sample_grid_y,
             );
+            // Distant silhouette of the Alpine Peak Castle Citadel when visible outside Ring-0/1.
+            if geology_v3 {
+                let citadel = worldgen::citadel::peak_castle_for_seed(seed);
+                if citadel.anchor.x >= cell_origin.x
+                    && citadel.anchor.x < cell_end.x
+                    && citadel.anchor.y >= cell_origin.y
+                    && citadel.anchor.y < cell_end.y
+                    && !excluded_set.contains(&citadel.owner_chunk)
+                {
+                    let lx = (citadel.anchor.x - cell_origin.x) as f32;
+                    let lz = (citadel.anchor.y - cell_origin.y) as f32;
+                    let by = citadel.base_elevation_m;
+                    let stone = color([0.56, 0.57, 0.59], 1.0);
+                    let spire = color([0.24, 0.28, 0.34], 1.0);
+                    ring2_buildings.box_at(
+                        Vec3::new(lx, by + 6.0, lz),
+                        Vec3::new(30.0, 16.0, 44.0),
+                        stone,
+                    );
+                    ring2_buildings.box_at(
+                        Vec3::new(lx, by + 18.0, lz - 26.0),
+                        Vec3::new(18.0, 28.0, 14.0),
+                        stone,
+                    );
+                    ring2_buildings.box_at(
+                        Vec3::new(lx, by + 35.0, lz - 26.0),
+                        Vec3::new(7.5, 16.0, 7.5),
+                        spire,
+                    );
+                }
+            }
+            bldg_batch = ring2_buildings;
             super::megaprojects::emit_distant_megaprojects(
                 &mut batch,
                 region,
@@ -503,14 +667,16 @@ pub fn build_distant_cell_cpu(
         }
     }
 
-    let vertex_count = batch.positions.len();
-    let triangle_count = batch.indices.len() / 3;
-    let bounds = batch.bounds();
+    let vertex_count = batch.positions.len() + bldg_batch.positions.len();
+    let triangle_count = (batch.indices.len() + bldg_batch.indices.len()) / 3;
+    let bounds = batch.bounds().or_else(|| bldg_batch.bounds());
     let mesh = (!batch.indices.is_empty()).then(|| batch.into_mesh());
+    let building_mesh = (!bldg_batch.indices.is_empty()).then(|| bldg_batch.into_mesh());
     BuiltDistantCell {
         key,
         world_origin: cell_origin,
         mesh,
+        building_mesh,
         bounds,
         vertex_count,
         triangle_count,
@@ -602,51 +768,185 @@ fn emit_ring2_airports(
     }
 }
 
+fn emit_ring2_urban_paving(
+    batch: &mut Batch,
+    region: &RegionalWorld,
+    cell_origin: Point,
+    cell_end: Point,
+    excluded_set: &FxHashSet<ChunkCoord>,
+    sample_grid_y: &impl Fn(f32, f32) -> f32,
+) {
+    let pad = 128;
+    let overlaps_urban = region.atlas().settlements().iter().any(|s| {
+        let r = s.radius + pad;
+        s.center.x + r >= cell_origin.x
+            && s.center.x - r <= cell_end.x
+            && s.center.y + r >= cell_origin.y
+            && s.center.y - r <= cell_end.y
+    }) || region.airports().iter().any(|a| {
+        let rw = a.runway.bounds;
+        let ap = a.apron;
+        let min_x = rw.min.x.min(ap.min.x) - 160;
+        let min_y = rw.min.y.min(ap.min.y) - 160;
+        let max_x = rw.max.x.max(ap.max.x) + 160;
+        let max_y = rw.max.y.max(ap.max.y) + 160;
+        max_x >= cell_origin.x
+            && min_x <= cell_end.x
+            && max_y >= cell_origin.y
+            && min_y <= cell_end.y
+    });
+    if !overlaps_urban {
+        return;
+    }
+    const STRIDE: i32 = 2;
+    let ox = cell_origin.x as f32;
+    let oz = cell_origin.y as f32;
+    let road_tint = color([0.34, 0.35, 0.37], 1.0);
+    let pave_tint = color([0.62, 0.61, 0.58], 1.0);
+    let non_grid = region.features().non_grid_towns;
+    let size_x = cell_end.x - cell_origin.x;
+    let size_z = cell_end.y - cell_origin.y;
+
+    let mut emit_run = |x0: i32, x1: i32, lz: i32, kind: u8| {
+        let (lift, tint) = if kind == 1 {
+            (0.050_f32, road_tint)
+        } else {
+            (0.036_f32, pave_tint)
+        };
+        let lx0 = x0 as f32 - 0.5;
+        let lx1 = x1 as f32 - 0.5;
+        let lz0 = lz as f32 - 0.5;
+        let lz1 = (lz + STRIDE) as f32 - 0.5;
+        let y = sample_grid_y(0.5 * (lx0 + lx1), 0.5 * (lz0 + lz1)) + TERRAIN_Y_BIAS + lift;
+        batch.face(
+            [
+                Vec3::new(lx0, y, lz0),
+                Vec3::new(lx0, y, lz1),
+                Vec3::new(lx1, y, lz1),
+                Vec3::new(lx1, y, lz0),
+            ],
+            tint,
+        );
+    };
+
+    let mut dz = 0;
+    while dz < size_z {
+        let wz = cell_origin.y + dz;
+        let mut run_kind = 0u8;
+        let mut run_start = 0i32;
+        let mut dx = 0;
+        while dx < size_x {
+            let wx = cell_origin.x + dx;
+            let p = Point::new(wx, wz);
+            let kind = if (!excluded_set.is_empty() && excluded_set.contains(&p.chunk()))
+                || (non_grid && region.point_inside_non_grid_town_core(p))
+            {
+                0
+            } else {
+                match region.tile(p).terrain {
+                    Terrain::Road | Terrain::Bridge => 1,
+                    Terrain::Pavement => 2,
+                    _ => 0,
+                }
+            };
+            if kind != run_kind {
+                if run_kind != 0 {
+                    emit_run(run_start, dx, dz, run_kind);
+                }
+                run_kind = kind;
+                run_start = dx;
+            }
+            dx += STRIDE;
+        }
+        if run_kind != 0 {
+            emit_run(run_start, size_x, dz, run_kind);
+        }
+        dz += STRIDE;
+    }
+    let _ = (ox, oz);
+}
+
 fn emit_ring2_non_grid_roads(
     batch: &mut Batch,
     region: &RegionalWorld,
     cell_origin: Point,
     cell_end: Point,
+    excluded_set: &FxHashSet<ChunkCoord>,
     sample_grid_y: &impl Fn(f32, f32) -> f32,
 ) {
     let mut seen = FxHashSet::default();
     let ox = cell_origin.x as f64;
     let oz = cell_origin.y as f64;
-    let tint = color([0.36, 0.37, 0.39], 1.0);
+    let walk_tint = color([0.64, 0.63, 0.59], 1.0);
+    let tint = color([0.35, 0.36, 0.38], 1.0);
+    let stripe_tint = color([0.78, 0.72, 0.44], 1.0);
+    let size = (cell_end.x - cell_origin.x) as f32;
     let c0 = cell_origin.chunk();
     let c1 = Point::new(cell_end.x - 1, cell_end.y - 1).chunk();
     for cy in c0.y..=c1.y {
         for cx in c0.x..=c1.x {
-            for edge in region.non_grid_road_edges_in_chunk(ChunkCoord::new(cx, cy)) {
+            let cc = ChunkCoord::new(cx, cy);
+            if !excluded_set.is_empty() && excluded_set.contains(&cc) {
+                continue;
+            }
+            for edge in region.non_grid_road_edges_in_chunk(cc) {
                 if !seen.insert(edge.id) {
                     continue;
                 }
+                let is_alley = edge.tier == worldgen::regional::RoadTier::Alley;
                 let hw = edge.tier.half_width_m();
+                let walk_w = if is_alley {
+                    hw * 2.15
+                } else {
+                    (hw + 1.45) * 2.0
+                };
+                let surface_tint = if is_alley {
+                    color([0.55, 0.53, 0.49], 1.0)
+                } else {
+                    tint
+                };
                 for seg in edge.points.windows(2) {
                     let ax = (seg[0][0] - ox) as f32;
                     let az = (seg[0][1] - oz) as f32;
                     let bx = (seg[1][0] - ox) as f32;
                     let bz = (seg[1][1] - oz) as f32;
-                    let mx = 0.5 * (ax + bx);
-                    let mz = 0.5 * (az + bz);
-                    let size = (cell_end.x - cell_origin.x) as f32;
-                    if mx < -12.0 || mx > size + 12.0 || mz < -12.0 || mz > size + 12.0 {
+                    if ax.max(bx) < -16.0
+                        || ax.min(bx) > size + 16.0
+                        || az.max(bz) < -16.0
+                        || az.min(bz) > size + 16.0
+                    {
                         continue;
                     }
+                    let mx = 0.5 * (ax + bx);
+                    let mz = 0.5 * (az + bz);
                     let dx = bx - ax;
                     let dz = bz - az;
                     let len = dx.hypot(dz);
                     if len < 0.4 {
                         continue;
                     }
-                    let y = sample_grid_y(mx, mz) + TERRAIN_Y_BIAS + 0.046;
+                    let base_y = sample_grid_y(mx, mz) + TERRAIN_Y_BIAS;
                     let rot = Quat::from_rotation_y(dx.atan2(dz));
                     batch.oriented_box(
-                        Vec3::new(mx, y, mz),
-                        Vec3::new(hw * 2.0, 0.024, len + hw * 0.7),
+                        Vec3::new(mx, base_y + 0.036, mz),
+                        Vec3::new(walk_w, 0.018, len + hw * 0.9),
                         rot,
-                        tint,
+                        walk_tint,
                     );
+                    batch.oriented_box(
+                        Vec3::new(mx, base_y + 0.052, mz),
+                        Vec3::new(hw * 2.0, 0.022, len + hw * 0.72),
+                        rot,
+                        surface_tint,
+                    );
+                    if hw >= 4.0 {
+                        batch.oriented_box(
+                            Vec3::new(mx, base_y + 0.066, mz),
+                            Vec3::new(0.24, 0.010, len),
+                            rot,
+                            stripe_tint,
+                        );
+                    }
                 }
             }
         }
@@ -667,69 +967,80 @@ fn emit_ring2_roads(
     let hi = size as f32 - 0.5;
     let margin = 10.0_f32;
 
+    let mut emit_segment = |a: Point, b: Point, hw: f32, tint: Tint| {
+        let ax = a.x as f32 - ox;
+        let az = a.y as f32 - oz;
+        let bx = b.x as f32 - ox;
+        let bz = b.y as f32 - oz;
+        if ax.max(bx) < lo - margin
+            || ax.min(bx) > hi + margin
+            || az.max(bz) < lo - margin
+            || az.min(bz) > hi + margin
+        {
+            return;
+        }
+        let dx = bx - ax;
+        let dz = bz - az;
+        let len = dx.hypot(dz);
+        if len < 0.5 {
+            return;
+        }
+        let dir_x = dx / len;
+        let dir_z = dz / len;
+        let mut t0 = 0.0_f32;
+        let mut t1 = len;
+        for (o, d) in [(ax, dir_x), (az, dir_z)] {
+            if d.abs() < 1e-6 {
+                if o < lo || o > hi {
+                    return;
+                }
+            } else {
+                let s0 = (lo - o) / d;
+                let s1 = (hi - o) / d;
+                t0 = t0.max(s0.min(s1));
+                t1 = t1.min(s0.max(s1));
+            }
+        }
+        if t1 <= t0 + 0.5 {
+            return;
+        }
+        let perp = Vec2::new(-dir_z, dir_x) * hw;
+        let pieces = (((t1 - t0) / 24.0).ceil() as usize).clamp(1, 8);
+        for i in 0..pieces {
+            let s0 = t0 + (t1 - t0) * (i as f32 / pieces as f32);
+            let s1 = t0 + (t1 - t0) * ((i + 1) as f32 / pieces as f32);
+            let p0 = Vec2::new(ax + dir_x * s0, az + dir_z * s0);
+            let p1 = Vec2::new(ax + dir_x * s1, az + dir_z * s1);
+            let y0 = sample_grid_y(p0.x, p0.y) + ROAD_Y_BIAS;
+            let y1 = sample_grid_y(p1.x, p1.y) + ROAD_Y_BIAS;
+            let c0 = p0 - perp;
+            let c1 = p0 + perp;
+            let c2 = p1 + perp;
+            let c3 = p1 - perp;
+            batch.face(
+                [
+                    Vec3::new(c0.x, y0, c0.y),
+                    Vec3::new(c1.x, y0, c1.y),
+                    Vec3::new(c2.x, y1, c2.y),
+                    Vec3::new(c3.x, y1, c3.y),
+                ],
+                tint,
+            );
+        }
+    };
+
     for link in region.atlas().roads() {
         let hw = link.class.half_width_metres().max(3) as f32;
         for seg in link.points.windows(2) {
-            let [a, b] = [seg[0], seg[1]];
-            let ax = a.x as f32 - ox;
-            let az = a.y as f32 - oz;
-            let bx = b.x as f32 - ox;
-            let bz = b.y as f32 - oz;
-            if ax.max(bx) < lo - margin
-                || ax.min(bx) > hi + margin
-                || az.max(bz) < lo - margin
-                || az.min(bz) > hi + margin
-            {
-                continue;
-            }
-            let dx = bx - ax;
-            let dz = bz - az;
-            let len = dx.hypot(dz);
-            if len < 0.5 {
-                continue;
-            }
-            let dir_x = dx / len;
-            let dir_z = dz / len;
-            let mut t0 = 0.0_f32;
-            let mut t1 = len;
-            for (o, d) in [(ax, dir_x), (az, dir_z)] {
-                if d.abs() < 1e-6 {
-                    if o < lo || o > hi {
-                        t1 = -1.0;
-                        break;
-                    }
-                } else {
-                    let s0 = (lo - o) / d;
-                    let s1 = (hi - o) / d;
-                    t0 = t0.max(s0.min(s1));
-                    t1 = t1.min(s0.max(s1));
-                }
-            }
-            if t1 <= t0 + 0.5 {
-                continue;
-            }
-            let perp = Vec2::new(-dir_z, dir_x) * hw;
-            let pieces = (((t1 - t0) / 24.0).ceil() as usize).clamp(1, 8);
-            for i in 0..pieces {
-                let s0 = t0 + (t1 - t0) * (i as f32 / pieces as f32);
-                let s1 = t0 + (t1 - t0) * ((i + 1) as f32 / pieces as f32);
-                let p0 = Vec2::new(ax + dir_x * s0, az + dir_z * s0);
-                let p1 = Vec2::new(ax + dir_x * s1, az + dir_z * s1);
-                let y0 = sample_grid_y(p0.x, p0.y) + ROAD_Y_BIAS;
-                let y1 = sample_grid_y(p1.x, p1.y) + ROAD_Y_BIAS;
-                let c0 = p0 - perp;
-                let c1 = p0 + perp;
-                let c2 = p1 + perp;
-                let c3 = p1 - perp;
-                batch.face(
-                    [
-                        Vec3::new(c0.x, y0, c0.y),
-                        Vec3::new(c1.x, y0, c1.y),
-                        Vec3::new(c2.x, y1, c2.y),
-                        Vec3::new(c3.x, y1, c3.y),
-                    ],
-                    road_tint,
-                );
+            emit_segment(seg[0], seg[1], hw, road_tint);
+        }
+    }
+    if region.features().urban_planning_v1 {
+        let chord_tint = color([0.32, 0.33, 0.34], 1.0);
+        for chord in region.gravity_road_links() {
+            let hw = chord.class.half_width_metres().max(3) as f32;
+            for seg in chord.polyline().windows(2) {
+                emit_segment(seg[0], seg[1], hw, chord_tint);
             }
         }
     }
@@ -766,6 +1077,13 @@ fn emit_ring2_buildings(
             }
             for plan in region.buildings_in_chunk(cc) {
                 if !seen_ids.insert(plan.id) || region.is_legacy_building_suppressed(plan.id, None)
+                {
+                    continue;
+                }
+                if region.features().megaprojects
+                    && plan.tiles.iter().any(|&t| {
+                        super::chunk::point_inside_megaproject_or_nts_region(region, t, 5.0, 0)
+                    })
                 {
                     continue;
                 }
@@ -818,14 +1136,23 @@ fn emit_ring2_buildings(
                 );
             }
             if region.features().non_grid_towns {
+                use worldgen::design::RoofGrammar;
+                let mul_c = |t: [f32; 4], f: f32| [t[0] * f, t[1] * f, t[2] * f, t[3]];
+                let rim_tint = color([0.18, 0.20, 0.19], 1.0);
+                let win_tones = [
+                    color([0.09, 0.14, 0.20], 1.0),
+                    color([0.14, 0.20, 0.26], 1.0),
+                    color([0.07, 0.10, 0.14], 1.0),
+                    color([0.28, 0.23, 0.15], 1.0),
+                ];
                 for b in region.non_grid_buildings_in_chunk(cc) {
                     let bx = b.obb.center[0] as f32;
                     let bz = b.obb.center[1] as f32;
                     if bx < ox || bx >= cell_end.x as f32 || bz < oz || bz >= cell_end.y as f32 {
                         continue;
                     }
-                    let (h, wall_tint, roof_tint) = super::non_grid::building_massing_spec(&b);
-                    if h <= 0.1 {
+                    let spec = super::non_grid::building_massing_spec(&b);
+                    if spec.eave_h <= 0.1 {
                         continue;
                     }
                     let cx_local = bx - ox;
@@ -836,20 +1163,249 @@ fn emit_ring2_buildings(
                     } else {
                         sample_grid_y(cx_local, cz_local) - 0.12
                     };
-                    let sx = (b.obb.half_extents[0] as f32) * 2.0;
-                    let sz = (b.obb.half_extents[1] as f32) * 2.0;
+                    let hw = b.obb.half_extents[0] as f32;
+                    let hd = b.obb.half_extents[1] as f32;
+                    let sx = hw * 2.0;
+                    let sz = hd * 2.0;
+                    let h = spec.eave_h;
                     let rot = Quat::from_rotation_y(-(b.obb.angle_rad as f32));
+                    let center = Vec3::new(cx_local, base_y, cz_local);
+                    let pt = |x: f32, y: f32, z: f32| center + rot * Vec3::new(x, y, z);
+
+                    // Ground-contact shadow collar + darkened street plinth skirt (`v12a`).
                     batch.oriented_box(
+                        center + Vec3::Y * 0.07,
+                        Vec3::new(sx + 1.05, 0.06, sz + 1.05),
+                        rot,
+                        rim_tint,
+                    );
+                    let w_bot = mul_c(spec.wall_tint, 0.72);
+                    let w_top = mul_c(spec.wall_tint, 0.98);
+                    // Tuck wall shaft slightly into adjacent corners & cornice rim (`v12b`) to seal hairline AA seams.
+                    let pad = 0.03_f32;
+                    for (a, b_pt) in [
+                        (pt(-hw - pad, 0.0, hd), pt(hw + pad, 0.0, hd)),
+                        (pt(hw + pad, 0.0, -hd), pt(-hw - pad, 0.0, -hd)),
+                        (pt(hw, 0.0, hd + pad), pt(hw, 0.0, -hd - pad)),
+                        (pt(-hw, 0.0, -hd - pad), pt(-hw, 0.0, hd + pad)),
+                    ] {
+                        let dy = Vec3::Y * (h + 0.06);
+                        batch.face_colors(
+                            [a, b_pt, b_pt + dy, a + dy],
+                            [w_bot, w_bot, w_top, w_top],
+                        );
+                    }
+                    batch.oriented_box(
+                        center + Vec3::Y * 0.44,
+                        Vec3::new(sx + 0.12, 0.88, sz + 0.12),
+                        rot,
+                        mul_c(spec.wall_tint, 0.62),
+                    );
+                    // Per-storey divided dark-slate window rhythms & horizontal stringcourse bars.
+                    let storeys = spec.storeys.clamp(1, 10);
+                    let sh = h / storeys as f32;
+                    let faces = [
+                        (0usize, std::f32::consts::FRAC_PI_2, hw, sz),
+                        (1, -std::f32::consts::FRAC_PI_2, hw, sz),
+                        (2, 0.0_f32, hd, sx),
+                        (3, std::f32::consts::PI, hd, sx),
+                    ];
+                    let band_trim = mul_c(spec.trim_tint, 0.90);
+                    for (side, yaw, depth_off, span) in faces {
+                        if (spec.party_sides & (1 << side)) != 0 || span < 2.2 {
+                            continue;
+                        }
+                        let frot = rot * Quat::from_rotation_y(yaw);
+                        let cols = ((span - 0.9) / 2.55).floor().clamp(1.0, 8.0) as usize;
+                        let step_x = (span - 0.9) / cols as f32;
+                        let win_w = (step_x * 0.54).clamp(0.75, 1.38);
+                        let win_h = (sh * 0.46).clamp(0.92, 1.48);
+                        let fp = |lx: f32, ly: f32, lz: f32| {
+                            center + frot * Vec3::new(lx, ly, depth_off + lz)
+                        };
+                        for st in 0..storeys {
+                            let wy = st as f32 * sh + sh * 0.54;
+                            if st > 0 && st.is_multiple_of(2) {
+                                batch.oriented_box(
+                                    fp(0.0, st as f32 * sh + 0.04, 0.07),
+                                    Vec3::new(span + 0.14, 0.14, 0.14),
+                                    frot,
+                                    band_trim,
+                                );
+                            }
+                            for c in 0..cols {
+                                let lx = -(span - 0.9) * 0.5 + (c as f32 + 0.5) * step_x;
+                                let wi = ((b.style_hash as usize)
+                                    .wrapping_add(side * 11)
+                                    .wrapping_add(st as usize * 19)
+                                    .wrapping_add(c * 5))
+                                    % win_tones.len();
+                                let wt = win_tones[wi];
+                                let wb = mul_c(wt, 0.70);
+                                let ghw = win_w * 0.5;
+                                let ghh = win_h * 0.5;
+                                batch.face_colors(
+                                    [
+                                        fp(lx - ghw, wy - ghh, 0.06),
+                                        fp(lx + ghw, wy - ghh, 0.06),
+                                        fp(lx + ghw, wy + ghh, 0.06),
+                                        fp(lx - ghw, wy + ghh, 0.06),
+                                    ],
+                                    [wb, wb, wt, wt],
+                                );
+                            }
+                        }
+                    }
+                    // Projecting cornice rim + simplified roof grammar matching Ring-1 silhouettes.
+                    batch.oriented_box(
+                        center + Vec3::Y * (h + 0.16),
+                        Vec3::new(sx + 0.30, 0.34, sz + 0.30),
+                        rot,
+                        spec.trim_tint,
+                    );
+                    let ch = spec.crown_h.max(0.45);
+                    match spec.roof_grammar {
+                        RoofGrammar::Gable | RoofGrammar::StandingSeamGable => {
+                            let (rrot, rw, rd) = if hw >= hd {
+                                (rot, hw + 0.22, hd + 0.24)
+                            } else {
+                                (
+                                    rot * Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                                    hd + 0.22,
+                                    hw + 0.24,
+                                )
+                            };
+                            let rpt = |x: f32, y: f32, z: f32| center + rrot * Vec3::new(x, y, z);
+                            let ey = h + 0.26;
+                            let ry = ey + ch;
+                            batch.face(
+                                [
+                                    rpt(-rw, ey, rd),
+                                    rpt(rw, ey, rd),
+                                    rpt(rw, ry, 0.0),
+                                    rpt(-rw, ry, 0.0),
+                                ],
+                                spec.roof_tint,
+                            );
+                            batch.face(
+                                [
+                                    rpt(rw, ey, -rd),
+                                    rpt(-rw, ey, -rd),
+                                    rpt(-rw, ry, 0.0),
+                                    rpt(rw, ry, 0.0),
+                                ],
+                                spec.roof_tint,
+                            );
+                            batch.face(
+                                [
+                                    rpt(rw, ey, rd),
+                                    rpt(rw, ey, -rd),
+                                    rpt(rw, ry, 0.0),
+                                    rpt(rw, ry, 0.0),
+                                ],
+                                w_top,
+                            );
+                            batch.face(
+                                [
+                                    rpt(-rw, ey, -rd),
+                                    rpt(-rw, ey, rd),
+                                    rpt(-rw, ry, 0.0),
+                                    rpt(-rw, ry, 0.0),
+                                ],
+                                w_top,
+                            );
+                        }
+                        RoofGrammar::LowHip | RoofGrammar::MachiyaEave | RoofGrammar::Mansard => {
+                            let ey = h + 0.30;
+                            let inset = hw.min(hd)
+                                * if spec.roof_grammar == RoofGrammar::Mansard {
+                                    0.30
+                                } else {
+                                    0.56
+                                };
+                            let rw = (hw - inset).max(0.45);
+                            let rd = (hd - inset).max(0.45);
+                            batch.prism(
+                                [
+                                    pt(-hw - 0.14, ey, -hd - 0.14),
+                                    pt(-hw - 0.14, ey, hd + 0.14),
+                                    pt(hw + 0.14, ey, hd + 0.14),
+                                    pt(hw + 0.14, ey, -hd - 0.14),
+                                ],
+                                [
+                                    pt(-rw, ey + ch, -rd),
+                                    pt(-rw, ey + ch, rd),
+                                    pt(rw, ey + ch, rd),
+                                    pt(rw, ey + ch, -rd),
+                                ],
+                                spec.roof_tint,
+                            );
+                        }
+                        _ => {
+                            batch.oriented_box(
+                                center + Vec3::Y * (h + 0.34),
+                                Vec3::new((sx - 0.42).max(0.8), 0.10, (sz - 0.42).max(0.8)),
+                                rot,
+                                mul_c(spec.roof_tint, 0.78),
+                            );
+                            if spec.is_podium
+                                || spec.roof_grammar == RoofGrammar::SteppedDeco
+                                || storeys >= 4
+                            {
+                                batch.oriented_box(
+                                    center + Vec3::Y * (h + 0.34 + ch * 0.55),
+                                    Vec3::new(
+                                        (sx * 0.48).clamp(1.6, 5.4),
+                                        ch * 1.05,
+                                        (sz * 0.46).clamp(1.6, 5.0),
+                                    ),
+                                    rot,
+                                    spec.trim_tint,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            if region.features().modular_variants_v1 {
+                let reg = worldgen::regional::core_variant_registry();
+                for site in region.modular_variants() {
+                    if site.is_open_air || site.min.chunk() != cc {
+                        continue;
+                    }
+                    let Some(theme) = reg.theme(&site.variant.theme_id) else {
+                        continue;
+                    };
+                    let cx_w = (site.min.x + site.max.x) as f32 * 0.5;
+                    let cz_w = (site.min.y + site.max.y) as f32 * 0.5;
+                    if cx_w < ox
+                        || cx_w >= cell_end.x as f32
+                        || cz_w < oz
+                        || cz_w >= cell_end.y as f32
+                    {
+                        continue;
+                    }
+                    let cx_local = cx_w - ox;
+                    let cz_local = cz_w - oz;
+                    let sx = (site.max.x - site.min.x) as f32;
+                    let sz = (site.max.y - site.min.y) as f32;
+                    let h = (f32::from(site.variant.storeys.max(1)) * 3.35).max(3.8);
+                    let base_y = if region.features().pcg_v2 {
+                        region.height_cm(site.min) as f32 * 0.01 - 0.5
+                    } else {
+                        sample_grid_y(cx_local, cz_local) - 0.1
+                    };
+                    let wp = theme.palette.wall_primary;
+                    let rp = theme.palette.roof;
+                    batch.box_at(
                         Vec3::new(cx_local, base_y + h * 0.5, cz_local),
                         Vec3::new(sx, h, sz),
-                        rot,
-                        wall_tint,
+                        color([wp.0, wp.1, wp.2], 1.0),
                     );
-                    batch.oriented_box(
-                        Vec3::new(cx_local, base_y + h + 0.22, cz_local),
-                        Vec3::new(sx + 0.25, 0.44, sz + 0.25),
-                        rot,
-                        roof_tint,
+                    batch.box_at(
+                        Vec3::new(cx_local, base_y + h + 0.25, cz_local),
+                        Vec3::new(sx + 0.3, 0.5, sz + 0.3),
+                        color([rp.0, rp.1, rp.2], 1.0),
                     );
                 }
             }
@@ -867,7 +1423,8 @@ fn emit_ring3_water_and_canopy(
     stride: usize,
 ) {
     let atlas = region.atlas();
-    let water_tint = color([0.14, 0.33, 0.39], 1.0);
+    let use_relief = region.features().pcg_v2;
+    let water_tint = color([0.29, 0.43, 0.41], 1.0);
     let canopy_dark = color([0.16, 0.27, 0.14], 1.0);
     let canopy_mid = color([0.21, 0.32, 0.18], 1.0);
 
@@ -888,7 +1445,11 @@ fn emit_ring3_water_and_canopy(
                 * 0.25;
 
             if sample.water || sample.land_use == LandUse::Water {
-                let water_y = (f32::from(sample.elevation_m)).max(h_avg + 0.08);
+                let water_y = if use_relief {
+                    f32::from(sample.elevation_m).max(h_avg + 0.08)
+                } else {
+                    h_avg + 0.08
+                };
                 batch.horizontal(
                     Vec3::new(lx, water_y, lz),
                     Vec2::splat(step as f32),
@@ -1058,7 +1619,27 @@ pub(crate) fn sync_distant_lod(
             if let Some(bounds) = built.bounds {
                 entity_cmd.insert(bounds);
             }
-            entity_cmd.id()
+            let parent_id = entity_cmd.id();
+            if let Some(bmesh) = built.building_mesh {
+                commands.spawn((
+                    Mesh3d(meshes.add(bmesh)),
+                    MeshMaterial3d(material.clone()),
+                    Transform::IDENTITY,
+                    Visibility::Inherited,
+                    ChildOf(parent_id),
+                ));
+            }
+            parent_id
+        } else if let Some(bmesh) = built.building_mesh {
+            commands
+                .spawn((
+                    Mesh3d(meshes.add(bmesh)),
+                    MeshMaterial3d(material.clone()),
+                    Transform::from_translation(ground(built.world_origin) - render_offset),
+                    Visibility::Inherited,
+                    ChildOf(root),
+                ))
+                .id()
         } else {
             commands
                 .spawn((
@@ -1232,6 +1813,7 @@ pub(crate) fn sync_distant_lod(
                     key,
                     world_origin: key.world_origin(),
                     mesh: None,
+                    building_mesh: None,
                     bounds: None,
                     vertex_count: 0,
                     triangle_count: 0,
@@ -1384,6 +1966,7 @@ mod tests {
                         key,
                         world_origin: key.world_origin(),
                         mesh: None,
+                        building_mesh: None,
                         bounds: None,
                         vertex_count: 0,
                         triangle_count: 0,
@@ -1412,6 +1995,7 @@ mod tests {
                     key: stale_key,
                     world_origin: stale_key.world_origin(),
                     mesh: None,
+                    building_mesh: None,
                     bounds: None,
                     vertex_count: 0,
                     triangle_count: 0,

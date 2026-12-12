@@ -5,9 +5,10 @@
 
 mod climate;
 mod county;
+pub mod geology;
 mod hydrology;
 mod lakes;
-mod network;
+pub(crate) mod network;
 mod riparian;
 
 use std::{
@@ -28,6 +29,9 @@ use crate::{
 pub(crate) use climate::climate_sample_fast;
 pub use climate::{CLIMATE_CELL_METRES, ClimateDetail, ClimateSample, MoistureRegime};
 pub use county::{CountyRoadSegment, CountyRoadSummary};
+pub use geology::{
+    GEOLOGY_V3_MAX_CM, GeologySample, GeologyShowcaseKind, LithologyKind, WhittakerBiome,
+};
 pub use hydrology::RiverReachV2;
 pub use lakes::{InlandWaterBody, Lake, ShoreSite, WaterBodyKind};
 
@@ -157,6 +161,8 @@ pub struct RegionSummary {
 pub struct RegionAtlas {
     seed: u64,
     pcg_v2: bool,
+    macro_v2: bool,
+    geology_v3: bool,
     settlements: Vec<Settlement>,
     road_links: Vec<RoadLink>,
     road_segments: Vec<(Point, Point, RoadClass)>,
@@ -196,23 +202,62 @@ impl RegionAtlas {
     /// Build a PCG v2 (`v300`) regional atlas with continuous 0–120 m DEM, priority-flood + D∞
     /// hydrology, inland lakes/kettles, aspect/season climate grid, and least-cost A* trunks.
     pub fn new_v2(seed: u64) -> Self {
-        Self::build_v2(seed)
+        Self::build_v2_inner(seed, false, false)
     }
 
-    fn build_v2(seed: u64) -> Self {
-        let eastern = Lake::eastern(seed);
+    /// Build an opt-in `v8e` (`macro_atlas_v2`) regional atlas with fBm fractal Great Lake
+    /// shoreline, 36 glacial/reservoir inland lakes, calmer till-plain DEM with uncapped Shawnee
+    /// ridges (`~245–305 m`), restored floodplain wetlands, seed-varied inset & clustered
+    /// settlements, and weighted Chaikin-smoothed valley/town-following regional highways.
+    pub fn new_macro_v2(seed: u64) -> Self {
+        Self::build_v2_inner(seed, true, false)
+    }
+
+    /// Build a v18 real-geology (`--geology-v3`) regional atlas featuring `0–2,400 m` tectonic
+    /// alpine peaks, 3D rock strata, upwind orographic rain-shadow deserts & redrock badlands,
+    /// terraced river canyons, and 10 live Whittaker biomes. Leaves frozen `v215` bit-identical.
+    pub fn new_geology_v3(seed: u64) -> Self {
+        Self::build_v2_inner(seed, true, true)
+    }
+
+    fn build_v2_inner(seed: u64, macro_v2: bool, geology_v3: bool) -> Self {
+        let eastern = if macro_v2 {
+            Lake::eastern_macro_v2(seed)
+        } else {
+            Lake::eastern(seed)
+        };
         let climate_grid = climate::ClimateGrid::new_v2(seed);
         let hydro = hydrology::HydrologyModel::build(seed, Some(&eastern), |pt| {
             let lake_dist = eastern.shore_distance(pt).saturating_mul(1);
             climate_grid.sample_detail(pt, 150, lake_dist).runoff_factor
         });
         let rivers: Vec<RiverSegment> = hydro.reaches.iter().map(|r| r.segment).collect();
-        let river_reaches_v2 = hydro.reaches.clone();
-        let inland_bodies = hydro.inland_bodies.clone();
+        let mut river_reaches_v2 = hydro.reaches.clone();
+        let mut inland_bodies = hydro.inland_bodies.clone();
+        if macro_v2 {
+            for reach in &mut river_reaches_v2 {
+                if reach.strahler_order >= 2 {
+                    reach.floodplain_margin_m = (reach.floodplain_margin_m + 420).clamp(480, 1_150);
+                } else {
+                    reach.floodplain_margin_m = (reach.floodplain_margin_m + 180).clamp(240, 620);
+                }
+            }
+            let next_id = inland_bodies.iter().map(|b| b.id).max().unwrap_or(0) + 1;
+            let seeded = lakes::seed_macro_inland_lakes(
+                seed,
+                &eastern,
+                &river_reaches_v2,
+                |pt| raw_dem_macro_v2_cm(seed, pt),
+                next_id,
+            );
+            inland_bodies.extend(seeded);
+        }
 
         let mut atlas = Self {
             seed,
             pcg_v2: true,
+            macro_v2,
+            geology_v3,
             settlements: Vec::new(),
             road_links: Vec::new(),
             road_segments: Vec::new(),
@@ -252,8 +297,13 @@ impl RegionAtlas {
                 atlas.bins[bin].inland_bodies.push(index);
             }
         }
-        atlas.settlements = network::settlements(&atlas);
-        atlas.road_links = network::roads_v2(&atlas, &atlas.settlements);
+        if macro_v2 {
+            atlas.settlements = network::settlements_macro_v2(&atlas);
+            atlas.road_links = network::roads_macro_v2(&atlas, &atlas.settlements);
+        } else {
+            atlas.settlements = network::settlements(&atlas);
+            atlas.road_links = network::roads_v2(&atlas, &atlas.settlements);
+        }
         atlas.rebuild_spatial_bins();
         atlas.county_index = county::CountySegmentIndex::build(&atlas);
         atlas
@@ -263,6 +313,8 @@ impl RegionAtlas {
         let mut atlas = Self {
             seed,
             pcg_v2: false,
+            macro_v2: false,
+            geology_v3: false,
             settlements: Vec::new(),
             road_links: Vec::new(),
             road_segments: Vec::new(),
@@ -394,7 +446,36 @@ impl RegionAtlas {
         features_tag: Option<u64>,
         cache_dir: impl AsRef<Path>,
     ) -> Self {
-        let mode_tag = if is_v2 {
+        Self::load_or_build_cached_with_mode(
+            seed,
+            lakes,
+            connect_lakes,
+            is_v2,
+            false,
+            false,
+            version,
+            features_tag,
+            cache_dir,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_or_build_cached_with_mode(
+        seed: u64,
+        lakes: bool,
+        connect_lakes: bool,
+        is_v2: bool,
+        macro_v2: bool,
+        geology_v3: bool,
+        version: u32,
+        features_tag: Option<u64>,
+        cache_dir: impl AsRef<Path>,
+    ) -> Self {
+        let mode_tag = if geology_v3 {
+            5u8
+        } else if macro_v2 {
+            4u8
+        } else if is_v2 {
             3u8
         } else {
             match (lakes, connect_lakes) {
@@ -416,7 +497,11 @@ impl RegionAtlas {
                 }
             }
         }
-        let atlas = if is_v2 {
+        let atlas = if geology_v3 {
+            Self::new_geology_v3(seed)
+        } else if macro_v2 {
+            Self::new_macro_v2(seed)
+        } else if is_v2 {
             Self::new_v2(seed)
         } else {
             Self::build(
@@ -489,7 +574,12 @@ impl RegionAtlas {
         if decompressed.len() as u64 > MAX_ATLAS_PAYLOAD_BYTES {
             return Err("decompressed payload exceeds size cap".into());
         }
-        Self::decode_binary(&decompressed, expected_seed)
+        Self::decode_binary(
+            &decompressed,
+            expected_seed,
+            expected_mode == 4,
+            expected_mode == 5,
+        )
     }
 
     fn save_cached(&self, path: &Path, version: u32, mode_tag: u8) -> std::io::Result<()> {
@@ -630,7 +720,12 @@ impl RegionAtlas {
         out
     }
 
-    fn decode_binary(data: &[u8], seed: u64) -> Result<Self, String> {
+    fn decode_binary(
+        data: &[u8],
+        seed: u64,
+        macro_v2: bool,
+        geology_v3: bool,
+    ) -> Result<Self, String> {
         let mut cur = data;
         fn read_bytes<'a>(cur: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
             if cur.len() < n {
@@ -738,6 +833,7 @@ impl RegionAtlas {
                 west_limit,
                 widths,
                 area_square_metres,
+                fractal_macro: macro_v2,
             });
         }
 
@@ -834,6 +930,8 @@ impl RegionAtlas {
         let mut atlas = Self {
             seed,
             pcg_v2,
+            macro_v2,
+            geology_v3,
             settlements,
             road_links,
             road_segments: Vec::new(),
@@ -862,14 +960,59 @@ impl RegionAtlas {
         self.seed
     }
 
+    pub const fn is_macro_v2(&self) -> bool {
+        self.macro_v2
+    }
+
+    pub const fn is_geology_v3(&self) -> bool {
+        self.geology_v3
+    }
+
+    /// Authoritative maximum DEM elevation in centimetres for this atlas mode.
+    pub const fn dem_max_cm(&self) -> i32 {
+        if self.geology_v3 {
+            geology::GEOLOGY_V3_MAX_CM
+        } else if self.macro_v2 {
+            34_000
+        } else {
+            12_000
+        }
+    }
+
     pub const fn is_pcg_v2(&self) -> bool {
         self.pcg_v2
+    }
+
+    /// Fast spatial-bin road lookup without running DEM, hydrology, or climate evaluation.
+    pub fn has_road_at(&self, point: Point) -> bool {
+        if !Self::contains(point) {
+            return false;
+        }
+        let bin = self.bin(point);
+        bin.roads.iter().any(|&index| {
+            let (from, to, class) = self.road_segments[index];
+            in_corridor(point, from, to, class.half_width_metres())
+        })
     }
 
     /// Long-run climate at a regional metre coordinate. Land use and hydrology are
     /// projected separately. The shared lattice is built on the first valid query.
     pub fn climate_at(&self, point: Point) -> Option<ClimateSample> {
-        Self::contains(point).then(|| self.climate_grid().sample(point))
+        Self::contains(point).then(|| {
+            if self.geology_v3 {
+                let g = geology::sample_geology(self.seed, point);
+                let moisture = (g.moisture_01 * 1000.0).round().clamp(0.0, 1000.0) as u16;
+                let temperature =
+                    ((g.temperature_c + 15.0) * 20.0).round().clamp(0.0, 1000.0) as u16;
+                ClimateSample {
+                    temperature,
+                    moisture,
+                    regime: MoistureRegime::classify(moisture),
+                }
+            } else {
+                self.climate_grid().sample(point)
+            }
+        })
     }
 
     /// P3.4 seasonal, aspect, wind, and lake-moderated climate query (`season_day: 0..365`).
@@ -906,7 +1049,13 @@ impl RegionAtlas {
                 .sample(point)
                 .map_or(0, |s| i32::from(s.elevation_m) * 100);
         }
-        let mut h = raw_dem_cm(self.seed, point);
+        let mut h = if self.geology_v3 {
+            geology::raw_dem_geology_v3_cm(self.seed, point)
+        } else if self.macro_v2 {
+            raw_dem_macro_v2_cm(self.seed, point)
+        } else {
+            raw_dem_cm(self.seed, point)
+        };
         // Sculpt smooth inland lakes/kettles.
         let bin = self.bin(point);
         for &idx in &bin.inland_bodies {
@@ -929,9 +1078,14 @@ impl RegionAtlas {
                 segment_distance_and_t(point, reach.segment.from, reach.segment.to)
                 && dist <= valley_half
             {
-                let stage_cm = (f64::from(reach.start_stage_cm)
+                let raw_stage = (f64::from(reach.start_stage_cm)
                     + f64::from(reach.end_stage_cm - reach.start_stage_cm) * t)
                     .round() as i32;
+                let stage_cm = if self.macro_v2 {
+                    (raw_stage + 11_200).clamp(h.saturating_sub(1_150), h)
+                } else {
+                    raw_stage
+                };
                 if dist <= hw {
                     h = h.min(stage_cm.saturating_sub(60).max(0));
                 } else {
@@ -956,7 +1110,7 @@ impl RegionAtlas {
                 h = (f64::from(shore_cm) + f64::from(h - shore_cm) * smooth).round() as i32;
             }
         }
-        h.clamp(0, 12_000)
+        h.clamp(0, self.dem_max_cm())
     }
 
     /// Terrain slope magnitude in permille (`Δcm / 100cm * 1000 / span`).
@@ -1296,20 +1450,68 @@ impl RegionAtlas {
             let climate_sample = self.climate_grid().sample(point);
             let land_use = if water == Water::Channel {
                 LandUse::Water
-            } else if let Some(settlement) = settlement {
-                settlement_land(point, settlement)
+            } else if let Some(settlement) = settlement
+                && (!self.macro_v2
+                    || distance_squared(point, settlement.center)
+                        <= i64::from(warped_settlement_radius_m(self.seed, settlement, point))
+                            .pow(2))
+            {
+                settlement_land_macro(self.seed, self.macro_v2, point, settlement)
             } else if self.lakes.iter().any(|lake| lake.bank_at(point))
                 || self.inland_body_bank_at(point).is_some()
             {
                 LandUse::Wetland
+            } else if self.geology_v3 {
+                match geology::sample_geology(self.seed, point).biome {
+                    geology::WhittakerBiome::AlpineGlacier => LandUse::Pasture,
+                    geology::WhittakerBiome::SubalpineConifer
+                    | geology::WhittakerBiome::MontanePine
+                    | geology::WhittakerBiome::TemperateBroadleaf => LandUse::Woodland,
+                    geology::WhittakerBiome::RiparianBottomland
+                    | geology::WhittakerBiome::CoastalHeath => LandUse::Wetland,
+                    geology::WhittakerBiome::SandDesert
+                    | geology::WhittakerBiome::RedrockBadlands => LandUse::Wetland,
+                    geology::WhittakerBiome::AridSteppe
+                    | geology::WhittakerBiome::PrairieSavanna => LandUse::Pasture,
+                }
+            } else if self.macro_v2 {
+                countryside_macro_v2(self.seed, point, elevation_m, water, &climate_sample)
             } else {
                 countryside_with_climate(self.seed, point, elevation_m, water, &climate_sample)
             };
+            let cliff_min_cm = if self.geology_v3 {
+                26_000
+            } else if self.macro_v2 {
+                19_000
+            } else {
+                3_800
+            };
             let terrain = if road.is_some() {
                 Terrain::Road
+            } else if self.geology_v3 && water == Water::Dry && settlement.is_none() {
+                let g = geology::sample_geology(self.seed, point);
+                if elev_cm > cliff_min_cm
+                    && self.terrain_slope_permille(point) >= ROCK_CLIFF_SLOPE_PERMILLE
+                {
+                    Terrain::Rock
+                } else if matches!(
+                    g.biome,
+                    geology::WhittakerBiome::AlpineGlacier
+                        | geology::WhittakerBiome::RedrockBadlands
+                        | geology::WhittakerBiome::SandDesert
+                ) {
+                    Terrain::Sand
+                } else {
+                    match land_use {
+                        LandUse::Water => Terrain::Water,
+                        LandUse::Woodland => Terrain::Forest,
+                        LandUse::Wetland => Terrain::Sand,
+                        _ => Terrain::Grass,
+                    }
+                }
             } else if water == Water::Dry
                 && settlement.is_none()
-                && elev_cm > 3_800
+                && elev_cm > cliff_min_cm
                 && self.terrain_slope_permille(point) >= ROCK_CLIFF_SLOPE_PERMILLE
             {
                 Terrain::Rock
@@ -1433,6 +1635,12 @@ impl RegionAtlas {
         }
         if floodplain.is_some() {
             (Water::Floodplain, floodplain)
+        } else if self.geology_v3 {
+            match geology::canyon_water_class(self.seed, point) {
+                2 => (Water::Channel, None),
+                1 => (Water::Floodplain, None),
+                _ => (Water::Dry, None),
+            }
         } else {
             (Water::Dry, None)
         }
@@ -1483,6 +1691,60 @@ pub(crate) fn raw_dem_cm(seed: u64, point: Point) -> i32 {
     (total_m * 100.0).round().clamp(0.0, 12_000.0) as i32
 }
 
+/// Calmer `v8e` (`macro_atlas_v2`) glacial till-plain DEM (`0..=34_000` cm = 0–340 m):
+/// suppresses isotropic crinkled mid-frequency wobble on gentle northern/central plains while
+/// raising directional southern Shawnee ridge escarpments smoothly to `~255–315 m`.
+pub(crate) fn raw_dem_macro_v2_cm(seed: u64, point: Point) -> i32 {
+    let lat_norm = (f64::from(point.y - REGION_MIN_Y) / f64::from(REGION_HEIGHT)).clamp(0.0, 1.0);
+    let macro_n = smooth_noise_01(seed, DEM_TILT, point, 64_000);
+    let swell_n = smooth_noise_01(seed, DEM_TILT ^ 0x4201, point, 26_000) - 0.5;
+    let base_m = 132.0 + macro_n * 30.0 + swell_n * 11.0 + lat_norm * 16.0;
+
+    // Southern Shawnee Hills escarpment (anisotropic WSW-ENE strike, surging cleanly past 250 m).
+    let strike_pt = Point::new(point.x / 2 + point.y / 6, point.y - point.x / 5);
+    let south_mask = ((lat_norm - 0.52) / 0.44).clamp(0.0, 1.0);
+    let south_curve = south_mask * south_mask * (3.0 - 2.0 * south_mask);
+    let ridge_raw = smooth_noise_01(seed, DEM_SHAWNEE, strike_pt, 14_500);
+    let ridge_sub = smooth_noise_01(seed, DEM_SHAWNEE ^ 0x2088, strike_pt, 6_800);
+    let ridged = 1.0 - (2.0 * ridge_raw - 1.0).abs();
+    let ridged_sub = 1.0 - (2.0 * ridge_sub - 1.0).abs();
+    let shawnee_m = (ridged * ridged * 102.0 + ridged_sub * ridged_sub * 32.0) * south_curve;
+
+    // Gentle attenuated glacial undulation on flat till plains (~0.25x legacy isotropic wobble).
+    let relief_gain = 0.24 + 0.65 * south_curve;
+    let glacial_n = smooth_noise_01(seed, DEM_GLACIAL, point, 4_800) - 0.5;
+    let detail_n = smooth_noise_01(seed, DEM_DETAIL, point, 640) - 0.5;
+    let total_m =
+        base_m + shawnee_m + glacial_n * (12.0 * relief_gain) + detail_n * (3.2 * relief_gain);
+    (total_m * 100.0).round().clamp(0.0, 34_000.0) as i32
+}
+
+fn countryside_macro_v2(
+    seed: u64,
+    point: Point,
+    elevation_m: u16,
+    water: Water,
+    c: &ClimateSample,
+) -> LandUse {
+    let cover = noise(seed, FIELD, point, 3_600);
+    let moist = i32::from(c.moisture);
+    let temp = i32::from(c.temperature);
+    let lat_norm = (f64::from(point.y - REGION_MIN_Y) / f64::from(REGION_HEIGHT)).clamp(0.0, 1.0);
+    // Broad river floodplain terraces recover ~1.5-2.8% wetland share.
+    if water == Water::Floodplain && (moist > 340 || cover > 118) {
+        LandUse::Wetland
+    } else if (elevation_m > 192 && cover > 84)
+        || (lat_norm > 0.66 && cover > 112)
+        || moist + (1000 - temp) / 3 + cover * 2 > 1_140
+    {
+        LandUse::Woodland
+    } else if cover < 68 || moist < 365 {
+        LandUse::Pasture
+    } else {
+        LandUse::Cropland
+    }
+}
+
 /// Continuous quintic-interpolated value noise in `[0.0, 1.0]`.
 fn smooth_noise_01(seed: u64, salt: u64, point: Point, scale: i32) -> f64 {
     let scale = scale.max(1);
@@ -1517,6 +1779,52 @@ fn segment_distance_and_t(point: Point, from: Point, to: Point) -> Option<(i32, 
     let cy = f64::from(from.y) + dy * t;
     let dist = ((f64::from(point.x) - cx).hypot(f64::from(point.y) - cy)).round() as i32;
     Some((dist, t))
+}
+
+/// Smooth angularly and noise-warped effective sprawl radius strictly inside `[0.50, 1.00]`
+/// of `settlement.radius` for `macro_atlas_v2`, replacing compass-circle halos on `Z2`/`Z3`
+/// without spilling past the settlement spatial-bin indexing radius.
+pub fn warped_settlement_radius_m(seed: u64, settlement: Settlement, point: Point) -> i32 {
+    if settlement.radius <= 600 {
+        return settlement.radius;
+    }
+    let dx = f64::from(point.x - settlement.center.x);
+    let dy = f64::from(point.y - settlement.center.y);
+    let ang = dy.atan2(dx);
+    let h = sample(seed, 0x5572_6261_u64, settlement.id as i32, 17);
+    let p1 = ((h & 0xffff) as f64 / 65_535.0) * std::f64::consts::TAU;
+    let p2 = (((h >> 16) & 0xffff) as f64 / 65_535.0) * std::f64::consts::TAU;
+    let p3 = (((h >> 32) & 0xffff) as f64 / 65_535.0) * std::f64::consts::TAU;
+    let lobes = 0.14 * (2.0 * ang + p1).sin()
+        + 0.10 * (3.0 * ang + p2).sin()
+        + 0.05 * (5.0 * ang + p3).sin();
+    let n_scale = (settlement.radius / 3).clamp(1_200, 4_200);
+    let n = f64::from(noise(seed, 0x5572_6262_u64, point, n_scale)) / 255.0 - 0.5;
+    let factor = (0.78 + lobes + n * 0.24).clamp(0.50, 1.0);
+    (f64::from(settlement.radius) * factor).round() as i32
+}
+
+fn settlement_land_macro(
+    seed: u64,
+    macro_v2: bool,
+    point: Point,
+    settlement: Settlement,
+) -> LandUse {
+    if !macro_v2 {
+        return settlement_land(point, settlement);
+    }
+    let eff = warped_settlement_radius_m(seed, settlement, point);
+    let core = match settlement.kind {
+        SettlementKind::Metro => eff / 3,
+        SettlementKind::Regional => eff / 4,
+        SettlementKind::Town => return LandUse::Town,
+        SettlementKind::Village => return LandUse::Village,
+    };
+    if distance_squared(point, settlement.center) <= i64::from(core).pow(2) {
+        LandUse::Urban
+    } else {
+        LandUse::Suburban
+    }
 }
 
 fn settlement_land(point: Point, settlement: Settlement) -> LandUse {

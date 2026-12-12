@@ -546,6 +546,13 @@ impl Sandbox {
                 people.push(attendant);
             }
         }
+        for resident in &mut people {
+            crate::urban_demographics::hydrate_resident_from_agent(
+                resident,
+                &self.agents,
+                &self.households,
+            );
+        }
         people
     }
 

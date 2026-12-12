@@ -171,7 +171,8 @@ fn yaw_from_facing(facing: u8) -> f32 {
 
 fn minute_abs_now(world: &Sandbox) -> f64 {
     let clock = world.world_clock();
-    f64::from(clock.day_of_year) * 1440.0
+    f64::from(clock.year.saturating_sub(1)) * 365.0 * 1440.0
+        + f64::from(clock.day_of_year) * 1440.0
         + f64::from(clock.minute_of_day)
         + f64::from(world.tick_fraction().clamp(0.0, 0.999))
 }
@@ -224,6 +225,7 @@ fn find_inside_adjacent(world: &Sandbox, building_id: Point, door: Point) -> Opt
 
 /// Checks if a tile sits directly in the south-east (`+x, +z`) camera occlusion shadow
 /// of a building exterior (`CAMERA_OFFSET = (36, 43, 40)`).
+#[allow(dead_code)]
 fn camera_occluded_by_building(world: &Sandbox, p: Point) -> bool {
     if world.worldgen().building_id_at(p).is_some() {
         return false;
@@ -264,14 +266,14 @@ fn plan_weighted_route(
     let active_bldg_id = world.active_building_plan().map(|p| p.id);
     let goal_bldg_id = world.worldgen().building_id_at(goal);
     let indoor = active_bldg_id.is_some() && active_bldg_id == goal_bldg_id;
-    let max_expand: usize = if indoor { 4_000 } else { 42_000 };
+    let max_expand: usize = if indoor { 1_800 } else { 2_800 };
 
     let mut heap: BinaryHeap<Reverse<(u32, u32, i32, i32)>> = BinaryHeap::new();
     let mut g_cost: FxHashMap<Point, u32> = FxHashMap::default();
     let mut parent: FxHashMap<Point, Point> = FxHashMap::default();
 
     g_cost.insert(from, 0);
-    heap.push(Reverse((manhattan(from, goal) * 10, 0, from.x, from.y)));
+    heap.push(Reverse((manhattan(from, goal) * 16, 0, from.x, from.y)));
 
     let mut expanded = 0_usize;
     let mut best_close = (manhattan(from, goal), from);
@@ -298,9 +300,12 @@ fn plan_weighted_route(
             if !passable_with_doors(world, cur, next) {
                 continue;
             }
-            // Never cut through unrelated third-party buildings while walking outdoors,
-            // while always permitting traversal inside the current or target building.
+            // Indoor routes must NEVER detour out the front door into the street.
+            // Outdoor routes must NEVER cut through unrelated third-party buildings.
             let next_bldg = world.worldgen().building_id_at(next);
+            if indoor && next_bldg != active_bldg_id {
+                continue;
+            }
             let allowed_bldg =
                 next_bldg.is_some() && (next_bldg == active_bldg_id || next_bldg == goal_bldg_id);
             let near_endpoints = manhattan(next, from) <= 4 || manhattan(next, goal) <= 4;
@@ -311,39 +316,24 @@ fn plan_weighted_route(
             let mut step_w = match t.terrain {
                 Terrain::Floor => 10_u32,
                 Terrain::Pavement => 10,
-                Terrain::Road | Terrain::Bridge => 17,
-                Terrain::Sand => 22,
+                Terrain::Road | Terrain::Bridge => 15,
+                Terrain::Sand => 20,
                 Terrain::Grass => {
                     if meander {
                         12
                     } else {
-                        30
+                        26
                     }
                 }
                 Terrain::Forest => {
                     if meander {
                         12
                     } else {
-                        40
+                        34
                     }
                 }
-                _ => 28,
+                _ => 26,
             };
-            if !indoor && !near_endpoints {
-                if camera_occluded_by_building(world, next) {
-                    step_w += 65;
-                } else if [(-2, 0), (2, 0), (0, -2), (0, 2)]
-                    .into_iter()
-                    .any(|(ox, oy)| {
-                        world
-                            .worldgen()
-                            .building_id_at(Point::new(next.x + ox, next.y + oy))
-                            .is_some()
-                    })
-                {
-                    step_w += 18;
-                }
-            }
             if let Some(vis) = visited_penalty
                 && vis.contains(&next)
                 && next != goal
@@ -367,7 +357,7 @@ fn plan_weighted_route(
             if ng < *g_cost.get(&next).unwrap_or(&u32::MAX) {
                 g_cost.insert(next, ng);
                 parent.insert(next, cur);
-                let h = manhattan(next, goal) * 10;
+                let h = manhattan(next, goal) * 16;
                 heap.push(Reverse((ng.saturating_add(h), ng, next.x, next.y)));
             }
         }
@@ -805,24 +795,52 @@ impl FullDayState {
                 });
             }
 
-            let work_hint = self.bus.map_or(anchor, |b| b.stop1_dest);
-            self.work_venue =
-                find_venue(world, home_id, anchor, BuildingKind::Civic, work_hint, 220).or_else(
-                    || {
-                        find_venue(
-                            world,
-                            home_id,
-                            anchor,
-                            BuildingKind::Workshop,
-                            work_hint,
-                            220,
-                        )
-                    },
-                );
-
             let shop_hint = self.bus.map_or(anchor, |b| b.stop0_board);
             self.shop_venue =
                 find_venue(world, home_id, anchor, BuildingKind::Shop, shop_hint, 240);
+
+            let work_hint = self.bus.map_or(anchor, |b| b.stop1_dest);
+            let shop_id = self.shop_venue.map(|v| v.id);
+            self.work_venue = [
+                BuildingKind::Civic,
+                BuildingKind::Workshop,
+                BuildingKind::Hospital,
+                BuildingKind::Hotel,
+                BuildingKind::Motel,
+            ]
+            .into_iter()
+            .find_map(|kind| {
+                find_venue(world, home_id, anchor, kind, work_hint, 220)
+                    .filter(|v| Some(v.id) != shop_id)
+            });
+
+            // Position the resident beside the real L0 bedroom mattress before Frame 1 so
+            // Stage 0 calls `rest_on_bed` honestly on the bed (never sleeping on the kitchen floor!).
+            if let Some(bed) = self.bed
+                && let Some(route) =
+                    plan_weighted_route(world, world.player(), bed.stand, None, false)
+            {
+                for next in route {
+                    let cur = world.player();
+                    if world.interaction_feature_between(cur, next) == Some(Feature::Door)
+                        && !world.can_step_between(cur, next)
+                    {
+                        let _ = world.interact(next);
+                    }
+                    if !world.step(next.x - cur.x, next.y - cur.y) {
+                        break;
+                    }
+                }
+            }
+
+            eprintln!(
+                "[full-day] init home={:?} bed={} bus={} work={:?} shop={:?}",
+                home_id,
+                self.bed.is_some(),
+                self.bus.is_some(),
+                self.work_venue.map(|v| v.door),
+                self.shop_venue.map(|v| v.door),
+            );
 
             telemetry.push_event(
                 "init_home",
@@ -1006,7 +1024,11 @@ impl FullDayState {
         meander: bool,
     ) -> bool {
         let p = exp.world.player();
-        motion.smooth_walk_mps = Some(WALK_RENDER_MPS);
+        motion.smooth_walk_mps = Some(if exp.world.active_building_plan().is_none() {
+            2.15
+        } else {
+            WALK_RENDER_MPS
+        });
         motion.seated_pose = None;
         motion.standing_facing = None;
         motion.standing_offset = Vec3::ZERO;
@@ -1029,13 +1051,16 @@ impl FullDayState {
             if let Some(path) = plan_weighted_route(&exp.world, p, goal, visited_pen, meander) {
                 self.route = path;
             } else {
-                self.stall_timer += dt;
+                // Back off replanning on unreachable goals so we never burn 12k A* expansions/frame.
+                self.step_timer = 1.5;
+                self.stall_timer += 1.5;
                 return false;
             }
         }
         if let Some(&next) = self.route.front() {
             if manhattan(p, next) != 1 {
                 self.route.clear();
+                self.step_timer = 0.5;
                 return false;
             }
             if exp.world.interaction_feature_between(p, next) == Some(Feature::Door)
@@ -1046,6 +1071,7 @@ impl FullDayState {
                     self.step_timer = 0.30;
                 } else {
                     self.route.clear();
+                    self.step_timer = 0.6;
                 }
                 return false;
             }
@@ -1053,28 +1079,35 @@ impl FullDayState {
                 exp.path.push_back(next);
                 self.route.pop_front();
                 motion.lookahead_tile = self.route.front().copied();
-                self.step_timer = WALK_STEP_INTERVAL_S;
+                let outdoors = exp.world.active_building_plan().is_none();
+                self.step_timer = if outdoors { 0.46 } else { WALK_STEP_INTERVAL_S };
                 self.stall_timer = 0.0;
             } else {
                 self.route.clear();
+                self.step_timer = 0.6;
                 self.stall_timer += dt;
             }
         }
         false
     }
 
-    fn advance(&mut self, telemetry: &mut ShowcaseTelemetry, name: &str) {
-        self.stage += 1;
+    fn advance_to(&mut self, next_stage: usize, telemetry: &mut ShowcaseTelemetry, name: &str) {
+        self.stage = next_stage;
         self.stage_t = 0.0;
         self.entered = false;
         self.sub_flags = 0;
         self.stall_timer = 0.0;
         self.route.clear();
         telemetry.custom_seated = false;
+        eprintln!("[full-day] stage={} name={}", self.stage, name);
         telemetry.push_event(
             "stage",
             serde_json::json!({ "stage": self.stage, "name": name }),
         );
+    }
+
+    fn advance(&mut self, telemetry: &mut ShowcaseTelemetry, name: &str) {
+        self.advance_to(self.stage + 1, telemetry, name);
     }
 }
 
@@ -1093,7 +1126,11 @@ pub(super) fn drive_full_day(
     s.stage_t += dt;
     let first = !s.entered;
     s.entered = true;
-    motion.smooth_walk_mps = Some(WALK_RENDER_MPS);
+    motion.smooth_walk_mps = Some(if exp.world.active_building_plan().is_none() {
+        2.15
+    } else {
+        WALK_RENDER_MPS
+    });
     hud.routine_stage_hint = Some(match s.stage {
         0..=4 => sandbox_world::routines::chains::LifeCycleStage::MorningWakeUpHygiene,
         5..=12 => sandbox_world::routines::chains::LifeCycleStage::BreakfastAndMedia,
@@ -1110,23 +1147,37 @@ pub(super) fn drive_full_day(
             telemetry.set_timelapse(1.0, "");
             ease_zoom(exp, 0.44, dt);
             if first {
-                if let Some(bed) = s.bed {
-                    let _ = exp.world.rest_on_bed(bed.fixture);
+                let on_bed = s.bed.is_some_and(|bed| exp.world.rest_on_bed(bed.fixture));
+                if on_bed {
+                    exp.world.start_player_routine_step(
+                        AtomicKind::Sleep,
+                        MediaChannel::None,
+                        ClothingState::Sleepwear,
+                    );
+                    let hh = clock_tag(&exp.world);
+                    exp.status = "Sleeping in bed before morning alarm".into();
+                    hud.push_banner(
+                        format!("{hh} | DAY 1 DAWN - WAKING IN BED"),
+                        "Resting on the bedroom mattress - alarm rings to start a full 24-hour day.",
+                        3.6,
+                    );
+                } else {
+                    s.sub_flags = 1;
+                    exp.world.start_player_routine_step(
+                        AtomicKind::WakeUp,
+                        MediaChannel::None,
+                        ClothingState::Sleepwear,
+                    );
+                    let hh = clock_tag(&exp.world);
+                    exp.status = "Waking up at Day 1 dawn".into();
+                    hud.push_banner(
+                        format!("{hh} | DAY 1 DAWN - MORNING WAKE-UP"),
+                        "Stretching awake at 06:00 to begin a continuous 24-hour day.",
+                        3.4,
+                    );
                 }
-                exp.world.start_player_routine_step(
-                    AtomicKind::Sleep,
-                    MediaChannel::None,
-                    ClothingState::Sleepwear,
-                );
-                let hh = clock_tag(&exp.world);
-                exp.status = "Sleeping in bed before morning alarm".into();
-                hud.push_banner(
-                    format!("{hh} | DAY 1 DAWN - WAKING IN BED"),
-                    "Resting on the bedroom mattress - alarm rings to start a full 24-hour day.",
-                    4.2,
-                );
             }
-            if s.sub_flags == 0 && s.stage_t >= 2.8 {
+            if s.sub_flags == 0 && s.stage_t >= 2.2 {
                 s.sub_flags = 1;
                 let _ = exp.world.leave_bed();
                 exp.world.start_player_routine_step(
@@ -1139,10 +1190,10 @@ pub(super) fn drive_full_day(
                 hud.push_banner(
                     format!("{hh} | ALARM - WAKING UP"),
                     "Stepping out of bed and stretching awake.",
-                    3.0,
+                    2.6,
                 );
             }
-            if s.stage_t >= 5.6 {
+            if s.stage_t >= 4.0 {
                 clear_atomic(&mut exp.world);
                 let _ = exp.world.leave_bed();
                 s.advance(telemetry, "walk_toilet");
@@ -1153,11 +1204,11 @@ pub(super) fn drive_full_day(
             ease_zoom(exp, 0.50, dt);
             hud.activity_hint = Some("Walking to bathroom".into());
             if let Some(toilet) = s.toilet {
-                if s.walk_to(exp, motion, dt, toilet.stand, 0, None, false) || s.stage_t >= 26.0 {
+                if s.walk_to(exp, motion, dt, toilet.stand, 0, None, false) || s.stage_t >= 22.0 {
                     s.advance(telemetry, "use_toilet");
                 }
             } else {
-                s.advance(telemetry, "walk_shower");
+                s.advance_to(3, telemetry, "walk_shower");
             }
         }
         // Stage 2: Use real Toilet inside RoomKind::Bath.
@@ -1184,10 +1235,10 @@ pub(super) fn drive_full_day(
                 hud.push_banner(
                     format!("{hh} | MORNING HYGIENE - TOILET"),
                     "Using the real bathroom toilet fixture.",
-                    3.2,
+                    2.6,
                 );
             }
-            if s.stage_t >= 3.6 {
+            if s.stage_t >= 2.8 {
                 clear_atomic(&mut exp.world);
                 motion.standing_facing = None;
                 motion.standing_offset = Vec3::ZERO;
@@ -1203,7 +1254,7 @@ pub(super) fn drive_full_day(
                     s.advance(telemetry, "take_shower");
                 }
             } else {
-                s.advance(telemetry, "walk_kitchen");
+                s.advance_to(5, telemetry, "walk_kitchen");
             }
         }
         // Stage 4: Warm shower inside BathShower beside real Shower + ShowerScreen.
@@ -1233,10 +1284,10 @@ pub(super) fn drive_full_day(
                 hud.push_banner(
                     format!("{hh} | WARM SHOWER"),
                     "Showering inside the glass enclosure as hygiene restores.",
-                    4.6,
+                    3.4,
                 );
             }
-            if s.stage_t >= 5.2 {
+            if s.stage_t >= 3.6 {
                 clear_atomic(&mut exp.world);
                 motion.standing_facing = None;
                 motion.standing_offset = Vec3::ZERO;
@@ -1284,7 +1335,7 @@ pub(super) fn drive_full_day(
                     3.8,
                 );
             }
-            if s.stage_t >= 4.2 {
+            if s.stage_t >= 3.0 {
                 s.advance(telemetry, "coffee_moka");
             }
         }
@@ -1307,10 +1358,10 @@ pub(super) fn drive_full_day(
                 hud.push_banner(
                     format!("{hh} | STOVETOP MOKA POT"),
                     "Pouring espresso from the aluminum moka pot into a warm mug.",
-                    3.8,
+                    2.8,
                 );
             }
-            if s.stage_t >= 4.2 {
+            if s.stage_t >= 3.0 {
                 s.advance(telemetry, "cook_breakfast");
             }
         }
@@ -1333,10 +1384,10 @@ pub(super) fn drive_full_day(
                 hud.push_banner(
                     format!("{hh} | COOKING BREAKFAST"),
                     "Frying sunny-side egg & crispy bacon at the counter with Jazz radio.",
-                    4.4,
+                    3.2,
                 );
             }
-            if s.stage_t >= 4.8 {
+            if s.stage_t >= 3.4 {
                 clear_atomic(&mut exp.world);
                 motion.standing_facing = None;
                 s.advance(telemetry, "walk_table");
@@ -1376,7 +1427,7 @@ pub(super) fn drive_full_day(
                     5.0,
                 );
             }
-            if s.stage_t >= 5.6 {
+            if s.stage_t >= 3.8 {
                 clear_atomic(&mut exp.world);
                 motion.seated_pose = None;
                 telemetry.custom_seated = false;
@@ -1391,7 +1442,7 @@ pub(super) fn drive_full_day(
                 exp.status = "Walking to living room television".into();
             }
             if let Some(tv_st) = s.tv_stand {
-                if s.walk_to(exp, motion, dt, tv_st, 0, None, false) || s.stage_t >= 16.0 {
+                if s.walk_to(exp, motion, dt, tv_st, 0, None, false) || s.stage_t >= 14.0 {
                     if let Some(tv_pt) = s.tv_point
                         && manhattan(exp.world.player(), tv_pt) == 1
                         && !s.tv_powered
@@ -1409,7 +1460,7 @@ pub(super) fn drive_full_day(
                 }
             } else {
                 mark_completed_up_to(&mut exp.world, 2);
-                s.advance(telemetry, "change_clothes");
+                s.advance_to(13, telemetry, "change_clothes");
             }
         }
         // Stage 12: Sit on the real Living Room Sofa facing the live Television!
@@ -1426,7 +1477,7 @@ pub(super) fn drive_full_day(
                         hud.push_banner(
                             format!("{hh} | LIVING ROOM - WATCHING TV"),
                             "Seated on the sofa watching live local television before work.",
-                            4.0,
+                            3.0,
                         );
                         exp.world.start_player_routine_step(
                             AtomicKind::DrinkTea,
@@ -1435,19 +1486,19 @@ pub(super) fn drive_full_day(
                         );
                     }
                 } else {
-                    s.advance(telemetry, "change_clothes");
+                    s.advance_to(13, telemetry, "change_clothes");
                 }
             } else {
                 if let Some(sofa) = s.sofa_stand {
                     motion.seated_pose = Some(seat_pose_for(sofa, s.tv_point, exp.world.player()));
                     telemetry.custom_seated = true;
                 }
-                if s.stage_t >= 4.4 {
+                if s.stage_t >= 3.2 {
                     clear_atomic(&mut exp.world);
                     motion.seated_pose = None;
                     telemetry.custom_seated = false;
                     mark_completed_up_to(&mut exp.world, 2);
-                    s.advance(telemetry, "change_clothes");
+                    s.advance_to(13, telemetry, "change_clothes");
                 }
             }
         }
@@ -1499,7 +1550,7 @@ pub(super) fn drive_full_day(
             } else {
                 ease_zoom(exp, 0.44, dt);
                 hud.activity_hint = None;
-                if s.stage_t >= 3.4 {
+                if s.stage_t >= 2.8 {
                     clear_atomic(&mut exp.world);
                     s.advance(telemetry, "walk_bus_stop");
                 }
@@ -1508,7 +1559,11 @@ pub(super) fn drive_full_day(
         // Stage 14: Exit front door first, then walk at ~1.4 m/s along sidewalks to BusLoop Stop 0!
         14 => {
             ease_zoom(exp, 0.72, dt);
-            hud.activity_hint = Some("Walking to bus stop".into());
+            hud.activity_hint = Some(if s.bus.is_some() {
+                "Walking to bus stop".into()
+            } else {
+                "Leaving home for town".into()
+            });
             let outdoors = exp.world.active_building_plan().is_none();
             if outdoors && s.sub_flags == 1 {
                 telemetry.set_timelapse(4.0, "Walk to bus stop (1.4 m/s)");
@@ -1516,38 +1571,45 @@ pub(super) fn drive_full_day(
                 telemetry.set_timelapse(1.0, "");
             }
             if first {
-                exp.status = "Walking to local shuttle stop".into();
+                exp.status = "Leaving home for morning commute".into();
                 let hh = clock_tag(&exp.world);
                 hud.push_banner(
-                    format!("{hh} | LEAVING HOME FOR BUS STOP"),
-                    "Stepping outside (pack equipped) and following sidewalks at 1.4 m/s.",
-                    4.5,
+                    format!("{hh} | LEAVING HOME FOR COMMUTE"),
+                    "Stepping out the front door onto neighborhood sidewalks at 1.4 m/s.",
+                    4.0,
                 );
                 if outdoors {
                     s.sub_flags = 1;
                 }
             }
-            if let Some(bus) = s.bus {
-                if s.sub_flags == 0 {
-                    if let Some(hout) = s.home_outside {
-                        if s.walk_to(exp, motion, dt, hout, 0, None, false) && outdoors {
-                            s.sub_flags = 1;
-                        }
-                    } else {
+            if s.sub_flags == 0 {
+                if let Some(hout) = s.home_outside {
+                    if (s.walk_to(exp, motion, dt, hout, 0, None, false) && outdoors)
+                        || s.stage_t >= 18.0
+                    {
                         s.sub_flags = 1;
                     }
-                } else if s.walk_to(exp, motion, dt, bus.stop0_board, 0, None, false) {
+                } else {
+                    s.sub_flags = 1;
+                }
+                if s.sub_flags == 0 {
+                    return;
+                }
+            }
+            if let Some(bus) = s.bus {
+                if s.walk_to(exp, motion, dt, bus.stop0_board, 0, None, false) {
                     telemetry.set_timelapse(1.0, "");
                     s.advance(telemetry, "wait_for_bus");
                     return;
                 }
-                if s.stage_t >= 115.0 {
+                if s.stage_t >= 48.0 {
                     telemetry.set_timelapse(1.0, "");
                     s.advance(telemetry, "wait_for_bus");
                 }
             } else {
                 telemetry.set_timelapse(1.0, "");
-                s.advance(telemetry, "walk_work_venue");
+                mark_completed_up_to(&mut exp.world, 3);
+                s.advance_to(17, telemetry, "walk_work_venue");
             }
         }
         // Stage 15: Wait at the real sheltered bus stop w/ paperback -> headphones -> handheld until shuttle arrives!
@@ -1633,10 +1695,10 @@ pub(super) fn drive_full_day(
                     }
                 }
             }
-            if s.stage_t >= 28.0 {
+            if s.stage_t >= 18.0 {
                 clear_atomic(&mut exp.world);
                 exp.world.set_time_scale(TimeScale::X1);
-                s.advance(telemetry, "walk_work_venue");
+                s.advance_to(17, telemetry, "walk_work_venue");
             }
         }
         // Stage 16: Real Bus Ride across the 358 m town loop until berthed at Stop 1!
@@ -1722,13 +1784,14 @@ pub(super) fn drive_full_day(
                     s.advance(telemetry, "work_morning");
                     return;
                 }
-                if s.stage_t >= 55.0 {
+                if s.stage_t >= 45.0 {
                     telemetry.set_timelapse(1.0, "");
                     s.work_chair = find_chair_near_table(&exp.world, None).map(|(c, _)| c);
                     s.advance(telemetry, "work_morning");
                 }
             } else {
-                s.advance(telemetry, "walk_shop");
+                mark_completed_up_to(&mut exp.world, 4);
+                s.advance_to(21, telemetry, "walk_shop");
             }
         }
         // Stage 18: Morning shift (clock in, clipboard duties, coworker chat & local rumor).
@@ -1746,23 +1809,23 @@ pub(super) fn drive_full_day(
                 let hh = clock_tag(&exp.world);
                 hud.push_banner(
                     format!("{hh} | WORKDAY - SHIFT STARTED"),
-                    "Checking floor duties with clipboard & pen inside the Civic building.",
-                    4.2,
+                    "Checking floor duties with clipboard & pen inside the workplace.",
+                    3.6,
                 );
             }
             if s.sub_flags & 1 == 0
-                && s.stage_t >= 2.2
+                && s.stage_t >= 1.6
                 && trigger_dialogue(exp, hud, DialogueAction::Converse, "COWORKER CHAT")
             {
                 s.sub_flags |= 1;
             }
             if s.sub_flags & 2 == 0
-                && s.stage_t >= 6.0
+                && s.stage_t >= 4.2
                 && trigger_dialogue(exp, hud, DialogueAction::AskRumors, "LOCAL RUMOR")
             {
                 s.sub_flags |= 2;
             }
-            if s.stage_t >= 9.0 {
+            if s.stage_t >= 6.5 {
                 clear_atomic(&mut exp.world);
                 s.advance(telemetry, "work_break_lunch");
             }
@@ -1860,7 +1923,7 @@ pub(super) fn drive_full_day(
                     4.0,
                 );
             }
-            if cur_abs < target_abs && s.stage_t < 16.0 {
+            if cur_abs < target_abs && s.stage_t < 10.5 {
                 exp.world.set_time_scale(TimeScale::X16);
                 telemetry.set_timelapse(2.0, "Afternoon shift");
             } else {
@@ -1873,9 +1936,9 @@ pub(super) fn drive_full_day(
                 s.advance(telemetry, "walk_shop");
             }
         }
-        // Stage 21: Exit workplace first, then walk along sidewalks at ~1.4 m/s to the real Shop!
+        // Stage 21: Exit workplace first, then walk along sidewalks to the real Shop!
         21 => {
-            exp.world.set_time_scale(TimeScale::X1);
+            exp.world.set_time_scale(TimeScale::X4);
             ease_zoom(exp, 0.74, dt);
             hud.activity_hint = Some("Walking to local shop".into());
             let outdoors = exp.world.active_building_plan().is_none();
@@ -1890,7 +1953,7 @@ pub(super) fn drive_full_day(
                 hud.push_banner(
                     format!("{hh} | OFF WORK - WALKING TO SHOP"),
                     "Clocked out in everyday clothes and walking to the neighborhood shop.",
-                    4.2,
+                    3.8,
                 );
                 if outdoors {
                     s.sub_flags = 1;
@@ -1898,8 +1961,10 @@ pub(super) fn drive_full_day(
             }
             if let Some(shop) = s.shop_venue {
                 if s.sub_flags == 0 {
-                    if let Some(wout) = s.work_venue.map(|v| v.outside) {
-                        if s.walk_to(exp, motion, dt, wout, 0, None, false) && outdoors {
+                    if let Some(exit_out) = s.work_venue.map(|v| v.outside).or(s.home_outside) {
+                        if (s.walk_to(exp, motion, dt, exit_out, 0, None, false) && outdoors)
+                            || s.stage_t >= 16.0
+                        {
                             s.sub_flags = 1;
                         }
                     } else {
@@ -1919,13 +1984,13 @@ pub(super) fn drive_full_day(
                     s.advance(telemetry, "paid_shopping");
                     return;
                 }
-                if s.stage_t >= 135.0 {
+                if s.stage_t >= 58.0 {
                     telemetry.set_timelapse(1.0, "");
                     s.advance(telemetry, "paid_shopping");
                 }
             } else {
                 telemetry.set_timelapse(1.0, "");
-                s.advance(telemetry, "walk_home");
+                s.advance_to(23, telemetry, "walk_home");
             }
         }
         // Stage 22: Real PAID purchase inside Shop (`DialogueAction::BuyItem`, ZERO free `take_item`!).
@@ -1938,13 +2003,13 @@ pub(super) fn drive_full_day(
                 let _ = s.walk_to(exp, motion, dt, npc_goal, 1, None, false);
             }
             if s.sub_flags & 1 == 0
-                && s.stage_t >= 1.2
+                && s.stage_t >= 1.0
                 && trigger_dialogue(exp, hud, DialogueAction::Converse, "SHOP CLERK")
             {
                 s.sub_flags |= 1;
             }
             if s.sub_flags & 2 == 0
-                && s.stage_t >= 4.0
+                && s.stage_t >= 3.0
                 && let Some((item, cents_delta)) = trigger_any_buy(exp, hud)
             {
                 s.sub_flags |= 2;
@@ -1960,14 +2025,14 @@ pub(super) fn drive_full_day(
                     }),
                 );
             }
-            if s.stage_t >= 9.5 || (s.sub_flags & 2 != 0 && s.stage_t >= 7.2) {
+            if s.stage_t >= 7.0 || (s.sub_flags & 2 != 0 && s.stage_t >= 5.5) {
                 clear_atomic(&mut exp.world);
                 s.advance(telemetry, "walk_home");
             }
         }
-        // Stage 23: Exit shop first, then golden-hour walk back home (`~1.4 m/s`, `4x` time-lapse)!
+        // Stage 23: Exit shop first, then afternoon/golden-hour walk back home!
         23 => {
-            exp.world.set_time_scale(TimeScale::X1);
+            exp.world.set_time_scale(TimeScale::X4);
             ease_zoom(exp, 0.74, dt);
             hud.activity_hint = Some("Walking home".into());
             let outdoors = exp.world.active_building_plan().is_none();
@@ -2033,7 +2098,7 @@ pub(super) fn drive_full_day(
                 s.advance(telemetry, "evening_walk_table");
                 return;
             }
-            if s.stage_t >= 155.0 {
+            if s.stage_t >= 68.0 {
                 telemetry.set_timelapse(1.0, "");
                 s.advance(telemetry, "evening_walk_table");
             }
@@ -2045,12 +2110,19 @@ pub(super) fn drive_full_day(
             if first {
                 exp.status = "Walking to the kitchen table for dinner".into();
             }
+            if exp.world.active_building_plan().is_none() {
+                if s.walk_to(exp, motion, dt, s.home_inside, 0, None, false) || s.stage_t >= 18.0 {
+                    s.route.clear();
+                } else {
+                    return;
+                }
+            }
             if let Some(chair) = s.dining_chair {
-                if s.walk_to(exp, motion, dt, chair.stand, 0, None, false) || s.stage_t >= 18.0 {
+                if s.walk_to(exp, motion, dt, chair.stand, 0, None, false) || s.stage_t >= 20.0 {
                     s.advance(telemetry, "evening_dinner");
                 }
             } else {
-                s.advance(telemetry, "evening_leisure_sofa");
+                s.advance_to(26, telemetry, "evening_leisure_sofa");
             }
         }
         // Stage 25: Seated evening dinner at Kitchen Table (plus optional housemate greeting).
@@ -2073,10 +2145,10 @@ pub(super) fn drive_full_day(
                 hud.push_banner(
                     format!("{hh} | EVENING DINNER AT HOME"),
                     "Seated at the kitchen table for dinner with soft evening Jazz radio.",
-                    4.2,
+                    3.2,
                 );
             }
-            if s.stage_t >= 4.8 {
+            if s.stage_t >= 3.4 {
                 clear_atomic(&mut exp.world);
                 motion.seated_pose = None;
                 telemetry.custom_seated = false;
@@ -2090,7 +2162,7 @@ pub(super) fn drive_full_day(
                 exp.world.set_time_scale(TimeScale::X1);
                 hud.activity_hint = Some("Walking to living room sofa".into());
                 if let Some(sofa) = s.sofa_stand {
-                    if s.walk_to(exp, motion, dt, sofa.stand, 0, None, false) || s.stage_t >= 14.0 {
+                    if s.walk_to(exp, motion, dt, sofa.stand, 0, None, false) || s.stage_t >= 12.0 {
                         s.sub_flags = 1;
                         s.stage_t = 0.0;
                     }
@@ -2116,7 +2188,7 @@ pub(super) fn drive_full_day(
                     hud.push_banner(
                         format!("{hh} | EVENING RELAXATION"),
                         "Unwinding on the living room sofa with a book before bedtime.",
-                        4.2,
+                        3.6,
                     );
                 }
                 if minute_abs_now(&exp.world) < dusk_target {
@@ -2124,7 +2196,9 @@ pub(super) fn drive_full_day(
                 } else {
                     exp.world.set_time_scale(TimeScale::X1);
                 }
-                if s.stage_t >= 5.2 && minute_abs_now(&exp.world) >= dusk_target - 30.0 {
+                if s.stage_t >= 4.2
+                    && (minute_abs_now(&exp.world) >= dusk_target - 30.0 || s.stage_t >= 24.0)
+                {
                     clear_atomic(&mut exp.world);
                     motion.seated_pose = None;
                     telemetry.custom_seated = false;
@@ -2143,11 +2217,11 @@ pub(super) fn drive_full_day(
                 exp.status = "Walking to the bathroom vanity mirror".into();
             }
             if let Some(vanity) = s.vanity {
-                if s.walk_to(exp, motion, dt, vanity.stand, 0, None, false) || s.stage_t >= 20.0 {
+                if s.walk_to(exp, motion, dt, vanity.stand, 0, None, false) || s.stage_t >= 16.0 {
                     s.advance(telemetry, "brush_teeth");
                 }
             } else {
-                s.advance(telemetry, "walk_bed");
+                s.advance_to(29, telemetry, "walk_bed");
             }
         }
         // Stage 28: Brush teeth facing the real Bathroom Vanity + Mirror (`room == "Bath"`!).
@@ -2171,10 +2245,10 @@ pub(super) fn drive_full_day(
                 hud.push_banner(
                     format!("{hh} | BEDTIME - BRUSHING TEETH"),
                     "Changed into sleepwear and brushing teeth at the bathroom vanity mirror.",
-                    4.0,
+                    3.0,
                 );
             }
-            if s.stage_t >= 4.4 {
+            if s.stage_t >= 3.2 {
                 clear_atomic(&mut exp.world);
                 motion.standing_facing = None;
                 s.advance(telemetry, "walk_bed");
@@ -2186,7 +2260,7 @@ pub(super) fn drive_full_day(
             hud.activity_hint = Some("Walking to bedroom".into());
             exp.status = "Walking from bathroom vanity to bedroom bed".into();
             if let Some(bed) = s.bed {
-                if s.walk_to(exp, motion, dt, bed.stand, 0, None, false) || s.stage_t >= 24.0 {
+                if s.walk_to(exp, motion, dt, bed.stand, 0, None, false) || s.stage_t >= 20.0 {
                     s.advance(telemetry, "sleep_overnight");
                 }
             } else {
@@ -2198,27 +2272,51 @@ pub(super) fn drive_full_day(
             ease_zoom(exp, 0.43, dt);
             hud.activity_hint = None;
             let wake_abs = s.start_minute_abs + (24 * 60 + 5) as f64; // Day 2 06:05
-            if first {
-                if let Some(bed) = s.bed {
-                    let _ = exp.world.rest_on_bed(bed.fixture);
+            // If a roommate briefly delayed Stage 29, keep walking to `bed.stand` for up to 12 s
+            // before starting overnight rest so the resident genuinely gets onto the mattress.
+            if exp.world.player_bed_rest().is_none()
+                && s.sub_flags == 0
+                && let Some(bed) = s.bed
+            {
+                let reached = manhattan(exp.world.player(), bed.stand) == 0
+                    || s.walk_to(exp, motion, dt, bed.stand, 0, None, false);
+                if reached && exp.world.rest_on_bed(bed.fixture) {
+                    s.sub_flags = 1;
+                    exp.world.start_player_routine_step(
+                        AtomicKind::Sleep,
+                        MediaChannel::None,
+                        ClothingState::Sleepwear,
+                    );
+                    let hh = clock_tag(&exp.world);
+                    exp.status = "Sleeping soundly on bedroom bed".into();
+                    hud.push_banner(
+                        format!("{hh} | GOOD NIGHT - SLEEPING ON BED"),
+                        "Sleeping through the night across midnight to Day 2 dawn (fatigue recovering).",
+                        3.8,
+                    );
+                } else if s.stage_t < 12.0 {
+                    exp.world.set_time_scale(TimeScale::X1);
+                    telemetry.set_timelapse(1.0, "");
+                    exp.status = "Heading to bedroom bed".into();
+                    return;
+                } else {
+                    s.sub_flags = 2;
+                    let hh = clock_tag(&exp.world);
+                    exp.status = "Winding down indoors overnight".into();
+                    hud.push_banner(
+                        format!("{hh} | NIGHTFALL - RESTING INDOORS"),
+                        "Passing the quiet overnight hours until Day 2 dawn.",
+                        3.4,
+                    );
                 }
-                exp.world.start_player_routine_step(
-                    AtomicKind::Sleep,
-                    MediaChannel::None,
-                    ClothingState::Sleepwear,
-                );
-                let hh = clock_tag(&exp.world);
-                exp.status = "Sleeping soundly on bedroom bed".into();
-                hud.push_banner(
-                    format!("{hh} | GOOD NIGHT - SLEEPING ON BED"),
-                    "Sleeping through the night across midnight to Day 2 dawn (fatigue recovering).",
-                    4.5,
-                );
+            } else if first && s.bed.is_none() {
+                s.sub_flags = 2;
+                exp.status = "Winding down indoors overnight".into();
             }
-            if s.stage_t < 3.6 {
+            if s.stage_t < 2.6 {
                 exp.world.set_time_scale(TimeScale::X1);
                 telemetry.set_timelapse(1.0, "");
-            } else if minute_abs_now(&exp.world) < wake_abs {
+            } else if minute_abs_now(&exp.world) < wake_abs && s.stage_t < 32.0 {
                 exp.world.set_time_scale(TimeScale::X16);
                 telemetry.set_timelapse(4.0, "Overnight sleep (16x clock)");
             } else {
@@ -2245,16 +2343,16 @@ pub(super) fn drive_full_day(
                 hud.push_banner(
                     format!("{hh} | DAY 2 MORNING - FULL 24H COMPLETE"),
                     "Waking refreshed after a continuous 24-hour day from bed to bed.",
-                    5.2,
+                    3.8,
                 );
             }
-            if s.sub_flags == 0 && s.stage_t >= 2.8 {
+            if s.sub_flags == 0 && s.stage_t >= 2.0 {
                 s.sub_flags = 1;
                 clear_atomic(&mut exp.world);
                 let _ = exp.world.leave_bed();
                 hud.activity_hint = Some("Ready for Day 2".into());
             }
-            if s.stage_t >= 5.6 {
+            if s.stage_t >= 4.0 {
                 s.done = true;
             }
         }

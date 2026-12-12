@@ -35,6 +35,21 @@ struct RawPack {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+struct RawOverlay {
+    schema_version: u32,
+    overlay_id: String,
+    extends_pack: Option<String>,
+    #[serde(default)]
+    items: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    garments: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    hard_axioms: Vec<RawHardAxiom>,
+    #[serde(default)]
+    soft_clauses: Vec<RawSoftClause>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct RawHardAxiom {
     id: String,
     tier: AxiomTier,
@@ -111,15 +126,64 @@ pub struct CompiledDiagram {
 impl CompiledDiagram {
     /// Compile and validate a JSON commonsense pack with deterministic `blake3` prefix stamp.
     pub fn from_json_str(raw_json: &str) -> Result<Self, String> {
-        let raw: RawPack =
-            serde_json::from_str(raw_json).map_err(|e| format!("parse commonsense pack: {e}"))?;
+        Self::from_json_with_overlays(raw_json, &[])
+    }
+
+    /// Compile a base JSON commonsense pack merged in-memory with zero or more optional overlay
+    /// JSON payloads (such as `assets/rules/overlays/modular_variants_v9c.json`), leaving the
+    /// frozen base pack untouched while stamping a combined deterministic `blake3` prefix.
+    pub fn from_json_with_overlays(base_json: &str, overlays: &[&str]) -> Result<Self, String> {
+        let mut raw: RawPack =
+            serde_json::from_str(base_json).map_err(|e| format!("parse commonsense pack: {e}"))?;
         if raw.schema_version != 1 {
             return Err(format!(
                 "unsupported commonsense schema_version {}",
                 raw.schema_version
             ));
         }
-        let digest = blake3::hash(raw_json.as_bytes());
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(base_json.as_bytes());
+        for (oi, ov_json) in overlays.iter().enumerate() {
+            let ov: RawOverlay = serde_json::from_str(ov_json)
+                .map_err(|e| format!("parse commonsense overlay #{oi}: {e}"))?;
+            if ov.schema_version != 1 {
+                return Err(format!(
+                    "unsupported commonsense overlay '{}' schema_version {}",
+                    ov.overlay_id, ov.schema_version
+                ));
+            }
+            if let Some(extends) = &ov.extends_pack
+                && extends != &raw.pack_id
+            {
+                return Err(format!(
+                    "overlay '{}' extends '{}', but base pack is '{}'",
+                    ov.overlay_id, extends, raw.pack_id
+                ));
+            }
+            hasher.update(b"\n--overlay--\n");
+            hasher.update(ov_json.as_bytes());
+            for (k, v) in ov.items {
+                raw.items.insert(k, v);
+            }
+            for (k, v) in ov.garments {
+                raw.garments.insert(k, v);
+            }
+            for ax in ov.hard_axioms {
+                if let Some(slot) = raw.hard_axioms.iter_mut().find(|a| a.id == ax.id) {
+                    *slot = ax;
+                } else {
+                    raw.hard_axioms.push(ax);
+                }
+            }
+            for cl in ov.soft_clauses {
+                if let Some(slot) = raw.soft_clauses.iter_mut().find(|c| c.id == cl.id) {
+                    *slot = cl;
+                } else {
+                    raw.soft_clauses.push(cl);
+                }
+            }
+        }
+        let digest = hasher.finalize();
         let mut prefix_bytes = [0u8; 8];
         prefix_bytes.copy_from_slice(&digest.as_bytes()[..8]);
         let hash_prefix = u64::from_le_bytes(prefix_bytes);
@@ -291,4 +355,26 @@ pub fn default_diagram() -> &'static CompiledDiagram {
         Ok(d) => d,
         Err(msg) => panic!("embedded commonsense_v1.json is invalid: {msg}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v9c_overlay_merges_cleanly_without_mutating_frozen_baseline() {
+        let base = CompiledDiagram::from_json_str(DEFAULT_PACK_JSON).expect("baseline pack");
+        let overlay_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/rules/overlays/modular_variants_v9c.json");
+        let ov_json = std::fs::read_to_string(&overlay_path).expect("read v9c overlay json");
+        let merged = CompiledDiagram::from_json_with_overlays(DEFAULT_PACK_JSON, &[&ov_json])
+            .expect("compile baseline + v9c overlay");
+        assert_eq!(merged.hard_axioms.len(), base.hard_axioms.len());
+        assert_eq!(merged.soft_clauses.len(), base.soft_clauses.len() + 13);
+        assert_ne!(merged.hash_prefix, base.hash_prefix);
+        assert!(merged
+            .soft_clauses
+            .iter()
+            .any(|c| c.id == "V9_S01_dress_smart_formal_bonus"));
+    }
 }

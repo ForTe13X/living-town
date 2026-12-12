@@ -16,7 +16,10 @@ pub mod scorer;
 pub mod traits;
 pub mod vm;
 
-pub use clique::{CliqueAssignment, CliqueMember, MAX_CLIQUE_SIZE};
+pub use clique::{
+    AffinityInvite, AffinityOuting, CliqueAssignment, CliqueMember, MAX_CLIQUE_SIZE,
+    solve_affinity_clique,
+};
 pub use pack::{CompiledDiagram, DEFAULT_PACK_JSON, DecisionTrace, default_diagram};
 pub use repair::{GateOutcome, MAX_REPAIR_DEPTH, RepairAction, parse_repair};
 pub use scorer::{
@@ -406,6 +409,54 @@ fn derive_space_at(
     (SpaceTraits(bits), room_label, occupied_by_other)
 }
 
+/// Report 32 Contract #7 (`v23a`): grant local `POWERED` and/or `WATER_ACTIVE` traits when an
+/// off-grid interior synthesizes a local battery/inverter/hearth fuel bridge or rainwater cistern,
+/// preserving frozen `commonsense_v1.json` (`G3 = ebd7013af9c61d36`) bit-identically.
+pub const fn apply_offgrid_utility_bridge(
+    base: SpaceTraits,
+    has_local_power_bridge: bool,
+    has_local_water_catchment: bool,
+) -> SpaceTraits {
+    let mut bits = base.0;
+    if has_local_power_bridge {
+        bits |= SpaceTraits::POWERED;
+    }
+    if has_local_water_catchment {
+        bits |= SpaceTraits::WATER_ACTIVE;
+    }
+    SpaceTraits(bits)
+}
+
+/// Evaluate a procedural [`worldgen::interior_program::InteriorZone`] directly against the frozen
+/// `commonsense_v1.json` rule diagram (including municipal grid-outage off-grid utility bridges).
+pub fn eval_synthesized_zone(
+    zone: &worldgen::interior_program::InteriorZone,
+    action: &str,
+    action_class: ActionClass,
+    has_local_power_bridge: bool,
+    has_local_water_catchment: bool,
+    grid_outage: bool,
+) -> DecisionTrace {
+    let mut base = SpaceTraits(zone.traits);
+    if grid_outage {
+        base = SpaceTraits(base.0 & !(SpaceTraits::POWERED | SpaceTraits::WATER_ACTIVE));
+        base = apply_offgrid_utility_bridge(
+            base,
+            has_local_power_bridge,
+            has_local_water_catchment,
+        );
+    }
+    let input = EvalInput {
+        action,
+        action_class,
+        space: base,
+        garment: GarmentTraits(GarmentTraits::OUTDOOR_ACCEPTABLE),
+        temp_c_tenths: 180,
+        ..EvalInput::default()
+    };
+    default_diagram().evaluate(&input)
+}
+
 impl Sandbox {
     /// Single P0 read-only entry point evaluating an arbitrary snapshot without repair search.
     pub fn evaluate_commonsense_audit(input: &EvalInput<'_>) -> DecisionTrace {
@@ -590,6 +641,7 @@ impl Sandbox {
                 && visible_bag_zone,
             actor_wet: cond.has(ConditionFlags::WET),
             emergency_active: cond.any_medical(),
+            ..EvalInput::default()
         }
     }
 
@@ -663,6 +715,7 @@ impl Sandbox {
                 && visible_bag_zone,
             actor_wet: cond.has(ConditionFlags::WET),
             emergency_active: cond.any_medical(),
+            ..EvalInput::default()
         };
         let trace = diagram.evaluate_fast(&input);
         let tuple = build_tuple(
@@ -775,6 +828,7 @@ impl Sandbox {
                     actor_carrying_visible_bag: npc_visible_bag,
                     actor_wet: false,
                     emergency_active: false,
+                    ..EvalInput::default()
                 };
                 let trace = diagram.evaluate_fast(&input);
                 let needs = NeedsPacked {
@@ -1258,6 +1312,7 @@ mod tests {
                 actor_carrying_visible_bag: (x >> 48) & 1 != 0,
                 actor_wet: (x >> 49) & 1 != 0,
                 emergency_active: (x >> 50) & 3 == 0,
+                ..EvalInput::default()
             };
             assert_eq!(d.evaluate(&input), d.evaluate_fast(&input), "case {i}");
         }
@@ -1442,5 +1497,333 @@ mod tests {
         let world = Sandbox::new(42);
         assert!(world.allows_private_enclosure_entry(101, 55, false));
         assert!(!world.allows_private_enclosure_entry(101, 55, true));
+    }
+
+    #[test]
+    fn worldgen_space_trait_bits_match_sandbox_commonsense_40_bits() {
+        use worldgen::interior_program::space_traits as wg;
+        let pairs = [
+            (SpaceTraits::OVERHEAD_SHELTER, wg::OVERHEAD_SHELTER),
+            (SpaceTraits::ENCLOSED_INDOOR, wg::ENCLOSED_INDOOR),
+            (SpaceTraits::SEAT_SUPPORT, wg::SEAT_SUPPORT),
+            (SpaceTraits::TABLE_SUPPORT, wg::TABLE_SUPPORT),
+            (SpaceTraits::SUPINE_SUPPORT, wg::SUPINE_SUPPORT),
+            (SpaceTraits::PRIVATE_ENCLOSURE, wg::PRIVATE_ENCLOSURE),
+            (SpaceTraits::EXCLUSIVE_SLOT, wg::EXCLUSIVE_SLOT),
+            (SpaceTraits::GARMENT_STORAGE, wg::GARMENT_STORAGE),
+            (SpaceTraits::PLUMBING_HYGIENE, wg::PLUMBING_HYGIENE),
+            (SpaceTraits::PLUMBING_BASIN, wg::PLUMBING_BASIN),
+            (SpaceTraits::PLUMBING_TOILET, wg::PLUMBING_TOILET),
+            (SpaceTraits::COOKING_HEAT, wg::COOKING_HEAT),
+            (SpaceTraits::COLD_STORAGE, wg::COLD_STORAGE),
+            (SpaceTraits::HOME_DWELLING, wg::HOME_DWELLING),
+            (SpaceTraits::WORKPLACE_ZONE, wg::WORKPLACE_ZONE),
+            (SpaceTraits::PUBLIC_ZONE, wg::PUBLIC_ZONE),
+            (SpaceTraits::RESTRICTED_STAFF, wg::RESTRICTED_STAFF),
+            (SpaceTraits::QUIET_NORM, wg::QUIET_NORM),
+            (SpaceTraits::VEHICLE_CABIN, wg::VEHICLE_CABIN),
+            (SpaceTraits::POWERED, wg::POWERED),
+            (SpaceTraits::WATER_ACTIVE, wg::WATER_ACTIVE),
+            (SpaceTraits::FORMAL_VENUE, wg::FORMAL_VENUE),
+            (SpaceTraits::ATHLETIC_VENUE, wg::ATHLETIC_VENUE),
+            (SpaceTraits::SANITARY_HAZARD, wg::SANITARY_HAZARD),
+            (SpaceTraits::THIRD_PLACE, wg::THIRD_PLACE),
+            (SpaceTraits::CIVIC_COMMONS, wg::CIVIC_COMMONS),
+            (SpaceTraits::TRANSIT_WAIT, wg::TRANSIT_WAIT),
+            (SpaceTraits::SCHOOL_ZONE, wg::SCHOOL_ZONE),
+            (SpaceTraits::CO_DINING, wg::CO_DINING),
+            (SpaceTraits::QUIET_RESIDENTIAL, wg::QUIET_RESIDENTIAL),
+            (SpaceTraits::LIVE_MUSIC, wg::LIVE_MUSIC),
+            (SpaceTraits::STAGE_VIEW, wg::STAGE_VIEW),
+            (SpaceTraits::DANCE_FLOOR, wg::DANCE_FLOOR),
+            (SpaceTraits::DRIVE_THRU, wg::DRIVE_THRU),
+            (SpaceTraits::MOBILE_VENDOR, wg::MOBILE_VENDOR),
+            (SpaceTraits::OUTDOOR_PATIO, wg::OUTDOOR_PATIO),
+            (SpaceTraits::POOL_SPA, wg::POOL_SPA),
+            (SpaceTraits::VALET_ARRIVAL, wg::VALET_ARRIVAL),
+            (SpaceTraits::LATE_NIGHT, wg::LATE_NIGHT),
+            (SpaceTraits::DRESS_SMART, wg::DRESS_SMART),
+        ];
+        assert_eq!(pairs.len(), 40);
+        for (idx, (sb, wg_bit)) in pairs.into_iter().enumerate() {
+            assert_eq!(sb, wg_bit, "SpaceTraits bit {idx} diverged between crates");
+        }
+    }
+
+    #[test]
+    fn offgrid_bridge_satisfies_frozen_h06_h07_without_mutating_pack() {
+        let alpine = worldgen::interior_program::preset_alpine_bakers_refuge();
+        let hearth = alpine
+            .zones
+            .iter()
+            .find(|z| z.role == worldgen::interior_program::InteriorZoneRole::HearthCore)
+            .expect("alpine baker has central masonry hearth");
+        let bath = alpine
+            .zones
+            .iter()
+            .find(|z| z.role == worldgen::interior_program::InteriorZoneRole::BathWc)
+            .expect("alpine baker has bath");
+
+        // During municipal outage WITHOUT off-grid bridge, frozen H07 and H06 MUST fire!
+        let cook_no_bridge = eval_synthesized_zone(
+            hearth,
+            "PrepareBreakfast",
+            ActionClass::CookMeal,
+            false,
+            false,
+            true,
+        );
+        assert!(!cook_no_bridge.is_valid(), "H07 should fail without power bridge");
+
+        let shower_no_bridge = eval_synthesized_zone(
+            bath,
+            "TakeShower",
+            ActionClass::Hygiene,
+            false,
+            false,
+            true,
+        );
+        assert!(!shower_no_bridge.is_valid(), "H06 should fail without water catchment");
+
+        // WITH local off-grid bridge, both H07 & H06 pass cleanly against untouched frozen pack!
+        let cook_bridged = eval_synthesized_zone(
+            hearth,
+            "PrepareBreakfast",
+            ActionClass::CookMeal,
+            alpine.has_local_power_bridge,
+            alpine.has_local_water_catchment,
+            true,
+        );
+        assert!(cook_bridged.is_valid(), "H07 should pass with off-grid bridge");
+
+        let shower_bridged = eval_synthesized_zone(
+            bath,
+            "TakeShower",
+            ActionClass::Hygiene,
+            alpine.has_local_power_bridge,
+            alpine.has_local_water_catchment,
+            true,
+        );
+        assert!(shower_bridged.is_valid(), "H06 should pass with rainwater catchment");
+    }
+
+    #[test]
+    fn castle_hotel_14_stage_holiday_vacation_journey_satisfies_commonsense_and_v9c() {
+        let overlay = include_str!("../../../../assets/rules/overlays/modular_variants_v9c.json");
+        let diagram = CompiledDiagram::from_json_with_overlays(DEFAULT_PACK_JSON, &[overlay])
+            .expect("compile frozen pack + v9c hospitality overlay");
+        let stages = worldgen::citadel::castle_hotel_holiday_stages();
+        assert_eq!(stages.len(), 14);
+
+        let mut total_spend_usd = 0u32;
+        for st in &stages {
+            total_spend_usd += u32::from(st.expense_usd);
+            let (action_class, garment, seated, lying, riding) = match st.stage_num {
+                1 => (
+                    ActionClass::ChangeClothing,
+                    GarmentTraits(GarmentTraits::OUTDOOR_ACCEPTABLE | GarmentTraits::INSULATED),
+                    false,
+                    false,
+                    false,
+                ),
+                2 | 14 => (
+                    ActionClass::Commute,
+                    GarmentTraits(GarmentTraits::OUTDOOR_ACCEPTABLE | GarmentTraits::INSULATED),
+                    true,
+                    false,
+                    true,
+                ),
+                3 => (
+                    ActionClass::Hygiene,
+                    GarmentTraits(GarmentTraits::OUTDOOR_ACCEPTABLE | GarmentTraits::INSULATED),
+                    true,
+                    false,
+                    false,
+                ),
+                4 => (
+                    ActionClass::Other,
+                    GarmentTraits(
+                        GarmentTraits::OUTDOOR_ACCEPTABLE
+                            | GarmentTraits::INSULATED
+                            | GarmentTraits::FORMAL_GRADE,
+                    ),
+                    false,
+                    false,
+                    false,
+                ),
+                5 => (
+                    ActionClass::Other,
+                    GarmentTraits(GarmentTraits::OUTDOOR_ACCEPTABLE),
+                    false,
+                    false,
+                    false,
+                ),
+                6 | 9 => (
+                    ActionClass::ChangeClothing,
+                    GarmentTraits(GarmentTraits::OUTDOOR_ACCEPTABLE | GarmentTraits::FORMAL_GRADE),
+                    false,
+                    false,
+                    false,
+                ),
+                7 | 13 => (
+                    ActionClass::ConsumeMeal,
+                    GarmentTraits(GarmentTraits::OUTDOOR_ACCEPTABLE),
+                    true,
+                    false,
+                    false,
+                ),
+                8 => (
+                    ActionClass::Hygiene,
+                    GarmentTraits(GarmentTraits::DISROBED_WASHING),
+                    false,
+                    false,
+                    false,
+                ),
+                10 => (
+                    ActionClass::ConsumeMeal,
+                    GarmentTraits(GarmentTraits::OUTDOOR_ACCEPTABLE | GarmentTraits::FORMAL_GRADE),
+                    true,
+                    false,
+                    false,
+                ),
+                11 => (
+                    ActionClass::Leisure,
+                    GarmentTraits(
+                        GarmentTraits::OUTDOOR_ACCEPTABLE
+                            | GarmentTraits::INSULATED
+                            | GarmentTraits::FORMAL_GRADE,
+                    ),
+                    true,
+                    false,
+                    false,
+                ),
+                12 => (
+                    ActionClass::Rest,
+                    GarmentTraits(GarmentTraits::SLEEPWEAR),
+                    false,
+                    true,
+                    false,
+                ),
+                _ => unreachable!(),
+            };
+            let input = EvalInput {
+                action: st.action,
+                action_class,
+                space: SpaceTraits(st.space_traits),
+                object_or_media: ObjectTraits(st.object_traits),
+                garment,
+                temp_c_tenths: st.temp_c_tenths,
+                minute_of_day: st.minute_of_day,
+                actor_seated: seated,
+                actor_lying: lying,
+                actor_riding: riding,
+                venue_open_now: true,
+                ..EvalInput::default()
+            };
+            let trace = diagram.evaluate(&input);
+            assert!(
+                trace.is_valid(),
+                "Castle hotel stage {} ({}) failed hard axioms: {}",
+                st.stage_num,
+                st.title,
+                diagram.format_trace_compact(trace)
+            );
+        }
+        assert_eq!(total_spend_usd, 610);
+
+        // Counterfactual 1: Dining at Stage 10 banquet in formal attire beats sleepwear/casual via DRESS_SMART (+950 vs -2400)!
+        let st10 = stages[9];
+        let formal_banquet = diagram.evaluate(&EvalInput {
+            action: st10.action,
+            action_class: ActionClass::ConsumeMeal,
+            space: SpaceTraits(st10.space_traits),
+            object_or_media: ObjectTraits(st10.object_traits),
+            garment: GarmentTraits(GarmentTraits::OUTDOOR_ACCEPTABLE | GarmentTraits::FORMAL_GRADE),
+            temp_c_tenths: st10.temp_c_tenths,
+            minute_of_day: st10.minute_of_day,
+            actor_seated: true,
+            venue_open_now: true,
+            ..EvalInput::default()
+        });
+        let sleepwear_banquet = diagram.evaluate(&EvalInput {
+            action: st10.action,
+            action_class: ActionClass::ConsumeMeal,
+            space: SpaceTraits(st10.space_traits),
+            object_or_media: ObjectTraits(st10.object_traits),
+            garment: GarmentTraits(GarmentTraits::SLEEPWEAR),
+            temp_c_tenths: st10.temp_c_tenths,
+            minute_of_day: st10.minute_of_day,
+            actor_seated: true,
+            venue_open_now: true,
+            ..EvalInput::default()
+        });
+        assert!(
+            formal_banquet.soft_energy_ml > sleepwear_banquet.soft_energy_ml,
+            "DRESS_SMART should reward formal attire ({}) over sleepwear ({})",
+            formal_banquet.soft_energy_ml,
+            sleepwear_banquet.soft_energy_ml
+        );
+
+        // Counterfactual 2: Stepping onto -9 C castle rampart with insulated coat beats uninsulated (-1600 penalty)!
+        let st11 = stages[10];
+        let coated_rampart = diagram.evaluate(&EvalInput {
+            action: st11.action,
+            action_class: ActionClass::Leisure,
+            space: SpaceTraits(st11.space_traits),
+            garment: GarmentTraits(GarmentTraits::OUTDOOR_ACCEPTABLE | GarmentTraits::INSULATED),
+            temp_c_tenths: st11.temp_c_tenths,
+            minute_of_day: st11.minute_of_day,
+            actor_seated: true,
+            venue_open_now: true,
+            ..EvalInput::default()
+        });
+        let uninsulated_rampart = diagram.evaluate(&EvalInput {
+            action: st11.action,
+            action_class: ActionClass::Leisure,
+            space: SpaceTraits(st11.space_traits),
+            garment: GarmentTraits(GarmentTraits::OUTDOOR_ACCEPTABLE),
+            temp_c_tenths: st11.temp_c_tenths,
+            minute_of_day: st11.minute_of_day,
+            actor_seated: true,
+            venue_open_now: true,
+            ..EvalInput::default()
+        });
+        assert!(
+            coated_rampart.soft_energy_ml > uninsulated_rampart.soft_energy_ml,
+            "Cold rampart should reward insulated coat ({}) over uninsulated ({})",
+            coated_rampart.soft_energy_ml,
+            uninsulated_rampart.soft_energy_ml
+        );
+
+        // Counterfactual 3: Guest sneaking into Castle Hotel RESTRICTED_STAFF kitchen/back-office triggers H13!
+        let staff_trespass = diagram.evaluate(&EvalInput {
+            action: "LeisureActivity",
+            action_class: ActionClass::Leisure,
+            space: SpaceTraits(SpaceTraits::ENCLOSED_INDOOR | SpaceTraits::RESTRICTED_STAFF),
+            garment: GarmentTraits(GarmentTraits::OUTDOOR_ACCEPTABLE),
+            temp_c_tenths: 210,
+            actor_on_shift: false,
+            ..EvalInput::default()
+        });
+        assert!(
+            !staff_trespass.is_valid(),
+            "Holiday guest acting inside Castle Hotel RESTRICTED_STAFF back-office must trigger H13"
+        );
+
+        // Counterfactual 4: Carrying souvenir bag into Undercroft Spa shower triggers H10!
+        let bag_in_spa_shower = diagram.evaluate(&EvalInput {
+            action: "TakeShower",
+            action_class: ActionClass::Hygiene,
+            space: SpaceTraits(stages[7].space_traits),
+            object_or_media: ObjectTraits(ObjectTraits::CARRY_BAG),
+            garment: GarmentTraits(GarmentTraits::DISROBED_WASHING),
+            actor_carrying_visible_bag: true,
+            temp_c_tenths: 280,
+            ..EvalInput::default()
+        });
+        assert!(
+            !bag_in_spa_shower.is_valid(),
+            "Carrying luggage/souvenir bag into thermal spa shower must trigger H10"
+        );
     }
 }

@@ -432,6 +432,7 @@ fn main() {
                 actor_carrying_visible_bag: (x >> 48) & 1 != 0,
                 actor_wet: (x >> 49) & 1 != 0,
                 emergency_active: (x >> 50) & 7 == 0,
+                ..EvalInput::default()
             }
         })
         .collect();

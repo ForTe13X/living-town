@@ -1417,6 +1417,7 @@ impl Person {
             let knee = knee + (seat_knee - knee) * self.seat_blend;
             let hip = hip + (-0.055 - hip) * self.recline_blend;
             let knee = knee + (0.11 - knee) * self.recline_blend;
+            let joint_smooth = (1.0 - (-dt * 12.0).exp()).clamp(0.18, 1.0);
             for (id, rotation) in [
                 (
                     self.arms[i],
@@ -1427,7 +1428,7 @@ impl Person {
                 (self.knees[i], Quat::from_rotation_x(knee)),
             ] {
                 if let Ok(mut part) = transforms.get_mut(id) {
-                    part.rotation = rotation;
+                    part.rotation = part.rotation.slerp(rotation, joint_smooth);
                 }
             }
         }

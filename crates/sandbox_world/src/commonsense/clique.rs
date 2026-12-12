@@ -80,3 +80,63 @@ impl CompiledDiagram {
         results
     }
 }
+
+/// Optional cooperative outing invite targeting a shared third place or leisure venue (`v8d`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffinityInvite {
+    pub leader_id: u64,
+    pub venue_key: u64,
+    pub invited_ids: SmallVec<[u64; 5]>,
+}
+
+/// Disjoint, deterministically ordered outing cohort emitted by [`solve_affinity_clique`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AffinityOuting {
+    pub leader_id: u64,
+    pub venue_key: u64,
+    pub members: SmallVec<[u64; MAX_CLIQUE_SIZE]>,
+}
+
+/// Group willing agents into disjoint social outing cliques independent of input slice order.
+/// Processes invites strictly by `(leader_id ASC, venue_key ASC)` and sorts candidate invitees ASC.
+pub fn solve_affinity_clique(
+    invites: &[AffinityInvite],
+    max_group_size: usize,
+) -> Vec<AffinityOuting> {
+    let cap = max_group_size.clamp(1, MAX_CLIQUE_SIZE);
+    let mut order: Vec<usize> = (0..invites.len()).collect();
+    order.sort_by_key(|&i| (invites[i].leader_id, invites[i].venue_key));
+
+    let mut claimed: Vec<u64> = Vec::with_capacity(invites.len() * 2);
+    let mut outings = Vec::new();
+    for idx in order {
+        let inv = &invites[idx];
+        let Err(pos) = claimed.binary_search(&inv.leader_id) else {
+            continue;
+        };
+        claimed.insert(pos, inv.leader_id);
+
+        let mut members: SmallVec<[u64; MAX_CLIQUE_SIZE]> = SmallVec::new();
+        members.push(inv.leader_id);
+
+        let mut sorted_guests: SmallVec<[u64; 5]> = inv.invited_ids.clone();
+        sorted_guests.sort_unstable();
+        sorted_guests.dedup();
+        for guest in sorted_guests {
+            if members.len() >= cap {
+                break;
+            }
+            if let Err(insert_at) = claimed.binary_search(&guest) {
+                claimed.insert(insert_at, guest);
+                members.push(guest);
+            }
+        }
+        members.sort_unstable();
+        outings.push(AffinityOuting {
+            leader_id: inv.leader_id,
+            venue_key: inv.venue_key,
+            members,
+        });
+    }
+    outings
+}

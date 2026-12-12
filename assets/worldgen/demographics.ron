@@ -1,0 +1,23 @@
+DemographicsSpec(
+    schema_version: 1,
+    // Order: [SoloWorking, SoloRetiree, CoupleNoKids, NuclearFamily, SingleParentFamily, RoommatesOrMultiGen]
+    // Columns: 5 monthly income quintiles [Q1, Q2, Q3, Q4, Q5]
+    seed_joint_6x5: (
+        (0.044, 0.048, 0.042, 0.028, 0.018), // SoloWorking (0.18)
+        (0.038, 0.032, 0.021, 0.012, 0.007), // SoloRetiree (0.11)
+        (0.024, 0.040, 0.056, 0.064, 0.056), // CoupleNoKids (0.24)
+        (0.018, 0.034, 0.054, 0.064, 0.060), // NuclearFamily (0.23)
+        (0.032, 0.026, 0.018, 0.009, 0.005), // SingleParentFamily (0.09)
+        (0.044, 0.036, 0.030, 0.024, 0.016), // RoommatesOrMultiGen (0.15)
+    ),
+    quintile_income_usd: (2200, 3800, 5600, 8200, 12800),
+    // Target row marginals by macro economic archetype (each sums to 1.0).
+    metro_kind_weights: (0.24, 0.08, 0.24, 0.17, 0.09, 0.18),
+    university_kind_weights: (0.25, 0.08, 0.20, 0.15, 0.07, 0.25),
+    industrial_kind_weights: (0.16, 0.11, 0.23, 0.27, 0.10, 0.13),
+    agricultural_kind_weights: (0.11, 0.20, 0.29, 0.24, 0.07, 0.09),
+    // Target income-quintile marginals (each sums to 1.0).
+    metro_income_weights: (0.18, 0.17, 0.19, 0.22, 0.24),
+    regional_income_weights: (0.20, 0.21, 0.22, 0.20, 0.17),
+    rural_income_weights: (0.23, 0.25, 0.23, 0.17, 0.12),
+)

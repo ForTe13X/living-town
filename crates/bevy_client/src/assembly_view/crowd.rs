@@ -992,6 +992,8 @@ pub struct CrowdState {
     clip_clock: f32,
     last_outdoor_positions: FxHashMap<u64, Vec3>,
     clip_transitions: FxHashMap<u64, ClipTransitionTrack>,
+    tile_cache_key: (Point, usize),
+    tile_valid_cache: FxHashMap<(Point, bool), bool>,
 }
 
 impl Default for CrowdState {
@@ -1008,6 +1010,8 @@ impl Default for CrowdState {
             clip_clock: 0.0,
             last_outdoor_positions: FxHashMap::default(),
             clip_transitions: FxHashMap::default(),
+            tile_cache_key: (Point::new(i32::MIN, i32::MIN), 0),
+            tile_valid_cache: FxHashMap::default(),
         }
     }
 }
@@ -1443,9 +1447,19 @@ pub fn populate_synthetic_crowd(
     target_total: usize,
     out: &mut Vec<CrowdAgentInput>,
 ) {
-    populate_synthetic_crowd_bounded(world, origin, clip_clock, target_total, None, None, out);
+    populate_synthetic_crowd_bounded(
+        world,
+        origin,
+        clip_clock,
+        target_total,
+        None,
+        None,
+        None,
+        out,
+    );
 }
 
+#[allow(clippy::too_many_arguments)]
 fn populate_synthetic_crowd_bounded(
     world: &Sandbox,
     origin: Point,
@@ -1453,6 +1467,7 @@ fn populate_synthetic_crowd_bounded(
     target_total: usize,
     bounds_xz: Option<(f32, f32, f32, f32)>,
     in_loaded: Option<&dyn Fn(Point) -> bool>,
+    mut tile_cache: Option<&mut FxHashMap<(Point, bool), bool>>,
     out: &mut Vec<CrowdAgentInput>,
 ) {
     let needed = target_total.saturating_sub(out.len());
@@ -1477,9 +1492,23 @@ fn populate_synthetic_crowd_bounded(
     ];
 
     let max_attempts = if bounds_xz.is_some() {
-        needed * 8
+        (needed * 4).min(960)
     } else {
         needed
+    };
+    let mut is_valid = |pt: Point, allow_road: bool| -> bool {
+        if let Some(cache) = tile_cache.as_deref_mut() {
+            if let Some(&ok) = cache.get(&(pt, allow_road)) {
+                return ok;
+            }
+            let ok = valid_outdoor_crowd_tile(world, pt, allow_road);
+            if cache.len() < 12_000 {
+                cache.insert((pt, allow_road), ok);
+            }
+            ok
+        } else {
+            valid_outdoor_crowd_tile(world, pt, allow_road)
+        }
     };
     let mut placed = 0_usize;
     for attempt in 0..max_attempts {
@@ -1515,28 +1544,21 @@ fn populate_synthetic_crowd_bounded(
             let wx = (cand_x + drift * base_ang.cos()).clamp(min_x, max_x);
             let wz = (cand_z + drift * base_ang.sin()).clamp(min_z, max_z);
             let pt = Point::new(wx.round() as i32, wz.round() as i32);
-            let allow_road = attempt >= needed * 4;
-            if !in_loaded.is_none_or(|f| f(pt)) || !valid_outdoor_crowd_tile(world, pt, allow_road)
-            {
+            let allow_road = attempt >= needed * 2;
+            if !in_loaded.is_none_or(|f| f(pt)) || !is_valid(pt, allow_road) {
                 continue;
             }
             // Maintain ~0.26 m shoulder margin from adjacent walls, trees, lamp poles & parked cars.
             let mut lx = wx - pt.x as f32;
             let mut lz = wz - pt.y as f32;
-            if lx > 0.24 && !valid_outdoor_crowd_tile(world, Point::new(pt.x + 1, pt.y), allow_road)
-            {
+            if lx > 0.24 && !is_valid(Point::new(pt.x + 1, pt.y), allow_road) {
                 lx = 0.24;
-            } else if lx < -0.24
-                && !valid_outdoor_crowd_tile(world, Point::new(pt.x - 1, pt.y), allow_road)
-            {
+            } else if lx < -0.24 && !is_valid(Point::new(pt.x - 1, pt.y), allow_road) {
                 lx = -0.24;
             }
-            if lz > 0.24 && !valid_outdoor_crowd_tile(world, Point::new(pt.x, pt.y + 1), allow_road)
-            {
+            if lz > 0.24 && !is_valid(Point::new(pt.x, pt.y + 1), allow_road) {
                 lz = 0.24;
-            } else if lz < -0.24
-                && !valid_outdoor_crowd_tile(world, Point::new(pt.x, pt.y - 1), allow_road)
-            {
+            } else if lz < -0.24 && !is_valid(Point::new(pt.x, pt.y - 1), allow_road) {
                 lz = -0.24;
             }
             (
@@ -1657,6 +1679,11 @@ pub(crate) fn sync(
                 .contains_key(&Point::new(pt.x, pt.y - 1).chunk())
     };
     if target_n > 0 {
+        let cache_key = (origin, expedition.views.len());
+        if state.tile_cache_key != cache_key {
+            state.tile_cache_key = cache_key;
+            state.tile_valid_cache.clear();
+        }
         if has_loaded_views {
             let (mut min_x, mut max_x, mut min_z, mut max_z) =
                 (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
@@ -1680,6 +1707,7 @@ pub(crate) fn sync(
                 target_n,
                 Some(bounds),
                 Some(&in_loaded_chunk),
+                Some(&mut state.tile_valid_cache),
                 &mut agents,
             );
         } else {

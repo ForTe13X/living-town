@@ -33,6 +33,26 @@ impl MaterialExtension for WaterExt {
 
 pub(crate) type WaterMaterial = ExtendedMaterial<StandardMaterial, WaterExt>;
 
+#[derive(ShaderType, Clone, Debug)]
+pub(crate) struct FacadeGlassParams {
+    pub interior_params: Vec4,
+    pub reflection_params: Vec4,
+}
+
+#[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
+pub(crate) struct FacadeGlassExt {
+    #[uniform(100)]
+    pub glass: FacadeGlassParams,
+}
+
+impl MaterialExtension for FacadeGlassExt {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/facade_glass.wesl".into()
+    }
+}
+
+pub(crate) type FacadeGlassMaterial = ExtendedMaterial<StandardMaterial, FacadeGlassExt>;
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Surface {
     Asphalt,
@@ -46,6 +66,7 @@ pub(super) enum Surface {
     Felt,
     Sheet,
     Water,
+    PoolWater,
     Oak,
     Terrazzo,
     ShopConcrete,
@@ -57,6 +78,7 @@ pub(super) enum Surface {
     ClinicalSheet,
     ClinicalPlaster,
     DisplayGlass,
+    FacadeGlass,
     WashableWardPaint,
     CinemaCloth,
     AuditoriumPlaster,
@@ -100,7 +122,7 @@ pub(super) enum Surface {
 use Surface::*;
 
 impl Surface {
-    const ALL: [Self; 61] = [
+    const ALL: [Self; 63] = [
         Asphalt,
         Concrete,
         Grass,
@@ -112,6 +134,7 @@ impl Surface {
         Felt,
         Sheet,
         Water,
+        PoolWater,
         Oak,
         Terrazzo,
         ShopConcrete,
@@ -123,6 +146,7 @@ impl Surface {
         ClinicalSheet,
         ClinicalPlaster,
         DisplayGlass,
+        FacadeGlass,
         WashableWardPaint,
         CinemaCloth,
         AuditoriumPlaster,
@@ -199,7 +223,7 @@ impl Surface {
             RoofTile => ("roof_tiles", 2.0),
             Felt => ("bitumen", 4.0),
             Sheet => ("box_profile_metal_sheet", 2.0),
-            Water => ("water", 4.0),
+            Water | PoolWater => ("water", 4.0),
             Oak => ("wood_floor", 1.7),
             DoorTimber => ("door-timber", 1.0),
             Terrazzo => ("terrazzo_tiles", 2.0),
@@ -210,6 +234,7 @@ impl Surface {
             CompositionShingles => ("residential208-shingles", 1.28),
             PaintedClapboard => ("residential208-clapboard", 1.44),
             Glass | DisplayGlass => ("glass", 1.0),
+            FacadeGlass => ("facade-glass", 1.0),
             ClinicalSheet => ("clinical-sheet", 1.0),
             ClinicalPlaster => ("clinical-plaster", 1.8),
             WashableWardPaint => ("washable-ward-paint", 1.5),
@@ -244,6 +269,8 @@ impl Surface {
 pub(super) struct Materials {
     pub(super) standard: [Handle<StandardMaterial>; Surface::ALL.len()],
     pub(super) water: Handle<WaterMaterial>,
+    pub(super) pool_water: Handle<WaterMaterial>,
+    pub(super) facade_glass: Handle<FacadeGlassMaterial>,
 }
 
 impl Default for Materials {
@@ -251,6 +278,8 @@ impl Default for Materials {
         Self {
             standard: std::array::from_fn(|_| Handle::default()),
             water: Handle::default(),
+            pool_water: Handle::default(),
+            facade_glass: Handle::default(),
         }
     }
 }
@@ -260,6 +289,7 @@ impl Materials {
         server: &AssetServer,
         materials: &mut Assets<StandardMaterial>,
         water_materials: &mut Assets<WaterMaterial>,
+        glass_materials: &mut Assets<FacadeGlassMaterial>,
         kit: &Kit,
     ) -> Self {
         let water_normal = server
@@ -291,7 +321,53 @@ impl Materials {
                     flow_params: Vec4::new(0.85, 0.52, 0.35, 0.25),
                     wave_params: Vec4::new(0.65, 0.04, 0.02, 0.35),
                 },
+                water_normal_map: water_normal.clone(),
+            },
+        });
+        // Dedicated sunlit coastal turquoise water preset for resort pools & civic fountains (`v10b`),
+        // keeping rivers and lakes on the natural kit-derived `water` material untouched.
+        let pool_water = water_materials.add(ExtendedMaterial {
+            base: StandardMaterial {
+                base_color: Color::srgba(0.08, 0.84, 0.92, 0.96),
+                emissive: LinearRgba::rgb(0.01, 0.16, 0.22),
+                alpha_mode: AlphaMode::Blend,
+                normal_map_texture: None,
+                perceptual_roughness: 0.07,
+                reflectance: 0.24,
+                ior: 1.333,
+                ..default()
+            },
+            extension: WaterExt {
+                water: WaterParams {
+                    // `deep_color.a` = Beer-Lambert absorption scale; `shallow_color.a` in
+                    // `(0.005, 0.05)` activates architectural pool caustics without river foam.
+                    deep_color: Vec4::new(0.012, 0.44, 0.66, 6.8),
+                    shallow_color: Vec4::new(0.045, 0.74, 0.84, 0.015),
+                    flow_params: Vec4::new(0.45, 0.28, 0.18, 0.55),
+                    wave_params: Vec4::new(0.32, 0.02, 0.02, 0.05),
+                },
                 water_normal_map: water_normal,
+            },
+        });
+
+        // Box-projected interior-mapping parallax glazing (`v12c`) synced to circadian light.
+        let facade_glass = glass_materials.add(ExtendedMaterial {
+            base: StandardMaterial {
+                base_color: Color::WHITE,
+                alpha_mode: AlphaMode::Opaque,
+                opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
+                perceptual_roughness: 0.06,
+                reflectance: 0.76,
+                metallic: 0.12,
+                clearcoat: 1.0,
+                clearcoat_perceptual_roughness: 0.03,
+                ..default()
+            },
+            extension: FacadeGlassExt {
+                glass: FacadeGlassParams {
+                    interior_params: Vec4::new(1.85, 0.34, 0.30, 0.0),
+                    reflection_params: Vec4::new(0.42, 0.56, 0.76, 0.74),
+                },
             },
         });
 
@@ -357,7 +433,7 @@ impl Materials {
                     ..default()
                 });
             }
-            if surface == Water {
+            if matches!(surface, Water | PoolWater | FacadeGlass) {
                 return Handle::default();
             }
             let single_png_fallback = matches!(
@@ -392,15 +468,17 @@ impl Materials {
                 });
             }
             let arm = load("arm");
-            let matte_clinical = matches!(surface, ClinicalPlaster | WashableWardPaint);
+            // v17: Preserve normal and ARM maps across all surfaces (including plaster & ward paint)
+            // so eye-level ArchViz ceilings & walls carry genuine micro-grain instead of flat plastic.
+            let matte_plaster = matches!(surface, ClinicalPlaster | WashableWardPaint);
             materials.add(StandardMaterial {
                 base_color_texture: Some(load("Diffuse")),
-                normal_map_texture: (!matte_clinical).then(|| load("nor_gl")),
-                metallic_roughness_texture: (!matte_clinical).then(|| arm.clone()),
+                normal_map_texture: Some(load("nor_gl")),
+                metallic_roughness_texture: Some(arm.clone()),
                 occlusion_texture: Some(arm),
-                metallic: if matte_clinical { 0.0 } else { 1.0 },
-                perceptual_roughness: if matte_clinical { 0.88 } else { 1.0 },
-                reflectance: if matte_clinical { 0.20 } else { 0.5 },
+                metallic: if matte_plaster { 0.0 } else { 1.0 },
+                perceptual_roughness: if matte_plaster { 0.90 } else { 1.0 },
+                reflectance: if matte_plaster { 0.24 } else { 0.5 },
                 alpha_mode: if matches!(surface, ShoulderGravel | YardGravelShoulder) {
                     AlphaMode::Blend
                 } else {
@@ -409,7 +487,12 @@ impl Materials {
                 ..default()
             })
         });
-        Self { standard, water }
+        Self {
+            standard,
+            water,
+            pool_water,
+            facade_glass,
+        }
     }
 }
 
@@ -421,31 +504,59 @@ pub(crate) fn apply_weather_wetness(
     let Some(live) = &view.live else {
         return;
     };
-    let (asphalt_r, asphalt_c, walk_r, walk_c) = match weather {
+    let (asphalt_r, asphalt_c, walk_r, walk_c, roof_r, roof_c, brick_r, brick_c) = match weather {
         sandbox_world::WeatherKind::Storm => (
             0.22,
             Color::srgb(0.60, 0.64, 0.70),
             0.36,
             Color::srgb(0.76, 0.79, 0.84),
+            0.26,
+            Color::srgb(0.72, 0.75, 0.80),
+            0.48,
+            Color::srgb(0.80, 0.81, 0.84),
         ),
         sandbox_world::WeatherKind::Rain => (
             0.30,
             Color::srgb(0.70, 0.73, 0.78),
             0.46,
             Color::srgb(0.84, 0.86, 0.90),
+            0.36,
+            Color::srgb(0.82, 0.84, 0.88),
+            0.58,
+            Color::srgb(0.88, 0.89, 0.91),
         ),
         sandbox_world::WeatherKind::Fog => (
             0.66,
             Color::srgb(0.89, 0.91, 0.94),
             0.78,
             Color::srgb(0.93, 0.94, 0.96),
+            0.72,
+            Color::srgb(0.94, 0.95, 0.97),
+            0.86,
+            Color::srgb(0.96, 0.96, 0.97),
         ),
-        _ => (1.0, Color::WHITE, 1.0, Color::WHITE),
+        _ => (
+            1.0,
+            Color::WHITE,
+            1.0,
+            Color::WHITE,
+            1.0,
+            Color::WHITE,
+            1.0,
+            Color::WHITE,
+        ),
     };
     for (surface, rough, tint) in [
         (Surface::Asphalt, asphalt_r, asphalt_c),
         (Surface::Concrete, walk_r, walk_c),
         (Surface::ParkSetts, walk_r, walk_c),
+        (Surface::FrontageBroomConcrete, walk_r, walk_c),
+        (Surface::CornerClaySetts, walk_r, walk_c),
+        (Surface::YardSweptConcrete, walk_r, walk_c),
+        (Surface::RoofTile, roof_r, roof_c),
+        (Surface::Slate, roof_r, roof_c),
+        (Surface::CompositionShingles, roof_r, roof_c),
+        (Surface::Brick, brick_r, brick_c),
     ] {
         if let Some(mut mat) = materials.get_mut(&live.surfaces.standard[surface as usize]) {
             mat.perceptual_roughness = rough;
@@ -459,15 +570,53 @@ pub(crate) fn wind_on_water(
     view: Res<ViewAssets>,
     mut water_materials: ResMut<Assets<WaterMaterial>>,
 ) {
-    if let Some(live) = &view.live
-        && let Some(mut water) = water_materials.get_mut(&live.surfaces.water)
-    {
+    if let Some(live) = &view.live {
         let seconds = time.elapsed_secs_f64();
-        water.base.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(
-            (seconds * 0.025).fract() as f32,
-            (seconds * 0.008).fract() as f32,
-        ));
+        if let Some(mut water) = water_materials.get_mut(&live.surfaces.water) {
+            water.base.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(
+                (seconds * 0.025).fract() as f32,
+                (seconds * 0.008).fract() as f32,
+            ));
+        }
+        if let Some(mut pool) = water_materials.get_mut(&live.surfaces.pool_water) {
+            pool.base.uv_transform = bevy::math::Affine2::from_translation(Vec2::new(
+                (seconds * 0.014).fract() as f32,
+                (seconds * 0.011).fract() as f32,
+            ));
+        }
     }
+}
+
+pub(crate) fn sync_facade_glass_lighting(
+    view: Res<ViewAssets>,
+    suns: Query<&DirectionalLight>,
+    circadian: Option<Res<crate::lighting_cycle::CircadianLightingState>>,
+    mut glass_materials: ResMut<Assets<FacadeGlassMaterial>>,
+) {
+    let Some(live) = &view.live else { return };
+    let Some(mut mat) = glass_materials.get_mut(&live.surfaces.facade_glass) else {
+        return;
+    };
+    let (dusk, lamps_on) = if let Some(state) = circadian.as_deref() {
+        let dusk = (1.0 - state.daylight_factor).clamp(0.0, 1.0);
+        (dusk, state.interior_lamps_on)
+    } else {
+        let sun_lux = suns.iter().next().map_or(28_000.0_f32, |l| l.illuminance);
+        let dusk = 1.0 - (sun_lux / 18_000.0).clamp(0.0, 1.0).powf(0.55);
+        (dusk, dusk > 0.35)
+    };
+    // Post-exposure HDR night glow (`emissive.a = 0.0` in `facade_glass.wesl`): stays `0.0` at
+    // clear midday, warms gently at golden hour (`~2.4..3.8`), and lights ~56% of downtown rooms
+    // across three Kelvin hues at blue-hour night (`~10.5`) without blowing out interior detail.
+    let night_glow = if lamps_on {
+        1.8 + dusk.powf(1.20) * 8.7
+    } else {
+        0.0
+    };
+    let lit_share = if lamps_on { 0.36 + dusk * 0.20 } else { 0.26 };
+    mat.extension.glass.interior_params = Vec4::new(1.85, night_glow, lit_share, 0.0);
+    let refl = Vec3::new(0.42, 0.56, 0.76).lerp(Vec3::new(0.06, 0.10, 0.20), dusk);
+    mat.extension.glass.reflection_params = Vec4::new(refl.x, refl.y, refl.z, 0.74 - dusk * 0.32);
 }
 
 #[derive(Default)]
@@ -619,11 +768,20 @@ impl SurfaceBatches {
             }
             let bounds = Aabb::enclosing(batch.positions.iter().copied().map(Vec3::from_array));
             let mesh = meshes.add(material_mesh(batch, surface, origin));
-            let entity = if surface == Water {
+            let entity = if matches!(surface, Water | PoolWater) {
+                let mat = if surface == PoolWater {
+                    live.surfaces.pool_water.clone()
+                } else {
+                    live.surfaces.water.clone()
+                };
+                commands
+                    .spawn((Mesh3d(mesh), MeshMaterial3d(mat), ChildOf(parent)))
+                    .id()
+            } else if surface == FacadeGlass {
                 commands
                     .spawn((
                         Mesh3d(mesh),
-                        MeshMaterial3d(live.surfaces.water.clone()),
+                        MeshMaterial3d(live.surfaces.facade_glass.clone()),
                         ChildOf(parent),
                     ))
                     .id()
@@ -656,6 +814,20 @@ pub(super) fn spawn_prebuilt_meshes(
                 .spawn((
                     Mesh3d(mesh),
                     MeshMaterial3d(live.surfaces.water.clone()),
+                    ChildOf(parent),
+                ))
+                .id(),
+            (Some(PoolWater), Some(live)) => commands
+                .spawn((
+                    Mesh3d(mesh),
+                    MeshMaterial3d(live.surfaces.pool_water.clone()),
+                    ChildOf(parent),
+                ))
+                .id(),
+            (Some(FacadeGlass), Some(live)) => commands
+                .spawn((
+                    Mesh3d(mesh),
+                    MeshMaterial3d(live.surfaces.facade_glass.clone()),
                     ChildOf(parent),
                 ))
                 .id(),
@@ -742,9 +914,9 @@ fn material_mesh(mut batch: Batch, surface: Surface, origin: Point) -> Mesh {
             // captures. Live glass derives transmission and colour from its material.
             *tint = [1.; 4];
         } else if surface != Water {
-            // Linear albedo must stay physically <= 0.85 on non-emissive surfaces.
+            // Linear albedo must stay physically <= 0.82 on non-emissive surfaces.
             for c in &mut tint[..3] {
-                *c = c.min(0.85);
+                *c = c.min(0.82);
             }
         }
     }
@@ -780,6 +952,19 @@ impl Batch {
         self.surface_projections
             .insert(self.positions.len(), projection);
         self.surface_face(corners, tint, surface);
+    }
+
+    pub(super) fn projected_surface_face_colors(
+        &mut self,
+        corners: [Vec3; 4],
+        tints: [Tint; 4],
+        surface: Surface,
+        projection: SurfaceProjection,
+    ) {
+        self.surface_projections
+            .insert(self.positions.len(), projection);
+        self.surface_quads.push((self.indices.len(), surface));
+        self.face_colors(corners, tints);
     }
 
     pub(super) fn surface_top(&mut self, center: Vec3, size: Vec2, tint: Tint, surface: Surface) {
@@ -818,9 +1003,9 @@ impl Batch {
                     dest.surface_projections
                         .insert(dest.positions.len(), projection);
                 }
-                dest.face(
+                dest.face_colors(
                     std::array::from_fn(|j| Vec3::from_array(self.positions[i + j])),
-                    self.colors[i],
+                    std::array::from_fn(|j| self.colors[i + j]),
                 );
             } else {
                 self.surface_quads.push((self.indices.len(), surface));

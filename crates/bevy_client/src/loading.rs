@@ -82,11 +82,15 @@ fn spawn_loading_overlay(
                 },
                 width: px(320.0),
                 padding: UiRect::all(px(18.0)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(12)),
                 justify_content: JustifyContent::Center,
                 align_items: AlignItems::Center,
                 ..default()
             },
             BackgroundColor(PANEL),
+            BorderColor::all(crate::PANEL_BORDER),
+            crate::hud::card_shadow(),
         ))
         .with_child((
             Text::new("Preparing regional world..."),

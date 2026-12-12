@@ -746,24 +746,34 @@ fn spawn_routine_props(
     // Crossed translucent vapor cards avoid hard opaque-looking white spheres.
     let wisp_m = meshes.add(crossed_vapor_quad(0.055));
 
-    let cream = mat(materials, [238, 229, 210], 0.32, 0.0);
-    let mug_rim = mat(materials, [196, 152, 108], 0.38, 0.0);
-    let coffee = mat(materials, [62, 38, 24], 0.18, 0.0);
+    let glazed = |materials: &mut Assets<StandardMaterial>, rgb: [u8; 3], rough: f32, cc: f32| {
+        materials.add(StandardMaterial {
+            base_color: Color::srgb_u8(rgb[0], rgb[1], rgb[2]),
+            perceptual_roughness: rough,
+            reflectance: 0.52,
+            clearcoat: cc,
+            clearcoat_perceptual_roughness: 0.14,
+            ..default()
+        })
+    };
+    let cream = glazed(materials, [238, 229, 210], 0.28, 0.65);
+    let mug_rim = glazed(materials, [196, 152, 108], 0.32, 0.55);
+    let coffee = glazed(materials, [56, 34, 20], 0.14, 0.75);
     let crema = mat(materials, [154, 108, 64], 0.25, 0.0);
-    let alu = mat(materials, [202, 210, 218], 0.25, 0.85);
-    let cast_iron = mat(materials, [44, 46, 50], 0.62, 0.45);
-    let bakelite = mat(materials, [34, 36, 40], 0.48, 0.0);
-    let white = mat(materials, [246, 244, 238], 0.28, 0.0);
-    let rim_blue = mat(materials, [96, 134, 158], 0.30, 0.0);
-    let yolk_mat = mat(materials, [248, 186, 36], 0.24, 0.0);
+    let alu = mat(materials, [206, 214, 222], 0.20, 0.88);
+    let cast_iron = mat(materials, [42, 44, 48], 0.48, 0.58);
+    let bakelite = glazed(materials, [32, 34, 38], 0.36, 0.35);
+    let white = glazed(materials, [246, 244, 238], 0.24, 0.68);
+    let rim_blue = glazed(materials, [96, 134, 158], 0.26, 0.62);
+    let yolk_mat = glazed(materials, [248, 186, 36], 0.18, 0.55);
     let toast_mat = mat(materials, [204, 142, 70], 0.84, 0.0);
     let crust_mat = mat(materials, [138, 86, 42], 0.88, 0.0);
-    let bacon_mat = mat(materials, [168, 62, 48], 0.40, 0.0);
+    let bacon_mat = glazed(materials, [168, 62, 48], 0.36, 0.32);
     let salad_mat = mat(materials, [92, 166, 72], 0.72, 0.0);
-    let oj_mat = mat(materials, [245, 162, 32], 0.18, 0.0);
+    let oj_mat = glazed(materials, [245, 162, 32], 0.15, 0.70);
     let wood = mat(materials, [168, 122, 76], 0.74, 0.0);
     let kraft = mat(materials, [186, 146, 98], 0.88, 0.0);
-    let apple_red = mat(materials, [202, 52, 46], 0.34, 0.0);
+    let apple_red = glazed(materials, [202, 52, 46], 0.26, 0.62);
     let cover_mat = mat(materials, [48, 94, 118], 0.68, 0.0);
     let paper_mat = mat(materials, [242, 236, 220], 0.88, 0.0);
     let ink_mat = mat(materials, [72, 76, 84], 0.85, 0.0);
@@ -2312,13 +2322,15 @@ pub(super) fn animate(
     };
     if let Some(tag) = active_act_tag {
         if gait.last_activity_tag != Some(tag) {
-            if gait.activity_blend < 0.05 {
+            // Softly re-ramp activity_blend on activity switch so transitions crossfade cleanly.
+            gait.activity_blend = (gait.activity_blend * 0.35).min(0.35);
+            if gait.activity_blend < 0.08 {
                 gait.activity_phase = 0.0;
             }
             gait.last_activity_tag = Some(tag);
         }
         gait.activity_phase += elapsed;
-        gait.activity_blend = (gait.activity_blend + elapsed / 0.28).min(1.0);
+        gait.activity_blend = (gait.activity_blend + elapsed / 0.32).min(1.0);
     } else {
         gait.activity_blend = (gait.activity_blend - elapsed / 0.24).max(0.0);
         if gait.activity_blend == 0.0 {
@@ -2466,12 +2478,16 @@ pub(super) fn animate(
             };
         }
         if carries_bag && !carries_carton {
+            let bag_sway = gait.strength * (gait.phase * std::f32::consts::TAU).sin() * 0.08;
             match *joint {
                 Joint::Shoulder(side) if side < 0.0 => {
-                    t.rotation = Quat::from_rotation_z(-0.14) * Quat::from_rotation_x(-0.18);
+                    let tgt =
+                        Quat::from_rotation_z(-0.14) * Quat::from_rotation_x(-0.18 + bag_sway);
+                    t.rotation = t.rotation.slerp(tgt, 0.85);
                 }
                 Joint::Elbow(side) if side < 0.0 => {
-                    t.rotation = Quat::from_rotation_x(-0.28);
+                    let tgt = Quat::from_rotation_x(-0.28 - bag_sway * 0.5);
+                    t.rotation = t.rotation.slerp(tgt, 0.85);
                 }
                 _ => {}
             }
@@ -3058,6 +3074,31 @@ pub(super) fn animate(
                 if let Some(rot) = med_rot {
                     t.rotation = t.rotation.slerp(rot, mb);
                 }
+            }
+        }
+
+        // Subtle standing lower-body weight shift during stationary routines so legs look alive.
+        if gait.activity_blend > 0.05
+            && gait.strength < 0.08
+            && gait.seated < 0.05
+            && gait.sleep_blend < 0.05
+            && gait.toilet_blend < 0.05
+        {
+            let shift = (beat * 0.95).sin() * gait.activity_blend;
+            match *joint {
+                Joint::Hip(side) => {
+                    let flex = (-0.045 - side * shift * 0.04).clamp(-0.10, 0.02);
+                    t.rotation *= Quat::from_rotation_x(flex);
+                }
+                Joint::Knee(side) => {
+                    let bend = (0.07 + side * shift * 0.06).max(0.0);
+                    t.rotation *= Quat::from_rotation_x(bend);
+                }
+                Joint::Ankle(side) => {
+                    let comp = (-0.025 - side * shift * 0.02).clamp(-0.06, 0.01);
+                    t.rotation *= Quat::from_rotation_x(comp);
+                }
+                _ => {}
             }
         }
 

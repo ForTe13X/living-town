@@ -140,6 +140,209 @@ impl StreetVehicles {
                 entity_cmd.insert(ParkedSedanBay(bay.center));
             }
         }
+        // `v12b`/`v12e`: parallel-park clearcoated multi-paint GLB vehicles along non-grid curbs,
+        // gathering `3x3` neighbor road edges so cross-chunk intersections and venue crosswalks stay clear.
+        if let Some((ref roads, _)) = ng_mask {
+            use worldgen::regional::RoadTier;
+            let mut segs: Vec<(usize, [f64; 2], [f64; 2], f64)> = Vec::new();
+            let mut seen_seg_edges = std::collections::HashSet::new();
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    for e in region
+                        .non_grid_road_edges_in_chunk(ChunkCoord::new(coord.x + dx, coord.y + dy))
+                    {
+                        if !seen_seg_edges.insert(e.id) {
+                            continue;
+                        }
+                        let ehw = f64::from(e.tier.half_width_m());
+                        for w in e.points.windows(2) {
+                            segs.push((e.id, w[0], w[1], ehw));
+                        }
+                    }
+                }
+            }
+            let inside_other_road = |self_edge_id: usize, wx: f64, wz: f64, pad: f64| {
+                segs.iter().any(|&(eid, a, b, ehw)| {
+                    if eid == self_edge_id {
+                        return false;
+                    }
+                    let vx = b[0] - a[0];
+                    let vz = b[1] - a[1];
+                    let l2 = vx * vx + vz * vz;
+                    let t = if l2 > 1e-6 {
+                        (((wx - a[0]) * vx + (wz - a[1]) * vz) / l2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let dx = wx - (a[0] + vx * t);
+                    let dz = wz - (a[1] + vz * t);
+                    let lim = ehw + pad;
+                    dx * dx + dz * dz < lim * lim
+                })
+            };
+            let pinned = world.pinned_legacy_building();
+            let mut kept_entries: Vec<[f64; 2]> = Vec::new();
+            let mut push_entry = |min: Point, max: Point, door_x: i32| {
+                kept_entries.extend(super::site_frontage::site_crosswalk_points(
+                    world, region, min, max, door_x,
+                ));
+            };
+            for site in region.third_places() {
+                if !region.is_legacy_building_suppressed(site.id, pinned) {
+                    push_entry(site.min, site.max, (site.min.x + site.max.x) / 2);
+                }
+            }
+            for site in region.modular_variants() {
+                if !region.is_legacy_building_suppressed(site.id, pinned) {
+                    push_entry(site.min, site.max, (site.min.x + site.max.x) / 2);
+                }
+            }
+            for unit in region.nts_micro_units() {
+                if !region.is_legacy_building_suppressed(unit.id, pinned) {
+                    push_entry(unit.min, unit.max, (unit.min.x + unit.max.x) / 2);
+                }
+            }
+            let mut nearby_bldgs = Vec::new();
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    nearby_bldgs.extend(
+                        region.non_grid_buildings_in_chunk(ChunkCoord::new(
+                            coord.x + dx,
+                            coord.y + dy,
+                        )),
+                    );
+                }
+            }
+            let origin = coord.origin();
+            let seed = world.seed();
+            let mut seen_edges = std::collections::HashSet::new();
+            let mut placed: Vec<[f64; 2]> = Vec::new();
+            for edge in roads {
+                if !seen_edges.insert(edge.id) || edge.tier == RoadTier::Alley {
+                    continue;
+                }
+                let hw = f64::from(edge.tier.half_width_m());
+                if hw < 2.65 || edge.points.len() < 2 {
+                    continue;
+                }
+                // Keep Collector terracotta bike lanes clear (`hw = 4.5 m` lacks separate parking
+                // width), while Arterial boulevards (`hw = 6.0 m`) allow protected-lane parking
+                // cleanly inside the `4.88 m` terracotta inner edge (`v12d`).
+                if edge.has_bike_lane && hw < 5.6 {
+                    continue;
+                }
+                let lane_off = if edge.has_bike_lane {
+                    (hw - 2.30).max(3.55)
+                } else {
+                    (hw - 0.96).max(1.22)
+                };
+                let total_len: f64 = edge
+                    .points
+                    .windows(2)
+                    .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                    .sum();
+                let end_clear = if matches!(edge.tier, RoadTier::Arterial | RoadTier::Collector)
+                    && total_len >= 16.0
+                {
+                    7.8_f64
+                } else {
+                    6.4_f64
+                };
+                if total_len < end_clear * 2.0 + 1.5 {
+                    continue;
+                }
+                // Walk cumulative arc length across subdivided polyline segments (`v12c`/`v12e`)
+                // with exact front/rear bumper clearance against 3x3 neighbor roads & crosswalks.
+                let sample_at = |target: f64| -> Option<(f64, f64, f64, f64)> {
+                    let mut acc = 0.0_f64;
+                    for w in edge.points.windows(2) {
+                        let dx = w[1][0] - w[0][0];
+                        let dz = w[1][1] - w[0][1];
+                        let sl = dx.hypot(dz);
+                        if sl < 1e-4 {
+                            continue;
+                        }
+                        if acc + sl >= target {
+                            let u = (target - acc) / sl;
+                            return Some((w[0][0] + dx * u, w[0][1] + dz * u, dx / sl, dz / sl));
+                        }
+                        acc += sl;
+                    }
+                    None
+                };
+                let mut dist = end_clear;
+                let mut slot_i = 0usize;
+                while dist < total_len - end_clear {
+                    if let Some((bx, bz, tx, tz)) = sample_at(dist) {
+                        let nx = tz;
+                        let nz = -tx;
+                        for (si, side) in [-1.0_f64, 1.0].into_iter().enumerate() {
+                            let h = visual_sample(
+                                seed ^ 0x5041_524b_u64 ^ (edge.id as u64).wrapping_mul(31),
+                                Point::new(slot_i as i32, si as i32),
+                            );
+                            if (h % 100) >= 66 {
+                                continue;
+                            }
+                            let lat_j = (((h >> 8) & 0xff) as f64 / 255.0 - 0.5) * 0.10;
+                            let wx = bx + nx * (side * lane_off + lat_j);
+                            let wz = bz + nz * (side * lane_off + lat_j);
+                            let cell = Point::new(wx.round() as i32, wz.round() as i32);
+                            if cell.chunk() != coord {
+                                continue;
+                            }
+                            let hits_cross_road = [-2.35_f64, 0.0, 2.35].into_iter().any(|s| {
+                                inside_other_road(edge.id, wx + tx * s, wz + tz * s, 1.35)
+                            });
+                            let hits_kept = [-2.0_f64, 0.0, 2.0].into_iter().any(|s| {
+                                let p = Point::new(
+                                    (wx + tx * s).round() as i32,
+                                    (wz + tz * s).round() as i32,
+                                );
+                                region.building_id_at(p).is_some()
+                            }) || kept_entries
+                                .iter()
+                                .any(|e| (e[0] - wx).hypot(e[1] - wz) < 6.0);
+                            if hits_cross_road
+                                || hits_kept
+                                || nearby_bldgs.iter().any(|b| b.contains_padded(wx, wz, 1.05))
+                                || placed.iter().any(|p| (p[0] - wx).hypot(p[1] - wz) < 5.8)
+                            {
+                                continue;
+                            }
+                            placed.push([wx, wz]);
+                            let roll = (h >> 16) % 100;
+                            let (model, label) = if roll < 38 {
+                                (0usize, "Parked street sedan")
+                            } else if roll < 66 {
+                                (3, "Parked street compact")
+                            } else if roll < 88 {
+                                (2, "Parked street wagon")
+                            } else {
+                                (1, "Parked street cargo van")
+                            };
+                            let paint_idx = ((h >> 24) as usize) % 6;
+                            let yaw_j = (((h >> 32) & 0xff) as f32 / 255.0 - 0.5) * 0.04;
+                            let fx = (tx * side) as f32;
+                            let fz = (tz * side) as f32;
+                            let local_x = (wx - f64::from(origin.x)) as f32;
+                            let local_z = (wz - f64::from(origin.y)) as f32;
+                            let car_y = terrain_y(world, origin, local_x, local_z) + 0.062;
+                            commands.spawn((
+                                Name::new(label),
+                                WorldAssetRoot(self.bodies[model][paint_idx].clone()),
+                                ChildOf(parent),
+                                Transform::from_translation(Vec3::new(local_x, car_y, local_z))
+                                    .with_rotation(Quat::from_rotation_y(fx.atan2(fz) + yaw_j)),
+                                Visibility::Inherited,
+                            ));
+                        }
+                    }
+                    dist += 7.6;
+                    slot_i += 1;
+                }
+            }
+        }
         for site in region.rv_sites_in_chunk(coord) {
             if let Some((ref roads, ref parcels)) = ng_mask
                 && super::chunk::tile_inside_non_grid_footprint(site.center, roads, parcels)

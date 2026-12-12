@@ -49,6 +49,7 @@ pub(crate) fn enable(
     server: Res<AssetServer>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut water_materials: ResMut<Assets<surfaces::WaterMaterial>>,
+    mut glass_materials: ResMut<Assets<surfaces::FacadeGlassMaterial>>,
     mut meshes: ResMut<Assets<Mesh>>,
     expedition: Res<Expedition>,
 ) {
@@ -96,6 +97,7 @@ pub(crate) fn enable(
             &server,
             &mut materials,
             &mut water_materials,
+            &mut glass_materials,
             &assets.kit,
         ),
         substrate: None,

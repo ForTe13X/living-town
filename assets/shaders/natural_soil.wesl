@@ -283,11 +283,42 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     ground.albedo *= macro_tint;
     ground.ao_roughness.y = clamp(ground.ao_roughness.y + (macro_n - 0.5) * 0.10, 0.15, 0.99);
 
-    // Slope-gated triplanar cliff blending (world_normal.y < 0.78)
+    // Slope-gated triplanar cliff blending + v18 real-geology 3D lithological strata & alpine snowline.
     let wn = normalize(pbr.world_normal);
-    let cliff_mask = smoothstep(0.78, 0.56, wn.y);
+    let alt_m = vertex.world_position.y;
+    let highland_mask = smoothstep(380.0, 620.0, alt_m);
+    let alpine_rock_mask = smoothstep(1050.0, 1480.0, alt_m);
+    let arid_rock_mask = smoothstep(0.32, 0.72, hw.r + hw.b) * (1.0 - smoothstep(0.08, 0.36, hw.a)) * smoothstep(135.0, 260.0, alt_m) * (1.0 - alpine_rock_mask);
+    let cliff_start = mix(0.78, 0.86, highland_mask);
+    let cliff_end = mix(0.56, 0.62, highland_mask);
+    let cliff_mask = smoothstep(cliff_start, cliff_end, wn.y);
     var world_n = normalize(tbn * ground.normal);
-    if cliff_mask > 0.001 {
+
+    // v18 golden wind-rippled inland erg sand & terracotta badlands floor (strictly >135 m & inland so lowland cities are untouched).
+    let shore_dist = vertex.uv_b.x;
+    let desert_sand_mask = smoothstep(0.28, 0.72, hw.b)
+        * smoothstep(7.0, 14.0, shore_dist)
+        * smoothstep(135.0, 220.0, alt_m)
+        * (1.0 - alpine_rock_mask);
+    if desert_sand_mask > 0.001 {
+        let ripple = sin(world_xz.x * 2.6 + world_xz.y * 1.15 + macro_n * 4.5);
+        let erg_albedo = mix(vec3(0.76, 0.52, 0.28), vec3(0.88, 0.68, 0.42), 0.5 + 0.5 * ripple);
+        ground.albedo = mix(ground.albedo, erg_albedo * (0.90 + 0.14 * macro_n), desert_sand_mask * 0.86);
+        ground.ao_roughness.y = mix(ground.ao_roughness.y, 0.84, desert_sand_mask * 0.65);
+        world_n = normalize(mix(world_n, normalize(wn + vec3(ripple * 0.11, 0.0, ripple * 0.05)), desert_sand_mask * 0.55));
+    }
+
+    // v18 warm terracotta redrock mesa floor & canyon strata tint on arid barren highland terrain (>135 m, <1050 m).
+    let mesa_floor_mask = arid_rock_mask * smoothstep(0.45, 0.85, hw.r + hw.b * 0.65) * smoothstep(6.0, 14.0, shore_dist);
+    if mesa_floor_mask > 0.001 {
+        let dip_m = alt_m * 0.24 + vertex.world_position.x * 0.011 - vertex.world_position.z * 0.0045 + macro_n * 2.4;
+        let band = 0.5 + 0.5 * sin(dip_m * 6.28318);
+        let redrock_flat = mix(vec3(0.72, 0.36, 0.21), vec3(0.88, 0.60, 0.36), band);
+        ground.albedo = mix(ground.albedo, redrock_flat * (0.86 + 0.20 * macro_n), mesa_floor_mask * 0.72);
+    }
+
+    if cliff_mask > 0.001 || (highland_mask > 0.01 && hw.r > 0.75) {
+        let rock_blend = max(cliff_mask, highland_mask * smoothstep(0.72, 0.92, hw.r) * 0.88);
         let cliff_scale = select(0.35, soil_params.w, soil_params.w > 0.01);
         let wp = vertex.world_position.xyz * cliff_scale;
         let tri_w = pow(abs(wn), vec3(4.0));
@@ -297,8 +328,21 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         let cy = textureSample(dry_color, ground_sampler, wp.xz);
         let cz = textureSample(dry_color, ground_sampler, wp.xy);
         let cliff_base = (cx.rgb * tri_norm.x + cy.rgb * tri_norm.y + cz.rgb * tri_norm.z);
-        let strata = 0.88 + 0.12 * sin(vertex.world_position.y * 5.5 + macro_n * 3.0);
-        let cliff_albedo = cliff_base * vec3(0.62, 0.60, 0.56) * strata;
+        // 3D dipping geological rock strata (tilted ~9 deg along E-W tectonic axis).
+        let dip_coord = alt_m * 0.24 + vertex.world_position.x * 0.011 - vertex.world_position.z * 0.0045 + macro_n * 2.4;
+        let strata_fine = 0.5 + 0.5 * sin(dip_coord * 6.28318);
+        let strata_bold = 0.5 + 0.5 * sin(dip_coord * 1.85 + 0.9);
+        let strata = mix(0.88 + 0.12 * sin(alt_m * 5.5 + macro_n * 3.0), 0.76 + 0.26 * strata_fine * (0.65 + 0.35 * strata_bold), highland_mask);
+
+        // Lithological rock palette: lowland loam-grey -> canyon buff limestone -> redrock terracotta -> alpine crystalline granite.
+        let lowland_rock = vec3(0.62, 0.60, 0.56);
+        let canyon_limestone = mix(vec3(0.58, 0.52, 0.43), vec3(0.74, 0.67, 0.56), strata_bold);
+        let redrock_sandstone = mix(vec3(0.68, 0.32, 0.19), vec3(0.84, 0.54, 0.32), strata_fine);
+        let alpine_granite = mix(vec3(0.36, 0.38, 0.41), vec3(0.64, 0.65, 0.67), strata_bold);
+        var lith_tint = mix(lowland_rock, canyon_limestone, highland_mask);
+        lith_tint = mix(lith_tint, redrock_sandstone, arid_rock_mask * 0.88);
+        lith_tint = mix(lith_tint, alpine_granite, alpine_rock_mask);
+        let cliff_albedo = cliff_base * lith_tint * strata * mix(1.0, 1.38, highland_mask);
 
         let nx = unpack_bc5_normal(textureSample(dry_normal, ground_sampler, wp.zy).rg);
         let ny = unpack_bc5_normal(textureSample(dry_normal, ground_sampler, wp.xz).rg);
@@ -306,20 +350,32 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         let cliff_wn_x = vec3(0.0, nx.y, nx.x) * sign(wn.x);
         let cliff_wn_y = vec3(ny.x, 0.0, ny.y) * sign(wn.y);
         let cliff_wn_z = vec3(nz.x, nz.y, 0.0) * sign(wn.z);
-        let cliff_n = normalize(wn + (cliff_wn_x * tri_norm.x + cliff_wn_y * tri_norm.y + cliff_wn_z * tri_norm.z) * 0.85);
+        let cliff_n = normalize(wn + (cliff_wn_x * tri_norm.x + cliff_wn_y * tri_norm.y + cliff_wn_z * tri_norm.z) * 0.88);
 
         let ax = textureSample(dry_arm, ground_sampler, wp.zy).rg;
         let ay = textureSample(dry_arm, ground_sampler, wp.xz).rg;
         let az = textureSample(dry_arm, ground_sampler, wp.xy).rg;
         let cliff_ar = ax * tri_norm.x + ay * tri_norm.y + az * tri_norm.z;
 
-        ground.albedo = mix(ground.albedo, cliff_albedo, cliff_mask);
-        ground.ao_roughness = mix(ground.ao_roughness, vec2(cliff_ar.x, clamp(cliff_ar.y, 0.72, 0.96)), cliff_mask);
-        world_n = normalize(mix(world_n, cliff_n, cliff_mask));
+        ground.albedo = mix(ground.albedo, cliff_albedo, rock_blend);
+        ground.ao_roughness = mix(ground.ao_roughness, vec2(cliff_ar.x, clamp(cliff_ar.y, 0.68, 0.94)), rock_blend);
+        world_n = normalize(mix(world_n, cliff_n, rock_blend));
+    }
+
+    // Physical altitude- and slope-gated alpine snowline & glacial firn (strictly 0.0 below 1,360 m).
+    // Steep alpine headwalls shed snow cleanly so jagged crystalline granite crags contrast against snowfields.
+    let snow_alt = smoothstep(1360.0, 1690.0, alt_m);
+    if snow_alt > 0.001 {
+        let snow_slope = smoothstep(0.68, 0.88, wn.y);
+        let high_firn = smoothstep(2050.0, 2320.0, alt_m) * smoothstep(0.46, 0.70, wn.y) * 0.55;
+        let snow_w = clamp(snow_alt * snow_slope + high_firn, 0.0, 1.0);
+        let snow_albedo = mix(vec3(0.80, 0.86, 0.94), vec3(0.95, 0.97, 0.99), 0.35 + 0.65 * macro_n);
+        ground.albedo = mix(ground.albedo, snow_albedo, snow_w);
+        ground.ao_roughness = mix(ground.ao_roughness, vec2(0.96, 0.34), snow_w);
+        world_n = normalize(mix(world_n, wn, snow_w * 0.65));
     }
 
     // Physical wet-shore darkening and organic mossy riparian tint along banks
-    let shore_dist = vertex.uv_b.x;
     if shore_dist > 0.0 && shore_dist < 6.0 && hw.b > 0.25 {
         let bank_n = 0.6 * value_noise(world_xz * 0.21 + vec2(5.1, -3.7))
             + 0.4 * value_noise(world_xz * 0.53 - vec2(11.4, 8.2));

@@ -63,12 +63,12 @@ pub(super) fn tile(
             if [site.receiving_truck, site.dispatch_truck].contains(&point) {
                 let frame = Frame::new(site);
                 for x in [-0.44, 0.44] {
-                    geom.decor.oriented_box(
+                    geom.decor.surface_oriented_box(
                         base + frame.across * x + Vec3::Y * (PAVEMENT_HEIGHT + 0.004),
                         Vec3::new(0.06, 0.005, 0.98),
                         frame.rotation,
                         colour,
-                    );
+                     Surface::Siding,);
                 }
             }
         }
@@ -302,30 +302,30 @@ impl WallFace {
     fn trim(&self, mesh: &mut Batch, window: bool) {
         let rotation = Quat::from_rotation_y(self.normal.x.atan2(self.normal.z));
         let frame = color([0.25, 0.31, 0.30], 1.);
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             self.at(0., PLINTH - 0.025),
             Vec3::new(1., 0.052, 0.050),
             rotation,
             frame,
-        );
+         Surface::Sheet,);
         if !window {
             return;
         }
         for x in [-0.37, 0., 0.37] {
-            mesh.oriented_box(
+            mesh.surface_oriented_box(
                 self.at(x, 2.295),
                 Vec3::new(0.036, 1.07, 0.054),
                 rotation,
                 frame,
-            );
+             Surface::Sheet,);
         }
         for (height, depth) in [(1.77, 0.13), (2.30, 0.041), (2.82, 0.058)] {
-            mesh.oriented_box(
+            mesh.surface_oriented_box(
                 self.at(0., height),
                 Vec3::new(0.80, 0.043, depth),
                 rotation,
                 frame,
-            );
+             Surface::Sheet,);
         }
     }
 
@@ -342,50 +342,50 @@ impl WallFace {
         let dark = color([0.25, 0.30, 0.30], 1.);
         let tall = if cutaway { 0.25 } else { ENTRY_HEAD };
         for x in [-0.458, 0.458] {
-            mesh.oriented_box(
+            mesh.surface_oriented_box(
                 self.at(x, tall * 0.5) - self.normal * 0.09,
                 Vec3::new(0.084, tall, 0.18),
                 turn,
                 dark,
-            );
+             Surface::Siding,);
         }
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             self.at(0., 0.011) - self.normal * 0.14,
             Vec3::new(0.84, 0.022, 0.36),
             turn,
             dark,
-        );
+         Surface::Siding,);
         if !cutaway {
-            mesh.oriented_box(
+            mesh.surface_oriented_box(
                 self.at(0., ENTRY_HEAD - 0.08) - self.normal * 0.09,
                 Vec3::new(0.84, 0.16, 0.18),
                 turn,
                 dark,
-            );
+             Surface::Siding,);
         }
         let hinge = self.base + self.normal * 0.44 - turn * Vec3::X * 0.405;
         let leaf = turn * Quat::from_rotation_y(if open { FRAC_PI_2 } else { 0. });
         let h = if cutaway { 0.17 } else { ENTRY_HEAD - 0.19 };
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             hinge + leaf * Vec3::new(0.405, h * 0.5 + 0.025, 0.),
             Vec3::new(0.81, h, 0.057),
             leaf,
             steel,
-        );
+         Surface::Sheet,);
         if !cutaway {
             for z in [-1., 1.] {
-                mesh.oriented_box(
+                mesh.surface_oriented_box(
                     hinge + leaf * Vec3::new(0.70, 1.06, z * 0.045),
                     Vec3::new(0.096, 0.038, 0.047),
                     leaf,
                     dark,
-                );
-                mesh.oriented_box(
+                 Surface::Siding,);
+                mesh.surface_oriented_box(
                     hinge + leaf * Vec3::new(0.405, 0.17, z * 0.031),
                     Vec3::new(0.746, 0.20, 0.011),
                     leaf,
                     color([0.63, 0.64, 0.56], 1.),
-                );
+                 Surface::Siding,);
             }
         }
     }
@@ -474,13 +474,13 @@ pub(super) fn attach(
                 },
                 1.,
             );
-            cut.box_at(base + Vec3::Y * (h * 0.5), Vec3::new(1., h, 1.), wall);
+            cut.surface_box(base + Vec3::Y * (h * 0.5), Vec3::new(1., h, 1.), wall, Surface::UpperLimewash);
             if !exterior {
-                cut.box_at(
+                cut.surface_box(
                     base + Vec3::Y * (h - 0.06),
                     Vec3::new(1.005, 0.11, 1.005),
                     color([0.35, 0.43, 0.37], 1.),
-                );
+                 Surface::Siding,);
             }
         }
     }

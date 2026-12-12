@@ -358,12 +358,18 @@ impl Geometry {
     }
 }
 
+#[cfg(test)]
 pub(super) fn supports(tile: Tile) -> bool {
+    supports_geology(tile, false)
+}
+
+pub(super) fn supports_geology(tile: Tile, geology_v3: bool) -> bool {
     tile.feature.is_none()
-        && matches!(
-            tile.terrain,
-            Terrain::Grass | Terrain::Forest | Terrain::Sand
-        )
+        && match tile.terrain {
+            Terrain::Grass | Terrain::Forest | Terrain::Sand => true,
+            Terrain::Rock => geology_v3,
+            _ => false,
+        }
 }
 
 #[derive(Clone, Copy)]
@@ -376,13 +382,39 @@ struct Sample {
 pub(super) struct Field {
     // The same finished tile centers contribute to both sides of a chunk seam.
     center: [[Sample; HALO_SIDE]; HALO_SIDE],
+    geology_v3: bool,
 }
 
 impl Field {
+    pub(super) fn is_geology_v3(&self) -> bool {
+        self.geology_v3
+    }
+
+    #[cfg(test)]
     pub(super) fn sample(
         origin: Point,
         seed: u64,
         version: u32,
+        climate_at: impl FnMut(Point) -> Option<ClimateSample>,
+        tile_at: impl FnMut(Point) -> Tile,
+        canopy_shelter: impl FnOnce() -> Option<WoodlandShelter>,
+    ) -> Self {
+        Self::sample_with_geology(
+            origin,
+            seed,
+            version,
+            false,
+            climate_at,
+            tile_at,
+            canopy_shelter,
+        )
+    }
+
+    pub(super) fn sample_with_geology(
+        origin: Point,
+        seed: u64,
+        version: u32,
+        geology_v3: bool,
         mut climate_at: impl FnMut(Point) -> Option<ClimateSample>,
         mut tile_at: impl FnMut(Point) -> Tile,
         canopy_shelter: impl FnOnce() -> Option<WoodlandShelter>,
@@ -391,11 +423,12 @@ impl Field {
         let mut read_shelter = Some(canopy_shelter);
         let mut shelter = None;
         Self {
+            geology_v3,
             center: std::array::from_fn(|z| {
                 std::array::from_fn(|x| {
                     let p = Point::new(origin.x + x as i32 - 1, origin.y + z as i32 - 1);
                     let tile = tile_at(p);
-                    let cover = if supports(tile) {
+                    let cover = if supports_geology(tile, geology_v3) {
                         climate_at(p).map_or([0.0; 4], |climate| {
                             let shade =
                                 if appearance.woodland_floor && tile.terrain == Terrain::Forest {
@@ -509,6 +542,10 @@ fn cover(
                 (dry * (0.52 + detail * 0.29), damp * 0.16)
             };
             [mineral, 0.0, silt, 1.0 - mineral - silt]
+        }
+        Terrain::Rock => {
+            // Bare mineral / stratified bedrock substrate for v18 real-geology slopes & alpine crags.
+            [0.94, 0.0, 0.06, 0.0]
         }
         _ => unreachable!("only eligible natural tiles contribute to the field"),
     }

@@ -12,6 +12,92 @@ pub const ARCHETYPES_RON: &str = include_str!("../../../assets/worldgen/archetyp
 pub const BIOMES_RON: &str = include_str!("../../../assets/worldgen/biomes.ron");
 pub const DENSITY_BUDGETS_RON: &str = include_str!("../../../assets/worldgen/density_budgets.ron");
 pub const DESIGN_SCHOOLS_RON: &str = include_str!("../../../assets/worldgen/design_schools.ron");
+pub const DISTRICT_DOCTRINE_RON: &str =
+    include_str!("../../../assets/worldgen/district_doctrine.ron");
+
+/// Declarative per-archetype master-planning priors implementing Report 19 §4 Axioms `P1-P7`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ArchetypeDoctrine {
+    pub archetype: String,
+    pub cbd_radius_frac: f64,
+    pub main_street_radius_frac: f64,
+    pub rowhouse_radius_frac: f64,
+    pub civic_anchor_mod: usize,
+    pub central_park_mod: usize,
+    pub green_seam_friction_weight: f64,
+    pub brownfield_reclaim_share: f64,
+    pub adaptive_reuse_keep_share: f64,
+    pub waterfront_public_share: f64,
+    pub waterfront_max_storeys: u8,
+    pub heavy_freight_inner_ban: bool,
+    pub bike_lane_collectors: bool,
+    pub target_core_gsi_min: f64,
+    pub target_core_gsi_max: f64,
+    pub min_core_storey_std: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DistrictDoctrineConfig {
+    pub schema_version: u32,
+    pub archetypes: Vec<ArchetypeDoctrine>,
+}
+
+impl DistrictDoctrineConfig {
+    pub fn embedded() -> &'static Self {
+        static CACHE: OnceLock<DistrictDoctrineConfig> = OnceLock::new();
+        CACHE.get_or_init(|| {
+            Self::from_ron_str(DISTRICT_DOCTRINE_RON)
+                .expect("embedded district_doctrine.ron must parse and validate")
+        })
+    }
+
+    pub fn from_ron_str(src: &str) -> Result<Self, WorldgenConfigError> {
+        let cfg: Self = ron::from_str(src).map_err(|e| WorldgenConfigError::ParseError {
+            file: "district_doctrine.ron",
+            detail: e.to_string(),
+        })?;
+        if cfg.schema_version != 1 {
+            return Err(WorldgenConfigError::InvalidSchemaVersion {
+                file: "district_doctrine.ron",
+                found: cfg.schema_version,
+                expected: 1,
+            });
+        }
+        if cfg.archetypes.is_empty() {
+            return Err(WorldgenConfigError::EmptyList {
+                file: "district_doctrine.ron",
+                field: "archetypes",
+            });
+        }
+        for a in &cfg.archetypes {
+            if !(0.0..=1.0).contains(&a.cbd_radius_frac)
+                || !(a.cbd_radius_frac..=1.0).contains(&a.main_street_radius_frac)
+                || !(a.main_street_radius_frac..=1.2).contains(&a.rowhouse_radius_frac)
+            {
+                return Err(WorldgenConfigError::InvalidRange {
+                    file: "district_doctrine.ron",
+                    id: a.archetype.clone(),
+                    field: "radius_frac",
+                });
+            }
+            if a.civic_anchor_mod == 0 || a.central_park_mod == 0 {
+                return Err(WorldgenConfigError::NonPositiveDimension {
+                    file: "district_doctrine.ron",
+                    id: a.archetype.clone(),
+                    field: "anchor_mod",
+                });
+            }
+        }
+        Ok(cfg)
+    }
+
+    pub fn for_archetype(&self, name: &str) -> &ArchetypeDoctrine {
+        self.archetypes
+            .iter()
+            .find(|a| a.archetype == name)
+            .unwrap_or(&self.archetypes[0])
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum WorldgenConfigError {
@@ -214,19 +300,27 @@ pub enum FloraSpecies {
     Hickory,
     Pine,
     Cottonwood,
+    Spruce,
+    AlpineFir,
+    Willow,
+    Juniper,
     Shrub,
     Deadwood,
     Boulder,
 }
 
 impl FloraSpecies {
-    pub const TREES: [Self; 6] = [
+    pub const TREES: [Self; 10] = [
         Self::Oak,
         Self::Birch,
         Self::Maple,
         Self::Hickory,
         Self::Pine,
         Self::Cottonwood,
+        Self::Spruce,
+        Self::AlpineFir,
+        Self::Willow,
+        Self::Juniper,
     ];
 }
 

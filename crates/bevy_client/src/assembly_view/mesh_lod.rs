@@ -117,9 +117,9 @@ fn resolve_entries(gltf: &Gltf, gltf_meshes: &Assets<GltfMesh>) -> Option<Vec<Lo
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(super) fn attach_import_lods(
     mut commands: Commands,
-    server: Res<AssetServer>,
-    gltfs: Res<Assets<Gltf>>,
-    gltf_meshes: Res<Assets<GltfMesh>>,
+    server: Option<Res<AssetServer>>,
+    gltfs: Option<Res<Assets<Gltf>>>,
+    gltf_meshes: Option<Res<Assets<GltfMesh>>>,
     mut cache: Local<HashMap<&'static str, CachedLodAsset>>,
     roots: Query<(Entity, &ImportLodPath), Without<ImportLodDone>>,
     children_q: Query<&Children>,
@@ -139,6 +139,9 @@ pub(super) fn attach_import_lods(
         ),
     >,
 ) {
+    let (Some(server), Some(gltfs), Some(gltf_meshes)) = (server, gltfs, gltf_meshes) else {
+        return;
+    };
     for (root, path) in (&roots).into_iter().take(MAX_ROOTS_PER_FRAME) {
         let state = cache
             .entry(path.0)

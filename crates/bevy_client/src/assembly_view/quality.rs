@@ -11,8 +11,9 @@ use bevy::{
         tonemapping::Tonemapping,
     },
     light::{
-        Atmosphere, AtmosphereEnvironmentMapLight, ShadowFilteringMethod, SunDisk, VolumetricFog,
-        VolumetricLight, atmosphere::ScatteringMedium,
+        Atmosphere, AtmosphereEnvironmentMapLight, DirectionalLightShadowMap,
+        ShadowFilteringMethod, SunDisk, VolumetricFog, VolumetricLight,
+        atmosphere::ScatteringMedium,
     },
     pbr::{
         ContactShadows, DefaultOpaqueRendererMethod, DistanceFog, FogFalloff,
@@ -137,18 +138,19 @@ pub(crate) fn configure_camera(
     scattering_mediums: &mut Assets<ScatteringMedium>,
     studio_camera: bool,
 ) {
-    // AgX-Punchy v7f grading: counters AgX gamut-inset desaturation (especially winter overcast),
-    // deepening colored shadows and midtone micro-contrast without crushing darks or clipping sky.
+    // v17 Filmic AgX calibration: natural architectural/CS2 color gamut without cartoon
+    // over-saturation, preserving crisp shadow depth and clean highlight roll-off.
     let mut grading = ColorGrading::default();
-    grading.global.post_saturation = 1.25;
-    grading.global.temperature = 0.022;
-    grading.shadows.contrast = 1.05;
-    grading.shadows.saturation = 1.06;
+    grading.global.post_saturation = 1.09;
+    grading.global.temperature = 0.012;
+    grading.shadows.contrast = 1.04;
+    grading.shadows.gain = 0.98;
+    grading.shadows.saturation = 1.03;
     grading.midtones.contrast = 1.14;
-    grading.midtones.gamma = 0.94;
-    grading.midtones.saturation = 1.10;
-    grading.highlights.gain = 1.16;
-    grading.highlights.saturation = 1.06;
+    grading.midtones.gamma = 0.97;
+    grading.midtones.saturation = 1.04;
+    grading.highlights.gain = 1.05;
+    grading.highlights.saturation = 1.02;
 
     let mut entity = commands.entity(camera);
     entity.insert((
@@ -167,7 +169,7 @@ pub(crate) fn configure_camera(
         NormalPrepass,
         ContrastAdaptiveSharpening {
             enabled: true,
-            sharpening_strength: 0.45,
+            sharpening_strength: 0.24,
             denoise: true,
         },
         DistanceFog {
@@ -276,12 +278,18 @@ pub(crate) fn configure_sun(
     tier: QualityTier,
     studio_camera: bool,
 ) {
+    let shadow_size = match tier {
+        QualityTier::High => 4096,
+        QualityTier::Balanced => 3072,
+        QualityTier::PathTraced => 2048,
+    };
+    commands.insert_resource(DirectionalLightShadowMap { size: shadow_size });
     let light = DirectionalLight {
         color: Color::srgb(1.0, 0.95, 0.88),
         illuminance: tier.sun_illuminance(),
         shadow_maps_enabled: tier != QualityTier::PathTraced,
-        shadow_depth_bias: 0.035,
-        shadow_normal_bias: 2.1,
+        shadow_depth_bias: 0.022,
+        shadow_normal_bias: 1.15,
         contact_shadows_enabled: true,
         soft_shadow_size: tier.uses_pcss().then_some(0.032),
         ..default()

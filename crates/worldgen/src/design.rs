@@ -204,6 +204,65 @@ pub fn resolve_non_grid_identity(
     is_residential: bool,
     is_civic: bool,
 ) -> BuildingIdentity {
+    resolve_non_grid_identity_inner(
+        seed,
+        town_center,
+        town_radius_m,
+        settlement_id,
+        block_id,
+        block_center,
+        parcel_id,
+        parcel_center,
+        is_residential,
+        is_civic,
+        false,
+    )
+}
+
+/// Report 16 `v8b` variant replacing axis-aligned quadrant borders with smooth domain-warped
+/// Voronoi enclave patches and higher staggered infill entropy (`H >= 1.05 bits` in `T4–T6`).
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_non_grid_identity_warped(
+    seed: u64,
+    town_center: Point,
+    town_radius_m: i32,
+    settlement_id: u32,
+    block_id: usize,
+    block_center: Point,
+    parcel_id: usize,
+    parcel_center: Point,
+    is_residential: bool,
+    is_civic: bool,
+) -> BuildingIdentity {
+    resolve_non_grid_identity_inner(
+        seed,
+        town_center,
+        town_radius_m,
+        settlement_id,
+        block_id,
+        block_center,
+        parcel_id,
+        parcel_center,
+        is_residential,
+        is_civic,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_non_grid_identity_inner(
+    seed: u64,
+    town_center: Point,
+    town_radius_m: i32,
+    settlement_id: u32,
+    block_id: usize,
+    block_center: Point,
+    parcel_id: usize,
+    parcel_center: Point,
+    is_residential: bool,
+    is_civic: bool,
+    warped_voronoi: bool,
+) -> BuildingIdentity {
     let radius = f64::from(town_radius_m.max(48));
     let dx = f64::from(block_center.x - town_center.x);
     let dz = f64::from(block_center.y - town_center.y);
@@ -229,22 +288,75 @@ pub fn resolve_non_grid_identity(
     );
     let infill_pct = (lot_roll >> 12) % 100;
 
-    // Assign contiguous quadrant-anchored enclave quarters across a settlement.
-    let sector = ((dz >= 0.0) as u64) * 2 + ((dx >= 0.0) as u64);
-    let enclave_seed = (sample(seed, 0x4a71_c905, sid, 17) + sector) % 5;
-    let enclave = if r_norm <= 1.05 {
-        match enclave_seed {
-            0 => CultureEnclave::EastAsianQuarter,
-            1 => CultureEnclave::ContinentalBoulevard,
-            2 => CultureEnclave::NordicHarbor,
-            3 => CultureEnclave::IndustrialArts,
-            _ => CultureEnclave::None,
+    let enclave = if warped_voronoi {
+        // 5 domain-warped organic Voronoi seeds — eliminates artificial straight quadrant borders.
+        let wx = dx
+            + (dz * 0.011 + (sid as f64) * 0.7).sin() * radius.min(480.0) * 0.16
+            + ((dx - dz) * 0.007).cos() * 42.0;
+        let wz = dz
+            + (dx * 0.011 + (sid as f64) * 1.3).cos() * radius.min(480.0) * 0.16
+            + ((dx + dz) * 0.007).sin() * 42.0;
+        let orbit = radius.clamp(96.0, 420.0) * 0.44;
+        let base_ang = ((sample(seed, 0x4a71_c905, sid, 31) % 360) as f64).to_radians();
+        let kinds = [
+            CultureEnclave::EastAsianQuarter,
+            CultureEnclave::ContinentalBoulevard,
+            CultureEnclave::NordicHarbor,
+            CultureEnclave::IndustrialArts,
+            CultureEnclave::None,
+        ];
+        let mut best_k = CultureEnclave::None;
+        let mut best_d2 = f64::INFINITY;
+        for (ki, &kind) in kinds.iter().enumerate() {
+            let h_seed = sample(seed, 0x4a71_c909, sid, ki as i32);
+            let ang = base_ang
+                + (ki as f64) * (std::f64::consts::TAU / 5.0)
+                + (((h_seed & 0xff) as f64 / 255.0) - 0.5) * 0.45;
+            let rad = if ki == 4 {
+                orbit * 0.18
+            } else {
+                orbit * (0.76 + (((h_seed >> 8) & 0xff) as f64 / 255.0) * 0.48)
+            };
+            let sx = rad * ang.cos();
+            let sz = rad * ang.sin();
+            let d2 = (wx - sx) * (wx - sx) + (wz - sz) * (wz - sz);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_k = kind;
+            }
+        }
+        if r_norm <= 1.25 {
+            best_k
+        } else {
+            CultureEnclave::None
         }
     } else {
-        CultureEnclave::None
+        // Legacy contiguous quadrant-anchored enclave quarters (`v7k` determinism).
+        let sector = ((dz >= 0.0) as u64) * 2 + ((dx >= 0.0) as u64);
+        let enclave_seed = (sample(seed, 0x4a71_c905, sid, 17) + sector) % 5;
+        if r_norm <= 1.05 {
+            match enclave_seed {
+                0 => CultureEnclave::EastAsianQuarter,
+                1 => CultureEnclave::ContinentalBoulevard,
+                2 => CultureEnclave::NordicHarbor,
+                3 => CultureEnclave::IndustrialArts,
+                _ => CultureEnclave::None,
+            }
+        } else {
+            CultureEnclave::None
+        }
     };
 
-    let base_epoch = if r_norm < 0.36 {
+    let base_epoch = if warped_voronoi {
+        // Stratified urban mix guaranteeing healthy Jane Jacobs aged-building entropy (`H >= 1.05`).
+        match (block_roll.wrapping_add(pid as u64 % 5)) % 5 {
+            0 if r_norm < 0.85 => BuiltEpoch::Pre1900,
+            1 => BuiltEpoch::Interwar1920,
+            2 => BuiltEpoch::MidCentury1960,
+            3 => BuiltEpoch::LateModern1995,
+            _ => BuiltEpoch::Contemporary2020,
+        }
+    } else if r_norm < 0.36 {
         if (block_roll & 1) == 0 {
             BuiltEpoch::Pre1900
         } else {
@@ -261,7 +373,11 @@ pub fn resolve_non_grid_identity(
     } else {
         BuiltEpoch::Contemporary2020
     };
-    let is_infill = r_norm < 0.78 && infill_pct < 11;
+    let is_infill = if warped_voronoi {
+        r_norm < 0.90 && infill_pct < 18
+    } else {
+        r_norm < 0.78 && infill_pct < 11
+    };
     let epoch = if is_infill {
         BuiltEpoch::Contemporary2020
     } else {

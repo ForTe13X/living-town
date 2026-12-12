@@ -65,7 +65,7 @@ pub(crate) fn prepare(
     mut foreground: ResMut<ForegroundCutaway>,
 ) {
     let world = &expedition.world;
-    if !expedition.foreground_cutaways_enabled {
+    if !expedition.foreground_cutaways_enabled || expedition.force_exterior {
         foreground.replace_subject(None, &[]);
         return;
     }

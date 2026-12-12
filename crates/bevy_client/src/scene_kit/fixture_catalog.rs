@@ -62,11 +62,68 @@ struct Family {
     tiers: BTreeMap<FixtureTier, Tier>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+pub(crate) struct SurfaceSocket {
+    pub id: String,
+    pub model: String,
+    pub role: String,
+    pub base_min_y_m: f32,
+    pub socket_y_m: f32,
+    pub center_xz_m: [f32; 2],
+    pub usable_half_xz_m: [f32; 2],
+    pub bounds_min_m: [f32; 3],
+    pub bounds_max_m: [f32; 3],
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[allow(dead_code)]
+pub(crate) struct PropBase {
+    pub id: String,
+    pub model: String,
+    pub tag: String,
+    pub base_min_y_m: f32,
+    pub height_m: f32,
+    pub radius_xz_m: f32,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Catalogue {
     schema_version: u32,
     families: BTreeMap<FixtureFamily, Family>,
+    #[serde(default)]
+    surface_sockets: Vec<SurfaceSocket>,
+    #[serde(default)]
+    prop_bases: Vec<PropBase>,
+}
+
+fn bundled() -> &'static Catalogue {
+    static CATALOGUE: OnceLock<Catalogue> = OnceLock::new();
+    CATALOGUE.get_or_init(|| Catalogue::parse(MANIFEST).expect("bundled fixture catalogue"))
+}
+
+/// Measured top-plane height in metres above `base_min_y = 0` for a catalogued support surface.
+pub(crate) fn surface_socket_y(id: &str) -> Option<f32> {
+    bundled()
+        .surface_sockets
+        .iter()
+        .find(|s| s.id == id)
+        .map(|s| s.socket_y_m - s.base_min_y_m)
+}
+
+/// Measured base `min_y` compensation so a tabletop/floor GLB sits strictly flush (`<= 2 mm`) on
+/// `surface_y` without floating or sinking.
+pub(crate) fn grounded_prop_y(surface_y: f32, model: &str) -> f32 {
+    if let Some(prop) = bundled().prop_bases.iter().find(|p| p.model == model) {
+        return surface_y - prop.base_min_y_m;
+    }
+    if let Some(surf) = bundled().surface_sockets.iter().find(|s| s.model == model) {
+        return surface_y - surf.base_min_y_m;
+    }
+    surface_y
 }
 
 impl FixtureFamily {
@@ -84,10 +141,7 @@ impl FixtureFamily {
     }
 
     fn definition(self) -> &'static Family {
-        static CATALOGUE: OnceLock<Catalogue> = OnceLock::new();
-        &CATALOGUE
-            .get_or_init(|| Catalogue::parse(MANIFEST).expect("bundled fixture catalogue"))
-            .families[&self]
+        &bundled().families[&self]
     }
 }
 
@@ -153,6 +207,29 @@ impl Catalogue {
                 }
             }
         }
+        for sock in &catalog.surface_sockets {
+            if !sock.model.ends_with(".glb")
+                || !super::valid_model_path(&sock.model)
+                || !sock.socket_y_m.is_finite()
+                || sock.socket_y_m <= sock.base_min_y_m
+                || sock
+                    .usable_half_xz_m
+                    .iter()
+                    .any(|&v| !v.is_finite() || v <= 0.0)
+            {
+                return Err(format!("Invalid surface_socket {:?}", sock.id));
+            }
+        }
+        for prop in &catalog.prop_bases {
+            if !prop.model.ends_with(".glb")
+                || !super::valid_model_path(&prop.model)
+                || !prop.base_min_y_m.is_finite()
+                || !prop.height_m.is_finite()
+                || prop.height_m <= 0.0
+            {
+                return Err(format!("Invalid prop_base {:?}", prop.id));
+            }
+        }
         Ok(catalog)
     }
 }
@@ -178,5 +255,16 @@ mod tests {
                 .unwrap()
                 .contains("exceeds")
         );
+    }
+
+    #[test]
+    fn surface_sockets_and_prop_bases_compensate_vertical_offsets() {
+        let cat = bundled();
+        assert_eq!(cat.surface_sockets.len(), 8);
+        assert_eq!(cat.prop_bases.len(), 13);
+        let lamp_y = grounded_prop_y(0.75, "kits/models/home-activity-desk-lamp.glb");
+        assert!((lamp_y - 0.738).abs() <= 0.0005);
+        let trestle_h = surface_socket_y("trestle_table").expect("trestle_table socket");
+        assert!((trestle_h - 0.735).abs() <= 0.001);
     }
 }

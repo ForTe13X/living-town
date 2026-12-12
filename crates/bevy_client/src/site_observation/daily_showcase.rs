@@ -109,7 +109,11 @@ impl RoutineShowcase {
     }
 
     pub(crate) fn finished(&self) -> bool {
-        self.act == RoutineAct::FullDay && self.full_day.done
+        if self.act == RoutineAct::FullDay {
+            self.full_day.done
+        } else {
+            self.elapsed >= self.duration_hint
+        }
     }
 }
 
@@ -225,6 +229,7 @@ fn trigger_dialogue(
             4.5,
         );
         hud.push_outcome(outcome.summary, 9.0);
+        crate::sound(exp, crate::footfall_audio::Cue::DialogueMurmur);
         return true;
     }
     false
@@ -256,6 +261,7 @@ fn trigger_any_buy(exp: &mut Expedition, hud: &mut InteractPanelState) -> Option
             4.5,
         );
         hud.push_outcome(outcome.summary, 9.0);
+        crate::sound(exp, crate::footfall_audio::Cue::TradeChime);
         return Some((item, outcome.cents_delta));
     }
     None

@@ -47,11 +47,28 @@ pub use commercial::{CommercialService, OfficeStaffAccess};
 mod bridges;
 mod civic;
 mod megaprojects;
+mod modular_variants;
 mod nts_micro;
+mod overview_map;
+mod urban_planning;
 pub use megaprojects::{
     MegaKind, MegaPortal, MegaPortalKind, MegaProjectAtlas, MegaProjectState, MegaStructurePlan,
 };
+pub use modular_variants::{
+    AwningStyle, BuildingTypology, ExtensionPackManifest, ModuleFixtureBinding, ModulePainterKind,
+    ModuleSlotKind, ModuleSpec, PlacedVariantSite, RawExtensionPack, ResolvedVariant,
+    SHOWCASE_RECIPES, ShellKind, ThemeSpec, TierSpec, VariantAtlas, VariantPalette,
+    VariantRegistry, VariantSurfaceHint, core_variant_registry, install_active_variant_registry,
+};
 pub use nts_micro::{NtsMicroAtlas, NtsMicroKind, NtsMicroUnit};
+pub use overview_map::{
+    MapCanvas, MapLayers, MapPin, overlay_town_arterials, render_region_bbox, render_town_z4,
+};
+pub use urban_planning::{
+    DemographicsSpec, DensityBudgetAudit, EconomicBase, GravityRoadLink, SettlementProfile,
+    ThirdPlaceKind, ThirdPlaceSite, TransectZone, UrbanPlanAtlas, bid_rent_value,
+    demographics_spec,
+};
 mod county_joins;
 mod downtown_survey;
 mod estate;
@@ -114,9 +131,9 @@ pub mod non_grid_town;
 mod side_street;
 mod tract;
 pub use non_grid_town::{
-    NonGridBlock, NonGridBuilding, NonGridNode, NonGridParcel, NonGridRoadEdge, NonGridTownAtlas,
-    NonGridTownPlan, OrientedBox, ParcelUse, RoadTier, Tensor2, TownArchetype,
-    UrbanMorphologyMetrics,
+    CityCheckupReport, NonGridBlock, NonGridBuilding, NonGridNode, NonGridParcel, NonGridRoadEdge,
+    NonGridTownAtlas, NonGridTownPlan, NonGridTypology, OrientedBox, ParcelUse, RoadTier, Tensor2,
+    TownArchetype, UrbanMorphologyMetrics, UrbanPlanningMetrics, VenueSlot, road_tier_walk_width_m,
 };
 pub mod transit_hooks;
 pub use transit_hooks::{FerryRouteCandidate, RvSite, RvSiteKind};
@@ -508,6 +525,17 @@ pub struct WorldFeatures {
     pub megaprojects: bool,
     /// Opt-in *Never Too Small* compact residential interior showcase sites.
     pub nts_micro: bool,
+    /// Opt-in Report 16 urban planning layer (Zipf profiles, gravity chords, per-settlement
+    /// third-place quotas, polycentric cells, Space Syntax, alleys & warped-Voronoi enclaves).
+    pub urban_planning_v1: bool,
+    /// Opt-in Report 17 plug-and-play modular typology variations (`Dining`/`Lodging`/`Nightlife`).
+    pub modular_variants_v1: bool,
+    /// Opt-in Report 18 `v8e` macro atlas overhaul (fBm shoreline, 36 inland lakes, calmer till
+    /// plain DEM + uncapped Shawnee ridge uplift, inset/clustered settlements, curved A* trunks).
+    pub macro_atlas_v2: bool,
+    /// Opt-in Report 21 `v18` real-geology terrain engine (`0–2,400 m` alpine peaks, 3D strata,
+    /// rain-shadow deserts, terraced river canyons & 10 live Whittaker biomes).
+    pub geology_v3: bool,
 }
 
 impl WorldFeatures {
@@ -578,6 +606,10 @@ impl WorldFeatures {
                 real_scale_buildings: version >= REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION,
                 megaprojects: false,
                 nts_micro: false,
+                urban_planning_v1: false,
+                modular_variants_v1: false,
+                macro_atlas_v2: false,
+                geology_v3: false,
             }
         }
         #[cfg(not(feature = "legacy-worldgen"))]
@@ -645,6 +677,10 @@ impl WorldFeatures {
                 real_scale_buildings: version >= REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION,
                 megaprojects: false,
                 nts_micro: false,
+                urban_planning_v1: false,
+                modular_variants_v1: false,
+                macro_atlas_v2: false,
+                geology_v3: false,
             }
         }
     }
@@ -714,18 +750,32 @@ impl WorldFeatures {
             self.real_scale_buildings,
             self.megaprojects,
             self.nts_micro,
+            self.urban_planning_v1,
+            self.modular_variants_v1,
+            self.macro_atlas_v2,
+            self.geology_v3,
         ];
-        let mut bits = 0u64;
+        let mut bits_lo = 0u64;
+        let mut bits_hi = 0u64;
         let mut i = 0;
         while i < flags.len() {
             if flags[i] {
-                bits |= 1u64 << i;
+                if i < 64 {
+                    bits_lo |= 1u64 << i;
+                } else {
+                    bits_hi |= 1u64 << (i - 64);
+                }
             }
             i += 1;
         }
-        let mut z = bits.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = bits_lo.wrapping_add(0x9e37_79b9_7f4a_7c15);
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        if bits_hi != 0 {
+            z ^= bits_hi.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        }
         z ^ (z >> 31)
     }
 }
@@ -949,6 +999,8 @@ pub struct RegionalWorld {
     venues_v2: VenuesV2Atlas,
     nts_micro: NtsMicroAtlas,
     megaprojects: MegaProjectAtlas,
+    urban_plan: UrbanPlanAtlas,
+    modular_variants: VariantAtlas,
     non_grid_towns: NonGridTownAtlas,
     non_grid_start: Point,
     non_grid_kept_ids: [Option<Point>; 3],
@@ -1052,11 +1104,13 @@ impl RegionalWorld {
         let features_tag = (features != default_features).then(|| features.features_tag());
         let lakes = version >= WORKSHOP_REGION_GENERATOR_VERSION;
         let connect_lakes = version >= WALKUP_REGION_GENERATOR_VERSION;
-        let atlas = RegionAtlas::load_or_build_cached_with_tag(
+        let atlas = RegionAtlas::load_or_build_cached_with_mode(
             seed,
             lakes,
             connect_lakes,
             features.pcg_v2,
+            features.macro_atlas_v2,
+            features.geology_v3,
             version,
             features_tag,
             cache_dir,
@@ -1100,7 +1154,11 @@ impl RegionalWorld {
             return None;
         }
         #[cfg(feature = "legacy-worldgen")]
-        let atlas = if features.pcg_v2 {
+        let atlas = if features.geology_v3 {
+            RegionAtlas::new_geology_v3(seed)
+        } else if features.macro_atlas_v2 {
+            RegionAtlas::new_macro_v2(seed)
+        } else if features.pcg_v2 {
             RegionAtlas::new_v2(seed)
         } else if version >= WALKUP_REGION_GENERATOR_VERSION {
             RegionAtlas::with_connected_lakes(seed)
@@ -1110,7 +1168,11 @@ impl RegionalWorld {
             RegionAtlas::new(seed)
         };
         #[cfg(not(feature = "legacy-worldgen"))]
-        let atlas = if features.pcg_v2 {
+        let atlas = if features.geology_v3 {
+            RegionAtlas::new_geology_v3(seed)
+        } else if features.macro_atlas_v2 {
+            RegionAtlas::new_macro_v2(seed)
+        } else if features.pcg_v2 {
             RegionAtlas::new_v2(seed)
         } else {
             RegionAtlas::with_connected_lakes(seed)
@@ -1258,6 +1320,8 @@ impl RegionalWorld {
             venues_v2: VenuesV2Atlas::default(),
             nts_micro: NtsMicroAtlas::default(),
             megaprojects: MegaProjectAtlas::default(),
+            urban_plan: UrbanPlanAtlas::default(),
+            modular_variants: VariantAtlas::default(),
             non_grid_towns: NonGridTownAtlas::default(),
             non_grid_start: spawn,
             non_grid_kept_ids: [None; 3],
@@ -1562,6 +1626,9 @@ impl RegionalWorld {
             world.utilities =
                 UtilitiesPass::new(true, world.specs.density.utility_spacings_m.clone());
         }
+        if features.urban_planning_v1 {
+            world.urban_plan = UrbanPlanAtlas::build_macro(seed, &world.atlas, &world.specs);
+        }
         if features.venues_v2 {
             world.venues_v2 = VenuesV2Atlas::plan(&world, &world.specs);
         }
@@ -1583,16 +1650,34 @@ impl RegionalWorld {
         }
         if features.non_grid_towns {
             let reserved = world.megaprojects.reserved_obbs();
-            let mut ng = NonGridTownAtlas::build_with_reserved(seed, &world.atlas, &reserved);
+            let mut ng = NonGridTownAtlas::build_planned(
+                seed,
+                &world.atlas,
+                &reserved,
+                features.urban_planning_v1,
+            );
             let spawn_pt = world.spawn();
             let outpost_id = world.objective.door;
             let spawn_bldg = world.building_id_at(spawn_pt);
             let base_kept = [Some(outpost_id), spawn_bldg];
+            let kept_anchors: Vec<Point> = [Some(spawn_pt), Some(outpost_id), spawn_bldg]
+                .into_iter()
+                .flatten()
+                .collect();
             ng.prune_buildings(|b| {
+                let bx = b.obb.center[0];
+                let bz = b.obb.center[1];
+                // Short-circuit buildings far from the 2-3 session-pinned anchors (`v11c`):
+                // avoids tens of millions of cross-layer `building_id_at` lookups across the state.
+                if !kept_anchors.iter().any(|&a| {
+                    (bx - f64::from(a.x)).abs() <= 200.0 && (bz - f64::from(a.y)).abs() <= 200.0
+                }) {
+                    return false;
+                }
                 let rad = b.obb.half_extents[0].hypot(b.obb.half_extents[1]) + 3.5;
                 if [spawn_pt, outpost_id].into_iter().any(|a| {
-                    let dx = b.obb.center[0] - f64::from(a.x);
-                    let dz = b.obb.center[1] - f64::from(a.y);
+                    let dx = bx - f64::from(a.x);
+                    let dz = bz - f64::from(a.y);
                     dx * dx + dz * dz < rad * rad
                 }) {
                     return true;
@@ -1634,6 +1719,55 @@ impl RegionalWorld {
             world.non_grid_kept_ids = [Some(outpost_id), spawn_bldg, start_bldg];
             world.non_grid_start = ng_start;
             world.non_grid_towns = ng;
+        }
+        if features.urban_planning_v1 {
+            let mut up = std::mem::take(&mut world.urban_plan);
+            up.populate_third_places(&world);
+            world.urban_plan = up;
+        }
+        if features.modular_variants_v1 {
+            world.modular_variants = VariantAtlas::populate(seed, &world);
+        }
+        if features.non_grid_towns {
+            let excl: Vec<(Point, Point)> = world
+                .urban_plan
+                .third_places()
+                .iter()
+                .map(|s| (s.min, s.max))
+                .chain(
+                    world
+                        .modular_variants
+                        .sites()
+                        .iter()
+                        .map(|s| (s.min, s.max)),
+                )
+                .chain(
+                    world
+                        .nts_micro
+                        .units()
+                        .iter()
+                        .filter(|u| !world.is_legacy_building_suppressed(u.id, None))
+                        .map(|u| (u.min, u.max)),
+                )
+                .collect();
+            if !excl.is_empty() {
+                world.non_grid_towns.prune_buildings(|b| {
+                    let ca = b.obb.angle_rad.cos().abs();
+                    let sa = b.obb.angle_rad.sin().abs();
+                    let hw = b.obb.half_extents[0];
+                    let hd = b.obb.half_extents[1];
+                    let hx = hw * ca + hd * sa + 1.8;
+                    let hz = hw * sa + hd * ca + 1.8;
+                    let bx = b.obb.center[0];
+                    let bz = b.obb.center[1];
+                    excl.iter().any(|&(mn, mx)| {
+                        bx + hx > f64::from(mn.x)
+                            && bx - hx < f64::from(mx.x)
+                            && bz + hz > f64::from(mn.y)
+                            && bz - hz < f64::from(mx.y)
+                    })
+                });
+            }
         }
         Some(world)
     }
@@ -3312,6 +3446,67 @@ impl RegionalWorld {
         self.non_grid_towns.parcels_in_chunk(coord)
     }
 
+    /// `v11b` Axiom `P2`: try to claim a reserved in-block `VenueSlot` inside the nearest
+    /// `NonGridTownPlan` so interactive third-places and modular venues integrate directly into
+    /// urban streetwalls/squares instead of spawning stranded in open meadow.
+    pub fn claim_non_grid_venue_lot(
+        &self,
+        anchor: Point,
+        w: i32,
+        d: i32,
+        used: &[(Point, Point)],
+        prefer_plaza: bool,
+    ) -> Option<Point> {
+        if !self.features.non_grid_towns || w > 28 || d > 28 {
+            return None;
+        }
+        let mut cands: Vec<(i64, &NonGridTownPlan, VenueSlot)> = Vec::new();
+        for plan in self.non_grid_towns.towns() {
+            let td = i64::from(plan.center.x - anchor.x).pow(2)
+                + i64::from(plan.center.y - anchor.y).pow(2);
+            if td > 1_800 * 1_800 {
+                continue;
+            }
+            for &slot in &plan.venue_slots {
+                let sd = i64::from(slot.center.x - anchor.x).pow(2)
+                    + i64::from(slot.center.y - anchor.y).pow(2);
+                let bonus = if prefer_plaza && slot.is_plaza {
+                    -250_000
+                } else {
+                    0
+                };
+                let rem = slot.angle_rad.rem_euclid(std::f64::consts::FRAC_PI_2);
+                let tilt = rem.min(std::f64::consts::FRAC_PI_2 - rem);
+                let tilt_pen = (tilt * 900.0).round() as i64;
+                cands.push((sd + bonus + tilt_pen * tilt_pen, plan, slot));
+            }
+        }
+        cands.sort_by_key(|c| c.0);
+        for (_, plan, slot) in cands {
+            let min = Point::new(slot.center.x - w / 2, slot.center.y - d / 2);
+            let max = Point::new(min.x + w, min.y + d);
+            if used.iter().any(|&(um, ux)| {
+                min.x < ux.x + 14 && max.x + 14 > um.x && min.y < ux.y + 14 && max.y + 14 > um.y
+            }) {
+                continue;
+            }
+            let spawn = self.spawn();
+            if (slot.center.x - spawn.x).abs() < w + 8 && (slot.center.y - spawn.y).abs() < d + 8 {
+                continue;
+            }
+            if !RegionAtlas::contains(min)
+                || !RegionAtlas::contains(max)
+                || !self.atlas.is_dry_ground(slot.center)
+            {
+                continue;
+            }
+            if plan.aabb_clears_roads(min, w, d, 0.8) {
+                return Some(min);
+            }
+        }
+        None
+    }
+
     pub fn non_grid_buildings_in_chunk(&self, coord: ChunkCoord) -> Vec<NonGridBuilding> {
         self.non_grid_towns.buildings_in_chunk(coord)
     }
@@ -3351,6 +3546,8 @@ impl RegionalWorld {
         if !self.features.non_grid_towns
             || extra_kept == Some(id)
             || self.non_grid_kept_ids.contains(&Some(id))
+            || self.third_place_at_building(id).is_some()
+            || self.modular_variant_at_building(id).is_some()
         {
             return false;
         }
@@ -3396,6 +3593,10 @@ impl RegionalWorld {
         self.megaprojects.plans()
     }
 
+    pub fn megaproject_of_kind(&self, kind: MegaKind) -> Option<&MegaStructurePlan> {
+        self.megaprojects.first_of_kind(kind)
+    }
+
     pub fn megaprojects_in_chunk(&self, coord: ChunkCoord) -> Vec<&MegaStructurePlan> {
         self.megaprojects.in_chunk(coord)
     }
@@ -3410,6 +3611,46 @@ impl RegionalWorld {
 
     pub fn nts_micro_at_building(&self, id: Point) -> Option<&NtsMicroUnit> {
         self.nts_micro.by_building_id(id)
+    }
+
+    pub fn urban_plan(&self) -> &UrbanPlanAtlas {
+        &self.urban_plan
+    }
+
+    pub fn settlement_profile(&self, settlement_id: u32) -> Option<&SettlementProfile> {
+        self.urban_plan.profile(settlement_id)
+    }
+
+    pub fn gravity_road_links(&self) -> &[GravityRoadLink] {
+        self.urban_plan.gravity_links()
+    }
+
+    pub fn third_places(&self) -> &[ThirdPlaceSite] {
+        self.urban_plan.third_places()
+    }
+
+    pub fn first_third_place(&self, kind: ThirdPlaceKind) -> Option<&ThirdPlaceSite> {
+        self.urban_plan.first_third_place(kind)
+    }
+
+    pub fn third_place_at_building(&self, id: Point) -> Option<&ThirdPlaceSite> {
+        self.urban_plan.third_place_at_building(id)
+    }
+
+    pub fn third_places_in_chunk(&self, coord: ChunkCoord) -> Vec<&ThirdPlaceSite> {
+        self.urban_plan.third_places_in_chunk(coord)
+    }
+
+    pub fn modular_variants(&self) -> &[PlacedVariantSite] {
+        self.modular_variants.sites()
+    }
+
+    pub fn modular_variant_at_building(&self, id: Point) -> Option<&PlacedVariantSite> {
+        self.modular_variants.by_building_id(id)
+    }
+
+    pub fn modular_variant_by_slug(&self, slug: &str) -> Option<&PlacedVariantSite> {
+        self.modular_variants.by_showcase_slug(slug)
     }
 
     fn transit_hooks(&self) -> &transit_hooks::TransitHooksCache {

@@ -1,0 +1,10 @@
+ExtensionPackManifest(
+    schema_version: 1,
+    pack_id: "core.v9",
+    display_name: "Core Modular Urban Variations",
+    version: "0.1.0",
+    depends_on: [],
+    tiers_files: ["tiers.ron"],
+    themes_files: ["themes.ron"],
+    modules_files: ["modules.ron"],
+)

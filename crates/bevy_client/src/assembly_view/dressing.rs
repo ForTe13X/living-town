@@ -1416,6 +1416,23 @@ pub(crate) fn update(
             }
             state.items.push((m.anchor, entity));
         }
+        // Stride 2 (v12g): Richer client-side shop merchandising for ground-floor shops
+        // (woven aisle runner rug, perimeter wall bookshelves/display racks, warm counter lamp
+        // & checkout vignette) without mutating worldgen or G6 atlas determinism.
+        if plan.kind == BuildingKind::Shop && level == 0 {
+            spawn_shop_merchandising(
+                &mut cmd,
+                &mut meshes,
+                &assets,
+                root,
+                world,
+                plan,
+                floor,
+                section,
+                &marks,
+                &mut state.items,
+            );
+        }
     }
     if plants_changed {
         for (_, entity) in scene.plants.drain(..) {
@@ -1499,6 +1516,315 @@ pub(crate) fn update(
         .refresh(&mut cmd, world, expedition.view_restore_epoch);
     scene.viewer = Some(eye);
     scene.doors.clone_from(doors);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_shop_merchandising(
+    cmd: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    assets: &ViewAssets,
+    root: Entity,
+    world: &Sandbox,
+    plan: &BuildingPlan,
+    floor: &FloorPlan,
+    section: super::inhabited::Section,
+    marks: &[RoomDressing],
+    items: &mut Vec<(Point, Entity)>,
+) {
+    use worldgen::regional::ShopGoods;
+    let goods = world.shop_goods_at(plan.id);
+    let (rug_main, rug_border, rug_trim) = match goods {
+        ShopGoods::Books => ([0.50, 0.22, 0.20], [0.76, 0.59, 0.34], [0.87, 0.80, 0.66]),
+        ShopGoods::Groceries => ([0.29, 0.42, 0.31], [0.74, 0.54, 0.34], [0.88, 0.84, 0.74]),
+        ShopGoods::Clothing => ([0.22, 0.30, 0.46], [0.76, 0.66, 0.48], [0.90, 0.87, 0.80]),
+        _ => ([0.34, 0.36, 0.38], [0.68, 0.50, 0.31], [0.84, 0.78, 0.68]),
+    };
+
+    let prop_pts: BTreeSet<Point> = floor.props.iter().map(|s| s.point).collect();
+    let mark_pts: BTreeSet<Point> = marks.iter().map(|m| m.anchor).collect();
+    let mut public_cells: Vec<Point> = plan
+        .tiles
+        .iter()
+        .copied()
+        .filter(|&p| {
+            matches!(
+                floor.cell(p),
+                Some(FloorCellKind::Room(
+                    RoomKind::Retail | RoomKind::Circulation
+                ))
+            )
+        })
+        .collect();
+    public_cells.sort_unstable_by_key(|p| (p.y, p.x));
+    if public_cells.is_empty() {
+        return;
+    }
+
+    // 1. Woven decorative floor runner rug centered on an open hall / sales-floor span (flush, walkable).
+    let open_public: Vec<Point> = public_cells
+        .iter()
+        .copied()
+        .filter(|&p| !prop_pts.contains(&p) && p != plan.door)
+        .collect();
+    if open_public.len() >= 4 {
+        let sum_x: i64 = open_public.iter().map(|p| i64::from(p.x)).sum();
+        let sum_y: i64 = open_public.iter().map(|p| i64::from(p.y)).sum();
+        let cx = (sum_x as f32 / open_public.len() as f32).round() as i32;
+        let cy = (sum_y as f32 / open_public.len() as f32).round() as i32;
+        if let Some(&anchor) = open_public
+            .iter()
+            .min_by_key(|p| (p.x - cx).abs() + (p.y - cy).abs())
+        {
+            let at = section.base(
+                StoreyPosition {
+                    point: anchor,
+                    level: 0,
+                },
+                plan.kind,
+            );
+            let e = cmd
+                .spawn((
+                    Transform::from_translation(at),
+                    Visibility::Hidden,
+                    ChildOf(root),
+                ))
+                .id();
+            let mut b = Batch::default();
+            // Outer border, inner field, subtle cream pinstripe & fringe end-bars.
+            b.box_at(
+                Vec3::new(0.0, 0.007, 0.0),
+                Vec3::new(1.76, 0.012, 2.36),
+                color(rug_border, 1.0),
+            );
+            b.box_at(
+                Vec3::new(0.0, 0.011, 0.0),
+                Vec3::new(1.52, 0.010, 2.12),
+                color(rug_trim, 1.0),
+            );
+            b.box_at(
+                Vec3::new(0.0, 0.014, 0.0),
+                Vec3::new(1.36, 0.010, 1.94),
+                color(rug_main, 1.0),
+            );
+            for z in [-1.22_f32, 1.22] {
+                b.box_at(
+                    Vec3::new(0.0, 0.006, z),
+                    Vec3::new(1.62, 0.008, 0.08),
+                    color(rug_trim, 0.95),
+                );
+            }
+            b.spawn(cmd, meshes, assets, e);
+            items.push((anchor, e));
+        }
+    }
+
+    // 2. Perimeter wall bookshelves / stocked merchandise display units on clear solid walls
+    //    (thin 0.28 m cabinet pushed flush to wall edge so indoor tile walkability & sightlines stay clean).
+    let dirs = [(0_i32, -1_i32, 0_u8), (1, 0, 1), (0, 1, 2), (-1, 0, 3)];
+    let spine_palette = [
+        [0.64, 0.24, 0.20],
+        [0.22, 0.39, 0.52],
+        [0.29, 0.47, 0.30],
+        [0.74, 0.56, 0.26],
+        [0.46, 0.31, 0.48],
+        [0.78, 0.72, 0.58],
+    ];
+    let mut placed_shelves = 0usize;
+    let mut used_wall_cells = BTreeSet::new();
+    for &p in &public_cells {
+        if placed_shelves >= 6 {
+            break;
+        }
+        if prop_pts.contains(&p)
+            || mark_pts.contains(&p)
+            || p == plan.door
+            || (p.x - plan.door.x).abs() + (p.y - plan.door.y).abs() <= 1
+        {
+            continue;
+        }
+        if used_wall_cells
+            .iter()
+            .any(|&u: &Point| (u.x - p.x).abs() + (u.y - p.y).abs() <= 1)
+        {
+            continue;
+        }
+        // Find a solid wall neighbor (no floor cell on neighbor side and no door/window feature).
+        let wall_dir = dirs.iter().copied().find(|&(dx, dy, _)| {
+            let nb = Point::new(p.x + dx, p.y + dy);
+            floor.cell(nb).is_none()
+                && nb != plan.door
+                && world.interaction_feature_between(p, nb).is_none()
+        });
+        let Some((dx, dy, facing)) = wall_dir else {
+            continue;
+        };
+        // Avoid the exterior front wall (keeps windows/doorways unobstructed).
+        if (dx == 0 && dy == 1) || (dx == 1 && dy == 0 && p.x == plan.door.x) {
+            continue;
+        }
+        used_wall_cells.insert(p);
+        placed_shelves += 1;
+
+        let at = section.base(StoreyPosition { point: p, level: 0 }, plan.kind);
+        let e = cmd
+            .spawn((
+                Transform::from_translation(at),
+                Visibility::Hidden,
+                ChildOf(root),
+            ))
+            .id();
+        let turn = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(facing));
+        let mut b = Batch::default();
+        let timber = color([0.40, 0.27, 0.17], 1.0);
+        let timber_dark = color([0.28, 0.18, 0.11], 1.0);
+        let put = |b: &mut Batch, local: Vec3, sz: Vec3, col: [f32; 4]| {
+            let rot_sz = if facing % 2 == 1 {
+                Vec3::new(sz.z, sz.y, sz.x)
+            } else {
+                sz
+            };
+            b.box_at(turn * local, rot_sz, col);
+        };
+        // Slim walnut wall bookcase pushed flush against wall (-Z in local coords).
+        put(
+            &mut b,
+            Vec3::new(0.0, 0.92, -0.35),
+            Vec3::new(0.84, 1.84, 0.04),
+            timber_dark,
+        );
+        for sx in [-0.40_f32, 0.40] {
+            put(
+                &mut b,
+                Vec3::new(sx, 0.92, -0.24),
+                Vec3::new(0.05, 1.84, 0.24),
+                timber,
+            );
+        }
+        put(
+            &mut b,
+            Vec3::new(0.0, 0.08, -0.24),
+            Vec3::new(0.84, 0.16, 0.24),
+            timber_dark,
+        );
+        put(
+            &mut b,
+            Vec3::new(0.0, 1.82, -0.23),
+            Vec3::new(0.88, 0.06, 0.27),
+            timber,
+        );
+        let seed_base = visual_sample(world.seed(), p);
+        for (si, &sy) in [0.44_f32, 0.84, 1.24, 1.60].iter().enumerate() {
+            put(
+                &mut b,
+                Vec3::new(0.0, sy, -0.24),
+                Vec3::new(0.78, 0.035, 0.22),
+                timber,
+            );
+            // Multi-colored book spines / stacked goods resting neatly on each shelf.
+            for bi in 0..7 {
+                let bh_hash = seed_base.rotate_left((si as u32) * 17 + (bi as u32) * 7);
+                let col_rgb = spine_palette[(bh_hash as usize) % spine_palette.len()];
+                let item_h = 0.17 + ((bh_hash >> 8) & 15) as f32 * 0.008;
+                let bx = -0.30 + bi as f32 * 0.10;
+                put(
+                    &mut b,
+                    Vec3::new(bx, sy + 0.02 + item_h * 0.5, -0.23),
+                    Vec3::new(0.075, item_h, 0.15),
+                    color(col_rgb, 0.96),
+                );
+            }
+        }
+        b.spawn(cmd, meshes, assets, e);
+        items.push((p, e));
+    }
+
+    // 3. Warm checkout desk lamp + brass register + stacked books on a shop table/counter.
+    if let Some(slot) = floor.props.iter().find(|s| {
+        matches!(s.role, PropRole::Counter | PropRole::Table)
+            && matches!(
+                floor.cell(s.point),
+                Some(FloorCellKind::Room(
+                    RoomKind::Retail | RoomKind::Circulation
+                ))
+            )
+    }) {
+        let at = section.base(
+            StoreyPosition {
+                point: slot.point,
+                level: 0,
+            },
+            plan.kind,
+        );
+        let e = cmd
+            .spawn((
+                Transform::from_translation(at),
+                Visibility::Hidden,
+                ChildOf(root),
+            ))
+            .id();
+        let top_y = if slot.role == PropRole::Counter {
+            0.92
+        } else {
+            0.78
+        };
+        let mut b = Batch::default();
+        // Compact brass checkout register / ledger stack on corner of counter.
+        b.box_at(
+            Vec3::new(-0.24, top_y + 0.07, -0.18),
+            Vec3::new(0.24, 0.14, 0.20),
+            color([0.24, 0.25, 0.27], 1.0),
+        );
+        b.box_at(
+            Vec3::new(-0.24, top_y + 0.16, -0.20),
+            Vec3::new(0.20, 0.08, 0.12),
+            color([0.74, 0.60, 0.30], 1.0),
+        );
+        // Stacked display books beside register.
+        b.box_at(
+            Vec3::new(0.24, top_y + 0.022, 0.16),
+            Vec3::new(0.22, 0.044, 0.16),
+            color(rug_main, 1.0),
+        );
+        b.box_at(
+            Vec3::new(0.23, top_y + 0.062, 0.15),
+            Vec3::new(0.19, 0.036, 0.14),
+            color(rug_border, 1.0),
+        );
+        // Brass stem lamp base.
+        b.box_at(
+            Vec3::new(0.26, top_y + 0.11, -0.20),
+            Vec3::new(0.05, 0.22, 0.05),
+            color([0.76, 0.62, 0.32], 1.0),
+        );
+        b.spawn(cmd, meshes, assets, e);
+        // Glowing warm lamp shade + soft warm interior pool.
+        let mut shade = Batch::default();
+        shade.box_at(
+            Vec3::new(0.26, top_y + 0.26, -0.20),
+            Vec3::new(0.16, 0.12, 0.16),
+            color([1.0, 0.92, 0.72], 1.0),
+        );
+        cmd.spawn((
+            Mesh3d(meshes.add(shade.into_mesh())),
+            MeshMaterial3d(assets.lamp_bulb.clone()),
+            Transform::IDENTITY,
+            ChildOf(e),
+            NotShadowCaster,
+        ));
+        cmd.spawn((
+            PointLight {
+                color: Color::srgb(1.0, 0.87, 0.66),
+                intensity: 16_000.0,
+                range: 5.8,
+                radius: 0.18,
+                shadow_maps_enabled: false,
+                ..default()
+            },
+            Transform::from_xyz(0.26, top_y + 0.42, -0.20),
+            ChildOf(e),
+        ));
+        items.push((slot.point, e));
+    }
 }
 
 #[cfg(test)]

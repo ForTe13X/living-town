@@ -71,6 +71,16 @@ mod habitat_cover;
 #[path = "outdoors/highstreet_cover.rs"]
 mod highstreet_cover;
 
+pub(crate) fn tile_is_paved_hardscape(
+    region: &worldgen::regional::RegionalWorld,
+    pt: Point,
+) -> bool {
+    region.residential_drive_at(pt).is_some()
+        || region.parking_pavement_at(pt)
+        || region.residential_front_walk_at(pt).is_some()
+        || region.residential_front_garden_at(pt).is_some()
+}
+
 pub(crate) use habitat_cover::mesh as habitat_cover_mesh;
 pub(crate) use highstreet_cover::mesh as highstreet_cover_mesh;
 
@@ -151,7 +161,7 @@ fn load(
             .load(GltfAssetLabel::Scene(0).from_asset("kits/models/civic82-flowering-clump.glb")),
         botanical: wind_materials.add(ExtendedMaterial {
             base: StandardMaterial {
-                base_color: Color::linear_rgb(0.84, 0.92, 0.76),
+                base_color: Color::linear_rgb(0.76, 0.82, 0.68),
                 base_color_texture: Some(load_understory("Diffuse", true)),
                 // Crossed vertical cards carry skyward (+Y) root normals without ATTRIBUTE_TANGENT;
                 // tangent-frame screen derivatives collapse when N || dP/dv, so omit normal maps here.
@@ -173,7 +183,7 @@ fn load(
         }),
         highstreet_cover: wind_materials.add(ExtendedMaterial {
             base: StandardMaterial {
-                base_color: Color::linear_rgb(0.82, 0.90, 0.74),
+                base_color: Color::linear_rgb(0.74, 0.80, 0.66),
                 opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
                 cull_mode: None,
                 // Keep skyward (+Y) normals unflipped on backfaces so opposite grass blades stay sunlit.
@@ -376,7 +386,11 @@ fn meadow_carpet_mesh(
             let blocked_overlay = ng_mask
                 .as_ref()
                 .is_some_and(|(r, p)| super::chunk::tile_inside_non_grid_footprint(pt, r, p))
-                || region_ref.is_some_and(|r| super::chunk::point_inside_rv_pad_region(r, pt));
+                || region_ref.is_some_and(|r| {
+                    tile_is_paved_hardscape(r, pt)
+                        || super::chunk::point_inside_rv_pad_region(r, pt)
+                        || super::chunk::point_inside_megaproject_or_nts_region(r, pt, 5.0, 2)
+                });
             if blocked_overlay {
                 grid_terrain[idx] = Terrain::Pavement;
                 grid_feature[idx] = true;
@@ -490,31 +504,37 @@ fn meadow_carpet_mesh(
         let cz = bz.clamp(0.0, (CHUNK_SIZE - 1) as f32);
         terrain_height(cx, cz)
     };
-    // Keep every plant root strictly on non-water land tiles so no dark blade bases
-    // sprout beneath the river surface and poke through water quads.
+    // Keep every plant root strictly clear of water AND hardscape edges (driveways, sidewalks,
+    // roads, building slabs) so no grass roots or leaning tips poke through residential drives.
+    let is_hard_edge = |t: Terrain| {
+        matches!(
+            t,
+            Terrain::Water | Terrain::Pavement | Terrain::Road | Terrain::Floor
+        )
+    };
     let clamp_dry = |tile_c: Vec3, ox: f32, oz: f32| -> Vec3 {
         let mut bx = tile_c.x + ox;
         let mut bz = tile_c.z + oz;
         let gx = (bx.round() as i32).clamp(-PAD, CHUNK_SIZE + PAD - 1);
         let gz = (bz.round() as i32).clamp(-PAD, CHUNK_SIZE + PAD - 1);
-        if at_grid(gx, gz).0 == Terrain::Water {
-            bx = tile_c.x + ox.clamp(-0.34, 0.34);
-            bz = tile_c.z + oz.clamp(-0.34, 0.34);
+        if is_hard_edge(at_grid(gx, gz).0) {
+            bx = tile_c.x + ox.clamp(-0.24, 0.24);
+            bz = tile_c.z + oz.clamp(-0.24, 0.24);
         }
-        // Pull slightly back from any cardinal Water edge (tile extends [-0.5, +0.5]).
+        // Pull cleanly back from any cardinal Water or hardscape edge (tile extends [-0.5, +0.5]).
         let tx = tile_c.x.round() as i32;
         let tz = tile_c.z.round() as i32;
-        if at_grid(tx + 1, tz).0 == Terrain::Water {
-            bx = bx.min(tile_c.x + 0.32);
+        if is_hard_edge(at_grid(tx + 1, tz).0) {
+            bx = bx.min(tile_c.x + 0.24);
         }
-        if at_grid(tx - 1, tz).0 == Terrain::Water {
-            bx = bx.max(tile_c.x - 0.32);
+        if is_hard_edge(at_grid(tx - 1, tz).0) {
+            bx = bx.max(tile_c.x - 0.24);
         }
-        if at_grid(tx, tz + 1).0 == Terrain::Water {
-            bz = bz.min(tile_c.z + 0.32);
+        if is_hard_edge(at_grid(tx, tz + 1).0) {
+            bz = bz.min(tile_c.z + 0.24);
         }
-        if at_grid(tx, tz - 1).0 == Terrain::Water {
-            bz = bz.max(tile_c.z - 0.32);
+        if is_hard_edge(at_grid(tx, tz - 1).0) {
+            bz = bz.max(tile_c.z - 0.24);
         }
         let tile_y = safe_height(tile_c.x, tile_c.z);
         let h_y = safe_height(bx, bz).max(tile_y - 0.03);
@@ -603,8 +623,8 @@ fn meadow_carpet_mesh(
                                 let th = h.rotate_right((t as u32) * 13 + 7);
                                 let ox = ((th & 0xff) as f32 / 255.0 - 0.5) * 0.96;
                                 let oz = (((th >> 8) & 0xff) as f32 / 255.0 - 0.5) * 0.96;
-                                let mut base = tile_center + Vec3::new(ox, 0.0, oz);
-                                base.y = safe_height(base.x, base.z) - 0.008;
+                                let mut base = clamp_dry(tile_center, ox, oz);
+                                base.y -= 0.008;
                                 let yaw = (((th >> 16) & 0xff) as f32 / 255.0) * TAU;
                                 let tall = 0.24
                                     + 0.16 * drift_n
@@ -640,8 +660,7 @@ fn meadow_carpet_mesh(
                                 let fh = h.rotate_left((f as u32) * 19 + 41);
                                 let ox = ((fh & 0x7f) as f32 / 127.0 - 0.5) * 0.84;
                                 let oz = (((fh >> 7) & 0x7f) as f32 / 127.0 - 0.5) * 0.84;
-                                let mut base = tile_center + Vec3::new(ox, 0.0, oz);
-                                base.y = safe_height(base.x, base.z);
+                                let base = clamp_dry(tile_center, ox, oz);
                                 let stem_h = 0.21 + ((fh >> 14) & 15) as f32 * 0.011;
                                 let yaw = ((fh >> 20) & 255) as f32 * TAU / 256.0;
                                 for b in 0..3 {
@@ -1423,6 +1442,21 @@ fn sync(
                 trees.plant_managed(&mut commands, plant, coord, view.entity, view.lod);
             }
         }
+        if let WorldSource::Region(region) = world.worldgen()
+            && region.features().non_grid_towns
+            && view.lod != Lod::Far
+        {
+            spawn_non_grid_urban_canopy(
+                &mut commands,
+                region,
+                coord,
+                view.entity,
+                view.lod,
+                &assets.trees,
+                trees,
+                &assets.civic_flowers,
+            );
+        }
         if !collars.positions.is_empty() {
             commands.spawn((
                 Mesh3d(meshes.add(collars.into_mesh())),
@@ -1443,7 +1477,7 @@ fn sync(
                 return gardens.contains(&point);
             }
             matches!(world.worldgen(), WorldSource::Region(region)
-                if region.residential_front_garden_at(point).is_some())
+                if tile_is_paved_hardscape(region, point))
         };
         let mut shrubs = Batch::default();
         let origin = ground(coord.origin());
@@ -1582,6 +1616,19 @@ fn sync(
                 NotShadowCaster,
             ));
         }
+        let hits_kept_building = |pt: Point| -> bool {
+            for dz in -2..=2 {
+                for dx in -2..=2 {
+                    let q = Point::new(pt.x + dx, pt.y + dz);
+                    if world.worldgen().building_id_at(q).is_some()
+                        || world.tile(q).terrain == worldgen::Terrain::Floor
+                    {
+                        return true;
+                    }
+                }
+            }
+            false
+        };
         let habitat = if view.lod == Lod::Far {
             if view_assets.uses_native_canopy() {
                 let chunk_origin = coord.origin();
@@ -1595,6 +1642,7 @@ fn sync(
                             chunk_origin.y + pose.translation.z.round() as i32,
                         );
                         !is_non_grid_blocked(pt)
+                            && !hits_kept_building(pt)
                             && !super::chunk::point_inside_rv_pad_world(world, pt)
                     })
                     .collect();
@@ -1607,6 +1655,7 @@ fn sync(
                     terrain_height,
                     |pt| {
                         is_non_grid_blocked(pt)
+                            || hits_kept_building(pt)
                             || super::chunk::point_inside_rv_pad_world(world, pt)
                     },
                 );
@@ -1651,6 +1700,7 @@ fn sync(
                             chunk_origin.y + pose.translation.z.round() as i32,
                         );
                         !is_non_grid_blocked(pt)
+                            && !hits_kept_building(pt)
                             && !super::chunk::point_inside_rv_pad_world(world, pt)
                     })
                     .copied()
@@ -1664,6 +1714,7 @@ fn sync(
                     terrain_height,
                     |pt| {
                         is_non_grid_blocked(pt)
+                            || hits_kept_building(pt)
                             || super::chunk::point_inside_rv_pad_world(world, pt)
                     },
                 );
@@ -1782,4 +1833,334 @@ fn poses(
             .with_scale(Vec3::new(pulse, 1., if moving { 1.14 } else { 0.70 }))
     });
     (body, wake)
+}
+
+/// `v11b` (Velora Axioms `P1`/`P2`): spawn GPU-instanced full-scale deciduous street elms,
+/// compact birches, and managed shade oaks along non-grid boulevards, inside open courtyard
+/// central parks (strictly avoiding gravel cross-paths, fountains, roads & buildings), and inside
+/// sheltered `PerimeterL` / `PerimeterU` private garden nooks.
+fn spawn_non_grid_urban_canopy(
+    commands: &mut Commands,
+    region: &worldgen::regional::RegionalWorld,
+    coord: ChunkCoord,
+    parent: Entity,
+    lod: Lod,
+    tree_assets: &canopy::TreeAssets,
+    catalog: &canopy::Catalog,
+    civic_flowers: &Handle<WorldAsset>,
+) {
+    use worldgen::regional::{NonGridTypology, ParcelUse, ParkPlant, ParkPlantKind, RoadTier};
+
+    let edges = region.non_grid_road_edges_in_chunk(coord);
+    let mut nearby_buildings = Vec::new();
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            nearby_buildings.extend(
+                region.non_grid_buildings_in_chunk(ChunkCoord::new(coord.x + dx, coord.y + dy)),
+            );
+        }
+    }
+    let origin = coord.origin();
+    let cmin_x = origin.x - 40;
+    let cmax_x = origin.x + worldgen::CHUNK_SIZE + 40;
+    let cmin_z = origin.y - 40;
+    let cmax_z = origin.y + worldgen::CHUNK_SIZE + 40;
+    let f = region.features();
+    let mut nearby_sites: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let push_site = |out: &mut Vec<(f64, f64, f64, f64)>, min: Point, max: Point| {
+        if max.x >= cmin_x && min.x <= cmax_x && max.y >= cmin_z && min.y <= cmax_z {
+            out.push((
+                f64::from(min.x),
+                f64::from(min.y),
+                f64::from(max.x),
+                f64::from(max.y),
+            ));
+        }
+    };
+    if f.urban_planning_v1 {
+        for s in region.third_places() {
+            push_site(&mut nearby_sites, s.min, s.max);
+        }
+    }
+    if f.modular_variants_v1 {
+        for s in region.modular_variants() {
+            push_site(&mut nearby_sites, s.min, s.max);
+        }
+    }
+    if f.nts_micro {
+        for u in region.nts_micro_units() {
+            push_site(&mut nearby_sites, u.min, u.max);
+        }
+    }
+    let hits_site = |wx: f64, wz: f64, pad: f64| {
+        nearby_sites.iter().any(|&(x0, z0, x1, z1)| {
+            wx >= x0 - pad && wx <= x1 + pad && wz >= z0 - pad && wz <= z1 + pad
+        })
+    };
+    let hits_bldg = |wx: f64, wz: f64, pad: f64| {
+        hits_site(wx, wz, pad)
+            || nearby_buildings
+                .iter()
+                .any(|b| b.contains_padded(wx, wz, pad))
+    };
+    let mut road_segs: Vec<(usize, [f64; 2], [f64; 2], f64)> = Vec::new();
+    for (ei, edge) in edges.iter().enumerate() {
+        let ehw = f64::from(edge.tier.half_width_m());
+        for seg in edge.points.windows(2) {
+            road_segs.push((ei, seg[0], seg[1], ehw));
+        }
+    }
+    let seg_dist_lt = |a: [f64; 2], b: [f64; 2], wx: f64, wz: f64, lim: f64| {
+        let vx = b[0] - a[0];
+        let vz = b[1] - a[1];
+        let l2 = vx * vx + vz * vz;
+        let t = if l2 > 1e-6 {
+            (((wx - a[0]) * vx + (wz - a[1]) * vz) / l2).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let px = a[0] + vx * t;
+        let pz = a[1] + vz * t;
+        (wx - px) * (wx - px) + (wz - pz) * (wz - pz) < lim * lim
+    };
+    let inside_other_road = |self_edge: usize, wx: f64, wz: f64, pad: f64| {
+        road_segs
+            .iter()
+            .any(|&(ei, a, b, ehw)| ei != self_edge && seg_dist_lt(a, b, wx, wz, ehw + pad))
+    };
+    let hits_any_road = |wx: f64, wz: f64, pad: f64| {
+        road_segs
+            .iter()
+            .any(|&(_, a, b, ehw)| seg_dist_lt(a, b, wx, wz, ehw + pad))
+    };
+    let mut planted_pts: Vec<Point> = Vec::new();
+    let mut flower_poses: Vec<Transform> = Vec::new();
+    let mut try_plant = |wx: f64, wz: f64, hash: usize, is_elm: bool, compact: bool| {
+        let pt = Point::new(wx.round() as i32, wz.round() as i32);
+        if pt.chunk() != coord {
+            return;
+        }
+        for dz in -2..=2 {
+            for dx in -2..=2 {
+                if region
+                    .building_id_at(Point::new(pt.x + dx, pt.y + dz))
+                    .is_some()
+                {
+                    return;
+                }
+            }
+        }
+        let min_sep = if compact { 3 } else { 5 };
+        if planted_pts
+            .iter()
+            .any(|p| (p.x - pt.x).abs() < min_sep && (p.y - pt.y).abs() < min_sep)
+        {
+            return;
+        }
+        planted_pts.push(pt);
+        let (kind, radius_dm, height_dm) = if is_elm {
+            (
+                ParkPlantKind::Elm,
+                22 + (hash % 9) as u8,
+                64 + ((hash >> 3) % 21) as u8,
+            )
+        } else if compact {
+            (
+                ParkPlantKind::Birch,
+                22 + (hash % 9) as u8,
+                56 + ((hash >> 3) % 18) as u8,
+            )
+        } else {
+            let k = match hash % 3 {
+                0 => ParkPlantKind::Elm,
+                1 => ParkPlantKind::Oak,
+                _ => ParkPlantKind::Birch,
+            };
+            (k, 34 + (hash % 15) as u8, 78 + ((hash >> 3) % 34) as u8)
+        };
+        let plant = ParkPlant {
+            at: pt,
+            kind,
+            variant: (hash % 8) as u8,
+            yaw: ((hash.wrapping_mul(53)) & 0xff) as u8,
+            radius_dm,
+            height_dm,
+        };
+        if compact {
+            tree_assets.plant_compact_birch(commands, &plant, coord, parent, lod);
+        } else if plant.kind == ParkPlantKind::Elm {
+            tree_assets.plant_street_elm(commands, &plant, coord, parent, lod);
+        } else {
+            catalog.plant_managed(commands, &plant, coord, parent, lod);
+        }
+    };
+
+    // 1. Rhythmic curbside avenue street elms aligned with `chunk.rs` dark tree-pit grates.
+    for (ei, edge) in edges.iter().enumerate() {
+        if edge.tier == RoadTier::Alley {
+            continue;
+        }
+        let hw = f64::from(edge.tier.half_width_m());
+        let stride = if edge.tier == RoadTier::Local {
+            18.0_f64
+        } else {
+            15.0
+        };
+        for seg in edge.points.windows(2) {
+            let dx = seg[1][0] - seg[0][0];
+            let dz = seg[1][1] - seg[0][1];
+            let len = dx.hypot(dz);
+            if len < 10.0 {
+                continue;
+            }
+            let tx = dx / len;
+            let tz = dz / len;
+            let nx = tz;
+            let nz = -tx;
+            let mut ts = 7.5_f64;
+            let mut step_i = 0usize;
+            while ts < len - 6.5 {
+                let bx = seg[0][0] + tx * ts;
+                let bz = seg[0][1] + tz * ts;
+                for (si, side) in [-1.0_f64, 1.0].into_iter().enumerate() {
+                    let wx = bx + nx * side * (hw + 0.68);
+                    let wz = bz + nz * side * (hw + 0.68);
+                    if !inside_other_road(ei, wx, wz, 4.6)
+                        && !hits_bldg(wx, wz, 0.92)
+                        && !hits_site(wx, wz, 2.4)
+                    {
+                        try_plant(wx, wz, edge.id * 31 + step_i * 7 + si, true, false);
+                    }
+                }
+                ts += stride;
+                step_i += 1;
+            }
+        }
+    }
+
+    // 2. Lush broad-leaf elm/oak/birch park groves placed cleanly inside the 4 vegetated quadrants
+    // framing each open interior courtyard park's gravel cross-paths (Velora Ep. 9 P1/P2).
+    for parcel in region.non_grid_parcels_in_chunk(coord) {
+        let hw = parcel.obb.half_extents[0];
+        let hd = parcel.obb.half_extents[1];
+        if hw < 4.4 || hd < 4.4 {
+            continue;
+        }
+        let ca = parcel.obb.angle_rad.cos();
+        let sa = parcel.obb.angle_rad.sin();
+        let is_park = parcel.use_kind == ParcelUse::PocketPark;
+        let quads: &[(f64, f64)] = if is_park {
+            &[
+                (-0.56, -0.54),
+                (0.56, -0.52),
+                (-0.54, 0.56),
+                (0.54, 0.54),
+                (-0.34, -0.68),
+                (0.68, 0.30),
+                (-0.68, 0.28),
+                (0.32, 0.68),
+            ]
+        } else {
+            &[
+                (-0.55, -0.52),
+                (0.54, -0.54),
+                (-0.52, 0.55),
+                (0.56, 0.52),
+                (0.0, -0.66),
+                (0.0, 0.66),
+            ]
+        };
+        for (qi, &(fx, fz)) in quads.iter().enumerate() {
+            let h = parcel.id.wrapping_mul(29) ^ qi.wrapping_mul(17);
+            if !is_park && qi >= 4 && !h.is_multiple_of(2) {
+                continue;
+            }
+            let jx = ((h % 11) as f64 / 10.0 - 0.5) * 1.6;
+            let jz = (((h >> 4) % 11) as f64 / 10.0 - 0.5) * 1.6;
+            let lx = hw * fx + jx;
+            let lz = hd * fz + jz;
+            // Stay clear of the 1.85 m cruciform gravel cross-paths on open courtyard parks.
+            if lx.abs() < 2.2 || lz.abs() < 2.2 {
+                continue;
+            }
+            let wx = parcel.obb.center[0] + lx * ca - lz * sa;
+            let wz = parcel.obb.center[1] + lx * sa + lz * ca;
+            if !hits_bldg(wx, wz, 2.85) && !hits_any_road(wx, wz, 2.85) {
+                try_plant(wx, wz, h, false, false);
+            }
+        }
+        // `v12b`: replace blocky courtyard cuboid shrubs with sculpted GLB flowering botanical clumps.
+        for (fi, &(fx, fz)) in [
+            (-0.30_f64, -0.28_f64),
+            (0.30, 0.28),
+            (-0.56, 0.50),
+            (0.56, -0.50),
+        ]
+        .iter()
+        .enumerate()
+        {
+            if !(parcel.id + fi).is_multiple_of(2) {
+                continue;
+            }
+            let lx = hw * fx;
+            let lz = hd * fz;
+            if lx.abs() < 1.85 || lz.abs() < 1.85 {
+                continue;
+            }
+            let wx = parcel.obb.center[0] + lx * ca - lz * sa;
+            let wz = parcel.obb.center[1] + lx * sa + lz * ca;
+            let pt = Point::new(wx.round() as i32, wz.round() as i32);
+            if pt.chunk() != coord || hits_bldg(wx, wz, 2.15) || hits_any_road(wx, wz, 2.35) {
+                continue;
+            }
+            let h = parcel.id.wrapping_mul(43) ^ fi.wrapping_mul(23);
+            let scale = 0.82 + ((h % 10) as f32) * 0.04;
+            let yaw = ((h >> 4) & 0xff) as f32 * (std::f32::consts::TAU / 256.0);
+            flower_poses.push(
+                Transform::from_translation(Vec3::new(
+                    (wx - f64::from(origin.x)) as f32,
+                    0.032,
+                    (wz - f64::from(origin.y)) as f32,
+                ))
+                .with_rotation(Quat::from_rotation_y(yaw))
+                .with_scale(Vec3::splat(scale)),
+            );
+        }
+    }
+
+    // 3. Graceful compact silver birch inside sheltered `PerimeterL` & `PerimeterU` private courts.
+    for b in region.non_grid_buildings_in_chunk(coord) {
+        let (lx, lz) = match b.typology {
+            NonGridTypology::PerimeterU if b.front_side == 3 && b.obb.half_extents[0] >= 5.8 => {
+                (0.0, b.obb.half_extents[1] * 0.48)
+            }
+            NonGridTypology::PerimeterL if b.front_side == 3 && b.obb.half_extents[0] >= 4.8 => {
+                let s = if (b.style_hash >> 17).is_multiple_of(2) {
+                    1.0
+                } else {
+                    -1.0
+                };
+                (
+                    s * b.obb.half_extents[0] * 0.46,
+                    b.obb.half_extents[1] * 0.54,
+                )
+            }
+            _ => continue,
+        };
+        let ca = b.obb.angle_rad.cos();
+        let sa = b.obb.angle_rad.sin();
+        let wx = b.obb.center[0] + lx * ca - lz * sa;
+        let wz = b.obb.center[1] + lx * sa + lz * ca;
+        if !hits_any_road(wx, wz, 2.0) && !hits_site(wx, wz, 2.2) {
+            try_plant(wx, wz, (b.style_hash & 0xffff) as usize, false, true);
+        }
+    }
+    for pose in flower_poses {
+        commands.spawn((
+            WorldAssetRoot(civic_flowers.clone()),
+            pose,
+            Visibility::Inherited,
+            ChildOf(parent),
+        ));
+    }
 }

@@ -126,10 +126,10 @@ impl Face {
             );
             let turn = self.rotation();
             for x in [-0.376, 0., 0.376] {
-                trim.oriented_box(self.at(x, 2.41), Vec3::new(0.035, 1.28, 0.062), turn, frame);
+                trim.surface_oriented_box(self.at(x, 2.41), Vec3::new(0.035, 1.28, 0.062), turn, frame, Surface::Sheet);
             }
             for (y, depth) in [(bottom, 0.12), (2.41, 0.058), (top, 0.058)] {
-                trim.oriented_box(self.at(0., y), Vec3::new(0.805, 0.044, depth), turn, frame);
+                trim.surface_oriented_box(self.at(0., y), Vec3::new(0.805, 0.044, depth), turn, frame, Surface::Sheet);
             }
         } else {
             let base = if aperture == Aperture::Door {
@@ -140,12 +140,12 @@ impl Face {
             self.panel(shell.with(Surface::Sheet), span, base, roof, zinc);
         }
         if aperture != Aperture::Door {
-            trim.oriented_box(
+            trim.surface_oriented_box(
                 self.at(0., PLINTH),
                 Vec3::new(1., 0.055, 0.042),
                 self.rotation(),
                 frame,
-            );
+             Surface::Sheet,);
         }
     }
 
@@ -154,26 +154,26 @@ impl Face {
         let turn = self.rotation();
         let frame = color([0.38, 0.27, 0.22], 1.);
         for x in [-0.459, 0.459] {
-            mesh.oriented_box(
+            mesh.surface_oriented_box(
                 self.at(x, height * 0.5) - self.normal * 0.105,
                 Vec3::new(0.082, height, 0.21),
                 turn,
                 frame,
-            );
+             Surface::Sheet,);
         }
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             self.at(0., 0.009) - self.normal * 0.14,
             Vec3::new(0.83, 0.018, 0.35),
             turn,
             frame,
-        );
+         Surface::Sheet,);
         if !section {
-            mesh.oriented_box(
+            mesh.surface_oriented_box(
                 self.at(0., DOOR_HEAD - 0.055) - self.normal * 0.105,
                 Vec3::new(0.84, 0.11, 0.21),
                 turn,
                 frame,
-            );
+             Surface::Sheet,);
         }
         let hinge = self.center + turn * Vec3::new(-0.413, 0.016, 0.402);
         let leaf = turn * Quat::from_rotation_y(if open { FRAC_PI_2 } else { 0. });
@@ -186,26 +186,26 @@ impl Face {
             },
             1.,
         );
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             hinge + leaf * Vec3::new(0.412, height * 0.5, 0.),
             Vec3::new(0.824, height, 0.049),
             leaf,
             skin,
-        );
+         Surface::Concrete,);
         if !section {
             for side in [-1., 1.] {
-                mesh.oriented_box(
+                mesh.surface_oriented_box(
                     hinge + leaf * Vec3::new(0.412, 0.14, side * 0.028),
                     Vec3::new(0.76, 0.18, 0.011),
                     leaf,
                     color([0.72, 0.68, 0.58], 1.),
-                );
-                mesh.oriented_box(
+                 Surface::Concrete,);
+                mesh.surface_oriented_box(
                     hinge + leaf * Vec3::new(0.72, 1.065, side * 0.042),
                     Vec3::new(0.109, 0.034, 0.055),
                     leaf,
                     frame,
-                );
+                 Surface::Sheet,);
             }
         }
     }
@@ -328,17 +328,17 @@ fn hall(
         }
         if role == ConstructionTile::Wall {
             let height = if exterior { 0.30 } else { 0.73 };
-            cut.box_at(
+            cut.surface_box(
                 base + Vec3::Y * height * 0.5,
                 Vec3::new(1., height, 1.),
                 color([0.65, 0.59, 0.49], 1.),
-            );
+             Surface::Concrete,);
             if !exterior {
-                cut.box_at(
+                cut.surface_box(
                     base + Vec3::Y * (height - 0.055),
                     Vec3::new(1.003, 0.105, 1.003),
                     color([0.43, 0.33, 0.27], 1.),
-                );
+                 Surface::Concrete,);
             }
         }
     }
@@ -349,40 +349,40 @@ fn low_eave(mesh: &mut Batch, face: &Face, roof: f32, outlet: bool) {
     let zinc = color([0.65, 0.66, 0.60], 1.);
     let seam = color([0.39, 0.43, 0.42], 1.);
     let yaw = face.rotation();
-    mesh.oriented_box(
+    mesh.surface_oriented_box(
         face.at(0., roof - 0.089) + face.normal * 0.078,
         Vec3::new(1., 0.050, 0.151),
         yaw,
         seam,
-    );
-    mesh.oriented_box(
+     Surface::Concrete,);
+    mesh.surface_oriented_box(
         face.at(0., roof - 0.048) + face.normal * 0.142,
         Vec3::new(1., 0.090, 0.045),
         yaw,
         zinc,
-    );
+     Surface::Sheet,);
     if outlet {
         let pipe = face.normal * 0.061;
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             face.at(0., (roof + 0.12) * 0.5) + pipe,
             Vec3::new(0.089, roof - 0.31, 0.088),
             yaw,
             zinc,
-        );
+         Surface::Sheet,);
         for y in [0.79, roof - 0.62] {
-            mesh.oriented_box(
+            mesh.surface_oriented_box(
                 face.at(0., y) + pipe,
                 Vec3::new(0.113, 0.052, 0.102),
                 yaw,
                 seam,
-            );
+             Surface::Concrete,);
         }
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             face.at(0., 0.22) + face.normal * 0.133,
             Vec3::new(0.09, 0.093, 0.225),
             yaw,
             zinc,
-        );
+         Surface::Sheet,);
     }
 }
 
@@ -403,28 +403,28 @@ fn extraction_stack(
     let steel = color([0.50, 0.57, 0.56], 1.);
     mesh.prism(curb, top, steel);
     let support = base + Vec3::Y * (height + 0.162);
-    mesh.oriented_box(
+    mesh.surface_oriented_box(
         support + Vec3::Y * 0.127,
         Vec3::new(0.89, 0.26, 0.58),
         frame.yaw,
         color([0.24, 0.30, 0.32], 1.),
-    );
+     Surface::Concrete,);
     for y in [0.045, 0.106, 0.167, 0.228] {
         for end in [-0.301, 0.301] {
-            mesh.oriented_box(
+            mesh.surface_oriented_box(
                 support + frame.inward * end + Vec3::Y * y,
                 Vec3::new(0.87, 0.031, 0.058),
                 frame.yaw,
                 steel,
-            );
+             Surface::Sheet,);
         }
     }
-    mesh.oriented_box(
+    mesh.surface_oriented_box(
         support + Vec3::Y * 0.286,
         Vec3::new(1.02, 0.074, 0.72),
         frame.yaw,
         color([0.66, 0.68, 0.62], 1.),
-    );
+     Surface::Concrete,);
 }
 
 fn station_pose(yard: &ConstructionYard, work: GrainStation, coord: ChunkCoord) -> Transform {
@@ -492,12 +492,12 @@ fn equipment(
         let pose = station_pose(yard, yard.intake, coord);
         let mut posts = Batch::default();
         for x in [-0.354, 0.354] {
-            posts.oriented_box(
+            posts.surface_oriented_box(
                 pose.transform_point(Vec3::new(x, 0.615, 0.383)),
                 Vec3::new(0.055, 1.23, 0.057),
                 pose.rotation,
                 color([0.31, 0.36, 0.34], 1.),
-            );
+             Surface::Concrete,);
         }
         posts.spawn(commands, meshes, assets, root);
         fitted.push(ImportedFixture {

@@ -498,10 +498,11 @@ impl TerrainSurface {
         pads: &[ParcelPad],
         local_grades: &[RoadCorridorGrade],
     ) -> i32 {
+        let max_cm = world.atlas.dem_max_cm();
         if let Some(pad) = select_parcel_pad(pads.iter(), point)
             && let Some(graded) = pad.grade_height_cm(point, natural_cm)
         {
-            return graded.clamp(0, 12_000);
+            return graded.clamp(0, max_cm);
         }
         if world.atlas.county_road(point)
             || world
@@ -513,18 +514,18 @@ impl TerrainSurface {
             if point_chunk == coord {
                 for g in local_grades {
                     if let Some(road_cm) = g.sample_cm(point, natural_cm) {
-                        return road_cm.clamp(0, 12_000);
+                        return road_cm.clamp(0, max_cm);
                     }
                 }
             } else {
                 for g in world.road_corridor_grades_in_chunk(point_chunk) {
                     if let Some(road_cm) = g.sample_cm(point, natural_cm) {
-                        return road_cm.clamp(0, 12_000);
+                        return road_cm.clamp(0, max_cm);
                     }
                 }
             }
         }
-        natural_cm.clamp(0, 12_000)
+        natural_cm.clamp(0, max_cm)
     }
 
     pub const fn has_county_grade(&self) -> bool {
@@ -690,11 +691,12 @@ impl RegionalWorld {
             return base_m * 100 + offset_cm;
         }
 
+        let max_cm = self.atlas.dem_max_cm();
         let natural_cm = self.atlas.base_height_cm(point);
         if let Some(pad) = self.parcel_pad_at(point)
             && let Some(graded) = pad.grade_height_cm(point, natural_cm)
         {
-            return graded.clamp(0, 12_000);
+            return graded.clamp(0, max_cm);
         }
         // Only grade along road corridors when a county or trunk road passes near `point`.
         if self.atlas.county_road(point)
@@ -706,11 +708,11 @@ impl RegionalWorld {
             let coord = point.chunk();
             for g in self.road_corridor_grades_in_chunk(coord) {
                 if let Some(road_cm) = g.sample_cm(point, natural_cm) {
-                    return road_cm.clamp(0, 12_000);
+                    return road_cm.clamp(0, max_cm);
                 }
             }
         }
-        natural_cm.clamp(0, 12_000)
+        natural_cm.clamp(0, max_cm)
     }
 
     /// Absolute step height change in centimetres between two points.

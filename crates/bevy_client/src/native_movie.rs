@@ -88,6 +88,8 @@ pub(crate) struct MovieCapture {
     pending: VecDeque<Request>,
     last_slot: Option<u64>,
     previous: Vec<u8>,
+    has_live_frame: bool,
+    settled_frames: u8,
     encoder: Arc<Mutex<Encoder>>,
 }
 
@@ -151,6 +153,8 @@ impl MovieCapture {
             pending: VecDeque::new(),
             last_slot: None,
             previous: Vec::new(),
+            has_live_frame: false,
+            settled_frames: 0,
             encoder: Arc::clone(&encoder),
         };
         Ok((capture, MovieOutput(encoder)))
@@ -287,13 +291,65 @@ fn take_ready_frame(
     Some((request.slot, data, request.trace))
 }
 
+/// Reject solid-black startup buffers and uniform flat `ClearColor` sky frames captured before
+/// world chunks & lighting settle so live `--record` clips begin directly on crisp rendered frames.
+fn is_settled_scene_frame(rgba: &[u8]) -> bool {
+    let pixels = rgba.len() / 4;
+    if pixels < 64 {
+        return true;
+    }
+    let stride = (pixels / 512).max(1);
+    let (mut min_r, mut max_r) = (255u8, 0u8);
+    let (mut min_g, mut max_g) = (255u8, 0u8);
+    let (mut min_b, mut max_b) = (255u8, 0u8);
+    let mut max_luma = 0u16;
+    for i in (0..pixels).step_by(stride) {
+        let base = i * 4;
+        let (r, g, b) = (rgba[base], rgba[base + 1], rgba[base + 2]);
+        min_r = min_r.min(r);
+        max_r = max_r.max(r);
+        min_g = min_g.min(g);
+        max_g = max_g.max(g);
+        min_b = min_b.min(b);
+        max_b = max_b.max(b);
+        let luma = (u16::from(r) * 54 + u16::from(g) * 183 + u16::from(b) * 19) >> 8;
+        max_luma = max_luma.max(luma);
+    }
+    let span = (max_r.saturating_sub(min_r))
+        .max(max_g.saturating_sub(min_g))
+        .max(max_b.saturating_sub(min_b));
+    max_luma >= 12 && span >= 18
+}
+
 fn write_readback(
     movie: &mut MovieCapture,
     slot: u64,
     data: Vec<u8>,
     timing: Option<FrameTiming>,
 ) -> Result<(), String> {
-    let missed = movie.last_slot.map_or(0, |last| slot - last - 1);
+    if movie.fixed.is_none() && !movie.has_live_frame {
+        if is_settled_scene_frame(&data) {
+            movie.settled_frames = movie.settled_frames.saturating_add(1);
+            if movie.settled_frames >= 6 {
+                movie.has_live_frame = true;
+            } else {
+                movie.epoch = None;
+                return Ok(());
+            }
+        } else {
+            movie.settled_frames = 0;
+            movie.epoch = None;
+            return Ok(());
+        }
+    }
+    let effective_slot = if movie.last_slot.is_none() && movie.fixed.is_none() {
+        0
+    } else {
+        slot
+    };
+    let missed = movie
+        .last_slot
+        .map_or(0, |last| effective_slot.saturating_sub(last + 1));
     let repeats = missed.min(3 * u64::from(movie.rate as u32));
     movie
         .encoder
@@ -305,8 +361,10 @@ fn write_readback(
             for _ in 0..repeats {
                 writer.write_frame(&movie.previous)?;
             }
-            writer.frame_slots.extend(slot - repeats..=slot);
-            writer.readback_slots.push(slot);
+            writer
+                .frame_slots
+                .extend(effective_slot - repeats..=effective_slot);
+            writer.readback_slots.push(effective_slot);
             if writer.fixed {
                 writer
                     .rgba_hashes
@@ -318,7 +376,7 @@ fn write_readback(
             }
             writer.write_frame(&data)
         })?;
-    movie.last_slot = Some(slot);
+    movie.last_slot = Some(effective_slot);
     if let Some(clock) = movie.fixed.as_mut() {
         clock.acknowledge();
     }

@@ -246,8 +246,10 @@ impl RoomView<'_> {
                         })
                     })
                     .flatten();
+                let mut spawn_bedside_glow = false;
                 let asset = if let Some((&accent, models)) = accent.zip(models.accents.as_ref()) {
                     if fixture.variant.is_multiple_of(2) {
+                        spawn_bedside_glow = true;
                         cmd.spawn((
                             WorldAssetRoot(models.bedside_lamp(accent)),
                             Transform::from_translation(BEDSIDE_LAMP_SOCKET)
@@ -262,8 +264,29 @@ impl RoomView<'_> {
                 {
                     models.cot(room.tier)
                 } else {
+                    if matches!(asset, Asset::NightstandLamp) {
+                        spawn_bedside_glow = true;
+                    }
                     models.fixtures[asset as usize].clone()
                 };
+                if spawn_bedside_glow {
+                    cmd.spawn((
+                        crate::lighting_cycle::NightWindowLamp {
+                            base_intensity: 20_000.0,
+                        },
+                        PointLight {
+                            color: Color::srgb(1.0, 0.83, 0.56),
+                            intensity: 0.0,
+                            radius: 0.14,
+                            range: 5.6,
+                            shadow_maps_enabled: false,
+                            ..default()
+                        },
+                        Transform::from_translation(BEDSIDE_LAMP_SOCKET + Vec3::Y * 0.25),
+                        Visibility::Inherited,
+                        ChildOf(parent),
+                    ));
+                }
                 cmd.entity(child).insert(WorldAssetRoot(asset));
             } else if let Some(height) = fixture.mount_height_dm {
                 let mut detail = Batch::default();
@@ -318,6 +341,22 @@ impl RoomView<'_> {
                 cmd.spawn((
                     WorldAssetRoot(models.scene(accent)),
                     Transform::from_translation(Vec3::Y * FLOOR_LAMP_PEDESTAL_H),
+                    Visibility::Inherited,
+                    ChildOf(parent),
+                ));
+                cmd.spawn((
+                    crate::lighting_cycle::NightWindowLamp {
+                        base_intensity: 28_000.0,
+                    },
+                    PointLight {
+                        color: Color::srgb(1.0, 0.85, 0.60),
+                        intensity: 0.0,
+                        radius: 0.18,
+                        range: 6.8,
+                        shadow_maps_enabled: false,
+                        ..default()
+                    },
+                    Transform::from_translation(Vec3::Y * (FLOOR_LAMP_PEDESTAL_H + 0.34)),
                     Visibility::Inherited,
                     ChildOf(parent),
                 ));

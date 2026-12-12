@@ -14,6 +14,7 @@ pub(super) struct ChunkGeometry {
     pub(super) blended_road_shoulders: bool,
     pub(super) fitted_soils: bool,
     pub(super) pcg_v2: bool,
+    pub(super) geology_v3: bool,
     pub(super) cellar_grade: cellar::GradeGeometry,
     pub(super) foundation: Batch,
     pub(super) decor: Batch,
@@ -25,6 +26,7 @@ pub(super) struct ChunkGeometry {
     pub(super) bridge_spans: Vec<BridgeSpan>,
     pub(super) bridge_crossings: Vec<worldgen::regional::BridgeCrossing>,
     pub(super) arterial: Option<arterial::ArterialSurface>,
+    pub(super) frontage_clear_pts: Vec<[f64; 2]>,
 }
 
 pub(in crate::assembly_view) fn pavement_fascia(
@@ -67,7 +69,7 @@ pub(crate) struct BuiltChunk {
     player_level: i8,
 }
 
-enum BuiltPiece {
+pub(super) enum BuiltPiece {
     Floors {
         building: Point,
         floors: surfaces::SurfaceBatches,
@@ -121,6 +123,8 @@ pub(crate) fn build_chunk_cpu(
         world.generation_version() >= worldgen::regional::STITCHED_EDGE_REGION_GENERATOR_VERSION;
     let pcg_v2 =
         matches!(world.worldgen(), WorldSource::Region(region) if region.features().pcg_v2);
+    let geology_v3 =
+        matches!(world.worldgen(), WorldSource::Region(region) if region.features().geology_v3);
     let (bridge_spans, bridge_crossings, road_spans) = match world.worldgen() {
         WorldSource::Region(region) => (
             region.bridge_spans_in_chunk(coord),
@@ -143,6 +147,20 @@ pub(crate) fn build_chunk_cpu(
     let ng_pinned = world.pinned_legacy_building();
     if let WorldSource::Region(region) = world.worldgen() {
         plans.retain(|plan| region.airport(plan.id).is_none());
+        if region.features().megaprojects {
+            plans.retain(|plan| {
+                if plan
+                    .tiles
+                    .iter()
+                    .any(|&t| point_inside_megaproject_or_nts_region(region, t, 5.0, 0))
+                {
+                    ng_suppressed_ids.insert(plan.id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
         if region.features().non_grid_towns {
             ng_kept_ids = super::non_grid::kept_legacy_ids(world, region);
             plans.retain(|plan| {
@@ -228,6 +246,7 @@ pub(crate) fn build_chunk_cpu(
         fitted_soils: world.generation_version()
             >= worldgen::regional::SOIL_MATERIAL_REGION_GENERATOR_VERSION,
         pcg_v2,
+        geology_v3,
         bridge_spans,
         bridge_crossings,
         relief: match world.worldgen() {
@@ -235,6 +254,12 @@ pub(crate) fn build_chunk_cpu(
             WorldSource::Expedition(_) => None,
         },
         cellar_grade: cellar::GradeGeometry::for_chunk(coord, &plans),
+        frontage_clear_pts: match world.worldgen() {
+            WorldSource::Region(region) => {
+                super::site_frontage::chunk_crosswalk_clear_points(world, region, coord)
+            }
+            WorldSource::Expedition(_) => Vec::new(),
+        },
         ..Default::default()
     };
     let mut pad_heights = std::collections::BTreeMap::new();
@@ -409,17 +434,37 @@ pub(crate) fn build_chunk_cpu(
     };
     let ng_in_core = matches!(world.worldgen(), WorldSource::Region(region)
         if region.chunk_inside_non_grid_town_core(coord));
+    let ng_chunk_active = non_grid_mask_early
+        .as_ref()
+        .is_some_and(|(roads, parcels)| !roads.is_empty() || !parcels.is_empty());
+    let has_megaprojects = matches!(world.worldgen(), WorldSource::Region(region)
+        if region.features().megaprojects && !region.megaprojects_in_chunk(coord).is_empty());
     let non_grid_mask = non_grid_mask_early;
     for z in 0..CHUNK_SIZE {
         for x in 0..CHUNK_SIZE {
             let point = Point::new(origin.x + x, origin.y + z);
             let ng_bldg_id = world.worldgen().building_id_at(point);
             let raw_terrain = world.tile(point).terrain;
+            if has_megaprojects
+                && let WorldSource::Region(region) = world.worldgen()
+                && (ng_bldg_id.is_some_and(|id| ng_suppressed_ids.contains(&id))
+                    || (raw_terrain != Terrain::Water
+                        && point_inside_megaproject_or_nts_region(region, point, 0.5, -1)))
+            {
+                let backing = Tile {
+                    terrain: Terrain::Grass,
+                    feature: None,
+                    ..world.tile(point)
+                };
+                geom.tile(world, point, backing, None, None, kit);
+                continue;
+            }
             if let Some((ref ng_roads, ref ng_parcels)) = non_grid_mask
                 && (ng_bldg_id.is_none()
                     || ng_bldg_id.is_some_and(|id| ng_suppressed_ids.contains(&id)))
                 && (ng_bldg_id.is_some()
                     || (ng_in_core
+                        && ng_chunk_active
                         && matches!(
                             raw_terrain,
                             Terrain::Road | Terrain::Pavement | Terrain::Floor
@@ -977,12 +1022,44 @@ pub(crate) fn build_chunk_cpu(
         && region.features().non_grid_towns
     {
         draw_non_grid_town_overlay(&mut geom, region, coord, lod, &ng_kept_ids, kit);
-        super::non_grid::emit_non_grid_buildings(&mut geom, region, coord, lod, ng_pinned);
+        super::non_grid::emit_non_grid_buildings(&mut geom, region, coord, lod, ng_pinned, kit);
     }
     if let WorldSource::Region(region) = world.worldgen()
         && region.features().megaprojects
     {
-        super::megaprojects::emit_chunk_megaprojects(&mut geom, region, coord);
+        super::megaprojects::emit_chunk_megaprojects(
+            &mut geom,
+            &mut pieces,
+            region,
+            coord,
+            has_live,
+        );
+    }
+    if let WorldSource::Region(region) = world.worldgen()
+        && region.features().urban_planning_v1
+    {
+        super::third_places::emit_chunk_open_plazas(&mut geom.foundation, world, region, coord);
+    }
+    if let WorldSource::Region(region) = world.worldgen()
+        && region.features().modular_variants_v1
+    {
+        super::modular_venues::emit_chunk_open_variants(&mut geom.foundation, world, region, coord);
+    }
+    if let WorldSource::Region(region) = world.worldgen()
+        && (region.features().urban_planning_v1
+            || region.features().modular_variants_v1
+            || region.features().nts_micro)
+    {
+        let pre_site_foundation = geom.foundation.positions.len();
+        super::site_frontage::emit_chunk_site_frontage_connectors(
+            &mut geom.foundation,
+            world,
+            region,
+            coord,
+        );
+        if let Some(relief) = &geom.relief {
+            geom.foundation.grade(relief, pre_site_foundation);
+        }
     }
     if geom.pcg_v2
         && let Some(relief) = &geom.relief
@@ -1040,6 +1117,11 @@ pub(crate) fn build_chunk_cpu(
         for anchor in &mut geom.lamp_anchors {
             anchor.y += super::terrain_surface_y(relief, anchor.x, anchor.z);
         }
+    }
+    if let WorldSource::Region(region) = world.worldgen()
+        && region.features().geology_v3
+    {
+        super::citadel::emit_chunk_citadel(&mut geom, region, coord);
     }
     geom.ground.prebuild(has_live, origin);
     if uses_substrate {
@@ -1640,9 +1722,15 @@ impl ChunkGeometry {
                 }
             }
         }
+        let blocks_frontage = self.frontage_clear_pts.iter().any(|&[cx, cz]| {
+            let dx = f64::from(point.x) - cx;
+            let dz = f64::from(point.y) - cz;
+            dx * dx + dz * dz < 4.5 * 4.5
+        });
         if let Some((rotation, meter)) = road_edge
             && meter.rem_euclid(18) == 6
             && lod != Lod::Far
+            && !blocks_frontage
         {
             streetlight(
                 &mut self.decor,
@@ -1682,6 +1770,11 @@ impl ChunkGeometry {
                 }
             }
             Terrain::Rock => {
+                // In v18 geology_v3, bedrock, alpine headwalls, and sandstone canyon walls are
+                // shaded seamlessly by triplanar stratified natural_soil.wesl (zero floating prisms).
+                if self.geology_v3 {
+                    return;
+                }
                 let cliff_tint = color([0.44, 0.43, 0.41], 0.84 + 0.18 * unit(sample >> 30));
                 let size = Vec3::new(
                     0.82,
@@ -1863,6 +1956,66 @@ pub(super) fn point_inside_rv_pad_world(world: &Sandbox, point: Point) -> bool {
     }
 }
 
+pub(super) fn point_inside_megaproject_or_nts_region(
+    region: &RegionalWorld,
+    point: Point,
+    mega_pad_m: f64,
+    nts_pad_m: i32,
+) -> bool {
+    let f = region.features();
+    if f.megaprojects && mega_pad_m >= 0.0 {
+        let px = f64::from(point.x);
+        let pz = f64::from(point.y);
+        for m in region.megaprojects() {
+            let dx = px - f64::from(m.anchor.x);
+            let dz = pz - f64::from(m.anchor.y);
+            let sin_y = m.yaw_rad.sin();
+            let cos_y = m.yaw_rad.cos();
+            let along = dx * sin_y + dz * cos_y;
+            let across = dx * cos_y - dz * sin_y;
+            if across.abs() <= m.bounds.half_extents[0] + mega_pad_m
+                && along.abs() <= m.bounds.half_extents[1] + mega_pad_m
+            {
+                return true;
+            }
+        }
+    }
+    if f.nts_micro && nts_pad_m >= 0 {
+        for u in region.nts_micro_units() {
+            if point.x >= u.min.x - nts_pad_m
+                && point.x < u.max.x + nts_pad_m
+                && point.y >= u.min.y - nts_pad_m
+                && point.y < u.max.y + nts_pad_m
+            {
+                return true;
+            }
+        }
+    }
+    if f.urban_planning_v1 && nts_pad_m >= 0 {
+        for tp in region.third_places() {
+            if point.x >= tp.min.x - nts_pad_m
+                && point.x < tp.max.x + nts_pad_m
+                && point.y >= tp.min.y - nts_pad_m
+                && point.y < tp.max.y + nts_pad_m
+            {
+                return true;
+            }
+        }
+    }
+    if f.modular_variants_v1 && nts_pad_m >= 0 {
+        for mv in region.modular_variants() {
+            if point.x >= mv.min.x - nts_pad_m
+                && point.x < mv.max.x + nts_pad_m
+                && point.y >= mv.min.y - nts_pad_m
+                && point.y < mv.max.y + nts_pad_m
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(super) fn non_grid_mask_bitset_padded(
     world: &Sandbox,
     coord: ChunkCoord,
@@ -1873,12 +2026,30 @@ pub(super) fn non_grid_mask_bitset_padded(
     let WorldSource::Region(region) = world.worldgen() else {
         return None;
     };
-    if !region.features().non_grid_towns {
+    let f = region.features();
+    if !f.non_grid_towns
+        && !f.megaprojects
+        && !f.nts_micro
+        && !f.urban_planning_v1
+        && !f.modular_variants_v1
+    {
         return None;
     }
-    let roads = region.non_grid_road_edges_in_chunk(coord);
-    let parcels = region.non_grid_parcels_in_chunk(coord);
-    if roads.is_empty() && parcels.is_empty() {
+    let roads = if f.non_grid_towns {
+        region.non_grid_road_edges_in_chunk(coord)
+    } else {
+        Vec::new()
+    };
+    let parcels = if f.non_grid_towns {
+        region.non_grid_parcels_in_chunk(coord)
+    } else {
+        Vec::new()
+    };
+    let has_mega = f.megaprojects && !region.megaprojects_in_chunk(coord).is_empty();
+    let has_nts = (f.nts_micro && !region.nts_micro_units().is_empty())
+        || (f.urban_planning_v1 && !region.third_places().is_empty())
+        || (f.modular_variants_v1 && !region.modular_variants().is_empty());
+    if roads.is_empty() && parcels.is_empty() && !has_mega && !has_nts {
         return Some([0u64; 9]);
     }
     let origin = coord.origin();
@@ -1886,13 +2057,22 @@ pub(super) fn non_grid_mask_bitset_padded(
     for dz in 0..CHUNK_SIZE {
         for dx in 0..CHUNK_SIZE {
             let p = Point::new(origin.x + dx, origin.y + dz);
-            if tile_inside_non_grid_footprint_padded(
-                p,
-                &roads,
-                &parcels,
-                extra_road_m,
-                extra_parcel_m,
-            ) {
+            if ((!roads.is_empty() || !parcels.is_empty())
+                && tile_inside_non_grid_footprint_padded(
+                    p,
+                    &roads,
+                    &parcels,
+                    extra_road_m,
+                    extra_parcel_m,
+                ))
+                || ((has_mega || has_nts)
+                    && point_inside_megaproject_or_nts_region(
+                        region,
+                        p,
+                        if has_mega { 5.0 } else { -1.0 },
+                        if has_nts { 2 } else { -1 },
+                    ))
+            {
                 let idx = (dz * CHUNK_SIZE + dx) as usize;
                 bits[idx >> 6] |= 1u64 << (idx & 63);
             }
@@ -1973,12 +2153,79 @@ fn draw_non_grid_town_overlay(
     let origin = coord.origin();
     let ox = f64::from(origin.x);
     let oz = f64::from(origin.y);
-    let asphalt_tint = color([0.44, 0.45, 0.46], 1.0);
-    let alley_tint = color([0.52, 0.49, 0.44], 1.0);
-    let walk_tint = color([0.74, 0.73, 0.69], 1.0);
-    let curb_tint = color([0.82, 0.80, 0.76], 1.0);
-    let stripe_tint = color([0.86, 0.72, 0.34], 1.0);
+    let asphalt_tint = color([0.29, 0.31, 0.33], 1.0);
+    let bike_lane_tint = color([0.52, 0.30, 0.26], 1.0);
+    let alley_tint = color([0.55, 0.50, 0.43], 1.0);
+    let walk_tint = color([0.75, 0.73, 0.68], 1.0);
+    let curb_tint = color([0.85, 0.83, 0.78], 1.0);
+    let stripe_tint = color([0.84, 0.71, 0.34], 1.0);
+    let zebra_tint = color([0.83, 0.82, 0.78], 1.0);
     let edges = region.non_grid_road_edges_in_chunk(coord);
+    let mut nearby_buildings = Vec::new();
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            nearby_buildings.extend(
+                region.non_grid_buildings_in_chunk(ChunkCoord::new(coord.x + dx, coord.y + dy)),
+            );
+        }
+    }
+    let cmin_x = origin.x - 40;
+    let cmax_x = origin.x + CHUNK_SIZE + 40;
+    let cmin_z = origin.y - 40;
+    let cmax_z = origin.y + CHUNK_SIZE + 40;
+    let rf = region.features();
+    let mut nearby_sites: Vec<(f64, f64, f64, f64)> = Vec::new();
+    let mut push_site = |min: Point, max: Point| {
+        if max.x >= cmin_x && min.x <= cmax_x && max.y >= cmin_z && min.y <= cmax_z {
+            nearby_sites.push((
+                f64::from(min.x),
+                f64::from(min.y),
+                f64::from(max.x),
+                f64::from(max.y),
+            ));
+        }
+    };
+    if rf.urban_planning_v1 {
+        for s in region.third_places() {
+            push_site(s.min, s.max);
+        }
+    }
+    if rf.modular_variants_v1 {
+        for s in region.modular_variants() {
+            push_site(s.min, s.max);
+        }
+    }
+    if rf.nts_micro {
+        for u in region.nts_micro_units() {
+            push_site(u.min, u.max);
+        }
+    }
+    let hits_building = |wx: f64, wz: f64, pad: f64| -> bool {
+        nearby_sites.iter().any(|&(x0, z0, x1, z1)| {
+            wx >= x0 - pad && wx <= x1 + pad && wz >= z0 - pad && wz <= z1 + pad
+        }) || nearby_buildings
+            .iter()
+            .any(|b| b.contains_padded(wx, wz, pad))
+    };
+    let hits_any_road = |wx: f64, wz: f64, pad: f64| -> bool {
+        edges.iter().any(|e| {
+            let lim = f64::from(e.tier.half_width_m()) + pad;
+            let lim2 = lim * lim;
+            e.points.windows(2).any(|seg| {
+                let vx = seg[1][0] - seg[0][0];
+                let vz = seg[1][1] - seg[0][1];
+                let l2 = vx * vx + vz * vz;
+                let t = if l2 > 1e-6 {
+                    (((wx - seg[0][0]) * vx + (wz - seg[0][1]) * vz) / l2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let px = seg[0][0] + vx * t;
+                let pz = seg[0][1] + vz * t;
+                (wx - px) * (wx - px) + (wz - pz) * (wz - pz) < lim2
+            })
+        })
+    };
 
     {
         for parcel in region.non_grid_parcels_in_chunk(coord) {
@@ -1989,82 +2236,454 @@ fn draw_non_grid_town_overlay(
             let cz = (parcel.obb.center[1] - oz) as f32;
             let hw = parcel.obb.half_extents[0] as f32;
             let hd = parcel.obb.half_extents[1] as f32;
-            if hw < 1.0 || hd < 1.0 {
+            if hw < 1.2 || hd < 1.2 {
                 continue;
             }
             let rot = Quat::from_rotation_y(-(parcel.obb.angle_rad as f32));
-            let pad_pt = Point::new(
-                parcel.obb.center[0].round() as i32,
-                parcel.obb.center[1].round() as i32,
-            );
-            let elev_gain = f32::from(region.tile(pad_pt).elevation) / 2100.0;
             let grass_rgb = kit.style(Role::Grass).color;
-            let lawn_tint = color(grass_rgb, 0.96 + elev_gain);
-            let park_tint = super::mix_color(grass_rgb, [0.29, 0.49, 0.27], 0.56);
-            let (surface, pad_tint) = match parcel.use_kind {
-                ParcelUse::Residential => (Surface::Grass, lawn_tint),
-                ParcelUse::Commercial => (
-                    Surface::FrontageBroomConcrete,
-                    color([0.78, 0.75, 0.70], 1.0),
-                ),
-                ParcelUse::Civic => (Surface::ParkSetts, color([0.76, 0.78, 0.82], 1.0)),
-                ParcelUse::PocketPark => (Surface::Grass, park_tint),
-            };
-            let center = Vec3::new(cx, 0.022, cz);
-            let pad_batch = if geom.habitat_trees {
-                geom.ground_surfaces.with(surface)
+            let yard_tint = super::mix_color(grass_rgb, [0.30, 0.45, 0.25], 0.52);
+            let park_tint = super::mix_color(grass_rgb, [0.26, 0.44, 0.23], 0.64);
+            let center = Vec3::new(cx, 0.018, cz);
+            let is_civic_plaza = parcel.use_kind == ParcelUse::Civic
+                && !hits_building(parcel.obb.center[0], parcel.obb.center[1], 3.2)
+                && hw >= 5.2
+                && hd >= 5.2;
+            if is_civic_plaza {
+                // Framed civic square court with terracotta inlay & aquamarine `PoolWater` fountain.
+                let stone_tint = color([0.79, 0.76, 0.70], 1.0);
+                let clay_tint = color([0.66, 0.46, 0.35], 1.0);
+                geom.decor.oriented_box(
+                    center + Vec3::Y * 0.008,
+                    Vec3::new(hw * 1.56, 0.022, hd * 1.56),
+                    rot,
+                    stone_tint,
+                );
+                geom.decor.oriented_box(
+                    center + Vec3::Y * 0.016,
+                    Vec3::new(hw * 1.04, 0.020, hd * 1.04),
+                    rot,
+                    clay_tint,
+                );
+                if hw >= 6.4
+                    && hd >= 6.4
+                    && !hits_any_road(parcel.obb.center[0], parcel.obb.center[1], 4.2)
+                {
+                    let fr = 2.3_f32;
+                    geom.decor.oriented_box(
+                        center + Vec3::Y * 0.16,
+                        Vec3::new(fr * 2.0 + 0.55, 0.30, fr * 2.0 + 0.55),
+                        rot,
+                        curb_tint,
+                    );
+                    let wy = center.y + 0.29;
+                    let wpt = |lx: f32, lz: f32| center + rot * Vec3::new(lx, wy - center.y, lz);
+                    geom.foundation.surface_face(
+                        [wpt(-fr, -fr), wpt(-fr, fr), wpt(fr, fr), wpt(fr, -fr)],
+                        color([0.12, 0.84, 0.92], 1.0),
+                        Surface::PoolWater,
+                    );
+                    geom.decor.oriented_box(
+                        center + Vec3::Y * 0.62,
+                        Vec3::new(0.76, 0.96, 0.76),
+                        rot,
+                        curb_tint,
+                    );
+                }
             } else {
-                &mut geom.decor
-            };
-            pad_batch.oriented_box(
-                center,
-                Vec3::new(hw * 1.94, 0.020, hd * 1.94),
-                rot,
-                pad_tint,
-            );
-            for (off, sz) in [
-                (
-                    Vec3::new(0.0, 0.018, -hd * 0.97),
-                    Vec3::new(hw * 1.94, 0.026, 0.16),
-                ),
-                (
-                    Vec3::new(0.0, 0.018, hd * 0.97),
-                    Vec3::new(hw * 1.94, 0.026, 0.16),
-                ),
-                (
-                    Vec3::new(-hw * 0.97, 0.018, 0.0),
-                    Vec3::new(0.16, 0.026, hd * 1.94),
-                ),
-                (
-                    Vec3::new(hw * 0.97, 0.018, 0.0),
-                    Vec3::new(0.16, 0.026, hd * 1.94),
-                ),
-            ] {
-                geom.decor
-                    .oriented_box(center + rot * off, sz, rot, curb_tint);
+                // Seamless overlapping interior courtyard lawn carpet (`v11b` — zero faint parcel seam lines).
+                let turf_tint = if parcel.use_kind == ParcelUse::PocketPark {
+                    park_tint
+                } else {
+                    yard_tint
+                };
+                let y_off = (parcel.id % 5) as f32 * 0.0006;
+                let turf_batch = if geom.habitat_trees {
+                    geom.ground_surfaces.with(Surface::CutTurf)
+                } else {
+                    &mut geom.decor
+                };
+                turf_batch.oriented_box(
+                    center + Vec3::Y * y_off,
+                    Vec3::new(hw * 2.10, 0.016, hd * 2.10),
+                    rot,
+                    turf_tint,
+                );
+                // Velora Ep. 9 (`P1`/`P2`) interior central park gravel walkways, pergolas, benches & pond.
+                let open_court = lod != Lod::Far
+                    && hw >= 5.6
+                    && hd >= 5.6
+                    && !hits_building(parcel.obb.center[0], parcel.obb.center[1], 4.2)
+                    && !hits_any_road(parcel.obb.center[0], parcel.obb.center[1], 3.8);
+                if open_court {
+                    let gravel = color([0.81, 0.77, 0.70], 1.0);
+                    let wood = color([0.48, 0.34, 0.22], 1.0);
+                    let iron = color([0.19, 0.21, 0.24], 1.0);
+                    let path_y = center.y + 0.014 + y_off;
+                    let med_r = 2.65_f32;
+                    let cap_tint = color([0.74, 0.69, 0.61], 1.0);
+                    let start_r = med_r * 0.68;
+                    // March each cross-path arm independently and stop cleanly before any building
+                    // or road curb (`v11c`), finishing dead-end tips with a low stone landing pad.
+                    for (dx, dz, max_r, along_x) in [
+                        (1.0_f32, 0.0_f32, (hw - 0.55).max(start_r), true),
+                        (-1.0, 0.0, (hw - 0.55).max(start_r), true),
+                        (0.0, 1.0, (hd - 0.55).max(start_r), false),
+                        (0.0, -1.0, (hd - 0.55).max(start_r), false),
+                    ] {
+                        let mut reach = start_r;
+                        while reach + 0.75 <= max_r {
+                            let probe_r = reach + 0.75;
+                            let pl = center + rot * Vec3::new(dx * probe_r, 0.0, dz * probe_r);
+                            let pwx = ox + f64::from(pl.x);
+                            let pwz = oz + f64::from(pl.z);
+                            if hits_building(pwx, pwz, 1.25) || hits_any_road(pwx, pwz, 1.15) {
+                                break;
+                            }
+                            reach = probe_r;
+                        }
+                        let arm_len = reach - start_r;
+                        if arm_len >= 0.9 {
+                            let mid_r = start_r + arm_len * 0.5;
+                            let mp = Vec3::new(center.x, path_y, center.z)
+                                + rot * Vec3::new(dx * mid_r, 0.0, dz * mid_r);
+                            let sz = if along_x {
+                                Vec3::new(arm_len, 0.016, 1.85)
+                            } else {
+                                Vec3::new(1.85, 0.016, arm_len)
+                            };
+                            if geom.habitat_trees {
+                                let gb = geom.ground_surfaces.with(Surface::YardGradedStone);
+                                let gt = color([0.74, 0.71, 0.65], 1.0);
+                                gb.oriented_box(mp, sz, rot, gt);
+                                let phx = sz.x * 0.5;
+                                let phz = sz.z * 0.5;
+                                let p = |x: f32, z: f32| mp + rot * Vec3::new(x, 0.010, z);
+                                gb.projected_surface_face(
+                                    [p(-phx, phz), p(phx, phz), p(phx, -phz), p(-phx, -phz)],
+                                    gt,
+                                    Surface::YardGradedStone,
+                                    surfaces::SurfaceProjection {
+                                        origin: mp,
+                                        u: rot * Vec3::X,
+                                        v: rot * Vec3::Z,
+                                    },
+                                );
+                            } else {
+                                geom.decor.oriented_box(mp, sz, rot, gravel);
+                            }
+                            let tip_p = Vec3::new(center.x, path_y + 0.004, center.z)
+                                + rot * Vec3::new(dx * (reach - 0.36), 0.0, dz * (reach - 0.36));
+                            let cap_sz = if along_x {
+                                Vec3::new(0.82, 0.018, 2.28)
+                            } else {
+                                Vec3::new(2.28, 0.018, 0.82)
+                            };
+                            if geom.habitat_trees {
+                                geom.ground_surfaces
+                                    .with(Surface::CornerClaySetts)
+                                    .oriented_box(
+                                        tip_p,
+                                        cap_sz,
+                                        rot,
+                                        color([0.74, 0.71, 0.66], 1.0),
+                                    );
+                            } else {
+                                geom.decor.oriented_box(tip_p, cap_sz, rot, cap_tint);
+                            }
+                        }
+                    }
+                    if geom.habitat_trees {
+                        geom.ground_surfaces
+                            .with(Surface::CornerClaySetts)
+                            .oriented_box(
+                                Vec3::new(center.x, path_y + 0.006, center.z),
+                                Vec3::new(med_r * 2.0, 0.018, med_r * 2.0),
+                                rot * Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
+                                color([0.72, 0.69, 0.64], 1.0),
+                            );
+                    } else {
+                        geom.decor.oriented_box(
+                            Vec3::new(center.x, path_y + 0.006, center.z),
+                            Vec3::new(med_r * 2.0, 0.018, med_r * 2.0),
+                            rot * Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
+                            cap_tint,
+                        );
+                    }
+                    if parcel.use_kind == ParcelUse::PocketPark || parcel.id.is_multiple_of(3) {
+                        // Tranquil limestone-rimmed reflecting `PoolWater` fountain basin (`v12e` PBR).
+                        let fr = 1.65_f32;
+                        super::non_grid::draw_box_projected(
+                            &mut geom.foundation,
+                            center + Vec3::Y * 0.14,
+                            rot,
+                            Vec3::new(fr * 2.0 + 0.44, 0.26, fr * 2.0 + 0.44),
+                            curb_tint,
+                            Surface::ResidentialLimestone,
+                        );
+                        let wy = 0.26_f32;
+                        let wpt = |lx: f32, lz: f32| center + rot * Vec3::new(lx, wy, lz);
+                        geom.foundation.surface_face(
+                            [wpt(-fr, -fr), wpt(-fr, fr), wpt(fr, fr), wpt(fr, -fr)],
+                            color([0.10, 0.84, 0.92], 1.0),
+                            Surface::PoolWater,
+                        );
+                        super::non_grid::draw_box_projected(
+                            &mut geom.foundation,
+                            center + Vec3::Y * 0.48,
+                            rot,
+                            Vec3::new(0.56, 0.68, 0.56),
+                            curb_tint,
+                            Surface::ResidentialLimestone,
+                        );
+                    } else if parcel.id % 3 == 1 {
+                        // Warm PBR cedar-slat shade pergola crowning the courtyard junction (`v12e`).
+                        let ph = 2.65_f32;
+                        let pr = 1.85_f32;
+                        let pergola_wood = color([0.74, 0.64, 0.54], 1.0);
+                        for &(px, pz) in &[(-pr, -pr), (pr, -pr), (-pr, pr), (pr, pr)] {
+                            super::non_grid::draw_box_projected(
+                                &mut geom.foundation,
+                                center + rot * Vec3::new(px, ph * 0.5, pz),
+                                rot,
+                                Vec3::new(0.18, ph, 0.18),
+                                pergola_wood,
+                                Surface::DoorTimber,
+                            );
+                        }
+                        for bi in -3..=3 {
+                            let off = bi as f32 * 0.62;
+                            super::non_grid::draw_box_projected(
+                                &mut geom.foundation,
+                                center + rot * Vec3::new(0.0, ph + 0.08, off),
+                                rot,
+                                Vec3::new(pr * 2.25, 0.12, 0.14),
+                                pergola_wood,
+                                Surface::DoorTimber,
+                            );
+                        }
+                    }
+                    // Sculpted GLB timber/civic park benches + occasional litter bin (`v12b`).
+                    for (bi, &(bx, bz, byaw)) in [
+                        (0.0_f32, -med_r - 0.55, 0.0_f32),
+                        (0.0, med_r + 0.55, std::f32::consts::PI),
+                        (-med_r - 0.55, 0.0, std::f32::consts::FRAC_PI_2),
+                    ]
+                    .iter()
+                    .enumerate()
+                    {
+                        let brot = rot * Quat::from_rotation_y(byaw);
+                        let bp = center + rot * Vec3::new(bx, 0.0, bz);
+                        let bwx = ox + f64::from(bp.x);
+                        let bwz = oz + f64::from(bp.z);
+                        if !hits_building(bwx, bwz, 1.4) && !hits_any_road(bwx, bwz, 1.4) {
+                            if geom.habitat_trees {
+                                let path = if (parcel.id + bi).is_multiple_of(2) {
+                                    "kits/models/park126-bench-timber.glb"
+                                } else {
+                                    "kits/models/park126-bench-civic.glb"
+                                };
+                                geom.outdoor_imports.push(ImportedFixture {
+                                    path,
+                                    pose: Transform::from_translation(bp + Vec3::Y * 0.02)
+                                        .with_rotation(brot),
+                                });
+                                if bi == 0 && parcel.id.is_multiple_of(2) {
+                                    geom.outdoor_imports.push(ImportedFixture {
+                                        path: "kits/models/gallery-litter-bin.glb",
+                                        pose: Transform::from_translation(
+                                            bp + brot * Vec3::new(1.22, 0.02, 0.0),
+                                        )
+                                        .with_rotation(brot),
+                                    });
+                                }
+                            } else {
+                                geom.decor.oriented_box(
+                                    bp + Vec3::Y * 0.42,
+                                    Vec3::new(1.55, 0.09, 0.48),
+                                    brot,
+                                    wood,
+                                );
+                                geom.decor.oriented_box(
+                                    bp + brot * Vec3::new(0.0, 0.72, -0.20),
+                                    Vec3::new(1.55, 0.40, 0.08),
+                                    brot,
+                                    wood,
+                                );
+                                for lx in [-0.62_f32, 0.62] {
+                                    geom.decor.oriented_box(
+                                        bp + brot * Vec3::new(lx, 0.22, 0.0),
+                                        Vec3::new(0.09, 0.42, 0.46),
+                                        brot,
+                                        iron,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Sculpted GLB flowering clumps & GPU-instanced elms/birches spawn in `outdoors.rs` (`v12b`).
+            if lod != Lod::Far && !geom.habitat_trees {
+                for (oi, &(lx, lz)) in [
+                    (-hw * 0.30, -hd * 0.28),
+                    (hw * 0.30, hd * 0.28),
+                    (-hw * 0.58, hd * 0.52),
+                    (hw * 0.58, -hd * 0.52),
+                ]
+                .iter()
+                .enumerate()
+                {
+                    let wp_local = center + rot * Vec3::new(lx, 0.025, lz);
+                    let wx = ox + f64::from(wp_local.x);
+                    let wz = oz + f64::from(wp_local.z);
+                    if !hits_building(wx, wz, 2.35)
+                        && !hits_any_road(wx, wz, 2.65)
+                        && (parcel.id + oi).is_multiple_of(2)
+                    {
+                        super::site_frontage::emit_layered_shrub(&mut geom.decor, wp_local, 0.62);
+                    }
+                }
             }
         }
     }
 
     let mut stripes: Vec<(Vec3, f32, Quat)> = Vec::new();
+    let mut zebras: Vec<(Vec3, Vec3, Quat)> = Vec::new();
+    let mut bike_strips: Vec<(Vec3, Vec3, Quat)> = Vec::new();
+    let mut street_trees: Vec<(Vec3, f32)> = Vec::new();
+    let mut street_lamps: Vec<(Vec3, Quat)> = Vec::new();
     let mut sidewalks: Vec<(Vec3, Vec3, Quat)> = Vec::new();
     let mut curbs: Vec<(Vec3, Vec3, Quat)> = Vec::new();
-    {
-        let road_batch = if geom.habitat_trees {
-            geom.ground_surfaces.with(Surface::Asphalt)
+    // Collect flattened world-space roadway capsules across the `3x3` neighbor chunk ring (`v12e`)
+    // so cross-boundary arterial intersections never leave unclipped sidewalk or curb "X" strips.
+    let mut road_segs: Vec<(usize, [f64; 2], [f64; 2], f64)> = Vec::new();
+    let mut seen_road_ids = std::collections::HashSet::new();
+    struct ConjunctionNode {
+        wx: f64,
+        wz: f64,
+        max_hw: f32,
+        max_walk_w: f32,
+        is_alley_only: bool,
+        edge_ids: Vec<usize>,
+        touches: usize,
+    }
+    let mut nodes: Vec<ConjunctionNode> = Vec::new();
+    let mut register_node = |wx: f64, wz: f64, edge_id: usize, hw: f32, walk_w: f32, is_alley: bool| {
+        if wx < ox - 14.0
+            || wx > ox + f64::from(CHUNK_SIZE) + 14.0
+            || wz < oz - 14.0
+            || wz > oz + f64::from(CHUNK_SIZE) + 14.0
+        {
+            return;
+        }
+        if let Some(n) = nodes
+            .iter_mut()
+            .find(|n| (n.wx - wx).hypot(n.wz - wz) <= 2.35)
+        {
+            let w = n.touches as f64;
+            n.wx = (n.wx * w + wx) / (w + 1.0);
+            n.wz = (n.wz * w + wz) / (w + 1.0);
+            n.max_hw = n.max_hw.max(hw);
+            n.max_walk_w = n.max_walk_w.max(walk_w);
+            n.is_alley_only &= is_alley;
+            if !n.edge_ids.contains(&edge_id) {
+                n.edge_ids.push(edge_id);
+            }
+            n.touches += 1;
         } else {
-            &mut geom.decor
-        };
-
-        for edge in &edges {
+            nodes.push(ConjunctionNode {
+                wx,
+                wz,
+                max_hw: hw,
+                max_walk_w: walk_w,
+                is_alley_only: is_alley,
+                edge_ids: vec![edge_id],
+                touches: 1,
+            });
+        }
+    };
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            for edge in
+                region.non_grid_road_edges_in_chunk(ChunkCoord::new(coord.x + dx, coord.y + dy))
+            {
+                if !seen_road_ids.insert(edge.id) {
+                    continue;
+                }
+                let hw_f32 = edge.tier.half_width_m();
+                let ehw = f64::from(hw_f32);
+                let is_alley = edge.tier == RoadTier::Alley;
+                let ww = if is_alley {
+                    0.0
+                } else {
+                    worldgen::regional::road_tier_walk_width_m(edge.tier) as f32
+                };
+                for (pi, pt) in edge.points.iter().enumerate() {
+                    let touches_extra = if pi > 0 && pi + 1 < edge.points.len() { 2 } else { 1 };
+                    for _ in 0..touches_extra {
+                        register_node(pt[0], pt[1], edge.id, hw_f32, ww, is_alley);
+                    }
+                }
+                for seg in edge.points.windows(2) {
+                    road_segs.push((edge.id, seg[0], seg[1], ehw));
+                }
+            }
+        }
+    }
+    let inside_conjunction_hub = |wx: f64, wz: f64, pad: f64| -> bool {
+        nodes.iter().any(|n| {
+            if n.edge_ids.len() < 2 {
+                return false;
+            }
+            let r = f64::from(n.max_hw) + pad;
+            let dx = wx - n.wx;
+            let dz = wz - n.wz;
+            dx * dx + dz * dz < r * r
+        })
+    };
+    let inside_other_road = |self_edge_id: usize, wx: f64, wz: f64, pad: f64| -> bool {
+        road_segs.iter().any(|&(eid, a, b, ehw)| {
+            if eid == self_edge_id {
+                return false;
+            }
+            let vx = b[0] - a[0];
+            let vz = b[1] - a[1];
+            let l2 = vx * vx + vz * vz;
+            let t = if l2 > 1e-6 {
+                (((wx - a[0]) * vx + (wz - a[1]) * vz) / l2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let px = a[0] + vx * t;
+            let pz = a[1] + vz * t;
+            let lim = ehw + pad;
+            (wx - px) * (wx - px) + (wz - pz) * (wz - pz) < lim * lim
+        })
+    };
+    {
+        for (ei, edge) in edges.iter().enumerate() {
             let hw = edge.tier.half_width_m();
-            let tint = if edge.tier == RoadTier::Alley {
-                alley_tint
+            let is_alley = edge.tier == RoadTier::Alley;
+            let tint = if is_alley {
+                if geom.habitat_trees {
+                    color([0.66, 0.64, 0.60], 1.0)
+                } else {
+                    alley_tint
+                }
             } else {
                 asphalt_tint
             };
-            let has_walk = edge.tier != RoadTier::Alley;
-            let walk_w = 1.45_f32;
+            let road_batch = if geom.habitat_trees {
+                geom.ground_surfaces.with(if is_alley {
+                    Surface::CornerClaySetts
+                } else {
+                    Surface::Asphalt
+                })
+            } else {
+                &mut geom.decor
+            };
+            let has_walk = !is_alley;
+            let walk_w = worldgen::regional::road_tier_walk_width_m(edge.tier) as f32;
             for seg in edge.points.windows(2) {
                 let raw_len = (seg[1][0] - seg[0][0]).hypot(seg[1][1] - seg[0][1]);
                 let subs = if raw_len > 2.2 && !kept_ids.is_empty() {
@@ -2111,21 +2730,85 @@ fn draw_non_grid_town_overlay(
                     if len < 0.08 {
                         continue;
                     }
-                    let cap = if subs > 1 { 0.12 } else { hw * 0.85 };
-                    let walk_cap = if subs > 1 { 0.10 } else { hw * 0.55 };
-                    let mid = Vec3::new((ax + bx) * 0.5, 0.044, (az + bz) * 0.5);
+                    let cap = if subs > 1 && sub_i > 0 && sub_i + 1 < subs {
+                        0.16
+                    } else {
+                        hw * 0.92
+                    };
+                    let mid = Vec3::new((ax + bx) * 0.5, 0.048, (az + bz) * 0.5);
                     let rot = Quat::from_rotation_y(dx.atan2(dz));
                     road_batch.oriented_box(mid, Vec3::new(hw * 2.0, 0.026, len + cap), rot, tint);
+                    // Subdivide raised sidewalks & white curbs into short miter-clipped pieces tested
+                    // across the `3x3` neighbor road graph (`v10a`/`v12e`/`v21`) so intersections stay
+                    // flush with zero floating orphan corner squares.
                     if has_walk {
+                        let pieces = (len / 1.50).ceil().max(1.0) as usize;
+                        let plen = len / pieces as f32;
                         for side in [-1.0_f32, 1.0] {
-                            let w_off = rot * Vec3::new(side * (hw + walk_w * 0.5), 0.022, 0.0);
-                            sidewalks.push((
-                                mid + w_off,
-                                Vec3::new(walk_w, 0.042, len + walk_cap),
-                                rot,
-                            ));
-                            let c_off = rot * Vec3::new(side * (hw + 0.08), 0.028, 0.0);
-                            curbs.push((mid + c_off, Vec3::new(0.16, 0.048, len + walk_cap), rot));
+                            let lat_w = side * (hw + walk_w * 0.5);
+                            let lat_c = side * (hw + 0.08);
+                            let mut w_ok = vec![false; pieces];
+                            let mut c_ok = vec![false; pieces];
+                            let mut w_positions = Vec::with_capacity(pieces);
+                            let mut c_positions = Vec::with_capacity(pieces);
+                            for pi in 0..pieces {
+                                let along = -len * 0.5 + (pi as f32 + 0.5) * plen;
+                                let w_pos = mid + rot * Vec3::new(lat_w, 0.018, along);
+                                let c_pos = mid + rot * Vec3::new(lat_c, 0.024, along);
+                                w_positions.push(w_pos);
+                                c_positions.push(c_pos);
+                                let walk_blocked = [
+                                    Vec3::ZERO,
+                                    Vec3::new(0.0, 0.0, plen * 0.45),
+                                    Vec3::new(0.0, 0.0, -plen * 0.45),
+                                    Vec3::new(walk_w * 0.42, 0.0, 0.0),
+                                    Vec3::new(-walk_w * 0.42, 0.0, 0.0),
+                                ]
+                                .into_iter()
+                                .any(|off| {
+                                    let p = w_pos + rot * off;
+                                    let pwx = ox + f64::from(p.x);
+                                    let pwz = oz + f64::from(p.z);
+                                    inside_other_road(edge.id, pwx, pwz, 0.50)
+                                        || inside_conjunction_hub(pwx, pwz, 0.35)
+                                });
+                                w_ok[pi] = !walk_blocked;
+                                let curb_blocked = [
+                                    Vec3::ZERO,
+                                    Vec3::new(0.0, 0.0, plen * 0.45),
+                                    Vec3::new(0.0, 0.0, -plen * 0.45),
+                                ]
+                                .into_iter()
+                                .any(|off| {
+                                    let p = c_pos + rot * off;
+                                    let pwx = ox + f64::from(p.x);
+                                    let pwz = oz + f64::from(p.z);
+                                    inside_other_road(edge.id, pwx, pwz, 0.28)
+                                        || inside_conjunction_hub(pwx, pwz, 0.25)
+                                });
+                                c_ok[pi] = !curb_blocked;
+                            }
+                            for pi in 0..pieces {
+                                let prev_w = pi > 0 && w_ok[pi - 1];
+                                let next_w = pi + 1 < pieces && w_ok[pi + 1];
+                                // Suppress isolated single-tile sidewalk islands orphaned inside acute junctions.
+                                if w_ok[pi] && (prev_w || next_w || plen >= 2.2) {
+                                    sidewalks.push((
+                                        w_positions[pi],
+                                        Vec3::new(walk_w, 0.036, plen + 0.16),
+                                        rot,
+                                    ));
+                                }
+                                let prev_c = pi > 0 && c_ok[pi - 1];
+                                let next_c = pi + 1 < pieces && c_ok[pi + 1];
+                                if c_ok[pi] && (prev_c || next_c || plen >= 2.2) {
+                                    curbs.push((
+                                        c_positions[pi],
+                                        Vec3::new(0.16, 0.042, plen + 0.16),
+                                        rot,
+                                    ));
+                                }
+                            }
                         }
                     }
                     if lod != Lod::Far
@@ -2140,7 +2823,190 @@ fn draw_non_grid_town_overlay(
                             stripes.push((pos, dash_len, rot));
                             s_pos += stride;
                         }
+                        if edge.has_bike_lane && len >= 6.0 {
+                            for side in [-1.0_f32, 1.0] {
+                                let bx = side * (hw - 0.68);
+                                bike_strips.push((
+                                    mid + rot * Vec3::new(bx, 0.015, 0.0),
+                                    Vec3::new(0.88, 0.008, (len - 4.0).max(1.0)),
+                                    rot,
+                                ));
+                            }
+                        }
+                        if len >= 16.0 {
+                            for end_s in [-len * 0.5 + 6.4, len * 0.5 - 6.4] {
+                                let zp = mid + rot * Vec3::new(0.0, 0.018, end_s);
+                                let zwx = ox + f64::from(zp.x);
+                                let zwz = oz + f64::from(zp.z);
+                                if !inside_other_road(edge.id, zwx, zwz, 0.8) {
+                                    let bars = ((hw * 1.65) / 1.05).round().max(3.0) as i32;
+                                    for bi in 0..bars {
+                                        let lx = -hw * 0.78
+                                            + (hw * 1.56) * (bi as f32 / (bars - 1).max(1) as f32);
+                                        zebras.push((
+                                            zp + rot * Vec3::new(lx, 0.0, 0.0),
+                                            Vec3::new(0.46, 0.010, 1.95),
+                                            rot,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
                     }
+                    // Curbside trees & cast-iron streetlamps are emitted once per edge along
+                    // cumulative arc length below so venue-adjacent subdivisions never suppress them.
+                }
+            }
+            if lod != Lod::Far && has_walk && edge.points.len() >= 2 {
+                let total_len: f64 = edge
+                    .points
+                    .windows(2)
+                    .map(|w| (w[1][0] - w[0][0]).hypot(w[1][1] - w[0][1]))
+                    .sum();
+                if total_len >= 9.0 {
+                    let sample_at = |target: f64| -> Option<(f64, f64, f64, f64)> {
+                        let mut acc = 0.0_f64;
+                        for w in edge.points.windows(2) {
+                            let dx = w[1][0] - w[0][0];
+                            let dz = w[1][1] - w[0][1];
+                            let sl = dx.hypot(dz);
+                            if sl < 1e-4 {
+                                continue;
+                            }
+                            if acc + sl >= target {
+                                let u = (target - acc) / sl;
+                                return Some((
+                                    w[0][0] + dx * u,
+                                    w[0][1] + dz * u,
+                                    dx / sl,
+                                    dz / sl,
+                                ));
+                            }
+                            acc += sl;
+                        }
+                        None
+                    };
+                    let tree_stride = if edge.tier == RoadTier::Local {
+                        18.0_f64
+                    } else {
+                        15.0_f64
+                    };
+                    let mut ts = 6.5_f64;
+                    while ts < total_len - 5.5 {
+                        if let Some((bx, bz, tx, tz)) = sample_at(ts) {
+                            let nx = tz;
+                            let nz = -tx;
+                            for side in [-1.0_f64, 1.0] {
+                                let twx = bx + nx * (side * (f64::from(hw) + 0.68));
+                                let twz = bz + nz * (side * (f64::from(hw) + 0.68));
+                                let tp = Vec3::new((twx - ox) as f32, 0.084, (twz - oz) as f32);
+                                if Point::new(twx.floor() as i32, twz.floor() as i32).chunk()
+                                    == coord
+                                    && !inside_other_road(edge.id, twx, twz, 4.2)
+                                    && !hits_building(twx, twz, 0.92)
+                                    && !super::non_grid::point_in_kept_building(
+                                        region, twx, twz, 1.4, kept_ids,
+                                    )
+                                {
+                                    street_trees.push((tp, ts as f32 + side as f32 * 1.3));
+                                }
+                            }
+                        }
+                        ts += tree_stride;
+                    }
+                    let mut ls = 4.2_f64;
+                    let mut lamp_i = 0usize;
+                    while ls < total_len - 3.8 {
+                        if let Some((bx, bz, tx, tz)) = sample_at(ls) {
+                            let nx = tz;
+                            let nz = -tx;
+                            let side = if (lamp_i + ei).is_multiple_of(2) {
+                                1.0_f64
+                            } else {
+                                -1.0_f64
+                            };
+                            let lwx = bx + nx * (side * (f64::from(hw) + 0.36));
+                            let lwz = bz + nz * (side * (f64::from(hw) + 0.36));
+                            let blocks_frontage = geom.frontage_clear_pts.iter().any(|&[cx, cz]| {
+                                let dx = lwx - cx;
+                                let dz = lwz - cz;
+                                dx * dx + dz * dz < 4.5 * 4.5
+                            });
+                            if Point::new(lwx.floor() as i32, lwz.floor() as i32).chunk() == coord
+                                && !inside_other_road(edge.id, lwx, lwz, 2.4)
+                                && !hits_building(lwx, lwz, 0.38)
+                                && !blocks_frontage
+                                && !super::non_grid::point_in_kept_building(
+                                    region, lwx, lwz, 0.9, kept_ids,
+                                )
+                            {
+                                let lp = Vec3::new((lwx - ox) as f32, 0.084, (lwz - oz) as f32);
+                                let lrot = Quat::from_rotation_y((tx as f32).atan2(tz as f32));
+                                street_lamps.push((lp, lrot));
+                            }
+                        }
+                        ls += 17.5;
+                        lamp_i += 1;
+                    }
+                }
+            }
+        }
+        // v21: Octagonal asphalt road-conjunction hubs + lower concrete corner fillet aprons
+        // sealing every T/Y/4-way intersection and sharp polyline bend cleanly against green slivers.
+        for node in &nodes {
+            if node.edge_ids.len() < 2 && node.touches < 2 {
+                continue;
+            }
+            if Point::new(node.wx.floor() as i32, node.wz.floor() as i32).chunk() != coord {
+                continue;
+            }
+            if super::non_grid::point_in_kept_building(
+                region,
+                node.wx,
+                node.wz,
+                f64::from(node.max_hw) * 0.75,
+                kept_ids,
+            ) {
+                continue;
+            }
+            let hub_batch = if geom.habitat_trees {
+                geom.ground_surfaces.with(if node.is_alley_only {
+                    Surface::CornerClaySetts
+                } else {
+                    Surface::Asphalt
+                })
+            } else {
+                &mut geom.decor
+            };
+            let hub_tint = if node.is_alley_only {
+                if geom.habitat_trees {
+                    color([0.66, 0.64, 0.60], 1.0)
+                } else {
+                    alley_tint
+                }
+            } else {
+                asphalt_tint
+            };
+            let nx = (node.wx - ox) as f32;
+            let nz = (node.wz - oz) as f32;
+            let hub_w = node.max_hw * 2.16;
+            for rot_deg in [0.0_f32, 45.0] {
+                let r = Quat::from_rotation_y(rot_deg.to_radians());
+                hub_batch.oriented_box(
+                    Vec3::new(nx, 0.0485, nz),
+                    Vec3::new(hub_w, 0.026, hub_w),
+                    r,
+                    hub_tint,
+                );
+            }
+            if node.max_walk_w > 0.1 && node.edge_ids.len() >= 2 {
+                let apron_w = (node.max_hw + node.max_walk_w * 0.92) * 2.0;
+                for rot_deg in [0.0_f32, 45.0] {
+                    sidewalks.push((
+                        Vec3::new(nx, 0.043, nz),
+                        Vec3::new(apron_w, 0.022, apron_w),
+                        Quat::from_rotation_y(rot_deg.to_radians()),
+                    ));
                 }
             }
         }
@@ -2153,6 +3019,22 @@ fn draw_non_grid_town_overlay(
         };
         for (pos, size, rot) in sidewalks {
             walk_batch.oriented_box(pos, size, rot, walk_tint);
+            if geom.habitat_trees {
+                let hx = size.x * 0.5;
+                let hz = size.z * 0.5;
+                let ty = size.y * 0.5 + 0.002;
+                let p = |x: f32, z: f32| pos + rot * Vec3::new(x, ty, z);
+                walk_batch.projected_surface_face(
+                    [p(-hx, hz), p(hx, hz), p(hx, -hz), p(-hx, -hz)],
+                    walk_tint,
+                    Surface::FrontageBroomConcrete,
+                    surfaces::SurfaceProjection {
+                        origin: pos,
+                        u: rot * Vec3::X,
+                        v: rot * Vec3::Z,
+                    },
+                );
+            }
         }
     }
     for (pos, size, rot) in curbs {
@@ -2161,6 +3043,41 @@ fn draw_non_grid_town_overlay(
     for (pos, len, rot) in stripes {
         geom.decor
             .oriented_box(pos, Vec3::new(0.12, 0.010, len), rot, stripe_tint);
+    }
+    for (pos, size, rot) in bike_strips {
+        geom.decor.oriented_box(pos, size, rot, bike_lane_tint);
+    }
+    for (pos, size, rot) in zebras {
+        geom.decor.oriented_box(pos, size, rot, zebra_tint);
+    }
+    let pit_tint = color([0.27, 0.24, 0.20], 1.0);
+    let lamp_iron = color([0.16, 0.18, 0.21], 1.0);
+    let lamp_head = color([0.96, 0.90, 0.72], 1.0);
+    let pit_batch = if geom.habitat_trees {
+        geom.ground_surfaces.with(Surface::GardenMulch)
+    } else {
+        &mut geom.decor
+    };
+    for (pos, _yaw) in street_trees {
+        pit_batch.oriented_box(pos, Vec3::new(1.12, 0.026, 1.12), Quat::IDENTITY, pit_tint);
+    }
+    for (pos, rot) in street_lamps {
+        geom.decor.oriented_box(
+            pos + Vec3::Y * 2.15,
+            Vec3::new(0.12, 4.30, 0.12),
+            rot,
+            lamp_iron,
+        );
+        geom.decor.oriented_box(
+            pos + Vec3::Y * 4.50,
+            Vec3::new(0.40, 0.08, 0.40),
+            rot,
+            lamp_iron,
+        );
+        let bulb_pos = pos + Vec3::Y * 4.34;
+        geom.lamp_bulbs
+            .oriented_box(bulb_pos, Vec3::new(0.30, 0.24, 0.30), rot, lamp_head);
+        geom.lamp_anchors.push(bulb_pos);
     }
 }
 
@@ -2472,6 +3389,9 @@ fn draw_street_utilities(decor: &mut Batch, region: &RegionalWorld, coord: Chunk
     let sign_tint = color([0.76, 0.62, 0.18], 1.0);
 
     for util in region.utilities_in_chunk(coord) {
+        if point_inside_megaproject_or_nts_region(region, util.point, 4.5, 2) {
+            continue;
+        }
         let base = ground(util.point) - ground(origin);
         let rot = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(util.facing % 4));
         match util.kind {
