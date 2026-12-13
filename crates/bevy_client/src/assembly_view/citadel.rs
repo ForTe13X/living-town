@@ -19,6 +19,7 @@
 
 use std::f32::consts::{FRAC_PI_2, TAU};
 
+use super::signage::{DiegeticSign, SignStyle};
 use super::{Batch, ChunkGeometry, ImportedFixture, Surface, Tint, color};
 use crate::scene_kit::fixture_catalog::grounded_prop_y;
 use bevy::prelude::*;
@@ -216,11 +217,20 @@ fn add_pointed_arch_ring(
             let um = 0.5 * (u0 + u1);
             let ym = 0.5 * (y0 + y1);
             let shade = 0.92 + 0.12 * tm;
+            // Alternate stone voussoir depth slightly so adjacent wedges never Z-fight coplanarly
+            // and read as hand-cut dressed medieval masonry.
+            let seg_depth = depth
+                + if s % 2 == 0 { 0.0 } else { 0.028 }
+                + if side > 0.0 && s + 1 == steps {
+                    0.014
+                } else {
+                    0.0
+                };
             if along_x {
                 let angle = dy.atan2(du);
                 batch.surface_oriented_box(
                     spring_center + Vec3::new(um, ym, 0.0),
-                    Vec3::new(seg_len, ring_thick, depth),
+                    Vec3::new(seg_len, ring_thick, seg_depth),
                     Quat::from_rotation_z(angle),
                     shade_tint(tint, shade),
                     surface,
@@ -229,7 +239,7 @@ fn add_pointed_arch_ring(
                 let angle = -dy.atan2(du);
                 batch.surface_oriented_box(
                     spring_center + Vec3::new(0.0, ym, um),
-                    Vec3::new(depth, ring_thick, seg_len),
+                    Vec3::new(seg_depth, ring_thick, seg_len),
                     Quat::from_rotation_x(angle),
                     shade_tint(tint, shade),
                     surface,
@@ -507,30 +517,34 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
                 Surface::Slate,
                 false,
             );
-            // Twin gabled slate dormer lucarnes piercing the lower conical spire.
+            // Twin gabled slate dormer lucarnes standing cleanly proud of the conical spire (zero Z-fighting!).
             if radius >= 2.6 {
                 for &side in &[-1.0_f32, 1.0] {
-                    let dz = side * radius * 0.86;
+                    let dz = side * radius * 0.94;
                     b.surface_box(
-                        p(center_xz.x, eave_y + eave_h + 0.55, center_xz.y + dz),
-                        Vec3::new(0.88, 1.25, 0.95),
+                        p(center_xz.x, eave_y + eave_h + 0.56, center_xz.y + dz),
+                        Vec3::new(0.88, 1.24, 0.92),
                         stone_warm,
                         Surface::TowerDressedStone,
                     );
                     b.surface_box(
                         p(
                             center_xz.x,
-                            eave_y + eave_h + 0.55,
-                            center_xz.y + dz + side * 0.44,
+                            eave_y + eave_h + 0.56,
+                            center_xz.y + dz + side * 0.48,
                         ),
                         Vec3::new(0.46, 0.82, 0.10),
                         stained_amber,
                         Surface::FacadeGlass,
                     );
                     b.surface_oriented_box(
-                        p(center_xz.x, eave_y + eave_h + 1.35, center_xz.y + dz),
-                        Vec3::new(1.06, 0.22, 1.15),
-                        Quat::from_rotation_x(side * 0.45),
+                        p(
+                            center_xz.x,
+                            eave_y + eave_h + 1.44,
+                            center_xz.y + dz + side * 0.08,
+                        ),
+                        Vec3::new(1.08, 0.22, 1.18),
+                        Quat::from_rotation_x(side * 0.42),
                         slate_roof,
                         Surface::Slate,
                     );
@@ -765,50 +779,99 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
         lantern_warm,
     );
     lights.push(p(0.0, courtyard_dy + 3.55, pc_z));
+    // Exterior Carved Limestone Porte-Cochere Arrival Crest facing arriving holiday motorists (+Z)!
+    batch.add_sign(
+        DiegeticSign::new(
+            p(0.0, courtyard_dy + 4.35, pc_z + 2.86),
+            Quat::IDENTITY,
+            5.6,
+            0.95,
+            SignStyle::CarvedStone,
+            [
+                "SCHLOSS CORDILLERA - EST. 1384",
+                "ALPINE CASTLE HERITAGE HOTEL | VALET & PORTE-COCHERE",
+            ],
+        )
+        .double_sided(),
+    );
 
     // Descending Stone Alpine Approach Causeway connecting the Motor Court cleanly into the
-    // snow-mantled Cordillera ridge (`z = +57..+96`, sloped gently down -11 m along SW pass!).
-    let ramp_segs = 6usize;
+    // snow-mantled Cordillera ridge (`z = +57..+97`, vertex-to-vertex seamless prisms, ZERO Z-fighting!).
+    let ramp_segs = 8usize;
+    let ramp_pt = |idx: usize| -> (Vec3, Vec3, f32) {
+        let t = idx as f32 / ramp_segs as f32;
+        let z = 57.0 + t * 40.0;
+        let x = -t * t * 14.0;
+        let y = courtyard_dy - t * 11.5;
+        // Analytical tangent `(dx/dt, 0, dz/dt)` -> horizontal right normal in XZ plane.
+        let tx = -28.0 * t;
+        let tz = 40.0;
+        let len_xz = tx.hypot(tz).max(1e-4);
+        let right = Vec3::new(tz / len_xz, 0.0, -tx / len_xz);
+        (p(x, y, z), right, t)
+    };
     for r in 0..ramp_segs {
-        let t0 = r as f32 / ramp_segs as f32;
-        let t1 = (r + 1) as f32 / ramp_segs as f32;
-        let tm = 0.5 * (t0 + t1);
-        let z0 = 57.0 + t0 * 40.0;
-        let z1 = 57.0 + t1 * 40.0;
-        let x0 = -t0 * t0 * 14.0;
-        let x1 = -t1 * t1 * 14.0;
-        let y0 = courtyard_dy - t0 * 11.5;
-        let y1 = courtyard_dy - t1 * 11.5;
-        let p0 = p(x0, y0, z0);
-        let p1 = p(x1, y1, z1);
-        let delta = p1 - p0;
-        let len = delta.length() + 0.35;
-        let yaw = delta.x.atan2(delta.z);
-        let pitch = -(delta.y).atan2(delta.x.hypot(delta.z));
-        let rot = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
-        let mid = p0.lerp(p1, 0.5);
-        // Deep battered stone retaining embankment underneath road segment.
-        batch.surface_oriented_box(
-            mid - Vec3::Y * 14.0,
-            Vec3::new(9.0 + tm * 2.2, 28.0, len),
-            Quat::from_rotation_y(yaw),
+        let (p0, r0, t0) = ramp_pt(r);
+        let (p1, r1, t1) = ramp_pt(r + 1);
+        let emb_hw0 = 4.6 + t0 * 1.1;
+        let emb_hw1 = 4.6 + t1 * 1.1;
+        // Continuous deep battered stone retaining embankment (`-28 m` -> road underside `-0.52 m`).
+        batch.surface_prism(
+            [
+                p0 - r0 * (emb_hw0 + 1.4) - Vec3::Y * 28.0,
+                p1 - r1 * (emb_hw1 + 1.4) - Vec3::Y * 28.0,
+                p1 + r1 * (emb_hw1 + 1.4) - Vec3::Y * 28.0,
+                p0 + r0 * (emb_hw0 + 1.4) - Vec3::Y * 28.0,
+            ],
+            [
+                p0 - r0 * emb_hw0 - Vec3::Y * 0.52,
+                p1 - r1 * emb_hw1 - Vec3::Y * 0.52,
+                p1 + r1 * emb_hw1 - Vec3::Y * 0.52,
+                p0 + r0 * emb_hw0 - Vec3::Y * 0.52,
+            ],
             stone_damp,
             Surface::TowerDressedStone,
         );
-        // Paved granite-sett mountain road deck + flanking stone guard walls.
-        batch.surface_oriented_box(
-            mid - Vec3::Y * 0.25,
-            Vec3::new(8.2, 0.55, len),
-            rot,
+        // Seamless paved granite-sett mountain road deck (`-0.52 m .. +0.02 m`, zero segment overlap!).
+        let deck_hw = 4.10_f32;
+        batch.surface_prism(
+            [
+                p0 - r0 * deck_hw - Vec3::Y * 0.52,
+                p1 - r1 * deck_hw - Vec3::Y * 0.52,
+                p1 + r1 * deck_hw - Vec3::Y * 0.52,
+                p0 + r0 * deck_hw - Vec3::Y * 0.52,
+            ],
+            [
+                p0 - r0 * deck_hw + Vec3::Y * 0.02,
+                p1 - r1 * deck_hw + Vec3::Y * 0.02,
+                p1 + r1 * deck_hw + Vec3::Y * 0.02,
+                p0 + r0 * deck_hw + Vec3::Y * 0.02,
+            ],
             asphalt_court,
             Surface::ParkSetts,
         );
+        // Continuous flanking stone guard parapets (`+0.02 m .. +0.88 m`).
         for side in [-1.0_f32, 1.0] {
-            let right = Quat::from_rotation_y(yaw) * Vec3::X;
-            batch.surface_oriented_box(
-                mid + right * (side * 3.85) + Vec3::Y * 0.42,
-                Vec3::new(0.48, 0.85, len),
-                rot,
+            let inner = 3.62_f32 * side;
+            let outer = 4.12_f32 * side;
+            let (a_off, b_off) = if side < 0.0 {
+                (outer, inner)
+            } else {
+                (inner, outer)
+            };
+            batch.surface_prism(
+                [
+                    p0 + r0 * a_off + Vec3::Y * 0.02,
+                    p1 + r1 * a_off + Vec3::Y * 0.02,
+                    p1 + r1 * b_off + Vec3::Y * 0.02,
+                    p0 + r0 * b_off + Vec3::Y * 0.02,
+                ],
+                [
+                    p0 + r0 * a_off + Vec3::Y * 0.88,
+                    p1 + r1 * a_off + Vec3::Y * 0.88,
+                    p1 + r1 * b_off + Vec3::Y * 0.88,
+                    p0 + r0 * b_off + Vec3::Y * 0.88,
+                ],
                 stone_quoin,
                 Surface::ResidentialLimestone,
             );
@@ -903,11 +966,22 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
         1.05,
         1.9,
     );
-    // Raised wrought-iron Portcullis lattice tucked cleanly inside upper arch.
+    // Barbican Gatehouse carved crest overlooking the viaduct bridge (+Z).
+    batch.add_sign(
+        DiegeticSign::new(
+            p(0.0, courtyard_dy + 9.85, 19.80),
+            Quat::IDENTITY,
+            4.8,
+            0.92,
+            SignStyle::CarvedStone,
+            ["CORDILLERA BARBICAN GATE", "ROYAL KEEP & THERMAL GROTTO"],
+        ),
+    );
+    // Raised wrought-iron Portcullis lattice tucked cleanly inside upper arch (non-coplanar depths).
     for ix in -2..=2 {
         batch.surface_box(
             p(ix as f32 * 1.1, courtyard_dy + 5.1, 18.85),
-            Vec3::new(0.11, 2.8, 0.11),
+            Vec3::new(0.11, 2.8, 0.13),
             iron_black,
             Surface::Sheet,
         );
@@ -915,7 +989,7 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
     for iy in [4.1_f32, 5.1, 6.1] {
         batch.surface_box(
             p(0.0, courtyard_dy + iy, 18.85),
-            Vec3::new(4.9, 0.11, 0.11),
+            Vec3::new(4.9, 0.11, 0.09),
             iron_black,
             Surface::Sheet,
         );
@@ -1053,6 +1127,20 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
         FRAC_PI_2,
         0.95,
     );
+    // Exterior Heritage Bookshop & Souvenir Kiosk chalkboard facing courtyard (-X)!
+    batch.add_sign(
+        DiegeticSign::new(
+            p(9.12, courtyard_dy + 2.55, 3.0),
+            Quat::from_rotation_y(-FRAC_PI_2),
+            2.6,
+            0.78,
+            SignStyle::Chalkboard,
+            [
+                "HERITAGE BOOKSHOP & POSTCARDS",
+                "ALPINE MAPS | HOT CIDER $6 | HONEYCRISP $3",
+            ],
+        ),
+    );
     add_fixture(
         batch,
         "kits/models/airport175-bench.glb",
@@ -1060,6 +1148,44 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
         FRAC_PI_2,
         1.0,
     );
+    // Outer Bailey alpine bistro terrace tables, potted conifers & iron courtyard sconces!
+    for &(tx, tz) in &[(6.8_f32, 6.4_f32), (-7.4, -2.2)] {
+        add_fixture(
+            batch,
+            "kits/models/home-activity-round-table.glb",
+            p(tx, courtyard_dy + 0.04, tz),
+            0.0,
+            0.95,
+        );
+        add_fixture(
+            batch,
+            "kits/models/home-activity-dining-chair.glb",
+            p(tx - 0.85, courtyard_dy + 0.04, tz),
+            FRAC_PI_2,
+            0.95,
+        );
+        add_fixture(
+            batch,
+            "kits/models/home-activity-dining-chair.glb",
+            p(tx + 0.85, courtyard_dy + 0.04, tz),
+            -FRAC_PI_2,
+            0.95,
+        );
+    }
+    for &(px, pz) in &[
+        (-5.6_f32, -4.4_f32),
+        (5.6, -4.4),
+        (-9.6, 5.2),
+        (9.6, 6.6),
+    ] {
+        add_fixture(
+            batch,
+            "kits/models/houseplant-evergreen.glb",
+            p(px, courtyard_dy + 0.04, pz),
+            0.4,
+            1.25,
+        );
+    }
 
     // Broad ceremonial Grand Stair leading from Outer Bailey up to Great Hall portal.
     let stair_steps = 8usize;
@@ -1246,13 +1372,13 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
             );
             batch.surface_box(
                 p(bx, hall_dy + 5.4, wz),
-                Vec3::new(0.18, 6.2, 0.34),
+                Vec3::new(0.18, 6.2, 0.36),
                 stone_quoin,
                 Surface::ResidentialLimestone,
             );
             batch.surface_box(
                 p(bx, hall_dy + 5.5, wz),
-                Vec3::new(2.25, 0.18, 0.34),
+                Vec3::new(2.25, 0.18, 0.30),
                 stone_quoin,
                 Surface::ResidentialLimestone,
             );
@@ -1316,17 +1442,24 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
             );
         }
     }
+    // Smooth pitched Great Hall slate roof & timber ceiling: clamp North (`side < 0`) slope strictly
+    // south of the hollow Keep wall (`keep_z + 5.9 = -23.1`) so zero roof ever pokes into the Tower Suite!
     for side in [-1.0_f32, 1.0] {
+        let (roof_z_off, roof_span, ceil_z_off, ceil_span) = if side < 0.0 {
+            (-2.55_f32, 5.6_f32, -2.50_f32, 5.4_f32)
+        } else {
+            (3.75_f32, 8.9_f32, 3.65_f32, 8.2_f32)
+        };
         batch.surface_oriented_box(
-            p(0.0, hall_dy + hall_h + 2.35, hall_z + side * 3.75),
-            Vec3::new(hall_w + 1.6, 0.48, 8.9),
+            p(0.0, hall_dy + hall_h + 2.35, hall_z + roof_z_off),
+            Vec3::new(hall_w + 1.6, 0.48, roof_span),
             Quat::from_rotation_x(side * 0.56),
             slate_roof,
             Surface::Slate,
         );
         batch.surface_oriented_box(
-            p(0.0, hall_dy + hall_h + 1.98, hall_z + side * 3.65),
-            Vec3::new(hall_w - 0.8, 0.22, 8.2),
+            p(0.0, hall_dy + hall_h + 1.98, hall_z + ceil_z_off),
+            Vec3::new(hall_w - 0.8, 0.22, ceil_span),
             Quat::from_rotation_x(side * 0.56),
             timber_dark,
             Surface::Oak,
@@ -1363,39 +1496,231 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
             1.0,
         );
     }
+    // Mezzanine Library reading nook armchairs & warm study lamps overlooking the Great Hall!
+    for &(rx, yaw) in &[(-5.0_f32, 0.35_f32), (0.0, 0.0), (5.0, -0.35)] {
+        add_fixture(
+            batch,
+            "kits/models/living-armchair.glb",
+            p(rx, mezz_y + 0.20, hall_z - 4.4),
+            yaw,
+            0.95,
+        );
+    }
+    add_fixture(
+        batch,
+        "kits/models/home-activity-round-table.glb",
+        p(-2.5, mezz_y + 0.20, hall_z - 4.2),
+        0.0,
+        0.85,
+    );
+    add_fixture(
+        batch,
+        "kits/models/home-activity-desk-lamp.glb",
+        p(-2.5, mezz_y + 0.96, hall_z - 4.2),
+        0.0,
+        0.95,
+    );
 
-    // Hooded Tapered Great Hearth on East wall + roaring firelight!
+    // 6 Rich Hanging Woven Wall Tapestries (oxblood/gold, forest/bronze, indigo/gold) on iron rods!
+    let tapestry_forest = color([0.14, 0.28, 0.19], 1.0);
+    let tapestry_indigo = color([0.14, 0.19, 0.34], 1.0);
+    for (ti, &tx) in [-9.0_f32, -4.5, 4.5, 9.0].iter().enumerate() {
+        let tap_tone = match ti % 3 {
+            0 => tapestry_oxblood,
+            1 => tapestry_forest,
+            _ => tapestry_indigo,
+        };
+        let tz_n = hall_z - hall_d * 0.5 + 0.56;
+        // Wrought-iron hanging rod + woven textile + antique gold heraldic border stripe.
+        batch.surface_box(
+            p(tx, hall_dy + 4.55, tz_n),
+            Vec3::new(2.10, 0.07, 0.08),
+            iron_black,
+            Surface::Sheet,
+        );
+        batch.surface_box(
+            p(tx, hall_dy + 2.95, tz_n + 0.02),
+            Vec3::new(1.75, 3.10, 0.06),
+            tap_tone,
+            Surface::Carpet,
+        );
+        batch.surface_box(
+            p(tx, hall_dy + 2.95, tz_n + 0.07),
+            Vec3::new(0.32, 2.55, 0.04),
+            bronze_aged,
+            Surface::Sheet,
+        );
+    }
+    // Two tall West-wall heraldic tapestries flanking the Concierge Reception Desk!
+    for (wi, &wz) in [hall_z - 3.6_f32, hall_z + 3.6].iter().enumerate() {
+        let tap_tone = if wi == 0 {
+            tapestry_oxblood
+        } else {
+            tapestry_forest
+        };
+        let wx_in = -hall_w * 0.5 + 0.60;
+        batch.surface_box(
+            p(wx_in, hall_dy + 5.8, wz),
+            Vec3::new(0.08, 0.08, 2.2),
+            iron_black,
+            Surface::Sheet,
+        );
+        batch.surface_box(
+            p(wx_in + 0.02, hall_dy + 3.8, wz),
+            Vec3::new(0.06, 3.9, 1.85),
+            tap_tone,
+            Surface::Carpet,
+        );
+        batch.surface_box(
+            p(wx_in + 0.07, hall_dy + 3.8, wz),
+            Vec3::new(0.04, 3.1, 0.34),
+            bronze_aged,
+            Surface::Sheet,
+        );
+    }
+
+    // Two grand East-wall heraldic tapestries flanking the Great Hearth hood (clearly visible from full hall!).
+    for (ei, &ez) in [hall_z - 4.5_f32, hall_z + 4.5].iter().enumerate() {
+        let tap_tone = if ei == 0 {
+            tapestry_oxblood
+        } else {
+            tapestry_forest
+        };
+        let ex_in = hall_w * 0.5 - 0.62;
+        batch.surface_box(
+            p(ex_in, hall_dy + 6.4, ez),
+            Vec3::new(0.08, 0.08, 2.35),
+            iron_black,
+            Surface::Sheet,
+        );
+        batch.surface_box(
+            p(ex_in - 0.03, hall_dy + 4.2, ez),
+            Vec3::new(0.06, 4.2, 1.95),
+            tap_tone,
+            Surface::Carpet,
+        );
+        batch.surface_box(
+            p(ex_in - 0.08, hall_dy + 4.2, ez),
+            Vec3::new(0.04, 3.3, 0.36),
+            bronze_aged,
+            Surface::Sheet,
+        );
+    }
+    // Hooded Tapered Great Hearth on East wall + roaring firelight, mantlepiece & hearth lounge!
     batch.surface_box(
-        p(hall_w * 0.5 - 1.1, hall_dy + 1.5, hall_z),
-        Vec3::new(1.5, 3.0, 4.6),
+        p(hall_w * 0.5 - 1.05, hall_dy + 1.5, hall_z),
+        Vec3::new(1.35, 3.0, 4.6),
         stone_warm,
         Surface::TowerDressedStone,
     );
+    // Carved limestone hearth mantle shelf + brass candlesticks + framed alpine oil painting!
+    batch.surface_box(
+        p(hall_w * 0.5 - 1.25, hall_dy + 2.98, hall_z),
+        Vec3::new(1.85, 0.18, 4.9),
+        stone_quoin,
+        Surface::ResidentialLimestone,
+    );
+    for cz in [-1.6_f32, -1.2, 1.2, 1.6] {
+        batch.surface_box(
+            p(hall_w * 0.5 - 1.75, hall_dy + 3.24, hall_z + cz),
+            Vec3::new(0.10, 0.34, 0.10),
+            bronze_aged,
+            Surface::Sheet,
+        );
+        bulbs.box_at(
+            p(hall_w * 0.5 - 1.75, hall_dy + 3.48, hall_z + cz),
+            Vec3::new(0.08, 0.14, 0.08),
+            fire_glow,
+        );
+    }
+    add_fixture(
+        batch,
+        "kits/models/domestic76-bedroom-landscape.glb",
+        p(hall_w * 0.5 - 1.72, hall_dy + 3.85, hall_z),
+        -FRAC_PI_2,
+        1.55,
+    );
+    // Stacked split oak firewood cradle + iron fireplace tools beside Great Hearth!
+    for log_i in 0..4 {
+        batch.surface_box(
+            p(
+                hall_w * 0.5 - 1.95,
+                hall_dy + 0.16 + (log_i / 2) as f32 * 0.18,
+                hall_z + 2.75 + (log_i % 2) as f32 * 0.22,
+            ),
+            Vec3::new(0.62, 0.15, 0.17),
+            timber_oak,
+            Surface::Oak,
+        );
+    }
     add_battered_prism(
         batch,
-        p(hall_w * 0.5 - 1.0, hall_dy + 3.0, hall_z),
+        p(hall_w * 0.5 - 1.0, hall_dy + 3.06, hall_z),
         1.55,
         4.6,
         0.95,
         2.5,
-        4.2,
+        4.14,
         stone_quoin,
         Surface::ResidentialLimestone,
     );
+    // Strictly proud firebox recess (`front = -2.06` vs hearth stone `-1.725`, ZERO Z-fighting!).
     batch.surface_box(
-        p(hall_w * 0.5 - 1.32, hall_dy + 1.15, hall_z),
-        Vec3::new(1.1, 2.1, 2.5),
+        p(hall_w * 0.5 - 1.88, hall_dy + 1.12, hall_z),
+        Vec3::new(0.36, 2.05, 2.45),
         iron_black,
         Surface::Sheet,
     );
     bulbs.box_at(
-        p(hall_w * 0.5 - 1.62, hall_dy + 0.72, hall_z),
-        Vec3::new(0.70, 0.90, 1.75),
+        p(hall_w * 0.5 - 2.02, hall_dy + 0.68, hall_z),
+        Vec3::new(0.24, 0.84, 1.65),
         fire_glow,
     );
-    lights.push(p(hall_w * 0.5 - 2.6, hall_dy + 2.2, hall_z));
+    lights.push(p(hall_w * 0.5 - 2.8, hall_dy + 2.4, hall_z));
+    lights.push(p(-2.5, hall_dy + 3.4, hall_z));
+    lights.push(p(3.0, hall_dy + 3.4, hall_z));
+    // Warm west-gallery concierge & banquet sconce fills (eliminates dim foreground corners!).
+    lights.push(p(-7.5, hall_dy + 3.6, hall_z - 3.6));
+    lights.push(p(-7.5, hall_dy + 3.6, hall_z + 3.6));
 
-    // Castle Hotel Concierge Reception Desk on West Bay (`Stage 5`: check-in, keys & bell-cart)!
+    // Hearthside Fireside Lounge (East Bay): kilim rug, walnut coffee table, cognac & armchairs!
+    add_fixture(
+        batch,
+        "kits/models/home-activity-rug-moss-medallion.glb",
+        p(7.5, hall_dy + 0.04, hall_z),
+        0.0,
+        1.40,
+    );
+    add_fixture(
+        batch,
+        "kits/models/focal-walnut-table.glb",
+        p(7.9, hall_dy + 0.04, hall_z),
+        FRAC_PI_2,
+        1.05,
+    );
+    add_fixture(
+        batch,
+        "kits/models/service-carafe.glb",
+        p(7.9, hall_dy + 0.52, hall_z - 0.18),
+        0.3,
+        1.0,
+    );
+    add_fixture(
+        batch,
+        "kits/models/living-armchair.glb",
+        p(6.8, hall_dy + 0.04, hall_z - 2.4),
+        -0.8,
+        1.05,
+    );
+    add_fixture(
+        batch,
+        "kits/models/living-armchair.glb",
+        p(6.8, hall_dy + 0.04, hall_z + 2.4),
+        -2.3,
+        1.05,
+    );
+
+    // Castle Hotel Concierge Reception Desk on West Bay (`Stage 5`: check-in, key rack, ledger & bell-cart)!
     batch.surface_box(
         p(-8.8, hall_dy + 0.56, hall_z),
         Vec3::new(1.15, 1.12, 4.2),
@@ -1408,6 +1733,76 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
         stone_quoin,
         Surface::ResidentialLimestone,
     );
+    // Brass concierge bell, leather guest register ledger, and wall key-cubby pigeonhole cabinet!
+    batch.surface_box(
+        p(-8.5, hall_dy + 1.21, hall_z + 0.25),
+        Vec3::new(0.42, 0.06, 0.58),
+        tapestry_oxblood,
+        Surface::Carpet,
+    );
+    add_surface_frustum(
+        batch,
+        p(-8.4, hall_dy + 1.18, hall_z + 0.85),
+        0.10,
+        0.04,
+        0.09,
+        8,
+        0.0,
+        bronze_aged,
+        Surface::Sheet,
+        true,
+    );
+    // Wall key-cubby rack mounted behind Concierge Desk on West wall (`x = -11.3`).
+    batch.surface_box(
+        p(-11.2, hall_dy + 1.85, hall_z),
+        Vec3::new(0.32, 1.85, 2.4),
+        timber_dark,
+        Surface::Oak,
+    );
+    // Brushed Brass Concierge & Reception Plaque above key rack facing Great Hall (+X)!
+    batch.add_sign(
+        DiegeticSign::new(
+            p(-11.0, hall_dy + 3.18, hall_z),
+            Quat::from_rotation_y(FRAC_PI_2),
+            2.5,
+            0.72,
+            SignStyle::BrushedBrass,
+            [
+                "CONCIERGE & RECEPTION",
+                "CHECK-IN 15:00 | GREAT HALL BANQUET 20:00",
+            ],
+        ),
+    );
+    // Great Hall Tonight's Heritage Feast menu easel near Hearthside Lounge facing West (-X)!
+    batch.add_sign(
+        DiegeticSign::new(
+            p(hall_w * 0.5 - 1.90, hall_dy + 2.35, hall_z - 3.35),
+            Quat::from_rotation_y(-FRAC_PI_2),
+            1.65,
+            0.95,
+            SignStyle::Chalkboard,
+            [
+                "TONIGHT'S CASTLE FEAST",
+                "VENISON WELLINGTON $48",
+                "ALPINE RACLETTE BURGER $23",
+                "BAROLO RISERVA | AMARO",
+            ],
+        ),
+    );
+    for row in 0..3 {
+        for col in -2..=2 {
+            batch.surface_box(
+                p(
+                    -11.0,
+                    hall_dy + 1.25 + row as f32 * 0.48,
+                    hall_z + col as f32 * 0.42,
+                ),
+                Vec3::new(0.08, 0.14, 0.08),
+                bronze_aged,
+                Surface::Sheet,
+            );
+        }
+    }
     add_fixture(
         batch,
         "kits/models/home-activity-desk-lamp.glb",
@@ -1417,20 +1812,67 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
     );
     add_fixture(
         batch,
-        "kits/models/living-armchair.glb",
-        p(6.8, hall_dy + 0.04, hall_z - 2.6),
-        -0.9,
-        1.0,
+        "kits/models/airport178-cart-bay.glb",
+        p(-6.4, hall_dy + 0.04, hall_z + 4.4),
+        -0.5,
+        0.92,
     );
     add_fixture(
         batch,
-        "kits/models/living-armchair.glb",
-        p(6.8, hall_dy + 0.04, hall_z + 2.6),
-        -2.2,
+        "kits/models/airport178-carry-on.glb",
+        p(-5.7, hall_dy + 0.04, hall_z + 4.9),
+        0.4,
         1.0,
     );
+    // Potted alpine evergreens flanking the Grand South Entrance Portal!
+    for px in [-2.4_f32, 2.4] {
+        add_fixture(
+            batch,
+            "kits/models/houseplant-evergreen.glb",
+            p(px, hall_dy + 0.04, hall_z + hall_d * 0.5 - 1.45),
+            0.0,
+            1.15,
+        );
+    }
+    // Chamber-Music Corner Dais (SW Bay) with floor lamp, music stand & cellist seating!
+    batch.surface_box(
+        p(-8.8, hall_dy + 0.14, hall_z + 4.7),
+        Vec3::new(3.4, 0.28, 3.0),
+        timber_oak,
+        Surface::Oak,
+    );
+    add_fixture(
+        batch,
+        "kits/models/bedroom136-floor-lamps.glb",
+        p(-10.0, hall_dy + 0.28, hall_z + 5.4),
+        0.0,
+        1.05,
+    );
+    add_fixture(
+        batch,
+        "kits/models/home-activity-dining-chair.glb",
+        p(-8.6, hall_dy + 0.28, hall_z + 4.8),
+        0.7,
+        0.95,
+    );
+    batch.surface_box(
+        p(-7.9, hall_dy + 0.88, hall_z + 4.2),
+        Vec3::new(0.06, 1.15, 0.06),
+        iron_black,
+        Surface::Sheet,
+    );
+    batch.surface_oriented_box(
+        p(-7.9, hall_dy + 1.46, hall_z + 4.2),
+        Vec3::new(0.46, 0.34, 0.04),
+        Quat::from_euler(EulerRot::YXZ, -0.7, -0.45, 0.0),
+        linen_cream,
+        Surface::UpperLimewash,
+    );
 
-    // Linen-Dressed Heritage Banquet Tables + Catalog Dining Chairs (`Stage 10`: Fine Dining)!
+    // Lavishly Set Candlelit Heritage Banquet Tables (`Stage 10`: Fine Dining Feast)!
+    let ceramic_white = color([0.92, 0.90, 0.86], 1.0);
+    let roast_glaze = color([0.46, 0.22, 0.12], 1.0);
+    let wine_ruby = color([0.40, 0.07, 0.10], 1.0);
     for tz in [hall_z - 2.0, hall_z + 2.1] {
         batch.surface_box(
             p(-0.8, hall_dy + 0.82, tz),
@@ -1453,7 +1895,83 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
                 Surface::Oak,
             );
         }
+        // 3 Three-Arm Brass Candelabras with glowing warm flames + serving platters & wine decanters!
+        for &cand_x in &[-3.8_f32, -0.8, 2.2] {
+            batch.surface_box(
+                p(cand_x, hall_dy + 1.12, tz),
+                Vec3::new(0.08, 0.42, 0.08),
+                bronze_aged,
+                Surface::Sheet,
+            );
+            batch.surface_box(
+                p(cand_x, hall_dy + 1.24, tz),
+                Vec3::new(0.46, 0.06, 0.06),
+                bronze_aged,
+                Surface::Sheet,
+            );
+            for arm_dx in [-0.20_f32, 0.0, 0.20] {
+                batch.surface_box(
+                    p(cand_x + arm_dx, hall_dy + 1.36, tz),
+                    Vec3::new(0.05, 0.18, 0.05),
+                    linen_cream,
+                    Surface::UpperLimewash,
+                );
+                bulbs.box_at(
+                    p(cand_x + arm_dx, hall_dy + 1.50, tz),
+                    Vec3::new(0.06, 0.10, 0.06),
+                    fire_glow,
+                );
+            }
+        }
+        // Shared wooden feast platters (roast alpine venison, bread loaves) & ruby wine decanters!
+        for &plat_x in &[-2.3_f32, 0.7] {
+            batch.surface_box(
+                p(plat_x, hall_dy + 0.95, tz),
+                Vec3::new(0.68, 0.05, 0.42),
+                timber_dark,
+                Surface::Oak,
+            );
+            batch.surface_box(
+                p(plat_x, hall_dy + 1.03, tz),
+                Vec3::new(0.44, 0.12, 0.24),
+                roast_glaze,
+                Surface::RoofTile,
+            );
+            add_surface_frustum(
+                batch,
+                p(plat_x + 0.56, hall_dy + 0.92, tz),
+                0.09,
+                0.04,
+                0.28,
+                8,
+                0.0,
+                wine_ruby,
+                Surface::FacadeGlass,
+                true,
+            );
+        }
         for cx in [-4.5_f32, -2.5, -0.5, 1.5, 3.2] {
+            // North & South place settings: porcelain plates + brass goblets!
+            for &side_z in &[-0.42_f32, 0.42] {
+                batch.surface_box(
+                    p(cx, hall_dy + 0.94, tz + side_z),
+                    Vec3::new(0.32, 0.03, 0.32),
+                    ceramic_white,
+                    Surface::Terrazzo,
+                );
+                add_surface_frustum(
+                    batch,
+                    p(cx + 0.22, hall_dy + 0.93, tz + side_z * 0.72),
+                    0.05,
+                    0.06,
+                    0.16,
+                    6,
+                    0.0,
+                    bronze_aged,
+                    Surface::Sheet,
+                    true,
+                );
+            }
             add_fixture(
                 batch,
                 "kits/models/home-activity-dining-chair.glb",
@@ -1572,28 +2090,183 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
             Surface::ResidentialLimestone,
         );
     }
-    // Cedar sauna lounge benches along North wall + warm indirect amber sconces!
+    // Cedar sauna lounge benches + glowing copper basalt-stone sauna stove + timber bucket!
     for tier in 0..2 {
         batch.surface_box(
             p(
-                spa_x,
+                spa_x - 0.8,
                 spa_dy + 0.48 + tier as f32 * 0.44,
-                spa_z - 3.9 - tier as f32 * 0.55,
+                spa_z - 3.7 - tier as f32 * 0.58,
             ),
-            Vec3::new(6.8, 0.14, 0.54),
+            Vec3::new(5.6, 0.14, 0.54),
             cedar_sauna,
             Surface::Oak,
         );
     }
-    for sx in [-4.5_f32, 4.5] {
+    // Glowing copper-clad basalt sauna stove beside the cedar tiers.
+    add_surface_frustum(
+        batch,
+        p(spa_x + 2.8, spa_dy + 0.02, spa_z - 3.8),
+        0.48,
+        0.44,
+        0.92,
+        10,
+        0.0,
+        bronze_aged,
+        Surface::Sheet,
+        false,
+    );
+    bulbs.box_at(
+        p(spa_x + 2.8, spa_dy + 0.98, spa_z - 3.8),
+        Vec3::new(0.56, 0.16, 0.56),
+        fire_glow,
+    );
+    // Sculpted granite alpine thermal spring fountain spout pouring a turquoise cascade into the pool!
+    batch.surface_box(
+        p(spa_x - 3.35, spa_dy + 0.95, spa_z),
+        Vec3::new(0.65, 1.90, 1.25),
+        stone_quoin,
+        Surface::ResidentialLimestone,
+    );
+    batch.surface_box(
+        p(spa_x - 2.95, spa_dy + 1.38, spa_z),
+        Vec3::new(0.45, 0.14, 0.24),
+        bronze_aged,
+        Surface::Sheet,
+    );
+    batch.surface_box(
+        p(spa_x - 2.68, spa_dy + 0.72, spa_z),
+        Vec3::new(0.18, 1.32, 0.22),
+        spa_water,
+        Surface::PoolWater,
+    );
+    // Submerged limestone pool entry steps on East end of plunge pool.
+    for st in 0..3 {
+        batch.surface_box(
+            p(
+                spa_x + 2.55 - st as f32 * 0.34,
+                spa_dy + 0.12 - st as f32 * 0.04,
+                spa_z + 1.4,
+            ),
+            Vec3::new(0.32, 0.16, 1.2),
+            stone_quoin,
+            Surface::ResidentialLimestone,
+        );
+    }
+    // 4 Timber Thermal Chaise Loungers with folded cream linen spa towels & bolsters!
+    for &(lx, lz, yaw) in &[
+        (spa_x + 4.45, spa_z - 1.3, -FRAC_PI_2),
+        (spa_x + 4.45, spa_z + 1.3, -FRAC_PI_2),
+        (spa_x - 1.4, spa_z + 3.65, 0.0),
+        (spa_x + 1.4, spa_z + 3.65, 0.0),
+    ] {
+        let rot = Quat::from_rotation_y(yaw);
+        batch.surface_oriented_box(
+            p(lx, spa_dy + 0.32, lz),
+            Vec3::new(0.76, 0.12, 1.72),
+            rot,
+            cedar_sauna,
+            Surface::Oak,
+        );
+        batch.surface_oriented_box(
+            p(lx, spa_dy + 0.42, lz),
+            Vec3::new(0.68, 0.08, 1.58),
+            rot,
+            linen_cream,
+            Surface::UpperLimewash,
+        );
+        // Angled backrest pillow bolster.
+        let back_off = rot * Vec3::new(0.0, 0.56, 0.68);
+        batch.surface_oriented_box(
+            p(lx, spa_dy, lz) + back_off,
+            Vec3::new(0.64, 0.22, 0.32),
+            rot * Quat::from_rotation_x(-0.45),
+            tapestry_oxblood,
+            Surface::Carpet,
+        );
+    }
+    // Herbal Tea & Citrus Carafe Refreshment Bar + Heated Towel Rack + Spa Greenery!
+    add_fixture(
+        batch,
+        "kits/models/home-activity-trestle-table.glb",
+        p(spa_x - 4.6, spa_dy + 0.02, spa_z + 2.8),
+        FRAC_PI_2,
+        0.85,
+    );
+    add_fixture(
+        batch,
+        "kits/models/service-carafe.glb",
+        p(spa_x - 4.6, spa_dy + 0.80, spa_z + 2.6),
+        0.2,
+        1.05,
+    );
+    add_fixture(
+        batch,
+        "kits/models/bath124-towel-rack.glb",
+        p(spa_x - 5.1, spa_dy + 0.02, spa_z - 2.6),
+        FRAC_PI_2,
+        1.05,
+    );
+    add_fixture(
+        batch,
+        "kits/models/houseplant-ficus.glb",
+        p(spa_x - 4.8, spa_dy + 0.02, spa_z - 3.8),
+        0.3,
+        1.0,
+    );
+    add_fixture(
+        batch,
+        "kits/models/houseplant-bonsai.glb",
+        p(spa_x - 4.6, spa_dy + 0.80, spa_z + 3.2),
+        0.0,
+        0.95,
+    );
+    add_fixture(
+        batch,
+        "kits/models/houseplant-snake.glb",
+        p(spa_x + 4.8, spa_dy + 0.02, spa_z + 3.6),
+        0.0,
+        1.05,
+    );
+    // 4 Recessed Wall Candle Niches & Warm Indirect Amber Spa Lights!
+    // Brushed Brass Alpine Thermal Spa placard positioned cleanly East of the stone spring pillar
+    // and proud of North stone wall (`z = spa_z - 4.48`, ZERO occlusion or wall bleed!).
+    batch.add_sign(
+        DiegeticSign::new(
+            p(spa_x + 0.65, spa_dy + 2.30, spa_z - 4.48),
+            Quat::IDENTITY,
+            2.7,
+            0.84,
+            SignStyle::BrushedBrass,
+            [
+                "ALPINE THERMAL GROTTO SPA",
+                "MINERAL PLUNGE 38C | CEDAR SAUNA 85C",
+                "QUIET SANCTUARY - HERBAL TEA & CITRUS",
+            ],
+        ),
+    );
+    for &(sx, sz) in &[
+        (-5.4_f32, -1.6_f32),
+        (-5.4, 1.6),
+        (5.4, -1.6),
+        (5.4, 1.6),
+    ] {
+        batch.surface_box(
+            p(spa_x + sx, spa_dy + 1.85, spa_z + sz),
+            Vec3::new(0.28, 0.72, 0.52),
+            stone_quoin,
+            Surface::ResidentialLimestone,
+        );
         bulbs.box_at(
-            p(spa_x + sx, spa_dy + 2.2, spa_z),
-            Vec3::new(0.24, 0.36, 0.24),
+            p(spa_x + sx * 0.96, spa_dy + 1.82, spa_z + sz),
+            Vec3::new(0.16, 0.28, 0.24),
             lantern_warm,
         );
-        lights.push(p(spa_x + sx * 0.7, spa_dy + 2.4, spa_z));
     }
-    lights.push(p(spa_x, spa_dy + 1.8, spa_z));
+    lights.push(p(spa_x - 3.2, spa_dy + 2.4, spa_z));
+    lights.push(p(spa_x + 3.2, spa_dy + 2.4, spa_z));
+    lights.push(p(spa_x, spa_dy + 2.0, spa_z));
+    lights.push(p(spa_x, spa_dy + 2.2, spa_z - 3.2));
 
     // -------------------------------------------------------------------------
     // 7. GLACIATED ALPINE SUMMIT KEEP, HOLLOW HERITAGE TOWER SUITE & BELL SPIRE (z = -34..-23)
@@ -1693,18 +2366,72 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
         stone_quoin,
         Surface::ResidentialLimestone,
     );
+    // Carved limestone suite fireplace mantlepiece, brass clock, candlesticks & alpine painting!
+    // Brushed Brass Royal Tower Suite 401 heritage crest + woven alpine tapestries on North wall!
+    batch.add_sign(
+        DiegeticSign::new(
+            p(0.8, suite_dy + 2.65, keep_z - sd * 0.5 + 0.52),
+            Quat::IDENTITY,
+            2.6,
+            0.82,
+            SignStyle::BrushedBrass,
+            [
+                "ROYAL TOWER SUITE 401",
+                "FOUR-POSTER HERITAGE CHAMBER - 2140M",
+            ],
+        ),
+    );
+    // Rich woven wall tapestries dressing the cream plaster Tower Suite walls!
     batch.surface_box(
-        p(sw * 0.5 - 0.85, suite_dy + 0.78, keep_z - 0.4),
-        Vec3::new(0.55, 1.35, 1.55),
+        p(-5.6, suite_dy + 2.45, keep_z - sd * 0.5 + 0.50),
+        Vec3::new(1.55, 2.15, 0.06),
+        tapestry_oxblood,
+        Surface::Carpet,
+    );
+    batch.surface_box(
+        p(-5.6, suite_dy + 2.45, keep_z - sd * 0.5 + 0.55),
+        Vec3::new(0.26, 1.75, 0.03),
+        bronze_aged,
+        Surface::Sheet,
+    );
+    batch.surface_box(
+        p(sw * 0.5 - 0.84, suite_dy + 2.68, keep_z - 0.4),
+        Vec3::new(1.05, 0.14, 3.05),
+        stone_quoin,
+        Surface::ResidentialLimestone,
+    );
+    batch.surface_box(
+        p(sw * 0.5 - 0.96, suite_dy + 2.92, keep_z - 0.4),
+        Vec3::new(0.18, 0.32, 0.28),
+        bronze_aged,
+        Surface::Sheet,
+    );
+    for cz in [-1.15_f32, 0.35] {
+        bulbs.box_at(
+            p(sw * 0.5 - 0.96, suite_dy + 2.94, keep_z + cz),
+            Vec3::new(0.08, 0.22, 0.08),
+            fire_glow,
+        );
+    }
+    add_fixture(
+        batch,
+        "kits/models/domestic76-bedroom-landscape.glb",
+        p(sw * 0.5 - 0.62, suite_dy + 3.18, keep_z - 0.4),
+        -FRAC_PI_2,
+        1.25,
+    );
+    batch.surface_box(
+        p(sw * 0.5 - 0.96, suite_dy + 0.78, keep_z - 0.4),
+        Vec3::new(0.45, 1.35, 1.55),
         iron_black,
         Surface::Sheet,
     );
     bulbs.box_at(
-        p(sw * 0.5 - 0.96, suite_dy + 0.55, keep_z - 0.4),
-        Vec3::new(0.42, 0.55, 1.05),
+        p(sw * 0.5 - 1.12, suite_dy + 0.55, keep_z - 0.4),
+        Vec3::new(0.32, 0.55, 1.05),
         fire_glow,
     );
-    // South panoramic alpine window wall (sill + glass mullions + stone lintel!)
+    // South panoramic alpine window wall (sill + glass mullions + stone lintel + velvet drapery!)
     let sz_wall = keep_z + sd * 0.5;
     batch.surface_box(
         p(0.0, suite_dy + 0.48, sz_wall),
@@ -1725,6 +2452,13 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
             stone_quoin,
             Surface::ResidentialLimestone,
         );
+        // Floor-length oxblood velvet drapery panels framing the panoramic alpine windows!
+        batch.surface_box(
+            p(px, suite_dy + 2.25, sz_wall - 0.52),
+            Vec3::new(0.66, 4.15, 0.14),
+            tapestry_oxblood,
+            Surface::Carpet,
+        );
     }
     for gx in [-5.0_f32, 0.0, 5.0] {
         batch.surface_box(
@@ -1734,72 +2468,233 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
             Surface::FacadeGlass,
         );
     }
-    // Luxury Four-Poster Tower Suite furniture, chandelier, luggage & warm alpine lights!
+    // TRUE CARVED FOUR-POSTER CANOPY BED framing `guest-hotel-double-bed.glb` (headboard flush North)!
+    let bed_c = Vec2::new(-2.4, keep_z - 2.6);
     add_fixture(
         batch,
         "kits/models/guest-hotel-double-bed.glb",
-        p(-2.2, suite_dy + 0.02, keep_z - 2.6),
+        p(bed_c.x, suite_dy + 0.02, bed_c.y),
+        -FRAC_PI_2,
+        1.14,
+    );
+    let post_hx = 1.26_f32;
+    let post_hz = 1.38_f32;
+    let canopy_h = 2.42_f32;
+    for sx in [-1.0_f32, 1.0] {
+        for sz in [-1.0_f32, 1.0] {
+            // Turned dark-oak corner canopy post + draped oxblood velvet tie-back curtain!
+            batch.surface_box(
+                p(
+                    bed_c.x + sx * post_hx,
+                    suite_dy + canopy_h * 0.5,
+                    bed_c.y + sz * post_hz,
+                ),
+                Vec3::new(0.13, canopy_h, 0.13),
+                timber_dark,
+                Surface::Oak,
+            );
+            batch.surface_box(
+                p(
+                    bed_c.x + sx * (post_hx + 0.02),
+                    suite_dy + canopy_h * 0.52,
+                    bed_c.y + sz * (post_hz - 0.14),
+                ),
+                Vec3::new(0.16, canopy_h - 0.32, 0.24),
+                tapestry_oxblood,
+                Surface::Carpet,
+            );
+        }
+    }
+    // Carved oak tester canopy cornice rails + cream linen valance!
+    for sz in [-1.0_f32, 1.0] {
+        batch.surface_box(
+            p(bed_c.x, suite_dy + canopy_h, bed_c.y + sz * post_hz),
+            Vec3::new(post_hx * 2.0 + 0.22, 0.16, 0.16),
+            timber_dark,
+            Surface::Oak,
+        );
+        batch.surface_box(
+            p(bed_c.x, suite_dy + canopy_h - 0.18, bed_c.y + sz * post_hz),
+            Vec3::new(post_hx * 2.0, 0.20, 0.08),
+            linen_cream,
+            Surface::UpperLimewash,
+        );
+    }
+    for sx in [-1.0_f32, 1.0] {
+        batch.surface_box(
+            p(bed_c.x + sx * post_hx, suite_dy + canopy_h, bed_c.y),
+            Vec3::new(0.16, 0.16, post_hz * 2.0 + 0.22),
+            timber_dark,
+            Surface::Oak,
+        );
+    }
+    // Upholstered oxblood-velvet ottoman bench at the foot of the Four-Poster Bed!
+    batch.surface_box(
+        p(bed_c.x, suite_dy + 0.42, bed_c.y + 1.98),
+        Vec3::new(1.75, 0.24, 0.54),
+        tapestry_oxblood,
+        Surface::Carpet,
+    );
+    for lx in [-0.72_f32, 0.72] {
+        batch.surface_box(
+            p(bed_c.x + lx, suite_dy + 0.18, bed_c.y + 1.98),
+            Vec3::new(0.10, 0.34, 0.44),
+            timber_dark,
+            Surface::Oak,
+        );
+    }
+    // Twin Nightstands + Warm Bedside Lamps on BOTH sides of the Four-Poster Bed!
+    for &nx in &[bed_c.x - 1.95, bed_c.x + 1.95] {
+        add_fixture(
+            batch,
+            "kits/models/bedroom136-nightstands.glb",
+            p(nx, suite_dy + 0.02, bed_c.y - 0.35),
+            0.0,
+            1.0,
+        );
+        add_fixture(
+            batch,
+            "kits/models/domestic76-bedroom-nightstand-lamp.glb",
+            p(nx, suite_dy + 0.62, bed_c.y - 0.35),
+            0.0,
+            1.0,
+        );
+    }
+    // Fireside Reading Parlour (East half): layered kilim rug, twin armchairs, walnut table + wine, tall bookcase!
+    add_fixture(
+        batch,
+        "kits/models/home-activity-rug-madder-kilim.glb",
+        p(3.4, suite_dy + 0.03, keep_z - 0.2),
         0.0,
-        1.12,
+        1.45,
     );
     add_fixture(
         batch,
-        "kits/models/bedroom136-nightstands.glb",
-        p(-4.6, suite_dy + 0.02, keep_z - 2.8),
+        "kits/models/home-activity-rug-sage-kilim.glb",
+        p(-2.2, suite_dy + 0.02, keep_z + 0.8),
+        0.0,
+        1.40,
+    );
+    add_fixture(
+        batch,
+        "kits/models/focal-walnut-table.glb",
+        p(3.3, suite_dy + 0.04, keep_z - 0.2),
         0.0,
         1.0,
     );
     add_fixture(
         batch,
-        "kits/models/bedroom136-floor-lamps.glb",
-        p(0.4, suite_dy + 0.02, keep_z - 3.6),
-        0.0,
+        "kits/models/service-carafe.glb",
+        p(3.2, suite_dy + 0.50, keep_z - 0.3),
+        0.2,
+        1.0,
+    );
+    add_fixture(
+        batch,
+        "kits/models/living-armchair.glb",
+        p(2.4, suite_dy + 0.04, keep_z + 1.4),
+        -2.5,
         1.05,
+    );
+    add_fixture(
+        batch,
+        "kits/models/living-armchair.glb",
+        p(2.5, suite_dy + 0.04, keep_z - 1.8),
+        -0.7,
+        1.05,
+    );
+    add_fixture(
+        batch,
+        "kits/models/home-activity-bookcase.glb",
+        p(3.8, suite_dy + 0.04, keep_z - 4.9),
+        0.0,
+        1.08,
+    );
+    add_fixture(
+        batch,
+        "kits/models/bedroom136-floor-lamps.glb",
+        p(5.4, suite_dy + 0.04, keep_z - 3.6),
+        0.0,
+        1.08,
+    );
+    // Heritage Writing Desk, Dressing Wardrobe, Luggage & Potted Citrus/Ficus (West Bay)!
+    add_fixture(
+        batch,
+        "kits/models/guest-writing-desk.glb",
+        p(-6.3, suite_dy + 0.02, keep_z - 1.6),
+        FRAC_PI_2,
+        1.02,
+    );
+    add_fixture(
+        batch,
+        "kits/models/home-activity-desk-lamp.glb",
+        p(-6.3, suite_dy + 0.78, keep_z - 2.0),
+        0.3,
+        1.0,
+    );
+    add_fixture(
+        batch,
+        "kits/models/home-activity-dining-chair.glb",
+        p(-5.3, suite_dy + 0.02, keep_z - 1.6),
+        -FRAC_PI_2,
+        1.0,
     );
     add_fixture(
         batch,
         "kits/models/guest-wardrobe.glb",
-        p(-6.4, suite_dy + 0.02, keep_z + 1.2),
+        p(-6.4, suite_dy + 0.02, keep_z + 1.6),
         FRAC_PI_2,
-        1.05,
+        1.08,
     );
     add_fixture(
         batch,
         "kits/models/airport178-carry-on.glb",
-        p(-5.2, suite_dy + 0.02, keep_z + 2.2),
+        p(-5.1, suite_dy + 0.02, keep_z + 2.4),
         0.4,
         1.0,
     );
     add_fixture(
         batch,
-        "kits/models/home-activity-rug-sage-kilim.glb",
-        p(-1.4, suite_dy + 0.02, keep_z + 0.4),
+        "kits/models/houseplant-orange.glb",
+        p(-5.6, suite_dy + 0.02, keep_z + 4.3),
         0.0,
-        1.35,
-    );
-    add_fixture(
-        batch,
-        "kits/models/living-armchair.glb",
-        p(3.2, suite_dy + 0.02, keep_z + 0.8),
-        -2.4,
         1.05,
     );
     add_fixture(
         batch,
-        "kits/models/home-activity-round-table.glb",
-        p(1.9, suite_dy + 0.02, keep_z + 1.6),
-        0.0,
-        0.95,
+        "kits/models/houseplant-ficus.glb",
+        p(5.8, suite_dy + 0.02, keep_z + 4.2),
+        0.4,
+        1.10,
     );
-    // Suite warm chandelier bulb + multiple fill anchors for bright luxury ArchViz photography!
-    bulbs.box_at(
-        p(-0.4, suite_dy + suite_h - 0.95, keep_z),
-        Vec3::new(0.48, 0.28, 0.48),
-        lantern_warm,
+    // 6-Candle Circular Wrought-Iron Heritage Suite Chandelier + rich balanced fill lighting!
+    let sch_y = suite_dy + suite_h - 1.05;
+    batch.surface_box(
+        p(0.2, suite_dy + suite_h - 0.55, keep_z),
+        Vec3::new(0.08, 0.95, 0.08),
+        iron_black,
+        Surface::Sheet,
     );
-    lights.push(p(-0.4, suite_dy + 3.4, keep_z));
-    lights.push(p(-3.5, suite_dy + 2.6, keep_z - 1.5));
-    lights.push(p(3.8, suite_dy + 2.6, keep_z + 0.5));
+    for ci in 0..6 {
+        let a = ci as f32 * (TAU / 6.0);
+        let (s, c) = a.sin_cos();
+        batch.surface_oriented_box(
+            p(0.2 + 0.78 * c, sch_y, keep_z + 0.78 * s),
+            Vec3::new(0.08, 0.10, 0.84),
+            Quat::from_rotation_y(-a),
+            iron_black,
+            Surface::Sheet,
+        );
+        bulbs.box_at(
+            p(0.2 + 0.78 * c, sch_y + 0.18, keep_z + 0.78 * s),
+            Vec3::new(0.11, 0.22, 0.11),
+            lantern_warm,
+        );
+    }
+    lights.push(p(0.2, suite_dy + 3.4, keep_z));
+    lights.push(p(-3.5, suite_dy + 2.7, keep_z - 1.5));
+    lights.push(p(3.8, suite_dy + 2.7, keep_z + 0.5));
+    lights.push(p(-4.5, suite_dy + 2.5, keep_z + 2.4));
 
     // Recessed 12-Spoke Gothic Rose Window Wheel framed inside a pointed stone arch!
     let rose_c = p(0.0, hall_dy + 18.2, keep_z + 6.42);
@@ -1817,10 +2712,11 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
     for spoke in 0..12 {
         let a = spoke as f32 * (TAU / 12.0);
         let (s, c) = a.sin_cos();
-        // Outer stone circular wheel ring segment.
+        let stagger = (spoke % 2) as f32 * 0.014;
+        // Outer stone circular wheel ring segment (staggered depth -> zero coplanar shimmer).
         batch.surface_oriented_box(
             rose_c + Vec3::new(2.05 * c, 2.05 * s, 0.06),
-            Vec3::new(0.28, 1.15, 0.34),
+            Vec3::new(0.28, 1.15, 0.34 + stagger),
             Quat::from_rotation_z(a),
             stone_quoin,
             Surface::ResidentialLimestone,
@@ -1828,15 +2724,15 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
         // Radiating stone tracery spoke.
         batch.surface_oriented_box(
             rose_c + Vec3::new(1.0 * c, 1.0 * s, 0.04),
-            Vec3::new(2.0, 0.14, 0.24),
+            Vec3::new(2.0, 0.14, 0.24 + stagger),
             Quat::from_rotation_z(a),
             stone_warm,
             Surface::ResidentialLimestone,
         );
         // Stained glass wedge behind tracery.
         batch.surface_oriented_box(
-            rose_c + Vec3::new(1.05 * c, 1.05 * s, -0.06),
-            Vec3::new(1.75, 0.85, 0.10),
+            rose_c + Vec3::new(1.05 * c, 1.05 * s, -0.06 - stagger),
+            Vec3::new(1.75, 0.85, 0.08),
             Quat::from_rotation_z(a),
             if spoke % 2 == 0 {
                 stained_amber
@@ -1846,6 +2742,13 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
             Surface::FacadeGlass,
         );
     }
+    // Carved central limestone rose-window hub boss cleanly capping spoke convergence!
+    batch.surface_box(
+        rose_c + Vec3::new(0.0, 0.0, 0.07),
+        Vec3::new(0.62, 0.62, 0.32),
+        stone_quoin,
+        Surface::ResidentialLimestone,
+    );
 
     // 4 Smooth Engaged Cylindrical Keep Corner Turrets + Roof-Mounted Central Summit Bell Spire!
     add_gothic_tower(

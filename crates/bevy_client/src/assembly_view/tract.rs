@@ -503,12 +503,12 @@ impl<'a> ChunkTract<'a> {
             );
             if lod != Lod::Far && lateral == 0 {
                 let rotation = cardinal_rotation(parcel.forward);
-                decor.oriented_box(
+                decor.surface_oriented_box(
                     at + rotation * Vec3::new(0.0, 0.003, 0.49),
                     Vec3::new(0.98, 0.006, 0.015),
                     rotation,
                     color([0.47, 0.45, 0.40], 1.0),
-                );
+                 Surface::Concrete,);
             }
         } else if tile == TractTile::Lawn && self.fitted_turf {
             terrain.cut_turf(at, 1.0);
@@ -669,11 +669,11 @@ impl<'a> ChunkTract<'a> {
             && site_park.is_none_or(|park| !park.has_managed_planting())
         {
             let height = 0.73 + unit(sample >> 8) * 0.62;
-            decor.box_at(
+            decor.surface_box(
                 base + Vec3::Y * height * 0.31,
                 Vec3::new(0.11, height * 0.62, 0.11),
                 skin.bed,
-            );
+             Surface::Concrete,);
             decor.tapered(
                 base + Vec3::Y * height * 0.35,
                 Vec3::new(0.92, height * 0.69, 0.92),
@@ -733,12 +733,12 @@ pub(super) fn park_shrub(
         let outward = Vec3::new(angle.cos(), 0.0, angle.sin());
         let side = Vec3::Y.cross(outward);
         let tip = outward * (radius * 0.55) + Vec3::Y * (height * (0.50 + 0.04 * branch as f32));
-        decor.oriented_box(
+        decor.surface_oriented_box(
             base + tip * 0.5,
             Vec3::new(0.021, tip.length(), 0.021),
             Quat::from_rotation_arc(Vec3::Y, tip.normalize()),
             bark,
-        );
+         Surface::Concrete,);
         if lod != Lod::Far {
             for (index, rise) in [0.36, 0.58, 0.80].into_iter().enumerate() {
                 let joint = base + tip * rise;
@@ -775,25 +775,25 @@ fn park_pavilion(
 ) {
     let at = |x, y, z| base + rotation * Vec3::new(x, y, z);
     if post {
-        batch.box_at(at(0.0, 0.13, 0.0), Vec3::new(0.36, 0.26, 0.36), skin.curb);
-        batch.box_at(at(0.0, 1.29, 0.0), Vec3::new(0.16, 2.30, 0.16), skin.timber);
+        batch.surface_box(at(0.0, 0.13, 0.0), Vec3::new(0.36, 0.26, 0.36), skin.curb, Surface::Terrazzo);
+        batch.surface_box(at(0.0, 1.29, 0.0), Vec3::new(0.16, 2.30, 0.16), skin.timber, Surface::Oak);
     }
     if row != 0 {
-        batch.oriented_box(
+        batch.surface_oriented_box(
             at(0.0, 2.43, 0.0),
             Vec3::new(1.0, 0.18, 0.16),
             rotation,
             skin.timber,
-        );
+         Surface::Oak,);
     }
     if kind == ParkKind::FormalGarden {
         for offset in [-0.33, 0.0, 0.33] {
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 at(offset, 2.56, 0.0),
                 Vec3::new(0.10, 0.12, 1.0),
                 rotation,
                 skin.timber,
-            );
+             Surface::Oak,);
         }
         return;
     }
@@ -839,22 +839,22 @@ fn streetlight(
     towards: Vec3,
     skin: &Grounds,
 ) {
-    batch.box_at(
+    batch.surface_box(
         base + Vec3::Y * 1.68,
         Vec3::new(0.072, 3.36, 0.072),
         skin.curb,
-    );
-    batch.box_at(
+     Surface::Terrazzo,);
+    batch.surface_box(
         base + Vec3::Y * 0.06,
         Vec3::new(0.16, 0.12, 0.16),
         skin.curb,
-    );
+     Surface::Terrazzo,);
     let arm_center = base + Vec3::Y * 3.36 + towards * 0.04;
-    batch.box_at(
+    batch.surface_box(
         arm_center,
         Vec3::splat(0.084) + towards.abs() * 0.14,
         skin.curb,
-    );
+     Surface::Terrazzo,);
     let bulb_pos = arm_center + towards * 0.08 - Vec3::Y * 0.05;
     bulbs.box_at(bulb_pos, Vec3::new(0.12, 0.042, 0.12), skin.paint);
     anchors.push(bulb_pos - Vec3::Y * 0.08);
@@ -945,32 +945,32 @@ pub(super) fn house_hood(batch: &mut Batch, parcel: &TractParcel, origin: Vec3, 
         let low = at(x, edge.x + 0.020, edge.y + 0.010);
         let high = at(x, wall.x + 0.018, wall.y - 0.018);
         let axis = high - low;
-        batch.oriented_box(
+        batch.surface_oriented_box(
             low.lerp(high, 0.5),
             Vec3::new(0.018, axis.length(), 0.027),
             rotation * Quat::from_rotation_arc(Vec3::Y, rotation.inverse() * axis.normalize()),
             seam,
-        );
+         Surface::Concrete,);
     }
     for (y, z, h) in [(edge.x, edge.y, 0.038), (wall.x + 0.016, wall.y, 0.052)] {
-        batch.oriented_box(at(0., y, z), Vec3::new(1.20, h, 0.022), rotation, bracket);
+        batch.surface_oriented_box(at(0., y, z), Vec3::new(1.20, h, 0.022), rotation, bracket, Surface::Concrete);
     }
     for x in [-0.525, 0.525] {
         let low = at(x, 2.15, -0.520);
         let high = at(x, 2.349, -0.839);
         let diagonal = high - low;
-        batch.oriented_box(
+        batch.surface_oriented_box(
             at(x, 2.248, -0.509),
             Vec3::new(0.052, 0.235, 0.036),
             rotation,
             bracket,
-        );
-        batch.oriented_box(
+         Surface::Concrete,);
+        batch.surface_oriented_box(
             low.lerp(high, 0.5),
             Vec3::new(0.038, diagonal.length(), 0.029),
             rotation * Quat::from_rotation_arc(Vec3::Y, rotation.inverse() * diagonal.normalize()),
             bracket,
-        );
+         Surface::Concrete,);
     }
 }
 
@@ -981,12 +981,12 @@ pub(super) fn shelter(batch: &mut Batch, parcel: &TractParcel, origin: Vec3, kit
     let width = if public { 3.0 } else { 1.83 };
     let color = mix_color(kit.style(Role::Roof).accent, [0.40, 0.44, 0.37], 0.76);
     let at = |x, y, z| base + rotation * Vec3::new(x, y, z);
-    batch.oriented_box(
+    batch.surface_oriented_box(
         at(0.0, 2.07, -0.88),
         Vec3::new(width, 0.10, 0.83),
         rotation,
         color,
-    );
+     Surface::Concrete,);
     let trim = mix_color(kit.style(Role::Wall).accent, [0.67, 0.63, 0.53], 0.69);
     let edge = FacadeFace { base, rotation };
     edge.panel(

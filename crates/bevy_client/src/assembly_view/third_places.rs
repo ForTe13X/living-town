@@ -16,6 +16,7 @@ use worldgen::{
     regional::{ThirdPlaceKind, ThirdPlaceSite},
 };
 
+use super::signage::{DiegeticSign, SignStyle};
 use super::{
     Batch, FLOOR, ImportedFixture, Surface, Tint, color, facade::BuildingGeometry, ground,
     r2_props, work_block,
@@ -51,7 +52,7 @@ impl Builder<'_> {
             };
             self.mesh.surface_box(center, size, tint, surface);
         } else {
-            self.mesh.box_at(center, size, tint);
+            self.mesh.surface_box(center, size, tint, Surface::Concrete);
         }
     }
 
@@ -194,12 +195,12 @@ impl Builder<'_> {
         {
             let _ = tier;
             let s = pot_r * 2.4 * span;
-            self.mesh.oriented_box(
+            self.mesh.surface_oriented_box(
                 self.base + Vec3::new(x, y0 + pot_h + h * dy, z),
                 Vec3::new(s, h * th, s * 0.94),
                 Quat::from_rotation_y(yaw),
                 tint,
-            );
+             Surface::Concrete,);
         }
     }
 
@@ -250,12 +251,12 @@ impl Builder<'_> {
                 );
             } else {
                 let mid_s = rx * (1.0 + ratio);
-                self.mesh.oriented_box(
+                self.mesh.surface_oriented_box(
                     self.base + Vec3::new(x + ox, cy + ry * 0.45, z + oz),
                     Vec3::new(mid_s, ry * 0.76, mid_s * 0.92),
                     Quat::from_rotation_y(yaw + seed_yaw),
                     tint,
-                );
+                 Surface::Concrete,);
             }
         }
     }
@@ -556,11 +557,49 @@ fn build_cafe(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, evening
         }
         eb.rect(-0.08, w + 0.08, 2.86, 3.44, d - 0.04, d + 0.15, forest_dark);
         eb.rect(2.15, w - 2.15, 2.95, 3.35, d + 0.14, d + 0.19, brass);
-        eb.rect(2.23, w - 2.23, 3.01, 3.29, d + 0.17, d + 0.21, forest);
-        for bi in 0..9 {
-            let bx = 3.15 + bi as f32 * 0.64;
-            eb.rect(bx, bx + 0.36, 3.10, 3.20, d + 0.20, d + 0.23, cream);
-        }
+        // Real crisp Enamel Cafe Fascia Signboard + Sidewalk A-Frame Menu + Street Corner Nameplate!
+        eb.mesh.add_sign(DiegeticSign::new(
+            base + Vec3::new(w * 0.5, 3.15, d + 0.21),
+            Quat::IDENTITY,
+            (w - 4.46).max(4.8),
+            0.40,
+            SignStyle::EnamelShopfront {
+                bg: [22, 46, 34],
+                ink: [242, 234, 212],
+            },
+            [
+                "CORNER ROASTERY & PATISSERIE",
+                "ETHIOPIAN POUR-OVER $6 | CORTADO $5 | KOUIGN-AMANN $7",
+            ],
+        ));
+        // Sidewalk Chalkboard Menu Board beside front door (`x = dx1 + 1.15, z = d + 0.35`).
+        eb.mesh.add_sign(
+            DiegeticSign::new(
+                base + Vec3::new(dx1 + 1.15, 1.05, d + 0.38),
+                Quat::from_rotation_x(-0.18),
+                0.82,
+                0.96,
+                SignStyle::Chalkboard,
+                [
+                    "FRESH ROAST DAILY",
+                    "HONEY BRIOCHE DONUT $9",
+                    "UJI MATCHA | YUZU SPRITZ",
+                ],
+            )
+            .double_sided(),
+        );
+        // Heritage Green Street-Corner Avenue Nameplate mounted on SE corner pilaster!
+        eb.mesh.add_sign(DiegeticSign::new(
+            base + Vec3::new(w - 1.15, 2.65, d + 0.17),
+            Quat::IDENTITY,
+            1.65,
+            0.34,
+            SignStyle::EnamelShopfront {
+                bg: [20, 62, 42],
+                ink: [248, 246, 238],
+            },
+            ["MERCER MARKET AVE & ELM ST"],
+        ));
         // Cornice lip.
         eb.rect(
             -0.18,
@@ -1147,11 +1186,18 @@ fn build_tavern(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, eveni
             color([0.14, 0.18, 0.14], 1.0),
         );
         eb.rect(2.55, w - 2.55, 3.01, 3.47, d + 0.18, d + 0.22, brass);
-        eb.rect(2.63, w - 2.63, 3.07, 3.41, d + 0.20, d + 0.24, mahogany);
-        for bi in 0..10 {
-            let bx = 3.50 + bi as f32 * 0.68;
-            eb.rect(bx, bx + 0.40, 3.18, 3.29, d + 0.23, d + 0.26, amber);
-        }
+        // Real Illuminated Tavern Fascia Signboard!
+        eb.mesh.add_sign(DiegeticSign::new(
+            base + Vec3::new(w * 0.5, 3.24, d + 0.24),
+            Quat::IDENTITY,
+            (w - 5.26).max(5.5),
+            0.44,
+            SignStyle::IlluminatedCellar,
+            [
+                "THE OAK & BRASS TAVERN - EST. 1894",
+                "BURGER FRONTIER | BARREL-AGED STOUT | ISLAY SINGLE-MALT",
+            ],
+        ));
         let pub_glass = color([0.92, 0.86, 0.74], 1.0);
         for &(wx0, wx1) in &[
             (0.48_f32, 3.45),
@@ -1203,7 +1249,18 @@ fn build_tavern(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, eveni
         }
         eb.rect(w, w + 1.28, 3.24, 3.31, d - 0.22, d - 0.15, iron);
         eb.rect(w + 0.26, w + 1.12, 2.48, 3.16, d - 0.21, d - 0.16, brass);
-        eb.rect(w + 0.32, w + 1.06, 2.54, 3.10, d - 0.22, d - 0.15, mahogany);
+        // Double-sided hanging tavern blade sign readable from both street approaches!
+        eb.mesh.add_sign(
+            DiegeticSign::new(
+                base + Vec3::new(w + 0.69, 2.82, d - 0.14),
+                Quat::IDENTITY,
+                0.80,
+                0.62,
+                SignStyle::IlluminatedCellar,
+                ["OAK & BRASS", "ALES & SPIRITS"],
+            )
+            .double_sided(),
+        );
         // Oak planter barrels by entry.
         for &bx in &[dx0 - 0.72, dx1 + 0.72] {
             eb.planter_tree(bx, 0.20, d + 0.56, 0.31, 1.28, walnut);
@@ -1492,12 +1549,12 @@ fn build_civic_plaza(mesh: &mut Batch, base: Vec3, w: f32, d: f32, evening: bool
     // Central octagonal pale-limestone apron ring & low granite border parapet segments.
     for rot_i in 0..4 {
         let ang = rot_i as f32 * FRAC_PI_4;
-        pb.mesh.oriented_box(
+        pb.mesh.surface_oriented_box(
             base + Vec3::new(cx, 0.195, cz),
             Vec3::new(7.4, 0.03, 3.2),
             Quat::from_rotation_y(ang),
             limestone,
-        );
+         Surface::TowerDressedStone,);
     }
     for &(sx0, sx1) in &[(-0.15_f32, 5.45), (10.55, w + 0.15)] {
         pb.rect(sx0, sx1, 0.18, 0.42, -0.15, 0.22, curb);
@@ -1517,18 +1574,18 @@ fn build_civic_plaza(mesh: &mut Batch, base: Vec3, w: f32, d: f32, evening: bool
         let px = cx + ang.sin() * r_mid;
         let pz = cz + ang.cos() * r_mid;
         let rot = Quat::from_rotation_y(ang);
-        pb.mesh.oriented_box(
+        pb.mesh.surface_oriented_box(
             base + Vec3::new(px, 0.44, pz),
             Vec3::new(seg_len, 0.52, 0.34),
             rot,
             limestone,
-        );
-        pb.mesh.oriented_box(
+         Surface::TowerDressedStone,);
+        pb.mesh.surface_oriented_box(
             base + Vec3::new(px, 0.72, pz),
             Vec3::new(seg_len + 0.06, 0.08, 0.44),
             rot,
             curb,
-        );
+         Surface::Terrazzo,);
     }
     pb.up_quad(
         cx - 2.38,
@@ -1758,6 +1815,19 @@ fn build_civic_plaza(mesh: &mut Batch, base: Vec3, w: f32, d: f32, evening: bool
         clz + 0.49,
         color([0.97, 0.95, 0.89], 1.0),
     );
+    // Brushed Brass Civic Commons Wayfinding & Avenue Directory Plaque on the clock plinth!
+    pb.mesh.add_sign(DiegeticSign::new(
+        base + Vec3::new(clx, 1.85, clz + 0.48),
+        Quat::IDENTITY,
+        1.45,
+        0.72,
+        SignStyle::BrushedBrass,
+        [
+            "CIVIC COMMONS PLAZA",
+            "N: GRAND CENTRAL | E: HIGH STREET",
+            "W: FARMERS MARKET & ROASTERY",
+        ],
+    ));
     pb.rect(
         clx + 0.44,
         clx + 0.49,

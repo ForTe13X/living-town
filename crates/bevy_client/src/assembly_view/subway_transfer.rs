@@ -200,19 +200,19 @@ fn draw_inlay(batch: &mut Batch, at: Vec3, heading: [i32; 2], point: Point, cont
         batch.horizontal(at + side * spacing, cross, dark);
     }
     if (point.x * heading[0] + point.y * heading[1]).rem_euclid(4) == 0 {
-        batch.oriented_box(
+        batch.surface_oriented_box(
             at - forward * 0.07,
             Vec3::new(0.035, 0.009, 0.29),
             rotation(heading),
             dark,
-        );
+         Surface::Concrete,);
         for sign in [-1., 1.] {
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 at + forward * 0.065 + side * (sign * 0.072),
                 Vec3::new(0.036, 0.009, 0.225),
                 rotation(heading) * Quat::from_rotation_y(sign * 0.68),
                 dark,
-            );
+             Surface::Concrete,);
         }
     }
 }

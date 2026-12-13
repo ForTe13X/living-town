@@ -31,7 +31,7 @@ pub(super) fn receiving(
     let head = metres(entry.frame.head_mm).min(facade.storey_height - 0.08);
     let reveal = color(lining, 0.79);
     let frame = |batch: &mut Batch, at: Vec3, size: Vec3, tint| {
-        batch.oriented_box(face.base + face.rotation * at, size, face.rotation, tint);
+        batch.surface_oriented_box(face.base + face.rotation * at, size, face.rotation, tint, Surface::Concrete);
     };
     for sign in [-1.0, 1.0] {
         let x = sign * (width * 0.5 - jamb * 0.5);
@@ -73,7 +73,7 @@ pub(super) fn receiving(
     let leaf_height = head - lintel - sill - 0.010;
     let leaf_center = sill + leaf_height * 0.5;
     let block = |batch: &mut Batch, at: Vec3, size: Vec3, tint| {
-        batch.oriented_box(hinge + swing * at, size, swing, tint);
+        batch.surface_oriented_box(hinge + swing * at, size, swing, tint, Surface::Concrete);
     };
     block(
         batch,

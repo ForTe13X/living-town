@@ -225,6 +225,11 @@ mod tests {
             camera_turn_override: None,
             camera_orbit_deg: 0.0,
             camera_orbit_elapsed: 0.0,
+            camera_mode: crate::CameraMode::Orthographic,
+            archviz_fov_deg: 46.0,
+            archviz_eye_height_m: 1.55,
+            archviz_yaw_deg: None,
+            archviz_pitch_deg: 0.0,
             foreground_cutaways_enabled: true,
             force_exterior: false,
             stair_motion: None,
@@ -245,6 +250,8 @@ mod tests {
             evictions: 0,
             origin_shifts: 0,
             camera_snap: false,
+            proc_interior: None,
+            castle_focus: None,
             view_restore_epoch: 2,
         });
         app.init_resource::<StreamingState>();

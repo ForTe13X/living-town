@@ -178,11 +178,11 @@ impl MillScene {
                             .is_some()
                     }) =>
                 {
-                    self.plain.box_at(
+                    self.plain.surface_box(
                         at + Vec3::Y * 0.23,
                         Vec3::new(1., 0.46, 1.),
                         color([0.39, 0.34, 0.30], 1.),
-                    );
+                     Surface::Concrete,);
                 }
                 FloorCellKind::Wall => {
                     // The masonry occupies a full ground cell. The concrete
@@ -296,28 +296,28 @@ impl MillScene {
                     brick(-0.5, -w, sill, head);
                     brick(w, 0.5, sill, head);
                     let p = at + Vec3::Y * center + out * 0.08;
-                    panel.oriented_box(
+                    panel.surface_oriented_box(
                         p,
                         Vec3::new(window.width, window.height, 0.025),
                         rot,
                         color([0.21, 0.28, 0.29], 1.),
-                    );
+                     Surface::Concrete,);
                     let iron = color([0.25, 0.23, 0.21], 1.);
                     for x in [-w, 0., w] {
-                        panel.oriented_box(
+                        panel.surface_oriented_box(
                             p + side * x - out * 0.035,
                             Vec3::new(0.037, window.height, 0.047),
                             rot,
                             iron,
-                        );
+                         Surface::Sheet,);
                     }
                     for y in [-0.5, 0.0, 0.5] {
-                        panel.oriented_box(
+                        panel.surface_oriented_box(
                             p + Vec3::Y * y * window.height - out * 0.03,
                             Vec3::new(window.width, 0.036, 0.055),
                             rot,
                             iron,
-                        );
+                         Surface::Sheet,);
                     }
                 } else {
                     brick(-0.5, 0.5, low, height * 2.);
@@ -332,25 +332,25 @@ impl MillScene {
                         } else {
                             [0.39, 0.34, 0.27]
                         };
-                        panel.oriented_box(p, size, rot, color(paint, 1.));
-                        self.shadows.oriented_box(p, size, rot, [1.; 4]);
+                        panel.surface_oriented_box(p, size, rot, color(paint, 1.), Surface::Concrete);
+                        self.shadows.surface_oriented_box(p, size, rot, [1.; 4], Surface::Concrete);
                         if loading {
                             for k in 1..12 {
                                 let y = k as f32 * 0.19;
-                                panel.oriented_box(
+                                panel.surface_oriented_box(
                                     at + Vec3::Y * y - out * 0.04,
                                     Vec3::new(0.95, 0.019, 0.03),
                                     rot,
                                     color(paint, 0.78),
-                                );
+                                 Surface::Concrete,);
                             }
                         } else {
-                            panel.oriented_box(
+                            panel.surface_oriented_box(
                                 at + side * 0.32 + Vec3::Y * 1.07 - out * 0.055,
                                 Vec3::new(0.13, 0.026, 0.053),
                                 rot,
                                 color([0.59, 0.57, 0.51], 1.),
-                            );
+                             Surface::Concrete,);
                         }
                     }
                 } else if axis.rem_euclid(5) == 4 {
@@ -413,11 +413,11 @@ impl MillScene {
                     steel::joist(&mut self.metal, at, u, 1.);
                 }
             } else {
-                self.plain.box_at(
+                self.plain.surface_box(
                     at - Vec3::Y * 0.087,
                     Vec3::new(1., 0.174, 1.),
                     color([0.38, 0.37, 0.35], 1.),
-                );
+                 Surface::Concrete,);
                 self.surfaces.with(Surface::Concrete).horizontal(
                     at + Vec3::Y * 0.004,
                     Vec2::ONE,

@@ -11,7 +11,7 @@ use worldgen::{
 };
 
 use super::{
-    Batch, FLOOR, FRAC_PI_2, Kit, Role, SIDES, ViewAssets, color, exterior_faces, ground,
+    Batch, FLOOR, FRAC_PI_2, Kit, Role, SIDES, Surface, ViewAssets, color, exterior_faces, ground,
     mix_color, storey_elevation,
 };
 use crate::CELLAR_CAMERA_OFFSET;
@@ -154,12 +154,12 @@ pub(crate) fn draw_parcel_foundation(
                     }
                     if (point.x + point.y).rem_euclid(3) == 0 {
                         let pier_h = (top_y - min_bot).max(0.24);
-                        batch.oriented_box(
+                        batch.surface_oriented_box(
                             center + rotation * Vec3::new(0.0, min_bot + pier_h * 0.5, -0.54),
                             Vec3::new(0.20, pier_h, 0.14),
                             rotation,
                             coping_tint,
-                        );
+                         Surface::Concrete,);
                     }
                 }
                 FoundationKind::RetainingWall => {
@@ -176,19 +176,19 @@ pub(crate) fn draw_parcel_foundation(
                         ledge_tint,
                     );
                     // Stone coping cap along the top of the retaining wall.
-                    batch.oriented_box(
+                    batch.surface_oriented_box(
                         center + rotation * Vec3::new(0.0, top_y + 0.04, -0.55),
                         Vec3::new(1.06, 0.08, 0.28),
                         rotation,
                         coping_tint,
-                    );
+                     Surface::Concrete,);
                     if (point.x + point.y).rem_euclid(3) == 0 {
-                        batch.oriented_box(
+                        batch.surface_oriented_box(
                             center + rotation * Vec3::new(0.0, bot_y + wall_h * 0.5, -0.66),
                             Vec3::new(0.22, wall_h, 0.16),
                             rotation,
                             skirt_tint,
-                        );
+                         Surface::Concrete,);
                     }
                 }
             }
@@ -491,18 +491,18 @@ pub(super) fn section(
                 let height = if matches!(side, 1 | 2) { 0.34 } else { 0.96 };
                 let angle = -std::f32::consts::FRAC_PI_2 * side as f32;
                 let rotation = Quat::from_rotation_y(angle);
-                mesh.oriented_box(
+                mesh.surface_oriented_box(
                     center + rotation * Vec3::new(0.0, height * 0.5, -0.43),
                     Vec3::new(1.0, height, 0.14),
                     rotation,
                     foundation,
-                );
-                mesh.oriented_box(
+                 Surface::Concrete,);
+                mesh.surface_oriented_box(
                     center + rotation * Vec3::new(0.0, height, -0.43),
                     Vec3::new(1.0, 0.04, 0.18),
                     rotation,
                     color(kit.style(Role::Wall).color, 0.79),
-                );
+                 Surface::UpperLimewash,);
             }
         }
     }

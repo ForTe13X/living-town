@@ -6,7 +6,7 @@ use worldgen::{FringeSite, FringeTile};
 
 use super::{
     Batch, CHUNK_SIZE, ChunkCoord, FLOOR, FRAC_PI_2, FacadeFace, Kit, Lod, Point, RegionalFacade,
-    Role, SIDES, Tint, color, compact, ground, mix_color, unit, visual_sample,
+    Role, SIDES, Surface, Tint, color, compact, ground, mix_color, unit, visual_sample,
 };
 
 const YARD_KEY: u64 = 0x3a9e_b996_f7f2_e6bf;
@@ -260,7 +260,7 @@ fn driveway(
     // outside the front door. Its shallow riser meets the house slab.
     if depth == -1 && across.abs() <= 1 {
         let center = paving + rotation * Vec3::new(0.0, 0.017, 0.08);
-        decor.oriented_box(center, Vec3::new(1.0, 0.037, 0.82), rotation, palette.wood);
+        decor.surface_oriented_box(center, Vec3::new(1.0, 0.037, 0.82), rotation, palette.wood, Surface::Oak);
         if lod != Lod::Far {
             for row in [-0.24, -0.075, 0.09, 0.255, 0.42] {
                 let deck_joint = paving + rotation * Vec3::new(0.0, 0.037, row);
@@ -360,12 +360,12 @@ pub(super) fn porch(batch: &mut Batch, site: FringeSite, origin: Vec3, kit: &Kit
         palette.wood,
     );
     for side in [-0.99, 0.99] {
-        batch.oriented_box(
+        batch.surface_oriented_box(
             at(side, eave - 0.14, -0.75),
             Vec3::new(0.14, 0.20, 0.55),
             rotation,
             palette.trim,
-        );
+         Surface::Concrete,);
     }
 }
 
@@ -399,7 +399,7 @@ fn mailbox(batch: &mut Batch, base: Vec3, site: FringeSite, palette: &Palette, l
             palette.flag,
         ),
     ] {
-        batch.oriented_box(center, size, rotation, tint);
+        batch.surface_oriented_box(center, size, rotation, tint, Surface::Concrete);
     }
     if lod == Lod::Far {
         return;
@@ -449,11 +449,11 @@ fn garden(batch: &mut Batch, base: Vec3, palette: &Palette, lod: Lod, key: u64, 
     if across.abs() >= 4 && key.is_multiple_of(4) {
         let height = palette.tree_height * (0.90 + 0.18 * unit(key >> 8));
         let trunk = height * 0.67;
-        batch.box_at(
+        batch.surface_box(
             base + Vec3::Y * trunk * 0.5,
             Vec3::new(0.14, trunk, 0.13),
             palette.soil,
-        );
+         Surface::Soil,);
         foliage(
             batch,
             base + Vec3::Y * (height * 0.39),

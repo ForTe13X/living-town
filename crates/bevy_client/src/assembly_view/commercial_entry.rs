@@ -429,12 +429,12 @@ impl Joinery {
     }
 
     fn block(self, mesh: &mut Batch, position: [f32; 3], size: [f32; 3], tint: Tint) {
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             self.origin + self.frame * Vec3::from_array(position),
             Vec3::from_array(size),
             self.frame,
             tint,
-        );
+         Surface::Concrete,);
     }
 
     fn glazing(self, mesh: &mut Batch, left: f32, right: f32, bottom: f32, top: f32, z: f32) {
@@ -620,12 +620,12 @@ impl Joinery {
         let from = Vec3::new(x, bottom[0], bottom[1]);
         let to = Vec3::new(x, top[0], top[1]);
         let axis = to - from;
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             self.origin + self.frame * (from + to) * 0.5,
             Vec3::new(0.036, axis.length(), 0.029),
             self.frame * Quat::from_rotation_arc(Vec3::Y, axis.normalize()),
             tint,
-        );
+         Surface::Concrete,);
     }
 
     fn tube(self, mesh: &mut Batch, from: Vec3, to: Vec3, radius: f32, tint: Tint) {

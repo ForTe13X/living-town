@@ -1979,4 +1979,40 @@ mod tests {
         );
         assert!(resolved_arid.is_some());
     }
+
+    #[test]
+    fn world_gastronomy_v28_extension_pack_loads_and_resolves_all_new_tiers_and_themes() {
+        let pack_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/worldgen/extension_packs_v28");
+        let reg = VariantRegistry::load_with_extension_dirs(&[pack_root.as_path()])
+            .expect("world_gastronomy_v28 pack must deserialize and validate cleanly");
+        assert!(reg.packs().iter().any(|p| p.pack_id == "world.gastronomy_culture_v28"));
+        for tid in [
+            "cafe.micro_roastery",
+            "nightlife.vinyl_listening_lounge",
+            "dining.culinary_atelier",
+        ] {
+            assert!(reg.tier(tid).is_some(), "missing tier {tid}");
+        }
+        for thid in [
+            "theme.oaxaca_mole_cantina",
+            "theme.kyoto_kaiseki_pavilion",
+            "theme.levantine_wood_oven",
+            "theme.peruvian_cevicheria",
+            "theme.alpine_heritage_inn",
+            "theme.nordic_fermentation_lab",
+            "theme.midnight_vinyl_salon",
+        ] {
+            assert!(reg.theme(thid).is_some(), "missing theme {thid}");
+        }
+        let cafe_site = reg.resolve_for_site(
+            42,
+            Point::new(88, 64),
+            BuildingTypology::CafeBakery,
+            TransectZone::T5UrbanCenter,
+            EconomicBase::MetropolitanHub,
+            1,
+        );
+        assert!(cafe_site.is_some());
+    }
 }

@@ -53,6 +53,32 @@ impl MaterialExtension for FacadeGlassExt {
 
 pub(crate) type FacadeGlassMaterial = ExtendedMaterial<StandardMaterial, FacadeGlassExt>;
 
+#[derive(ShaderType, Clone, Debug)]
+pub(crate) struct ParallaxCityFacadeParams {
+    /// Matched L1/L3 room wall color (linear RGB) + occupancy warmth in `.w`.
+    pub interior_rgba: Vec4,
+    /// `.x` = room depth, `.y` = mullion style (`1`=Haussmann, `2`=Machiya),
+    /// `.z` = Bayer `4×4` L1->L2 dither fade `[0..1]`, `.w` = warm night glow.
+    pub room_params: Vec4,
+    /// `.rgb` = twilight/sky Fresnel tint, `.w` = Fresnel `F0` (`0.04..0.12`).
+    pub sky_fresnel: Vec4,
+}
+
+#[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
+pub(crate) struct ParallaxCityFacadeExt {
+    #[uniform(100)]
+    pub vs1: ParallaxCityFacadeParams,
+}
+
+impl MaterialExtension for ParallaxCityFacadeExt {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/parallax_city_facade.wesl".into()
+    }
+}
+
+pub(crate) type ParallaxCityFacadeMaterial =
+    ExtendedMaterial<StandardMaterial, ParallaxCityFacadeExt>;
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Surface {
     Asphalt,

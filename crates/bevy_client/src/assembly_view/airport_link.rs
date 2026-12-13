@@ -322,11 +322,11 @@ fn draw_stop(geom: &mut ChunkGeometry, stop: &AirportLinkStop, origin: Point, co
         for row in [-0.15, 0., 0.15] {
             for column in -4..=4 {
                 let stud = strip + right * row + along * (column as f32 * 0.10) + Vec3::Y * 0.010;
-                geom.decor.box_at(
+                geom.decor.surface_box(
                     stud,
                     Vec3::new(0.040, 0.019, 0.040),
                     color([0.96, 0.78, 0.31], 1.),
-                );
+                 Surface::Concrete,);
             }
         }
     }
@@ -337,18 +337,18 @@ fn draw_stop(geom: &mut ChunkGeometry, stop: &AirportLinkStop, origin: Point, co
         } else {
             Vec3::new(0.63, 0.40, 0.10)
         };
-        geom.decor.box_at(
+        geom.decor.surface_box(
             at + Vec3::Y * 1.02,
             Vec3::new(0.08, 2.04, 0.08),
             color([0.29, 0.33, 0.34], 1.),
-        );
+         Surface::Concrete,);
         geom.decor
             .box_at(at + Vec3::Y * 1.91, length, color(BLUE, 1.));
-        geom.decor.box_at(
+        geom.decor.surface_box(
             at + Vec3::Y * 1.76,
             Vec3::new(length.x + 0.004, 0.055, length.z + 0.004),
             color(AMBER, 1.),
-        );
+         Surface::Concrete,);
     }
     if let Some(shelter) = stop
         .shelter

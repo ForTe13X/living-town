@@ -108,8 +108,13 @@ pub(crate) mod outdoors;
 pub(crate) mod parking;
 pub(crate) mod postal;
 mod pottery;
+pub(crate) mod ambient_vfx;
+pub(crate) mod biopic_setpieces;
+pub(crate) mod cloth_sim;
 pub(crate) mod preserves_market;
 pub(crate) mod proc_interior;
+pub(crate) mod rue_de_seine;
+pub(crate) mod sku_atlas;
 pub(crate) mod public_venue;
 pub mod quality;
 mod r2_props;
@@ -127,6 +132,7 @@ mod room_floors;
 mod row_edges;
 mod shop_merchandise;
 pub(crate) mod shop_service;
+pub(crate) mod signage;
 mod site_frontage;
 #[cfg(feature = "solari")]
 pub mod solari;
@@ -711,6 +717,9 @@ pub(crate) fn install_room_view(app: &mut App) {
     }
     if !app.is_plugin_added::<MaterialPlugin<surfaces::FacadeGlassMaterial>>() {
         app.add_plugins(MaterialPlugin::<surfaces::FacadeGlassMaterial>::default());
+    }
+    if !app.is_plugin_added::<MaterialPlugin<surfaces::ParallaxCityFacadeMaterial>>() {
+        app.add_plugins(MaterialPlugin::<surfaces::ParallaxCityFacadeMaterial>::default());
     }
     app.add_systems(
         PostStartup,

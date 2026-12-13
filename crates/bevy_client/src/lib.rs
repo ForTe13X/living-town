@@ -10,6 +10,7 @@ pub mod adapter;
 pub mod assembly_view;
 pub mod audio;
 pub mod bank_service;
+pub mod city_block_indirect;
 pub mod clouds;
 pub mod construction;
 pub mod corrugated;
@@ -42,6 +43,7 @@ pub mod site_observation;
 pub mod streaming;
 pub mod stretcher;
 pub mod television;
+pub mod trajectory_hud;
 
 #[cfg(feature = "demos")]
 pub mod cellar_demo;
@@ -391,9 +393,16 @@ impl Plugin for ClientPlugins {
                 clouds::CloudsPlugin,
                 hero_v2_showcase::HeroV2ShowcasePlugin,
                 assembly_view::proc_interior::ProcInteriorShowcasePlugin,
+                assembly_view::signage::DiegeticSignagePlugin,
+                assembly_view::ambient_vfx::AmbientVfxPlugin,
+                assembly_view::cloth_sim::ClothSimPlugin,
+            ))
+            .add_plugins((
+                city_block_indirect::CityBlockIndirectPlugin::default(),
                 HudPlugin {
                     hidden: self.hide_hud,
                 },
+                trajectory_hud::TrajectoryHudPlugin,
                 region_map_ui::RegionMapPlugin,
                 AudioPlugin {
                     enable_sound_bank: self.enable_sound_bank,
@@ -2591,6 +2600,8 @@ pub struct Options {
     pub(crate) record_rate: Option<native_movie::FrameRate>,
     pub capture_fixed: bool,
     pub hide_hud: bool,
+    pub trajectory_hud: bool,
+    pub trajectory_spotlight: usize,
     pub hero_v2_clip: Option<usize>,
     pub overview: bool,
     pub exterior: bool,
@@ -2722,6 +2733,8 @@ impl Options {
             record_rate: None,
             capture_fixed: false,
             hide_hud: false,
+            trajectory_hud: false,
+            trajectory_spotlight: 0,
             hero_v2_clip: None,
             overview: false,
             exterior: false,
@@ -2842,6 +2855,16 @@ impl Options {
                     options.capture = iter.next().ok_or("--capture requires a path")?.into()
                 }
                 "--hide-hud" => options.hide_hud = true,
+                "--trajectory-hud" => {
+                    options.trajectory_hud = true;
+                    if let Some(next) = iter.peek()
+                        && !next.starts_with('-')
+                        && let Ok(idx) = next.parse::<usize>()
+                    {
+                        let _ = iter.next();
+                        options.trajectory_spotlight = idx % 12;
+                    }
+                }
                 "--hero-v2" => {
                     let clip = if let Some(next) = iter.peek()
                         && !next.starts_with('-')
@@ -4124,7 +4147,10 @@ pub fn run_sandbox(options: Options) -> AppExit {
         app.insert_resource(capture);
         if options.capture_fixed {
             app.add_plugins(native_movie::CaptureTracePlugin)
-                .add_systems(First, native_movie::fixed::advance);
+                .add_systems(
+                    First,
+                    native_movie::fixed::advance.before(bevy::time::TimeSystems),
+                );
         }
         app.add_systems(Last, native_movie::capture_frame);
         Some(output)
@@ -4238,6 +4264,10 @@ pub fn run_sandbox(options: Options) -> AppExit {
     app.insert_resource(region_map_ui::RegionMapLaunch {
         open_on_start: options.region_map,
         zoom_tier: options.map_zoom,
+    });
+    app.insert_resource(trajectory_hud::TrajectoryHudLaunch {
+        open_on_start: options.trajectory_hud,
+        initial_spotlight: options.trajectory_spotlight,
     });
     app.add_plugins(ClientPlugins {
         open_inventory,
@@ -6625,14 +6655,16 @@ pub fn follow_explorer(
         }
         if expedition.is_archviz() {
             let pose = archviz_camera_pose(&expedition, cam_anchor);
-            let archviz_smooth = (time.delta_secs() * 3.2).clamp(0.02, 0.25);
-            transform.translation = if fixed_photo || expedition.camera_snap {
+            let archviz_smooth = (time.delta_secs() * 4.0).clamp(0.02, 0.30);
+            // Under deterministic `--capture-fixed` or smooth orbit, apply the exact smoothstep
+            // camera pose directly so orbit motion has zero lag jitter or variable-dt wobble.
+            let direct_pose = fixed_photo || expedition.camera_snap || orbiting;
+            transform.translation = if direct_pose {
                 pose.translation
             } else {
                 (transform.translation + origin_shift).lerp(pose.translation, archviz_smooth)
             };
-            transform.rotation = if fixed_photo
-                || expedition.camera_snap
+            transform.rotation = if direct_pose
                 || transform.rotation.dot(pose.rotation).abs() >= 0.999999
             {
                 pose.rotation
@@ -6645,13 +6677,13 @@ pub fn follow_explorer(
                     if (persp.fov - desired_fov).abs() > 1e-4 {
                         persp.fov = desired_fov;
                     }
-                    persp.near = 0.10;
+                    persp.near = 0.20;
                     persp.far = 16_000.0;
                 }
                 other => {
                     *other = Projection::Perspective(PerspectiveProjection {
                         fov: desired_fov,
-                        near: 0.10,
+                        near: 0.20,
                         far: 16_000.0,
                         ..default()
                     });

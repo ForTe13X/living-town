@@ -112,20 +112,20 @@ pub(super) fn collection_paving(
     };
     let paint = color([0.79, 0.63, 0.26], 1.);
     for x in [-0.48, 0.48] {
-        geom.decor.oriented_box(
+        geom.decor.surface_oriented_box(
             pose.transform_point(Vec3::new(x, 0.002, -0.034)),
             Vec3::new(0.018, 0.004, 0.82),
             pose.rotation,
             paint,
-        );
+         Surface::Concrete,);
     }
     for x in [-half_width, half_width] {
-        geom.decor.oriented_box(
+        geom.decor.surface_oriented_box(
             pose.transform_point(Vec3::new(x, 0.023, 0.458)),
             Vec3::new(0.092, 0.046, 0.051),
             pose.rotation,
             color([0.20, 0.21, 0.18], 1.),
-        );
+         Surface::Concrete,);
     }
     geom.outdoor_imports.push(ImportedFixture { path, pose });
 }

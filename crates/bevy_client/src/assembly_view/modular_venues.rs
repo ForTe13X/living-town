@@ -156,7 +156,7 @@ impl Pen<'_> {
             };
             self.mesh.surface_box(center, size, tint, surface);
         } else {
-            self.mesh.box_at(center, size, tint);
+            self.mesh.surface_box(center, size, tint, Surface::Concrete);
         }
     }
 
@@ -435,12 +435,12 @@ impl Pen<'_> {
                 color([0.36, 0.63, 0.33], 1.0),
             ),
         ] {
-            self.mesh.oriented_box(
+            self.mesh.surface_oriented_box(
                 self.base + Vec3::new(x + ox * r, y0 + ph + h * oy, z + oz * r),
                 Vec3::new(r * sx, h * sy, r * sx * 0.92),
                 Quat::from_rotation_y(yaw),
                 c,
-            );
+             Surface::Concrete,);
         }
     }
 
@@ -639,26 +639,77 @@ impl Pen<'_> {
     fn fascia_sign(&mut self, w: f32, d: f32, y: f32, theme: &ThemeSpec) {
         let bg = rgb(theme.palette.sign_bg);
         let ink = rgb(theme.palette.sign_ink);
-        let sx0 = (w * 0.17).max(1.2);
-        let sx1 = w - sx0;
-        self.rect(-0.08, w + 0.08, y, y + 0.62, d - 0.02, d + 0.16, bg);
-        self.rect(sx0, sx1, y + 0.08, y + 0.54, d + 0.15, d + 0.20, ink);
-        self.rect(
-            sx0 + 0.08,
-            sx1 - 0.08,
-            y + 0.14,
-            y + 0.48,
-            d + 0.18,
-            d + 0.22,
-            bg,
-        );
-        let glyphs = (((sx1 - sx0) - 1.2) / 0.66).round().clamp(5.0, 14.0) as usize;
-        let span = (sx1 - sx0) - 1.4;
-        for i in 0..glyphs {
-            let gx = sx0 + 0.70 + i as f32 * (span / glyphs as f32);
-            let gw = (span / glyphs as f32) * 0.56;
-            self.rect(gx, gx + gw, y + 0.25, y + 0.36, d + 0.21, d + 0.24, ink);
+        let sx0 = (w * 0.14).max(1.0);
+        let sx1 = (w - sx0).max(sx0 + 1.8);
+        self.rect(-0.08, w + 0.08, y, y + 0.66, d - 0.02, d + 0.16, bg);
+        self.rect(sx0, sx1, y + 0.06, y + 0.60, d + 0.15, d + 0.21, ink);
+        let sign_w = (sx1 - sx0 - 0.14).max(1.4);
+        let sign_h = 0.50;
+        let bg_u8 = [
+            (theme.palette.sign_bg.0 * 255.0).clamp(0.0, 255.0) as u8,
+            (theme.palette.sign_bg.1 * 255.0).clamp(0.0, 255.0) as u8,
+            (theme.palette.sign_bg.2 * 255.0).clamp(0.0, 255.0) as u8,
+        ];
+        let ink_u8 = [
+            (theme.palette.sign_ink.0 * 255.0).clamp(0.0, 255.0) as u8,
+            (theme.palette.sign_ink.1 * 255.0).clamp(0.0, 255.0) as u8,
+            (theme.palette.sign_ink.2 * 255.0).clamp(0.0, 255.0) as u8,
+        ];
+        let mut lines = vec![theme.display_name.to_ascii_uppercase()];
+        if !theme.menu_tags.is_empty() {
+            let sub = theme
+                .menu_tags
+                .iter()
+                .take(3)
+                .map(|s| s.replace('_', " ").to_ascii_uppercase())
+                .collect::<Vec<_>>()
+                .join(" - ");
+            lines.push(sub);
         }
+        let pos = self.pt(Vec3::new((sx0 + sx1) * 0.5, y + 0.33, d + 0.235));
+        self.mesh.add_sign(super::signage::DiegeticSign::new(
+            pos,
+            facing_quat(self.facing),
+            sign_w,
+            sign_h,
+            super::signage::SignStyle::EnamelShopfront {
+                bg: bg_u8,
+                ink: ink_u8,
+            },
+            lines.clone(),
+        ));
+        // If this venue projects a Porte-Cochere / CanopyMarquee over the ground fascia,
+        // mount a crisp matching sign right on the outer front face of the canopy too!
+        if matches!(theme.awning, AwningStyle::CanopyMarquee) {
+            let canopy_pos = self.pt(Vec3::new(w * 0.5, y + 0.16, d + 3.24));
+            self.mesh.add_sign(super::signage::DiegeticSign::new(
+                canopy_pos,
+                facing_quat(self.facing),
+                (w * 0.38).clamp(3.2, 5.4),
+                0.56,
+                super::signage::SignStyle::EnamelShopfront {
+                    bg: bg_u8,
+                    ink: ink_u8,
+                },
+                lines,
+            ));
+        }
+        // Eye-level sidewalk menu / heritage brass entrance plaque beside front door!
+        let plaque_pos = self.pt(Vec3::new((w * 0.5 + 1.38).min(w - 0.65), 1.48, d + 0.12));
+        let mut plaque_lines = vec![theme.display_name.to_ascii_uppercase()];
+        if let Some(first) = theme.menu_tags.first() {
+            plaque_lines.push(first.replace('_', " ").to_ascii_uppercase());
+        } else {
+            plaque_lines.push("OPEN DAILY".to_string());
+        }
+        self.mesh.add_sign(super::signage::DiegeticSign::new(
+            plaque_pos,
+            facing_quat(self.facing),
+            0.78,
+            0.52,
+            super::signage::SignStyle::BrushedBrass,
+            plaque_lines,
+        ));
     }
 
     fn front_windows_and_door(&mut self, w: f32, d: f32, y0: f32, y1: f32, theme: &ThemeSpec) {
@@ -2392,12 +2443,12 @@ fn build_cutaway_interior(
                     p.rect(lx - 0.06, lx + 0.06, 0.46, 1.00, lz - 0.06, lz + 0.06, iron);
                 }
                 // Angled propped piano lid.
-                p.mesh.oriented_box(
+                p.mesh.surface_oriented_box(
                     base + Vec3::new(1.88, 1.62, 6.05),
                     Vec3::new(1.65, 0.06, 1.72),
                     Quat::from_rotation_z(0.38),
                     iron,
-                );
+                 Surface::Sheet,);
                 p.rect(3.55, 3.63, 0.46, 1.92, 7.65, 7.73, glow);
                 p.rect(3.48, 3.70, 1.90, 2.04, 7.58, 7.80, marble);
             }

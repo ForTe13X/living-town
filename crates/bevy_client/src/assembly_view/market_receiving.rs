@@ -101,12 +101,12 @@ impl<'a> ChunkReceiving<'a> {
         } {
             let turn = facing(station.facing);
             if lod == Lod::Far {
-                geom.decor.oriented_box(
+                geom.decor.surface_oriented_box(
                     deck + Vec3::Y * 0.41,
                     Vec3::new(0.92, 0.82, 0.68),
                     turn,
                     color(tint, 0.66),
-                );
+                 Surface::Concrete,);
             } else {
                 geom.outdoor_stock.push(outdoor_worktop::Worktop {
                     point,
@@ -121,12 +121,12 @@ impl<'a> ChunkReceiving<'a> {
         {
             let turn = facing(wash.facing);
             if lod == Lod::Far {
-                geom.decor.oriented_box(
+                geom.decor.surface_oriented_box(
                     deck + Vec3::Y * 0.58,
                     Vec3::new(0.79, 1.16, 0.63),
                     turn,
                     color(BLUE, 0.82),
-                );
+                 Surface::Concrete,);
             } else {
                 geom.outdoor_imports.push(ImportedFixture {
                     path: "kits/models/market163-staff-wash.glb",
@@ -310,17 +310,17 @@ fn shell(
     }
     let length = hi.x - lo.x;
     let center = lo.x.midpoint(hi.x);
-    upper.box_at(
+    upper.surface_box(
         Vec3::new(center, y + height + 0.02, ridge_z),
         Vec3::new(length, 0.059, 0.137),
         color(CREAM, 0.86),
-    );
+     Surface::UpperLimewash,);
     for z in [lo.z, hi.z] {
-        upper.box_at(
+        upper.surface_box(
             Vec3::new(center, y - 0.08, z),
             Vec3::new(length, 0.15, 0.12),
             painted,
-        );
+         Surface::Concrete,);
     }
     for (x, normal) in [(lo.x + 0.18, false), (hi.x - 0.18, true)] {
         let west = Vec3::new(x, y - 0.15, lo.z + 0.18);
@@ -368,18 +368,18 @@ fn wall(base: &mut Batch, upper: &mut Batch, panel: WallPanel, detailed: bool) {
     } else {
         [0.48, 0.45, 0.38]
     };
-    base.oriented_box(
+    base.surface_oriented_box(
         at + Vec3::Y * (PLINTH * 0.5),
         Vec3::new(0.22, PLINTH, length),
         turn,
         color(masonry, 0.95),
-    );
-    upper.oriented_box(
+     Surface::Brick,);
+    upper.surface_oriented_box(
         at + Vec3::Y * ((PLINTH + EAVE) * 0.5),
         Vec3::new(0.18, EAVE - PLINTH, length),
         turn,
         color(band, 0.91),
-    );
+     Surface::Concrete,);
     for side in [-1., 1.] {
         let p = |y, z| at + turn * Vec3::new(side * 0.091, y, z * side * length);
         if detailed {
@@ -394,12 +394,12 @@ fn wall(base: &mut Batch, upper: &mut Batch, panel: WallPanel, detailed: bool) {
             );
         }
         for y in [PLINTH + 0.02, EAVE - 0.07] {
-            upper.oriented_box(
+            upper.surface_oriented_box(
                 at + turn * Vec3::new(side * 0.106, y, 0.),
                 Vec3::new(0.05, 0.09, length),
                 turn,
                 color(GREEN, 0.87),
-            );
+             Surface::Concrete,);
         }
     }
 }
@@ -411,36 +411,36 @@ fn doorway(mesh: &mut Batch, at: Vec3, site: &MarketReceiving, square: Point, lo
         GREEN
     };
     for z in [-0.47, 0.47] {
-        mesh.box_at(
+        mesh.surface_box(
             at + Vec3::new(0., 1.12, z),
             Vec3::new(0.23, 2.24, 0.075),
             color(trim, 0.84),
-        );
+         Surface::Concrete,);
     }
-    mesh.box_at(
+    mesh.surface_box(
         at + Vec3::Y * 2.28,
         Vec3::new(0.23, 0.20, 1.0),
         color(trim, 0.94),
-    );
-    mesh.box_at(
+     Surface::Concrete,);
+    mesh.surface_box(
         at + Vec3::Y * ((2.38 + EAVE) * 0.5),
         Vec3::new(0.18, EAVE - 2.38, 1.0),
         color(CREAM, 0.88),
-    );
+     Surface::UpperLimewash,);
     if site.cooler_door == Some(square) {
         let edge = if site.cart_door.x > square.x { -1. } else { 1. };
         let panel = at + Vec3::new(edge * 0.13, 1.16, 1.02);
-        mesh.box_at(panel, Vec3::new(0.12, 2.27, 1.04), color(BLUE, 0.96));
-        mesh.box_at(
+        mesh.surface_box(panel, Vec3::new(0.12, 2.27, 1.04), color(BLUE, 0.96), Surface::Concrete);
+        mesh.surface_box(
             panel + Vec3::new(edge * 0.071, 0.05, -0.39),
             Vec3::new(0.056, 0.24, 0.045),
             color(GREEN, 0.82),
-        );
-        mesh.box_at(
+         Surface::Concrete,);
+        mesh.surface_box(
             at + Vec3::new(edge * 0.12, 2.39, 0.52),
             Vec3::new(0.16, 0.08, 2.1),
             color(GREEN, 0.92),
-        );
+         Surface::Concrete,);
     }
 
     if lod != Lod::Far && square == site.dock_door {
@@ -451,12 +451,12 @@ fn doorway(mesh: &mut Batch, at: Vec3, site: &MarketReceiving, square: Point, lo
             base: at + Vec3::new(out * 0.15, 2.57, 0.),
             rotation: turn,
         };
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             face.base,
             Vec3::new(1.20, 0.32, 0.08),
             turn,
             color(GREEN, 0.91),
-        );
+         Surface::Concrete,);
         work_block::lettering::letters(
             mesh,
             &face,

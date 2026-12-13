@@ -422,11 +422,11 @@ fn boarding_marker() -> Mesh {
     for x in [-0.15, -0.05, 0.05, 0.15] {
         for sign in [-1., 1.] {
             for z in [0.049, 0.15, 0.25, 0.35] {
-                marker.box_at(
+                marker.surface_box(
                     at + Vec3::new(x, 0.007, sign * z),
                     Vec3::new(0.038, 0.014, 0.038),
                     color([0.85, 0.61, 0.25], 1.),
-                );
+                 Surface::Concrete,);
             }
         }
     }

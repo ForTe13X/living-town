@@ -1,5 +1,5 @@
 //! Barn shells, working gates, and hog poses on the ordinary livestock plan.
-use super::{cladding::Cladding, *};
+use super::{Surface, cladding::Cladding, *};
 use crate::Expedition;
 use sandbox_world::{
     fauna::{AnimalActivity, AnimalSpecies},

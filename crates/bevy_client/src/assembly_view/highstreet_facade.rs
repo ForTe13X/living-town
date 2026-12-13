@@ -91,12 +91,12 @@ pub(super) fn compact_lobby_entry(
     let exterior = face.outward_detail(exterior);
     entry.draw_with_skin(exterior, HEAD, lod, door);
     let backing = color([0.62, 0.58, 0.49], 0.94);
-    exterior.oriented_box(
+    exterior.surface_oriented_box(
         face.base + face.rotation * Vec3::new(0., (HEAD + height) * 0.5, -0.278),
         Vec3::new(1., height - HEAD, 0.432),
         face.rotation,
         backing,
-    );
+     Surface::Concrete,);
 
     let detail = exterior;
     let cream = color([0.88, 0.83, 0.71], 1.0);
@@ -149,12 +149,12 @@ pub(super) fn compact_lobby_entry(
         }
     }
     let fixture = |b: &mut Batch, center, size, tint| {
-        b.oriented_box(
+        b.surface_oriented_box(
             face.base + face.rotation * center,
             size,
             face.rotation,
             tint,
-        );
+         Surface::Concrete,);
     };
     let enamel = color([0.14, 0.25, 0.23], 1.0);
     let plate = Vec3::new(0., 2.245, -0.521);

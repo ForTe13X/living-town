@@ -1,3 +1,4 @@
+use crate::assembly_view::Surface as PbrSurface;
 use super::*;
 use sandbox_world::stock::{ItemKind, ItemStack, StockContainer};
 
@@ -181,12 +182,12 @@ impl Furnishings<'_> {
 fn carrier(mesh: &mut Batch, at: ModelPlacement, room: RoomKind, style: &Style) {
     let size = Vec3::from_array(style.size) * at.scale;
     let mut block = |x, y, z, w, h, d, tint| {
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             at.origin + at.rotation * (Vec3::new(x, y, z) * size),
             Vec3::new(w, h, d) * size,
             at.rotation,
             tint,
-        );
+         PbrSurface::Concrete,);
     };
     let industrial = matches!(
         room,
@@ -293,27 +294,27 @@ impl Tray {
     fn draw(self, mesh: &mut Batch, label: bool) {
         let p = self.top;
         let (w, d) = (self.width, self.depth);
-        mesh.box_at(p - Vec3::Y * 0.014, Vec3::new(w, 0.028, d), ink(WOOD));
+        mesh.surface_box(p - Vec3::Y * 0.014, Vec3::new(w, 0.028, d), ink(WOOD), PbrSurface::Oak);
         for sign in [-1., 1.] {
-            mesh.box_at(
+            mesh.surface_box(
                 p + Vec3::new(sign * (w - 0.017) * 0.5, 0.02, 0.),
                 Vec3::new(0.017, 0.06, d),
                 ink(EDGE),
-            );
-            mesh.box_at(
+             PbrSurface::Concrete,);
+            mesh.surface_box(
                 p + Vec3::new(0., 0.01, sign * (d - 0.017) * 0.5),
                 Vec3::new(w, 0.045, 0.017),
                 ink(EDGE),
-            );
+             PbrSurface::Concrete,);
         }
         if label {
             let card = p + Vec3::new(-w * 0.28, -0.014, -d * 0.5 - 0.008);
-            mesh.box_at(card, Vec3::new(0.105, 0.056, 0.011), ink(PAPER));
-            mesh.box_at(
+            mesh.surface_box(card, Vec3::new(0.105, 0.056, 0.011), ink(PAPER), PbrSurface::Concrete);
+            mesh.surface_box(
                 card + Vec3::new(-0.012, 0., -0.007),
                 Vec3::new(0.040, 0.007, 0.004),
                 ink(STEEL),
-            );
+             PbrSurface::Sheet,);
         }
     }
 }
@@ -572,7 +573,7 @@ pub(in crate::assembly_view) fn display_with_tray(
             appliance_height.map_or((1.22, 0.32, 0.82, 0.26), |h| (h + 0.028, 0., 0.76, 0.44));
         for x in [-1., 1.] {
             for side in [-1., 1.] {
-                mesh.box_at(
+                mesh.surface_box(
                     Vec3::new(
                         x * (width * 0.5 - 0.018),
                         y * 0.5,
@@ -580,7 +581,7 @@ pub(in crate::assembly_view) fn display_with_tray(
                     ),
                     Vec3::new(0.031, y - 0.022, 0.031),
                     ink(STEEL),
-                );
+                 PbrSurface::Sheet,);
             }
         }
         trays.push(tray(y, z, width, depth));
@@ -692,16 +693,16 @@ pub(in crate::assembly_view) fn display_with_tray(
                 } else {
                     ([137, 91, 59], [111, 65, 45])
                 };
-                mesh.box_at(
+                mesh.surface_box(
                     p + Vec3::Y * (0.041 * footprint),
                     Vec3::new(0.91, 0.082, 0.32) * footprint,
                     ink(wood),
-                );
-                mesh.box_at(
+                 PbrSurface::Oak,);
+                mesh.surface_box(
                     p + Vec3::new(0.018, 0.083, -0.058) * footprint,
                     Vec3::new(0.79, 0.004, 0.018) * footprint,
                     ink(grain),
-                );
+                 PbrSurface::Concrete,);
             } else {
                 item(
                     if stack.item == ItemKind::Cloth {
@@ -760,28 +761,28 @@ fn home_bookcase(bin: &StockContainer) -> (Batch, Batch, Vec3) {
                     [83, 79, 104],
                     [124, 123, 79],
                 ];
-                mesh.box_at(
+                mesh.surface_box(
                     center + Vec3::Y * (h / 2.),
                     Vec3::new(w, h, d),
                     ink(cloth[n % cloth.len()]),
-                );
-                mesh.box_at(
+                 PbrSurface::Concrete,);
+                mesh.surface_box(
                     center + Vec3::new(0., h - 0.005, 0.004),
                     Vec3::new(w - 0.011, 0.012, d - 0.018),
                     ink(PAPER),
-                );
+                 PbrSurface::Concrete,);
                 let front = -d * 0.5 - 0.002;
-                mesh.box_at(
+                mesh.surface_box(
                     center + Vec3::new(0., h * 0.57, front),
                     Vec3::new(w * 0.74, 0.034, 0.005),
                     ink([211, 198, 164]),
-                );
+                 PbrSurface::Concrete,);
                 for y in [0.027, h - 0.038] {
-                    mesh.box_at(
+                    mesh.surface_box(
                         center + Vec3::new(0., y, front),
                         Vec3::new(w * 0.83, 0.006, 0.004),
                         ink([177, 145, 83]),
-                    );
+                     PbrSurface::Concrete,);
                 }
             } else {
                 bank_item(&mut mesh, stack.item, center, 0.08, n);
@@ -808,27 +809,27 @@ fn bank_records(bin: &StockContainer) -> (Batch, Batch, Vec3) {
                 // keep the spines readable from the clerk's aisle at normal zoom.
                 let swatch = [[94, 60, 57], [58, 76, 81], [94, 90, 65], [77, 88, 72]][n % 4];
                 let h = 0.266 + (n % 3) as f32 * 0.014;
-                mesh.box_at(
+                mesh.surface_box(
                     p + Vec3::Y * (h / 2.),
                     Vec3::new(0.068, h, 0.221),
                     ink(swatch),
-                );
-                mesh.box_at(
+                 PbrSurface::Concrete,);
+                mesh.surface_box(
                     p + Vec3::new(0., h - 0.008, 0.007),
                     Vec3::new(0.053, 0.014, 0.186),
                     ink(PAPER),
-                );
-                mesh.box_at(
+                 PbrSurface::Concrete,);
+                mesh.surface_box(
                     p + Vec3::new(0., h * 0.64, -0.113),
                     Vec3::new(0.049, 0.048, 0.004),
                     ink([219, 207, 170]),
-                );
+                 PbrSurface::Concrete,);
                 for y in [0.042, h - 0.051] {
-                    mesh.box_at(
+                    mesh.surface_box(
                         p + Vec3::new(0., y, -0.113),
                         Vec3::new(0.061, 0.006, 0.003),
                         ink([175, 150, 100]),
-                    );
+                     PbrSurface::Concrete,);
                 }
             } else {
                 bank_item(&mut mesh, stack.item, p, 0.085, n);
@@ -869,18 +870,18 @@ fn checkout_scale(mesh: &mut Batch, origin: Vec3) {
     for i in [1, 3, 5] {
         mesh.face([ring[0], ring[i], ring[i + 1], ring[i + 2]], ink(PAPER));
     }
-    mesh.oriented_box(
+    mesh.surface_oriented_box(
         dial + Vec3::new(0.013, 0.018, -0.021),
         Vec3::new(0.008, 0.059, 0.005),
         Quat::from_rotation_z(-0.5),
         ink([158, 63, 45]),
-    );
+     PbrSurface::Concrete,);
     for x in [-0.041, 0., 0.041] {
-        mesh.box_at(
+        mesh.surface_box(
             dial + Vec3::new(x, if x == 0. { 0.052 } else { 0.038 }, -0.021),
             Vec3::new(0.006, 0.009, 0.003),
             ink(STEEL),
-        );
+         PbrSurface::Sheet,);
     }
 }
 
@@ -888,16 +889,16 @@ fn checkout_scale(mesh: &mut Batch, origin: Vec3) {
 /// display. The small pitch leaves the illustrated face legible from above.
 pub(super) fn showcard(mesh: &mut Batch, base: Vec3) -> [Transform; 2] {
     for x in [-0.16, 0.16] {
-        mesh.box_at(
+        mesh.surface_box(
             base + Vec3::new(x, 0.016, 0.045),
             Vec3::new(0.03, 0.028, 0.12),
             ink(STEEL),
-        );
-        mesh.box_at(
+         PbrSurface::Sheet,);
+        mesh.surface_box(
             base + Vec3::new(x, -0.032, 0.097),
             Vec3::new(0.03, 0.092, 0.027),
             ink(STEEL),
-        );
+         PbrSurface::Sheet,);
     }
     let center = base + Vec3::new(0., -0.095, 0.095);
     let lean = 0.20_f32;
@@ -906,14 +907,14 @@ pub(super) fn showcard(mesh: &mut Batch, base: Vec3) -> [Transform; 2] {
         let turn = Quat::from_rotation_y(if i == 0 { std::f32::consts::PI } else { 0.0 })
             * Quat::from_rotation_x(-lean);
         let face = center + Vec3::Z * (sign * 0.036);
-        mesh.oriented_box(face, Vec3::new(0.502, 0.341, 0.014), turn, ink(WOOD));
+        mesh.surface_oriented_box(face, Vec3::new(0.502, 0.341, 0.014), turn, ink(WOOD), PbrSurface::Oak);
         Transform::from_translation(face + turn * Vec3::Z * 0.014).with_rotation(turn)
     })
 }
 
 pub(super) fn bank_item(mesh: &mut Batch, kind: ItemKind, p: Vec3, s: f32, ordinal: usize) {
     let block =
-        |m: &mut Batch, xyz: Vec3, size: Vec3, tone| m.box_at(p + xyz * s, size * s, ink(tone));
+        |m: &mut Batch, xyz: Vec3, size: Vec3, tone| m.surface_box(p + xyz * s, size * s, ink(tone), PbrSurface::Concrete);
     match kind {
         ItemKind::DepositSlip => {
             block(
@@ -991,7 +992,7 @@ pub(in crate::assembly_view) fn item(
         profile(mesh, Vec3::from_array(xyz), rows, ink(swatch));
     };
     let block = |m: &mut Batch, xyz: [f32; 3], dims: [f32; 3], swatch| {
-        m.box_at(Vec3::from_array(xyz), Vec3::from_array(dims), ink(swatch));
+        m.surface_box(Vec3::from_array(xyz), Vec3::from_array(dims), ink(swatch), PbrSurface::Concrete);
     };
     let sage = [92, 129, 99];
     let red = [177, 59, 40];
@@ -1182,12 +1183,12 @@ pub(in crate::assembly_view) fn item(
             ] {
                 let (a, b) = (Vec3::from_array(a), Vec3::from_array(b));
                 let edge = b - a;
-                mesh.oriented_box(
+                mesh.surface_oriented_box(
                     (a + b) * 0.5,
                     Vec3::new(0.063, edge.length() + 0.025, 0.088),
                     Quat::from_rotation_arc(Vec3::Y, edge.normalize()),
                     ink(glaze),
-                );
+                 PbrSurface::FacadeGlass,);
             }
         }
         Clay | WaterMeasure | UnfiredMug | Igniter | GlazedBowl | EarthenwareJug | CeramicPlate => {
@@ -1408,12 +1409,12 @@ pub(in crate::assembly_view) fn item(
                 [215, 145, 71],
             );
             for x in [-0.13, 0.10] {
-                mesh.oriented_box(
+                mesh.surface_oriented_box(
                     Vec3::new(x, 0.396, 0.),
                     Vec3::new(0.066, 0.015, 0.212),
                     Quat::from_rotation_y(-0.40),
                     ink([252, 212, 135]),
-                );
+                 PbrSurface::Concrete,);
             }
         }
         Apple => {
@@ -1431,12 +1432,12 @@ pub(in crate::assembly_view) fn item(
                 fruit,
             );
             block(mesh, [0., 0.64, 0.], [0.035, 0.19, 0.036], WOOD);
-            mesh.oriented_box(
+            mesh.surface_oriented_box(
                 Vec3::new(0.10, 0.66, 0.),
                 Vec3::new(0.18, 0.03, 0.071),
                 Quat::from_rotation_z(-0.32),
                 ink(sage),
-            );
+             PbrSurface::Concrete,);
         }
         Tea | Beans | Spool => {
             let (body, band) = match item {
@@ -1567,18 +1568,18 @@ pub(in crate::assembly_view) fn item(
                 ] {
                     let rotation = Quat::from_rotation_y(angle);
                     let center = Vec3::new(x, h + 0.038, z);
-                    mesh.oriented_box(
+                    mesh.surface_oriented_box(
                         center,
                         Vec3::new(0.048, 0.04, 0.275),
                         rotation,
                         ink([179, 188, 178]),
-                    );
-                    mesh.oriented_box(
+                     PbrSurface::Concrete,);
+                    mesh.surface_oriented_box(
                         center + rotation * Vec3::Z * 0.12,
                         Vec3::new(0.123, 0.056, 0.04),
                         rotation,
                         ink([202, 202, 183]),
-                    );
+                     PbrSurface::Concrete,);
                 }
                 block(
                     mesh,
@@ -1653,12 +1654,12 @@ pub(in crate::assembly_view) fn item(
             );
             block(mesh, [0.18, 0.07, 0.], [0.17, 0.14, 0.32], chrome);
             for (z, angle) in [(-0.128, -0.23), (0.128, 0.23)] {
-                mesh.oriented_box(
+                mesh.surface_oriented_box(
                     Vec3::new(0.307, 0.075, z),
                     Vec3::new(0.238, 0.14, 0.09),
                     Quat::from_rotation_y(angle),
                     ink(chrome),
-                );
+                 PbrSurface::Sheet,);
             }
             block(mesh, [0.144, 0.146, 0.], [0.062, 0.04, 0.19], STEEL);
         }

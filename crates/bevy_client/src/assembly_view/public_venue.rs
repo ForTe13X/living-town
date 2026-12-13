@@ -91,14 +91,14 @@ pub(super) fn fixture(
     }
     let rot = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(slot.facing));
     let mut block = |p: [f32; 3], dims: [f32; 3], rgb: [u8; 3]| {
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             origin + rot * Vec3::from_array(p),
             Vec3::from_array(dims),
             rot,
             Color::srgb_u8(rgb[0], rgb[1], rgb[2])
                 .to_linear()
                 .to_f32_array(),
-        )
+         Surface::Concrete,)
     };
     let walnut = [92, 63, 43];
     let brass = [182, 151, 93];

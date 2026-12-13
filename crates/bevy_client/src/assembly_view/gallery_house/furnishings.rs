@@ -225,11 +225,11 @@ pub(super) fn reading_chair(b: &mut Face, cloth: Tint) {
             let ring = |cx: f32, y: f32, cz: f32, r: f32| {
                 corners.map(|(dx, dz)| b.at + b.turn * Vec3::new(cx + dx * r, y, cz + dz * r))
             };
-            b.mesh.prism(
+            b.mesh.surface_prism(
                 ring(x * 0.35, 0., z * 0.345, 0.021),
                 ring(x * 0.293, 0.37, z * 0.25, 0.036),
                 oak,
-            );
+             Surface::Oak,);
         }
         b.block(
             [x * ARM_POST_OFFSET, 0.469, -0.18],

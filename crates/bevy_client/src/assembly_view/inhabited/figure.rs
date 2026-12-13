@@ -1223,8 +1223,9 @@ impl Person {
         let stride_length = if self.carrying.is_some() { 0.72 } else { 0.84 };
         self.phase += step * TAU / stride_length;
         let walking = distance > 0.008;
-        self.walk_blend +=
-            ((if walking { 1.0 } else { 0.0 }) - self.walk_blend).clamp(-dt * 5.0, dt * 5.0);
+        let walk_target = if walking { 1.0 } else { 0.0 };
+        let damp = 1.0 - (-8.5 * dt).exp();
+        self.walk_blend += (walk_target - self.walk_blend) * damp;
         let wanted = if walking && !self.seated && !self.reclining {
             delta.x.atan2(delta.z)
         } else {
@@ -1296,11 +1297,13 @@ impl Person {
             } else {
                 0.0
             };
-            let y = seat_drop + breath + if rest { -0.026 } else { swing.abs() * 0.05 };
+            let hip_bob = (1.0 - (2.0 * self.phase).cos()) * 0.5 * self.walk_blend * 0.028;
+            let y = seat_drop + breath + if rest { -0.026 } else { hip_bob };
             body.translation = self.position + Vec3::Y * y * self.height;
-            body.rotation = Quat::from_rotation_y(self.heading)
+            let yaw_counter = if rest { 0.0 } else { -swing * 0.065 };
+            body.rotation = Quat::from_rotation_y(self.heading + yaw_counter)
                 * Quat::from_rotation_x(lean + breath * 1.4)
-                * Quat::from_rotation_z(if rest { 0.06 } else { swing * 0.035 });
+                * Quat::from_rotation_z(if rest { 0.06 } else { swing * 0.032 });
             if let Some(cushion) = self.cushion {
                 let facing = Quat::from_rotation_y(self.heading);
                 let seated =

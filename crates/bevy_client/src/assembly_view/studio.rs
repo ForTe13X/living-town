@@ -95,31 +95,31 @@ impl StudioRoof {
                 continue;
             }
             let turn = super::Quat::from_rotation_y(-super::FRAC_PI_2 * index as f32);
-            mesh.oriented_box(
+            mesh.surface_oriented_box(
                 deck + turn * Vec3::new(0.0, 0.17, -0.44),
                 Vec3::new(1.0, 0.34, 0.12),
                 turn,
                 color([0.57, 0.50, 0.42], 1.0),
-            );
-            mesh.oriented_box(
+             Surface::Concrete,);
+            mesh.surface_oriented_box(
                 deck + turn * Vec3::new(0.0, 0.35, -0.44),
                 Vec3::new(1.0, 0.06, 0.17),
                 turn,
                 metal,
-            );
+             Surface::Sheet,);
         }
         if !head && self.vents.contains(&point) {
-            mesh.box_at(
+            mesh.surface_box(
                 deck + Vec3::Y * 0.065,
                 Vec3::new(0.60, 0.13, 0.57),
                 color(paint, 0.76),
-            );
-            mesh.box_at(deck + Vec3::Y * 0.28, Vec3::new(0.38, 0.40, 0.34), metal);
-            mesh.box_at(
+             Surface::Concrete,);
+            mesh.surface_box(deck + Vec3::Y * 0.28, Vec3::new(0.38, 0.40, 0.34), metal, Surface::Sheet);
+            mesh.surface_box(
                 deck + Vec3::Y * 0.51,
                 Vec3::new(0.52, 0.09, 0.48),
                 color([0.46, 0.53, 0.51], 1.0),
-            );
+             Surface::Concrete,);
         }
     }
 }
@@ -211,12 +211,12 @@ impl StudioSkin {
         if level == 0 && point == self.entrance {
             let tint = self.sash;
             let part = |mesh: &mut Batch, x, y, z, w, h, d| {
-                mesh.oriented_box(
+                mesh.surface_oriented_box(
                     face.base + face.rotation * Vec3::new(x, y, z),
                     Vec3::new(w, h, d),
                     face.rotation,
                     tint,
-                );
+                 Surface::Concrete,);
             };
             for x in [-0.456, 0.456] {
                 part(batch, x, 1.06, -0.47, 0.088, 2.12, 0.13);
@@ -237,18 +237,18 @@ impl StudioSkin {
                     0.0
                 });
             let hinge = face.base + face.rotation * Vec3::new(-0.40, 0.0, -0.47);
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 hinge + rotation * Vec3::new(0.40, 1.035, 0.0),
                 Vec3::new(0.80, 2.07, 0.06),
                 rotation,
                 self.sash,
-            );
-            batch.oriented_box(
+             Surface::Concrete,);
+            batch.surface_oriented_box(
                 hinge + rotation * Vec3::new(0.40, 1.46, -0.034),
                 Vec3::new(0.64, 0.84, 0.035),
                 rotation,
                 self.glass,
-            );
+             Surface::FacadeGlass,);
             return;
         }
         face.wall(batch, bottom, bottom + height, wall);
@@ -280,7 +280,7 @@ impl StudioSkin {
 
     pub(super) fn entrance(&self, batch: &mut Batch, face: &FacadeFace, height: f32) {
         let element = |batch: &mut Batch, at: Vec3, size, tint| {
-            batch.oriented_box(face.base + face.rotation * at, size, face.rotation, tint);
+            batch.surface_oriented_box(face.base + face.rotation * at, size, face.rotation, tint, Surface::Concrete);
         };
         element(
             batch,

@@ -7,7 +7,7 @@ use worldgen::{
     storeys::{FloorCellKind, FloorPlan},
 };
 
-use super::{
+use super::{Surface, 
     Batch, BuildingGeometry, BuildingPlan, CHUNK_SIZE, ChunkCoord, Entry, ExteriorLevels, FLOOR,
     FRAC_PI_2, FacadeFace, Feature, Kit, Lod, ModelPlacement, PAVEMENT_HEIGHT, Point, Role,
     RoomKind, SIDES, Sandbox, StoreyView, Tint, color, exterior_faces, fixture, fixture_role,
@@ -544,16 +544,16 @@ impl<'a> Mezzanine<'a> {
             // aisle cells retain their full walkable clearance. End the cap
             // below the walking surface so its top cannot flicker through it.
             let underside = self.rise - 0.04;
-            batch.box_at(
+            batch.surface_box(
                 base + Vec3::Y * (underside * 0.5),
                 Vec3::new(0.24, underside, 0.24),
                 tint,
-            );
-            batch.box_at(
+             Surface::Concrete,);
+            batch.surface_box(
                 base + Vec3::Y * (underside - 0.11),
                 Vec3::new(0.63, 0.22, 0.57),
                 tint,
-            );
+             Surface::Concrete,);
         }
     }
 }
@@ -717,12 +717,12 @@ impl Roof {
                 EstateBuildingKind::Office => x.rem_euclid(6) == 4 && z.rem_euclid(9) == 4,
             }
         {
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 at(0.0, 0.0) + Vec3::Y * 0.115,
                 Vec3::new(0.65, 0.23, 0.69),
                 rotation,
                 skin.trim,
-            );
+             Surface::Concrete,);
         }
     }
 }
@@ -875,29 +875,29 @@ impl ShellSkin {
 
     fn dock_header(&self, batch: &mut Batch, base: Vec3, side: usize) {
         let rotation = Quat::from_rotation_y(-FRAC_PI_2 * side as f32);
-        batch.oriented_box(
+        batch.surface_oriented_box(
             base + rotation * Vec3::new(0.0, self.height - 0.22, -0.55),
             Vec3::new(1.0, 0.35, 0.18),
             rotation,
             self.trim,
-        );
+         Surface::Concrete,);
     }
 
     fn entry_shelter(&self, batch: &mut Batch, base: Vec3, side: usize, lod: Lod) {
         let rotation = Quat::from_rotation_y(-FRAC_PI_2 * side as f32);
-        batch.oriented_box(
+        batch.surface_oriented_box(
             base + rotation * Vec3::new(0.0, self.height - 0.08, -0.68),
             Vec3::new(0.98, 0.12, 0.38),
             rotation,
             self.trim,
-        );
+         Surface::Concrete,);
         if lod == Lod::Near {
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 base + rotation * Vec3::new(0.0, self.height - 0.22, -0.60),
                 Vec3::new(0.24, 0.064, 0.12),
                 rotation,
                 color([0.82, 0.70, 0.46], 1.16),
-            );
+             Surface::Concrete,);
         }
     }
 
@@ -924,12 +924,12 @@ impl ShellSkin {
         kind: EstateBuildingKind,
     ) -> bool {
         let mut box_part = |x, y, z, width, height, depth, tint| {
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 placement.origin + placement.rotation * Vec3::new(x, y, z),
                 Vec3::new(width, height, depth),
                 placement.rotation,
                 tint,
-            );
+             Surface::Concrete,);
         };
         if kind != EstateBuildingKind::Office && placement.role == Role::Shelf {
             for x in [-0.38, 0.38] {

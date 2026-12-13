@@ -103,24 +103,24 @@ pub(super) fn paving(
                 let nx = p.x + (side.x * sign) as i32;
                 let ny = p.y + (side.z * sign) as i32;
                 if !(a.x..b.x).contains(&nx) || !(a.y..b.y).contains(&ny) {
-                    decor.oriented_box(
+                    decor.surface_oriented_box(
                         base + side * sign * 0.465 + Vec3::Y * 0.070,
                         Vec3::new(0.058, 0.008, 0.98),
                         turn,
                         color([0.86, 0.82, 0.65], 1.0),
-                    );
+                     Surface::Concrete,);
                 }
             }
             break;
         }
     } else if kind == MotelPaving::Walkway && (depth == -1 || depth == 18) {
         let out = if depth < 0 { -inward } else { inward };
-        decor.oriented_box(
+        decor.surface_oriented_box(
             base + out * 0.47 + Vec3::Y * 0.075,
             Vec3::new(0.99, 0.03, 0.054),
             turn,
             color([0.76, 0.72, 0.62], 1.0),
-        );
+         Surface::Concrete,);
     }
     true
 }
@@ -242,7 +242,7 @@ pub(super) fn draw(
             let face = base + out * (if outside { 0.495 } else { 0.46 });
             let rot = rotation(out);
             let panel = |mesh: &mut Batch, x, y, z, w, h, d, t| {
-                mesh.oriented_box(face + rot * Vec3::new(x, y, z), Vec3::new(w, h, d), rot, t)
+                mesh.surface_oriented_box(face + rot * Vec3::new(x, y, z), Vec3::new(w, h, d), rot, t, Surface::Concrete)
             };
             let door = matches!(edge.kind, FloorEdgeKind::Door { .. });
             if !door {
@@ -383,7 +383,7 @@ pub(super) fn draw(
 
         let rot = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(prop.facing));
         let block = |b: &mut Batch, x, y, z, w, h, d, t| {
-            b.oriented_box(base + rot * Vec3::new(x, y, z), Vec3::new(w, h, d), rot, t)
+            b.surface_oriented_box(base + rot * Vec3::new(x, y, z), Vec3::new(w, h, d), rot, t, Surface::Concrete)
         };
         if prop.role == PropRole::Cot {
             // All physical furniture remains on its authored obstacle square.
@@ -495,16 +495,16 @@ pub(super) fn draw(
             geo.exterior
                 .ground
                 .box_at(cap, Vec3::new(0.47, 0.09, 0.43), shade(dark, 1.14));
-            geo.exterior.ground.box_at(
+            geo.exterior.ground.surface_box(
                 cap + Vec3::Y * 0.15,
                 Vec3::new(0.18, 0.25, 0.18),
                 color([0.54, 0.60, 0.56], 1.0),
-            );
-            geo.exterior.ground.box_at(
+             Surface::Concrete,);
+            geo.exterior.ground.surface_box(
                 cap + Vec3::Y * 0.29,
                 Vec3::new(0.31, 0.06, 0.31),
                 color([0.62, 0.65, 0.60], 1.0),
-            );
+             Surface::Concrete,);
             block(&mut geo.interior, 0., 0.40, 0., 0.71, 0.80, 0.58, accent);
             block(
                 &mut geo.interior,
@@ -717,13 +717,13 @@ pub(crate) fn shadows(
 
 fn sign(mesh: &mut Batch, face: Vec3, rot: Quat, accent: Tint, dark: Tint) {
     let at = face + rot * Vec3::new(0., 3.17, -0.32);
-    mesh.oriented_box(at, Vec3::new(3.9, 0.85, 0.16), rot, dark);
-    mesh.oriented_box(
+    mesh.surface_oriented_box(at, Vec3::new(3.9, 0.85, 0.16), rot, dark, Surface::Concrete);
+    mesh.surface_oriented_box(
         at + rot * Vec3::new(0., 0., -0.09),
         Vec3::new(3.78, 0.73, 0.04),
         rot,
         accent,
-    );
+     Surface::Concrete,);
     // Original five-letter channel sign, laid out on the actual lobby fascia.
     let glyphs = [
         [0b101, 0b111, 0b101, 0b101, 0b101],
@@ -737,7 +737,7 @@ fn sign(mesh: &mut Batch, face: Vec3, rot: Quat, accent: Tint, dark: Tint) {
             for x in 0..3 {
                 if (row >> (2 - x)) & 1 == 1 {
                     let col = i * 4 + x;
-                    mesh.oriented_box(
+                    mesh.surface_oriented_box(
                         at + rot
                             * Vec3::new(
                                 (9.0 - col as f32) * 0.147,
@@ -747,7 +747,7 @@ fn sign(mesh: &mut Batch, face: Vec3, rot: Quat, accent: Tint, dark: Tint) {
                         Vec3::new(0.15, 0.12, 0.045),
                         rot,
                         color([0.99, 0.92, 0.63], 1.0),
-                    );
+                     Surface::Concrete,);
                 }
             }
         }

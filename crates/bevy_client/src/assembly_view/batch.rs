@@ -25,6 +25,7 @@ pub(in crate::assembly_view) struct Batch {
     pub(in crate::assembly_view) upper_drapes: Vec<super::upper_windows::StreetDrapes>,
     pub(in crate::assembly_view) facade_fittings: Vec<super::highstreet_facade::Mount>,
     pub(in crate::assembly_view) imported_fittings: Vec<ImportedFixture>,
+    pub(in crate::assembly_view) diegetic_signs: Vec<super::signage::DiegeticSign>,
     pub(in crate::assembly_view) exterior_details: std::collections::BTreeMap<usize, Batch>,
     pub(in crate::assembly_view) surface_quads: Vec<(usize, Surface)>,
     pub(in crate::assembly_view) surface_projections:
@@ -213,12 +214,17 @@ impl Batch {
                 .is_some_and(|v| !v.is_empty())
     }
 
+    pub(super) fn add_sign(&mut self, sign: super::signage::DiegeticSign) {
+        self.diegetic_signs.push(sign);
+    }
+
     pub(super) fn has_any_content(&self) -> bool {
         self.has_geometry()
             || !self.exterior_details.is_empty()
             || !self.upper_drapes.is_empty()
             || !self.facade_fittings.is_empty()
             || !self.imported_fittings.is_empty()
+            || !self.diegetic_signs.is_empty()
             || self
                 .prebuilt_surfaces
                 .as_ref()
@@ -273,6 +279,7 @@ impl Batch {
         let drapes = std::mem::take(&mut self.upper_drapes);
         let fittings = std::mem::take(&mut self.facade_fittings);
         let imports = std::mem::take(&mut self.imported_fittings);
+        let signs = std::mem::take(&mut self.diegetic_signs);
         let prebuilt_surfaces = self.prebuilt_surfaces.take();
         let entity = if let Some((mesh, _)) = self.prebuilt.take() {
             commands
@@ -295,6 +302,7 @@ impl Batch {
             || !drapes.is_empty()
             || !fittings.is_empty()
             || !imports.is_empty()
+            || !signs.is_empty()
         {
             commands
                 .spawn((Transform::IDENTITY, Visibility::Inherited, ChildOf(parent)))
@@ -319,6 +327,15 @@ impl Batch {
             fitting.spawn(commands, assets, entity);
         }
         attach_imports(commands, entity, imports);
+        for sign in signs {
+            let tf = Transform::from_translation(sign.position).with_rotation(sign.rotation);
+            commands.spawn((
+                super::signage::PendingDiegeticSign(sign),
+                tf,
+                Visibility::Inherited,
+                ChildOf(entity),
+            ));
+        }
         for (side, mut sub) in details {
             if !sub.has_any_content() {
                 continue;

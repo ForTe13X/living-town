@@ -4,6 +4,7 @@
 //! `plan.owner_chunk`, plus lightweight horizon silhouettes inside Ring-2 and Ring-3 distant LOD
 //! cells so landmarks remain readable across kilometers without extra draw calls.
 
+use super::signage::{DiegeticSign, SignStyle};
 use super::{
     Batch, ChunkGeometry, Surface, Tint, chunk::BuiltPiece, color, facade::BuildingGeometry,
     work_block,
@@ -837,30 +838,33 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
             Vec3::new(1.04, 0.22, 21.0),
             brass,
          Surface::Sheet,);
-        for row in 0..6usize {
-            let ry = 7.95 - row as f32 * 0.54;
-            for col in 0..16usize {
-                if col == 3 || col == 11 {
-                    continue;
-                }
-                let rz = -8.6 + col as f32 * 1.14;
-                let tint = if col < 3 || (col >= 12 && (row + col).is_multiple_of(2)) {
-                    flap_amber
-                } else {
-                    flap_ivory
-                };
-                b.surface_box(
-                    base + Vec3::new(-12.4, ry, rz),
-                    Vec3::new(1.02, 0.34, 0.86),
-                    tint,
-                 Surface::Concrete,);
-                b.surface_box(
-                    base + Vec3::new(-12.4, ry, rz),
-                    Vec3::new(1.05, 0.035, 0.88),
-                    flap_board,
-                 Surface::Concrete,);
-            }
-        }
+        let _ = flap_amber;
+        // Real illuminated Split-Flap Regional Rail Departure Timetable on BOTH faces of concourse gantry!
+        b.add_sign(DiegeticSign::new(
+            base + Vec3::new(-12.92, 6.55, 0.0),
+            Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2),
+            19.2,
+            3.45,
+            SignStyle::IlluminatedCellar,
+            [
+                "GRAND CENTRAL UNION TERMINAL - REGIONAL DEPARTURES",
+                "08:15  CORDILLERA ALPINE EXPRESS   TRACK 1   BOARDING",
+                "08:40  LAKEFRONT MARITIME PORT     TRACK 2   ON TIME",
+                "09:05  HEARTLAND INTERCITY RAIL    TRACK 3   ON TIME",
+                "09:30  AIRPORT SKY-LINK EXPRESS    TRACK 4   ON TIME",
+            ],
+        ));
+        b.add_sign(DiegeticSign::new(
+            base + Vec3::new(-11.88, 6.55, 0.0),
+            Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+            19.2,
+            3.45,
+            SignStyle::IlluminatedCellar,
+            [
+                "PLATFORMS 1-4  |  CONCOURSE & TICKET HALL",
+                "DINING MEZZANINE  |  TAXI FORECOURT  |  SUBWAY LINK",
+            ],
+        ));
 
         // Elevated timber-and-brass mezzanine café gallery (`y = 3.85 m`) along north/west concourse wall.
         let mez_y = 3.85_f32;
@@ -1045,6 +1049,18 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
         Vec3::new(22.2, 0.22, 0.24),
         brass,
      Surface::Sheet,);
+    // Grand Beaux-Arts Exterior Carved Limestone Terminal Crest crowning the South Entrance Marquee!
+    ext.add_sign(DiegeticSign::new(
+        base + Vec3::new(-26.8, 5.25, half_z + 4.62),
+        Quat::IDENTITY,
+        14.5,
+        1.75,
+        SignStyle::CarvedStone,
+        [
+            "GRAND CENTRAL UNION TERMINAL - EST. 1913",
+            "REGIONAL RAIL | ALPINE EXPRESS | HARBOR & AIRPORT LINK",
+        ],
+    ));
     // Gilded circular-framed clock medallion crowning the south entrance cornice.
     ext.surface_box(
         base + Vec3::new(-26.8, 16.4, half_z + 0.55),

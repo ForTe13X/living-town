@@ -327,23 +327,32 @@ fn write_readback(
     data: Vec<u8>,
     timing: Option<FrameTiming>,
 ) -> Result<(), String> {
-    if movie.fixed.is_none() && !movie.has_live_frame {
+    if !movie.has_live_frame {
+        let required_settled = if movie.fixed.is_some() { 2 } else { 6 };
         if is_settled_scene_frame(&data) {
             movie.settled_frames = movie.settled_frames.saturating_add(1);
-            if movie.settled_frames >= 6 {
+            if movie.settled_frames >= required_settled {
                 movie.has_live_frame = true;
             } else {
                 movie.epoch = None;
+                if let Some(clock) = movie.fixed.as_mut() {
+                    clock.acknowledge();
+                }
                 return Ok(());
             }
         } else {
             movie.settled_frames = 0;
             movie.epoch = None;
+            if let Some(clock) = movie.fixed.as_mut() {
+                clock.acknowledge();
+            }
             return Ok(());
         }
     }
-    let effective_slot = if movie.last_slot.is_none() && movie.fixed.is_none() {
+    let effective_slot = if movie.last_slot.is_none() {
         0
+    } else if movie.fixed.is_some() {
+        movie.last_slot.map_or(0, |last| last + 1)
     } else {
         slot
     };

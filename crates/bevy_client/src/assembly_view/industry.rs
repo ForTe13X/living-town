@@ -13,6 +13,7 @@ pub(in crate::assembly_view) use machinery::machine_fallback;
 use std::collections::HashMap;
 
 use bevy::prelude::*;
+use super::Surface;
 use worldgen::{IndustrialSite, IndustryKind, IndustryTile};
 
 use super::{
@@ -199,30 +200,30 @@ fn pallet_stack(
     let layers = if high { 4 } else { 3 };
     for layer in 0..layers {
         let y = 0.09 + layer as f32 * 0.13;
-        batch.oriented_box(
+        batch.surface_oriented_box(
             surface + Vec3::Y * y,
             Vec3::new(0.91, 0.063, 0.77),
             rotation,
             shade(timber, 1.0 + layer as f32 * 0.06),
-        );
+         Surface::Oak,);
         for runner in [-0.31, 0.31] {
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 surface + rotation * Vec3::new(runner, y - 0.060, 0.0),
                 Vec3::new(0.12, 0.060, 0.71),
                 rotation,
                 shade(timber, 0.78),
-            );
+             Surface::Oak,);
         }
     }
     if lod == Lod::Near {
         let y = 0.091 + (layers - 1) as f32 * 0.13 + 0.034;
         for z in [-0.23, -0.076, 0.076, 0.23] {
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 surface + rotation * Vec3::new(0.0, y, z),
                 Vec3::new(0.88, 0.007, 0.018),
                 rotation,
                 shade(timber, 0.66),
-            );
+             Surface::Oak,);
         }
     }
 }
@@ -291,12 +292,12 @@ impl IndustrialShell {
             let rotation = Quat::from_rotation_y(-FRAC_PI_2 * side as f32);
             let base = tile.base + Vec3::Y * self.height * f32::from(level);
             let draw = |batch: &mut Batch, y, z, x_width, y_height, z_depth, tint| {
-                batch.oriented_box(
+                batch.surface_oriented_box(
                     base + rotation * Vec3::new(0.0, y, z),
                     Vec3::new(x_width, y_height, z_depth),
                     rotation,
                     tint,
-                );
+                 Surface::Concrete,);
             };
             let (dock_x, _) = parcel_coords(tile.point, self.site.loading_door, self.site.forward);
             let dock_frame = level == 0 && side == self.front && dock_x.abs() <= 1;
@@ -437,7 +438,7 @@ impl ShedSkin {
     ) {
         let rotation = Quat::from_rotation_y(-FRAC_PI_2 * side as f32);
         let panel = |batch: &mut Batch, at: Vec3, size, tint| {
-            batch.oriented_box(base + rotation * at, size, rotation, tint);
+            batch.surface_oriented_box(base + rotation * at, size, rotation, tint, Surface::Concrete);
         };
         let (jambs, leaf_x, leaf_w, slat_w): (&[f32], f32, f32, f32) = match dock_x {
             None => (&[-0.44, 0.44], 0.0, 0.77, 0.74),
@@ -527,25 +528,25 @@ impl ShedSkin {
         }
         if !tile.outer.contains(&true) && across.rem_euclid(8) == 4 && depth.rem_euclid(6) < 4 {
             let raised = if height > 4.0 { 0.34 } else { 0.16 };
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 top + Vec3::Y * raised * 0.5,
                 Vec3::new(0.82, raised, 1.0),
                 rotation,
                 self.rib,
-            );
-            batch.oriented_box(
+             Surface::Concrete,);
+            batch.surface_oriented_box(
                 top + Vec3::Y * (raised + 0.05),
                 Vec3::new(0.68, 0.11, 0.98),
                 rotation,
                 self.glass,
-            );
+             Surface::FacadeGlass,);
             if lod == Lod::Near {
-                batch.oriented_box(
+                batch.surface_oriented_box(
                     top + Vec3::Y * (raised + 0.11),
                     Vec3::new(0.055, 0.045, 1.0),
                     rotation,
                     self.rib,
-                );
+                 Surface::Concrete,);
             }
         }
     }

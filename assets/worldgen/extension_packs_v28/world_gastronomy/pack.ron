@@ -1,0 +1,10 @@
+ExtensionPackManifest(
+    schema_version: 1,
+    pack_id: "world.gastronomy_culture_v28",
+    display_name: "Global Gastronomy, Craft Roasteries & Listening Lounges",
+    version: "1.0.0",
+    depends_on: ["core.v9"],
+    tiers_files: ["tiers.ron"],
+    themes_files: ["themes.ron"],
+    modules_files: ["modules.ron"],
+)

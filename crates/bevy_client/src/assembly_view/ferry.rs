@@ -1,7 +1,7 @@
 //! Waterway ferry, timber pier berth, and enclosed cabin cutaway projection.
 #![warn(clippy::unwrap_used)]
 
-use super::{
+use super::{Surface, 
     Batch, VehicleCutawayLight, VehicleCutawayRoof, ViewAssets, color,
     compound_grocery::grocery_clerk::{Clerk, ClerkLoad, ClerkMotion},
     ground, terrain_y,
@@ -117,20 +117,20 @@ fn spawn_pier(
         let side_sign = if to_bank.dot(right) > 0.05 { 1.0 } else { -1.0 };
         // Keep pier inner edge >= 4.00 m from channel centerline so it clears the 7.90 m catamaran beam.
         let deck_center = base + right * (side_sign * 5.20);
-        batch.oriented_box(
+        batch.surface_oriented_box(
             deck_center + Vec3::Y * 0.56,
             Vec3::new(2.4, 0.16, 12.4),
             rot,
             deck_tint,
-        );
+         Surface::Oak,);
         for side in [-1.0_f32, 1.0] {
             for along in [-5.4_f32, -1.8, 1.8, 5.4] {
-                batch.oriented_box(
+                batch.surface_oriented_box(
                     deck_center + right * side + fwd * along + Vec3::Y * 0.16,
                     Vec3::new(0.24, 1.65, 0.24),
                     rot,
                     post_tint,
-                );
+                 Surface::Oak,);
             }
         }
     };

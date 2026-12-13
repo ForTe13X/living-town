@@ -204,12 +204,12 @@ pub(super) fn draw_tile(
     } else {
         YELLOW
     };
-    geom.decor.oriented_box(
+    geom.decor.surface_oriented_box(
         at + Vec3::Y * 0.012,
         Vec3::new(mark_x, 0.004, mark_z),
         heading(site),
         color(tone, 1.),
-    );
+     Surface::Concrete,);
 }
 
 pub(crate) fn interact(expedition: &mut Expedition) -> Option<AirportAction> {
@@ -464,7 +464,7 @@ impl TerminalView<'_> {
     }
 
     fn box_part(&self, batch: &mut Batch, position: Vec3, size: Vec3, tint: [f32; 3]) {
-        batch.oriented_box(self.turn * position, size, self.turn, color(tint, 1.));
+        batch.surface_oriented_box(self.turn * position, size, self.turn, color(tint, 1.), Surface::Concrete);
     }
 
     fn exterior(
@@ -497,7 +497,7 @@ impl TerminalView<'_> {
                 Quat::from_rotation_y(FRAC_PI_2)
             };
         let part = |batch: &mut Batch, x, y, z, size, tint| {
-            batch.oriented_box(at + turn * Vec3::new(x, y, z), size, turn, color(tint, 1.));
+            batch.surface_oriented_box(at + turn * Vec3::new(x, y, z), size, turn, color(tint, 1.), Surface::Concrete);
         };
         if let Some(index) = door {
             if !near {
@@ -909,41 +909,41 @@ impl TerminalView<'_> {
                 let len = delta.length();
                 let mid = (a + b) * 0.5;
                 let bridge_rot = self.turn * Quat::from_rotation_y(delta.x.atan2(delta.z));
-                frame.oriented_box(
+                frame.surface_oriented_box(
                     self.turn * (mid - Vec3::Y * 1.02),
                     Vec3::new(2.08, 0.42, len),
                     bridge_rot,
                     color([0.76, 0.78, 0.79], 1.),
-                );
-                frame.oriented_box(
+                 Surface::Concrete,);
+                frame.surface_oriented_box(
                     self.turn * (mid + Vec3::Y * 1.08),
                     Vec3::new(2.14, 0.34, len),
                     bridge_rot,
                     color([0.80, 0.82, 0.83], 1.),
-                );
-                frame.oriented_box(
+                 Surface::Concrete,);
+                frame.surface_oriented_box(
                     self.turn * (mid + Vec3::Y * 1.28),
                     Vec3::new(2.18, 0.10, len),
                     bridge_rot,
                     color(BLUE, 1.),
-                );
+                 Surface::Concrete,);
                 for side in [-0.98_f32, 0.98] {
                     let off = bridge_rot * Vec3::new(side, 0.04, 0.0);
-                    glazing.oriented_box(
+                    glazing.surface_oriented_box(
                         self.turn * mid + off,
                         Vec3::new(0.05, 1.68, len - 0.4),
                         bridge_rot,
                         color([0.54, 0.75, 0.82], 1.),
-                    );
+                     Surface::Concrete,);
                 }
                 for frac in [0.22_f32, 0.48, 0.74] {
                     let rib = a.lerp(b, frac);
-                    frame.oriented_box(
+                    frame.surface_oriented_box(
                         self.turn * rib,
                         Vec3::new(2.22, 2.48, 0.18),
                         bridge_rot,
                         color(METAL, 1.),
-                    );
+                     Surface::Sheet,);
                 }
                 // Drive column, axle beam, twin rubber tires, and dark bellows cab collar near L1 door.
                 let bogie = a.lerp(b, 0.82);
@@ -1044,13 +1044,13 @@ fn terminal_geometry(
             } else {
                 Vec3::new(0.15, 0.54, 1.)
             };
-            frame.oriented_box(at + Vec3::Y * 0.27, length, view.turn, color(TIMBER, 1.));
-            frame.oriented_box(
+            frame.surface_oriented_box(at + Vec3::Y * 0.27, length, view.turn, color(TIMBER, 1.), Surface::Oak);
+            frame.surface_oriented_box(
                 at + Vec3::Y * 0.54,
                 Vec3::new(length.x, 0.043, length.z),
                 view.turn,
                 color(METAL, 1.),
-            );
+             Surface::Sheet,);
         } else if view.cutaway && matches!(cell.kind, FloorCellKind::Room(RoomKind::Circulation)) {
             let stripe = if p.x.abs() == 2 {
                 Some(BLUE)
@@ -1060,12 +1060,12 @@ fn terminal_geometry(
                 None
             };
             if let Some(tone) = stripe {
-                frame.oriented_box(
+                frame.surface_oriented_box(
                     at + Vec3::Y * 0.008,
                     Vec3::new(0.12, 0.009, 1.0),
                     view.turn,
                     color(tone, 0.87),
-                );
+                 Surface::Concrete,);
             }
         }
     }
@@ -1442,30 +1442,30 @@ fn sync_bag(
         } else {
             [0.20, 0.48, 0.49]
         };
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             Vec3::new(0., 0.12, 0.),
             Vec3::new(0.44, 0.23, 0.26),
             Quat::IDENTITY,
             color(tone, 1.),
-        );
-        mesh.oriented_box(
+         Surface::Concrete,);
+        mesh.surface_oriented_box(
             Vec3::new(0., 0.13, -0.132),
             Vec3::new(0.39, 0.15, 0.024),
             Quat::IDENTITY,
             color(tone, 0.76),
-        );
-        mesh.oriented_box(
+         Surface::Concrete,);
+        mesh.surface_oriented_box(
             Vec3::new(0., 0.255, 0.),
             Vec3::new(0.17, 0.046, 0.042),
             Quat::IDENTITY,
             color(METAL, 0.90),
-        );
-        mesh.oriented_box(
+         Surface::Sheet,);
+        mesh.surface_oriented_box(
             Vec3::new(0.146, 0.238, -0.055),
             Vec3::new(0.082, 0.014, 0.04),
             Quat::IDENTITY,
             color(YELLOW, 1.),
-        );
+         Surface::Concrete,);
         commands
             .spawn((
                 Mesh3d(meshes.add(mesh.into_mesh())),

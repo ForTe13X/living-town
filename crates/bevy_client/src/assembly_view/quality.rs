@@ -169,7 +169,7 @@ pub(crate) fn configure_camera(
         NormalPrepass,
         ContrastAdaptiveSharpening {
             enabled: true,
-            sharpening_strength: 0.24,
+            sharpening_strength: 0.14,
             denoise: true,
         },
         DistanceFog {
@@ -245,8 +245,8 @@ pub(crate) fn configure_camera(
                 },
                 DeferredPrepass,
                 ScreenSpaceReflections {
-                    min_perceptual_roughness: 0.04..0.12,
-                    max_perceptual_roughness: 0.26..0.36,
+                    min_perceptual_roughness: 0.02..0.08,
+                    max_perceptual_roughness: 0.16..0.24,
                     linear_steps: 14,
                     bisection_steps: 5,
                     use_secant: true,

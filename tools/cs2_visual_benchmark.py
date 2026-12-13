@@ -60,15 +60,22 @@ def measure_m2_texture_resolution() -> dict:
     shared_dir = REPO / "assets" / "kits" / "shared_pbr"
     bins = {"2048+": 0, "1024": 0, "512": 0, "<=256": 0}
     total = 0
+    surf_total = 0
+    surf_hd = 0
     for d in (surf_dir, shared_dir):
         if not d.exists():
             continue
+        is_surf = d == surf_dir
         for p in d.glob("*.ktx2"):
             dims = ktx2_dims(p)
             if not dims:
                 continue
             m = max(dims)
             total += 1
+            if is_surf:
+                surf_total += 1
+                if m >= 1024:
+                    surf_hd += 1
             if m >= 2048:
                 bins["2048+"] += 1
             elif m >= 1024:
@@ -78,11 +85,14 @@ def measure_m2_texture_resolution() -> dict:
             else:
                 bins["<=256"] += 1
     hd_share = (bins["2048+"] + bins["1024"]) / max(1, total)
+    surf_hd_share = surf_hd / max(1, surf_total)
     score = min(100.0, hd_share * 100.0 * 1.45)
     return {
         "total_ktx2": total,
         "bins": bins,
         "hd_1k_plus_pct": round(hd_share * 100.0, 1),
+        "surfaces_total_ktx2": surf_total,
+        "surfaces_1k_plus_pct": round(surf_hd_share * 100.0, 1),
         "score": round(score, 1),
     }
 

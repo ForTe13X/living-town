@@ -11,7 +11,7 @@ struct Bay {
 
 fn suite_number(mesh: &mut Batch, at: Vec3, turn: Quat, number: usize, f: Finish) {
     let mut plate = |x, y, z, w, h, d, t| {
-        mesh.oriented_box(at + turn * Vec3::new(x, y, z), Vec3::new(w, h, d), turn, t)
+        mesh.surface_oriented_box(at + turn * Vec3::new(x, y, z), Vec3::new(w, h, d), turn, t, Surface::Concrete)
     };
     plate(0., 0., 0., 0.30, 0.137, 0.024, f.steel);
     let digits = [
@@ -59,7 +59,7 @@ fn facade(
     f: Finish,
 ) {
     let mut panel = |x, y, z, w, h, d, t| {
-        mesh.oriented_box(at + turn * Vec3::new(x, y, z), Vec3::new(w, h, d), turn, t)
+        mesh.surface_oriented_box(at + turn * Vec3::new(x, y, z), Vec3::new(w, h, d), turn, t, Surface::Concrete)
     };
     match kind {
         FloorEdgeKind::Door { .. } => {
@@ -116,12 +116,12 @@ fn entry_leaf(mesh: &mut Batch, at: Vec3, turn: Quat, open: bool, f: Finish) {
         turn
     };
     let mut panel = |x, y, z, w, h, d, t| {
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             hinge + leaf * Vec3::new(x, y, z),
             Vec3::new(w, h, d),
             leaf,
             t,
-        )
+         Surface::Concrete,)
     };
     panel(0.412, 1.025, 0., 0.824, 2.050, 0.062, f.paint);
     for sign in [-1., 1.] {
@@ -175,12 +175,12 @@ pub(super) fn build(
         let base = ground(p) - origin + Vec3::Y * top();
         let roof = base + Vec3::Y * 2.548;
         let mut lid = Batch::default();
-        lid.box_at(roof, Vec3::new(1., 0.108, 1.), shade(f.steel, 1.13));
-        lid.box_at(
+        lid.surface_box(roof, Vec3::new(1., 0.108, 1.), shade(f.steel, 1.13), Surface::Sheet);
+        lid.surface_box(
             roof + Vec3::new(0.466, 0.064, 0.),
             Vec3::new(0.031, 0.028, 1.),
             f.steel,
-        );
+         Surface::Sheet,);
         chunk.attach(lid, Some(owner), &[p], Part::Ceiling);
         let mut cap = Batch::default();
         cap.horizontal(base + Vec3::Y * 0.002, Vec2::ONE, shade(f.steel, 0.63));
@@ -234,32 +234,32 @@ pub(super) fn build(
                     let mut cut = Batch::default();
                     if door.is_some() {
                         for x in [-0.450, 0.450] {
-                            cut.oriented_box(
+                            cut.surface_oriented_box(
                                 at + turn * Vec3::new(x, 0.315, 0.),
                                 Vec3::new(0.086, 0.63, 0.118),
                                 turn,
                                 f.trim,
-                            );
+                             Surface::Concrete,);
                         }
-                        cut.oriented_box(
+                        cut.surface_oriented_box(
                             at + Vec3::Y * 0.022,
                             Vec3::new(0.87, 0.044, 0.176),
                             turn,
                             f.brick,
-                        );
+                         Surface::Brick,);
                     } else {
-                        cut.oriented_box(
+                        cut.surface_oriented_box(
                             at + Vec3::Y * 0.31,
                             Vec3::new(1., 0.62, 0.11),
                             turn,
                             f.wall,
-                        );
-                        cut.oriented_box(
+                         Surface::UpperLimewash,);
+                        cut.surface_oriented_box(
                             at + Vec3::Y * 0.632,
                             Vec3::new(1., 0.045, 0.151),
                             turn,
                             f.trim,
-                        );
+                         Surface::Concrete,);
                     }
                     chunk.attach(cut, Some(owner), &[p], Part::CutEdge);
                 }
@@ -294,12 +294,12 @@ pub(super) fn build(
                     }
                 }
             } else {
-                bay.interior.oriented_box(
+                bay.interior.surface_oriented_box(
                     at + Vec3::Y * 0.118,
                     Vec3::new(1., 0.236, 0.077),
                     turn,
                     f.wall,
-                );
+                 Surface::UpperLimewash,);
                 if service {
                     let back = bay
                         .interior

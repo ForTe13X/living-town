@@ -62,18 +62,18 @@ pub(super) fn deck(mesh: &mut Batch, point: Point, center: Vec3, u: Vec3, v: Vec
     lattice(mesh, center, u, v, Vec2::splat(0.974), 0.075, 0.0125, key);
     let rotation = Quat::from_rotation_y(v.x.atan2(v.z));
     for side in [-0.493, 0.493] {
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             center + u * side - Vec3::Y * 0.032,
             Vec3::new(0.014, 0.07, 1.),
             rotation,
             oxide(key, 0.95),
-        );
-        mesh.oriented_box(
+         Surface::Concrete,);
+        mesh.surface_oriented_box(
             center + v * side - Vec3::Y * 0.032,
             Vec3::new(0.974, 0.07, 0.014),
             rotation,
             oxide(key, 0.85),
-        );
+         Surface::Concrete,);
     }
 }
 
@@ -81,19 +81,19 @@ pub(super) fn deck(mesh: &mut Batch, point: Point, center: Vec3, u: Vec3, v: Vec
 pub(super) fn joist(mesh: &mut Batch, at: Vec3, width: Vec3, length: f32) {
     let rot = Quat::from_rotation_y(width.x.atan2(width.z));
     let iron = color([0.32, 0.22, 0.18], 0.93);
-    mesh.oriented_box(
+    mesh.surface_oriented_box(
         at - Vec3::Y * 0.135,
         Vec3::new(0.027, 0.228, length),
         rot,
         iron,
-    );
+     Surface::Sheet,);
     for drop in [0.03, 0.245] {
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             at - Vec3::Y * drop,
             Vec3::new(0.115, 0.028, length),
             rot,
             iron,
-        );
+         Surface::Sheet,);
     }
 }
 
@@ -102,26 +102,26 @@ pub(super) fn joist(mesh: &mut Batch, at: Vec3, width: Vec3, length: f32) {
 pub(super) fn post(mesh: &mut Batch, point: Point, base: Vec3, normal: Vec3, height: f32) {
     let rot = Quat::from_rotation_y(normal.x.atan2(normal.z));
     let key = visual_sample(0x80543c, point);
-    mesh.oriented_box(
+    mesh.surface_oriented_box(
         base + Vec3::Y * (height * 0.5),
         Vec3::new(0.052, height, 0.25),
         rot,
         oxide(key, 0.82),
-    );
+     Surface::Concrete,);
     for z in [-0.113, 0.113] {
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             base + rot * Vec3::new(0., height * 0.5, z),
             Vec3::new(0.263, height, 0.034),
             rot,
             oxide(key, 0.98),
-        );
+         Surface::Concrete,);
     }
-    mesh.oriented_box(
+    mesh.surface_oriented_box(
         base + Vec3::Y * 0.022,
         Vec3::new(0.355, 0.044, 0.358),
         rot,
         oxide(key, 0.81),
-    );
+     Surface::Concrete,);
 }
 
 pub(super) fn guard(mesh: &mut Batch, center: Vec3, toward_void: Vec3, point: Point) {
@@ -130,31 +130,31 @@ pub(super) fn guard(mesh: &mut Batch, center: Vec3, toward_void: Vec3, point: Po
     let key = visual_sample(0xa5bccdc, point);
     let rot = Quat::from_rotation_y(toward_void.x.atan2(toward_void.z));
     // Toe board, angle below the walk and an open guard welded between posts.
-    mesh.oriented_box(
+    mesh.surface_oriented_box(
         edge - Vec3::Y * 0.11,
         Vec3::new(1., 0.22, 0.056),
         rot,
         oxide(key, 0.79),
-    );
-    mesh.oriented_box(
+     Surface::Concrete,);
+    mesh.surface_oriented_box(
         edge + Vec3::Y * 0.055,
         Vec3::new(1., 0.11, 0.023),
         rot,
         oxide(key, 0.9),
-    );
-    mesh.oriented_box(
+     Surface::Concrete,);
+    mesh.surface_oriented_box(
         edge + Vec3::Y * 0.995,
         Vec3::new(1., 0.052, 0.057),
         rot,
         rail_tint(),
-    );
+     Surface::Sheet,);
     for end in [-0.479, 0.479] {
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             edge + along * end + Vec3::Y * 0.49,
             Vec3::new(0.043, 0.98, 0.039),
             rot,
             oxide(key, 0.97),
-        );
+         Surface::Concrete,);
     }
     lattice(
         mesh,
@@ -195,12 +195,12 @@ pub(super) fn flight(mesh: &mut Batch, flight: &StairFlight, origin: Vec3) {
             key + i as u64,
         );
         for edge in [-0.116, 0.116] {
-            mesh.oriented_box(
+            mesh.surface_oriented_box(
                 at + along * edge - Vec3::Y * 0.017,
                 Vec3::new(0.82, 0.042, 0.022),
                 turn,
                 oxide(key, 0.98),
-            );
+             Surface::Concrete,);
         }
     }
     for side in [-0.431, 0.431] {
@@ -222,11 +222,11 @@ pub(super) fn flight(mesh: &mut Batch, flight: &StairFlight, origin: Vec3) {
             );
         }
         for t in [0., 0.33, 0.67, 1.] {
-            mesh.box_at(
+            mesh.surface_box(
                 foot + slope * t + Vec3::Y * 0.49,
                 Vec3::new(0.042, 0.98, 0.042),
                 oxide(key, 0.86),
-            );
+             Surface::Concrete,);
         }
     }
 }

@@ -263,12 +263,12 @@ fn face_at(p: Point, outside: Point, origin: Vec3, y: f32) -> FacadeFace {
     }
 }
 fn block(m: &mut Batch, face: &FacadeFace, c: [f32; 3], size: [f32; 3], paint: Tint) {
-    m.oriented_box(
+    m.surface_oriented_box(
         face.base + face.rotation * Vec3::from_array(c),
         Vec3::from_array(size),
         face.rotation,
         paint,
-    );
+     Surface::Concrete,);
 }
 
 pub(super) fn shell(
@@ -501,12 +501,12 @@ fn entrance(m: &mut Batch, f: &FacadeFace, p: &Finishes, open: bool, h: f32) {
         ([0.405, 1.41, -0.034], [0.68, 1.66, 0.03], p.glass),
         ([0.71, 1.07, -0.074], [0.039, 0.45, 0.042], p.brass),
     ] {
-        m.oriented_box(
+        m.surface_oriented_box(
             hinge + rot * Vec3::from_array(c),
             Vec3::from_array(s),
             rot,
             t,
-        );
+         Surface::Concrete,);
     }
 }
 fn marquee(m: &mut Batch, f: &FacadeFace, p: &Finishes) {
@@ -733,7 +733,7 @@ pub(super) fn interior(
             let hinge = face.base + face.rotation * Vec3::new(-0.42, 0., -0.50);
             let rot = face.rotation * Quat::from_rotation_y(if opened { FRAC_PI_2 } else { 0. });
             let panel = |m: &mut Batch, center: Vec3, size: Vec3, tint| {
-                m.oriented_box(hinge + rot * center, size, rot, tint)
+                m.surface_oriented_box(hinge + rot * center, size, rot, tint, Surface::Concrete)
             };
             panel(
                 m,

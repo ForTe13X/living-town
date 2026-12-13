@@ -84,43 +84,43 @@ fn stair_head(mesh: &mut Batch, service: &RoofService, arrival: Vec3) {
     let flash = color([0.36, 0.39, 0.38], 1.);
     let post = color([0.25, 0.28, 0.28], 1.);
     for x in [-0.47, 0.47] {
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             at([x, 1.033, -1.50]),
             Vec3::new(0.10, 2.066, 4.036),
             rotation,
             shell,
-        );
-        mesh.oriented_box(
+         Surface::Concrete,);
+        mesh.surface_oriented_box(
             at([x, 0.115, -1.50]),
             Vec3::new(0.139, 0.23, 4.058),
             rotation,
             flash,
-        );
-        mesh.oriented_box(
+         Surface::Concrete,);
+        mesh.surface_oriented_box(
             at([x, 1.025, 0.527]),
             Vec3::new(0.10, 2.05, 0.095),
             rotation,
             post,
-        );
+         Surface::Oak,);
     }
-    mesh.oriented_box(
+    mesh.surface_oriented_box(
         at([0., 1.033, -3.54]),
         Vec3::new(1.04, 2.066, 0.092),
         rotation,
         shell,
-    );
-    mesh.oriented_box(
+     Surface::Concrete,);
+    mesh.surface_oriented_box(
         at([0., 2.054, 0.519]),
         Vec3::new(1.04, 0.125, 0.109),
         rotation,
         post,
-    );
-    mesh.oriented_box(
+     Surface::Oak,);
+    mesh.surface_oriented_box(
         at([0., 2.137, -1.50]),
         Vec3::new(1.185, 0.112, 4.251),
         rotation,
         flash,
-    );
+     Surface::Concrete,);
     mesh.surface_face(
         [
             at([-0.568, 2.194, -3.60]),
@@ -131,12 +131,12 @@ fn stair_head(mesh: &mut Batch, service: &RoofService, arrival: Vec3) {
         color([0.38, 0.40, 0.39], 1.),
         Surface::Felt,
     );
-    mesh.oriented_box(
+    mesh.surface_oriented_box(
         at([0., 1.82, 0.607]),
         Vec3::new(0.255, 0.084, 0.074),
         rotation,
         flash,
-    );
+     Surface::Concrete,);
     mesh.face(
         [
             at([-0.094, 1.785, 0.646]),
@@ -167,9 +167,9 @@ fn deck_guard(mesh: &mut Batch, service: &RoofService, point: Point, deck: Vec3)
         let edge = deck + axis * 0.49;
         let width = along.abs() * 0.958 + axis.abs() * 0.037;
         for y in [0.565, 1.075] {
-            mesh.box_at(edge + Vec3::Y * y, width + Vec3::Y * 0.043, rail);
+            mesh.surface_box(edge + Vec3::Y * y, width + Vec3::Y * 0.043, rail, Surface::Sheet);
         }
-        mesh.box_at(edge + Vec3::Y * 0.545, Vec3::new(0.046, 1.09, 0.046), rail);
-        mesh.box_at(edge + Vec3::Y * 0.009, Vec3::new(0.137, 0.018, 0.137), rail);
+        mesh.surface_box(edge + Vec3::Y * 0.545, Vec3::new(0.046, 1.09, 0.046), rail, Surface::Sheet);
+        mesh.surface_box(edge + Vec3::Y * 0.009, Vec3::new(0.137, 0.018, 0.137), rail, Surface::Sheet);
     }
 }

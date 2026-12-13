@@ -8,7 +8,7 @@ use worldgen::{
 };
 
 use super::{
-    Batch, BuildingPlan, FRAC_PI_2, FacadeFace, Lod, Point, Quat, SIDES, Style, Tint, Vec2, Vec3,
+    Batch, BuildingPlan, FRAC_PI_2, FacadeFace, Lod, Point, Quat, SIDES, Style, Surface, Tint, Vec2, Vec3,
     color, exterior_faces, mix_color, visual_sample,
 };
 
@@ -55,12 +55,12 @@ pub(super) fn flat_room(
             let turn = Quat::from_rotation_y(n.x.atan2(n.z));
             let center = super::ground(c.point) + translation + n * 0.46;
             let mut panel = |x, y, z, w, h, d, t| {
-                mesh.oriented_box(
+                mesh.surface_oriented_box(
                     center + turn * Vec3::new(x, y, z),
                     Vec3::new(w, h, d),
                     turn,
                     t,
-                );
+                 Surface::Concrete,);
             };
             panel(0., 0.98, 0., 1.005, 1.96, 0.10, plaster);
             panel(0., 0.10, 0.063, 1.003, 0.2, 0.054, timber);
@@ -86,7 +86,7 @@ pub(super) fn flat_room(
         let c = super::ground(s.point) + translation;
         let turn = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(s.facing));
         let mut part = |x, y, z, w, h, d, t| {
-            mesh.oriented_box(c + turn * Vec3::new(x, y, z), Vec3::new(w, h, d), turn, t)
+            mesh.surface_oriented_box(c + turn * Vec3::new(x, y, z), Vec3::new(w, h, d), turn, t, Surface::Concrete)
         };
         part(0., 0.018, 0.29, 1.40, 0.025, 1.85, cloth);
         for z in [0.92, 1.03] {
@@ -139,12 +139,12 @@ pub(super) fn gallery_leaf(
     facing.wall(mesh, h + door_height, 2. * h, siding);
     let plank =
         |mesh: &mut Batch, x: f32, y: f32, z: f32, w: f32, height: f32, depth: f32, tint| {
-            mesh.oriented_box(
+            mesh.surface_oriented_box(
                 base + turn * Vec3::new(x, h + y, z),
                 Vec3::new(w, height, depth),
                 turn,
                 tint,
-            )
+             Surface::Concrete,)
         };
     for x in [-0.464, 0.464] {
         plank(
@@ -162,7 +162,7 @@ pub(super) fn gallery_leaf(
     let hinge = base + turn * Vec3::new(-0.43, h, -0.51);
     let swing = turn * Quat::from_rotation_y(if open { -FRAC_PI_2 } else { 0. });
     let leaf = |mesh: &mut Batch, c: Vec3, s: Vec3, tint| {
-        mesh.oriented_box(hinge + swing * c, s, swing, tint)
+        mesh.surface_oriented_box(hinge + swing * c, s, swing, tint, Surface::Concrete)
     };
     leaf(
         mesh,
@@ -188,20 +188,20 @@ pub(super) fn gallery_leaf(
 pub(super) fn gallery_plaque(mesh: &mut Batch, base: Vec3, side: usize, h: f32, second: bool) {
     let turn = Quat::from_rotation_y(-FRAC_PI_2 * side as f32);
     let face = |x, y, z| base + turn * Vec3::new(x, h + y, z);
-    mesh.oriented_box(
+    mesh.surface_oriented_box(
         face(0., 2.21, -0.505),
         Vec3::new(0.34, 0.19, 0.035),
         turn,
         color([0.78, 0.64, 0.38], 1.1),
-    );
+     Surface::Concrete,);
     for i in 0..=usize::from(second) {
         let x = if second { (i as f32 - 0.5) * 0.092 } else { 0. };
-        mesh.oriented_box(
+        mesh.surface_oriented_box(
             face(x, 2.21, -0.528),
             Vec3::new(0.032, 0.12, 0.014),
             turn,
             color([0.17, 0.21, 0.19], 0.9),
-        );
+         Surface::Concrete,);
     }
 }
 
@@ -513,36 +513,36 @@ impl ResidentPortal {
         let rotation = Quat::from_rotation_y(-FRAC_PI_2 * self.side as f32);
         let center = |x, y, z| at + rotation * Vec3::new(x, y, z);
         let y = height - 0.17;
-        batch.oriented_box(
+        batch.surface_oriented_box(
             center(0.0, y, -0.73),
             Vec3::new(0.98, 0.10, 0.48),
             rotation,
             self.canopy,
-        );
-        batch.oriented_box(
+         Surface::Sheet,);
+        batch.surface_oriented_box(
             center(0.0, y - 0.045, -0.968),
             Vec3::new(1.0, 0.073, 0.04),
             rotation,
             self.trim,
-        );
+         Surface::Concrete,);
         if lod != Lod::Far {
-            batch.oriented_box(
+            batch.surface_oriented_box(
                 center(0.0, y - 0.151, -0.66),
                 Vec3::new(0.13, 0.15, 0.13),
                 rotation,
                 self.lamp,
-            );
+             Surface::Concrete,);
         }
     }
 
     pub(super) fn threshold(self, batch: &mut Batch, at: Vec3) {
         let rotation = Quat::from_rotation_y(-FRAC_PI_2 * self.side as f32);
-        batch.oriented_box(
+        batch.surface_oriented_box(
             at + rotation * Vec3::new(0.0, 0.018, -0.85),
             Vec3::new(0.93, 0.036, 0.70),
             rotation,
             self.trim,
-        );
+         Surface::Concrete,);
     }
 }
 

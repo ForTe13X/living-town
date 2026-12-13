@@ -1661,12 +1661,12 @@ impl ChunkGeometry {
                     deck,
                 );
                 if adjoining == Terrain::Water {
-                    self.decor.oriented_box(
+                    self.decor.surface_oriented_box(
                         center + rotation * Vec3::new(0.0, 0.24, -0.43),
                         Vec3::new(1.0, 0.48, 0.14),
                         rotation,
                         deck,
-                    );
+                     Surface::Oak,);
                 }
             }
         }
@@ -1803,12 +1803,12 @@ impl ChunkGeometry {
                 let blade = color(style.accent, 0.80 + 0.27 * unit(sample >> 24));
                 self.decor
                     .box_at(detail + Vec3::Y * 0.08, Vec3::new(0.035, 0.16, 0.04), blade);
-                self.decor.oriented_box(
+                self.decor.surface_oriented_box(
                     detail + Vec3::new(0.044, 0.053, 0.012),
                     Vec3::new(0.028, 0.13, 0.03),
                     Quat::from_rotation_z(-0.42),
                     blade,
-                );
+                 Surface::Concrete,);
             }
             Terrain::Road | Terrain::Sand if lod == Lod::Near && sample.is_multiple_of(5) => {
                 self.decor.horizontal(
@@ -1873,15 +1873,15 @@ fn streetlight(
         (Vec3::new(0.0, 1.70, 0.02), Vec3::new(0.066, 3.40, 0.066)),
         (Vec3::new(0.0, 3.36, -0.12), Vec3::new(0.066, 0.065, 0.32)),
     ] {
-        batch.oriented_box(center + rotation * position, size, rotation, post);
+        batch.surface_oriented_box(center + rotation * position, size, rotation, post, Surface::Oak);
     }
     let housing = center + rotation * Vec3::new(0.0, 3.31, -0.25);
-    batch.oriented_box(
+    batch.surface_oriented_box(
         housing,
         Vec3::new(0.18, 0.10, 0.22),
         rotation,
         color([0.45, 0.46, 0.44], 1.0),
-    );
+     Surface::Concrete,);
     let bulb = center + rotation * Vec3::new(0.0, 3.21, -0.25);
     bulbs.oriented_box(
         bulb,
@@ -2252,29 +2252,29 @@ fn draw_non_grid_town_overlay(
                 // Framed civic square court with terracotta inlay & aquamarine `PoolWater` fountain.
                 let stone_tint = color([0.79, 0.76, 0.70], 1.0);
                 let clay_tint = color([0.66, 0.46, 0.35], 1.0);
-                geom.decor.oriented_box(
+                geom.decor.surface_oriented_box(
                     center + Vec3::Y * 0.008,
                     Vec3::new(hw * 1.56, 0.022, hd * 1.56),
                     rot,
                     stone_tint,
-                );
-                geom.decor.oriented_box(
+                 Surface::TowerDressedStone,);
+                geom.decor.surface_oriented_box(
                     center + Vec3::Y * 0.016,
                     Vec3::new(hw * 1.04, 0.020, hd * 1.04),
                     rot,
                     clay_tint,
-                );
+                 Surface::Concrete,);
                 if hw >= 6.4
                     && hd >= 6.4
                     && !hits_any_road(parcel.obb.center[0], parcel.obb.center[1], 4.2)
                 {
                     let fr = 2.3_f32;
-                    geom.decor.oriented_box(
+                    geom.decor.surface_oriented_box(
                         center + Vec3::Y * 0.16,
                         Vec3::new(fr * 2.0 + 0.55, 0.30, fr * 2.0 + 0.55),
                         rot,
                         curb_tint,
-                    );
+                     Surface::Terrazzo,);
                     let wy = center.y + 0.29;
                     let wpt = |lx: f32, lz: f32| center + rot * Vec3::new(lx, wy - center.y, lz);
                     geom.foundation.surface_face(
@@ -2282,12 +2282,12 @@ fn draw_non_grid_town_overlay(
                         color([0.12, 0.84, 0.92], 1.0),
                         Surface::PoolWater,
                     );
-                    geom.decor.oriented_box(
+                    geom.decor.surface_oriented_box(
                         center + Vec3::Y * 0.62,
                         Vec3::new(0.76, 0.96, 0.76),
                         rot,
                         curb_tint,
-                    );
+                     Surface::Terrazzo,);
                 }
             } else {
                 // Seamless overlapping interior courtyard lawn carpet (`v11b` — zero faint parcel seam lines).
@@ -2302,12 +2302,12 @@ fn draw_non_grid_town_overlay(
                 } else {
                     &mut geom.decor
                 };
-                turf_batch.oriented_box(
+                turf_batch.surface_oriented_box(
                     center + Vec3::Y * y_off,
                     Vec3::new(hw * 2.10, 0.016, hd * 2.10),
                     rot,
                     turf_tint,
-                );
+                 Surface::Grass,);
                 // Velora Ep. 9 (`P1`/`P2`) interior central park gravel walkways, pergolas, benches & pond.
                 let open_court = lod != Lod::Far
                     && hw >= 5.6
@@ -2354,7 +2354,7 @@ fn draw_non_grid_town_overlay(
                             if geom.habitat_trees {
                                 let gb = geom.ground_surfaces.with(Surface::YardGradedStone);
                                 let gt = color([0.74, 0.71, 0.65], 1.0);
-                                gb.oriented_box(mp, sz, rot, gt);
+                                gb.surface_oriented_box(mp, sz, rot, gt, Surface::Concrete);
                                 let phx = sz.x * 0.5;
                                 let phz = sz.z * 0.5;
                                 let p = |x: f32, z: f32| mp + rot * Vec3::new(x, 0.010, z);
@@ -2369,7 +2369,7 @@ fn draw_non_grid_town_overlay(
                                     },
                                 );
                             } else {
-                                geom.decor.oriented_box(mp, sz, rot, gravel);
+                                geom.decor.surface_oriented_box(mp, sz, rot, gravel, Surface::Concrete);
                             }
                             let tip_p = Vec3::new(center.x, path_y + 0.004, center.z)
                                 + rot * Vec3::new(dx * (reach - 0.36), 0.0, dz * (reach - 0.36));
@@ -2388,7 +2388,7 @@ fn draw_non_grid_town_overlay(
                                         color([0.74, 0.71, 0.66], 1.0),
                                     );
                             } else {
-                                geom.decor.oriented_box(tip_p, cap_sz, rot, cap_tint);
+                                geom.decor.surface_oriented_box(tip_p, cap_sz, rot, cap_tint, Surface::Concrete);
                             }
                         }
                     }
@@ -2402,12 +2402,12 @@ fn draw_non_grid_town_overlay(
                                 color([0.72, 0.69, 0.64], 1.0),
                             );
                     } else {
-                        geom.decor.oriented_box(
+                        geom.decor.surface_oriented_box(
                             Vec3::new(center.x, path_y + 0.006, center.z),
                             Vec3::new(med_r * 2.0, 0.018, med_r * 2.0),
                             rot * Quat::from_rotation_y(std::f32::consts::FRAC_PI_4),
                             cap_tint,
-                        );
+                         Surface::Concrete,);
                     }
                     if parcel.use_kind == ParcelUse::PocketPark || parcel.id.is_multiple_of(3) {
                         // Tranquil limestone-rimmed reflecting `PoolWater` fountain basin (`v12e` PBR).
@@ -2497,25 +2497,25 @@ fn draw_non_grid_town_overlay(
                                     });
                                 }
                             } else {
-                                geom.decor.oriented_box(
+                                geom.decor.surface_oriented_box(
                                     bp + Vec3::Y * 0.42,
                                     Vec3::new(1.55, 0.09, 0.48),
                                     brot,
                                     wood,
-                                );
-                                geom.decor.oriented_box(
+                                 Surface::Oak,);
+                                geom.decor.surface_oriented_box(
                                     bp + brot * Vec3::new(0.0, 0.72, -0.20),
                                     Vec3::new(1.55, 0.40, 0.08),
                                     brot,
                                     wood,
-                                );
+                                 Surface::Oak,);
                                 for lx in [-0.62_f32, 0.62] {
-                                    geom.decor.oriented_box(
+                                    geom.decor.surface_oriented_box(
                                         bp + brot * Vec3::new(lx, 0.22, 0.0),
                                         Vec3::new(0.09, 0.42, 0.46),
                                         brot,
                                         iron,
-                                    );
+                                     Surface::Sheet,);
                                 }
                             }
                         }
@@ -2737,7 +2737,7 @@ fn draw_non_grid_town_overlay(
                     };
                     let mid = Vec3::new((ax + bx) * 0.5, 0.048, (az + bz) * 0.5);
                     let rot = Quat::from_rotation_y(dx.atan2(dz));
-                    road_batch.oriented_box(mid, Vec3::new(hw * 2.0, 0.026, len + cap), rot, tint);
+                    road_batch.surface_oriented_box(mid, Vec3::new(hw * 2.0, 0.026, len + cap), rot, tint, Surface::Concrete);
                     // Subdivide raised sidewalks & white curbs into short miter-clipped pieces tested
                     // across the `3x3` neighbor road graph (`v10a`/`v12e`/`v21`) so intersections stay
                     // flush with zero floating orphan corner squares.
@@ -2992,12 +2992,12 @@ fn draw_non_grid_town_overlay(
             let hub_w = node.max_hw * 2.16;
             for rot_deg in [0.0_f32, 45.0] {
                 let r = Quat::from_rotation_y(rot_deg.to_radians());
-                hub_batch.oriented_box(
+                hub_batch.surface_oriented_box(
                     Vec3::new(nx, 0.0485, nz),
                     Vec3::new(hub_w, 0.026, hub_w),
                     r,
                     hub_tint,
-                );
+                 Surface::Concrete,);
             }
             if node.max_walk_w > 0.1 && node.edge_ids.len() >= 2 {
                 let apron_w = (node.max_hw + node.max_walk_w * 0.92) * 2.0;
@@ -3018,7 +3018,7 @@ fn draw_non_grid_town_overlay(
             &mut geom.decor
         };
         for (pos, size, rot) in sidewalks {
-            walk_batch.oriented_box(pos, size, rot, walk_tint);
+            walk_batch.surface_oriented_box(pos, size, rot, walk_tint, Surface::Terrazzo);
             if geom.habitat_trees {
                 let hx = size.x * 0.5;
                 let hz = size.z * 0.5;
@@ -3038,17 +3038,17 @@ fn draw_non_grid_town_overlay(
         }
     }
     for (pos, size, rot) in curbs {
-        geom.decor.oriented_box(pos, size, rot, curb_tint);
+        geom.decor.surface_oriented_box(pos, size, rot, curb_tint, Surface::Terrazzo);
     }
     for (pos, len, rot) in stripes {
         geom.decor
             .oriented_box(pos, Vec3::new(0.12, 0.010, len), rot, stripe_tint);
     }
     for (pos, size, rot) in bike_strips {
-        geom.decor.oriented_box(pos, size, rot, bike_lane_tint);
+        geom.decor.surface_oriented_box(pos, size, rot, bike_lane_tint, Surface::Concrete);
     }
     for (pos, size, rot) in zebras {
-        geom.decor.oriented_box(pos, size, rot, zebra_tint);
+        geom.decor.surface_oriented_box(pos, size, rot, zebra_tint, Surface::Concrete);
     }
     let pit_tint = color([0.27, 0.24, 0.20], 1.0);
     let lamp_iron = color([0.16, 0.18, 0.21], 1.0);
@@ -3059,21 +3059,21 @@ fn draw_non_grid_town_overlay(
         &mut geom.decor
     };
     for (pos, _yaw) in street_trees {
-        pit_batch.oriented_box(pos, Vec3::new(1.12, 0.026, 1.12), Quat::IDENTITY, pit_tint);
+        pit_batch.surface_oriented_box(pos, Vec3::new(1.12, 0.026, 1.12), Quat::IDENTITY, pit_tint, Surface::Concrete);
     }
     for (pos, rot) in street_lamps {
-        geom.decor.oriented_box(
+        geom.decor.surface_oriented_box(
             pos + Vec3::Y * 2.15,
             Vec3::new(0.12, 4.30, 0.12),
             rot,
             lamp_iron,
-        );
-        geom.decor.oriented_box(
+         Surface::Sheet,);
+        geom.decor.surface_oriented_box(
             pos + Vec3::Y * 4.50,
             Vec3::new(0.40, 0.08, 0.40),
             rot,
             lamp_iron,
-        );
+         Surface::Sheet,);
         let bulb_pos = pos + Vec3::Y * 4.34;
         geom.lamp_bulbs
             .oriented_box(bulb_pos, Vec3::new(0.30, 0.24, 0.30), rot, lamp_head);
@@ -3260,30 +3260,30 @@ fn draw_surface_rail(decor: &mut Batch, region: &RegionalWorld, coord: ChunkCoor
                 }
                 for px in min_x..max_x {
                     let center = ground(Point::new(px, py)) - ground(origin);
-                    decor.box_at(
+                    decor.surface_box(
                         center + Vec3::Y * 0.18,
                         Vec3::new(0.98, 0.36, 0.98),
                         platform_tint,
-                    );
+                     Surface::Terrazzo,);
                 }
             }
             if station.id.chunk() == coord && lod != Lod::Far {
                 let c = ground(station.id) - ground(origin);
-                decor.box_at(
+                decor.surface_box(
                     c + Vec3::new(0.0, 1.35, -2.0),
                     Vec3::new(0.14, 2.7, 0.14),
                     rail_tint,
-                );
-                decor.box_at(
+                 Surface::Sheet,);
+                decor.surface_box(
                     c + Vec3::new(4.0, 1.35, -2.0),
                     Vec3::new(0.14, 2.7, 0.14),
                     rail_tint,
-                );
-                decor.box_at(
+                 Surface::Sheet,);
+                decor.surface_box(
                     c + Vec3::new(2.0, 2.75, -2.0),
                     Vec3::new(5.4, 0.14, 2.2),
                     canopy_tint,
-                );
+                 Surface::Sheet,);
             }
         }
     }
@@ -3349,7 +3349,7 @@ fn draw_surface_rail(decor: &mut Batch, region: &RegionalWorld, coord: ChunkCoor
                     pt(s1, lat + hw, y1),
                     pt(s1, lat - hw, y1),
                 ];
-                decor.prism(lower, upper, tint);
+                decor.surface_prism(lower, upper, tint, Surface::Concrete);
             };
 
         let is_main = seg.kind == worldgen::RailLineKind::Mainline;
@@ -3396,20 +3396,20 @@ fn draw_street_utilities(decor: &mut Batch, region: &RegionalWorld, coord: Chunk
         let rot = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(util.facing % 4));
         match util.kind {
             UtilityKind::PowerPole | UtilityKind::Transformer => {
-                decor.box_at(base + Vec3::Y * 2.9, Vec3::new(0.18, 5.8, 0.18), pole_tint);
-                decor.oriented_box(
+                decor.surface_box(base + Vec3::Y * 2.9, Vec3::new(0.18, 5.8, 0.18), pole_tint, Surface::Concrete);
+                decor.surface_oriented_box(
                     base + Vec3::Y * 5.45,
                     Vec3::new(1.35, 0.12, 0.12),
                     rot,
                     pole_tint,
-                );
+                 Surface::Concrete,);
                 if util.kind == UtilityKind::Transformer {
-                    decor.oriented_box(
+                    decor.surface_oriented_box(
                         base + rot * Vec3::new(0.0, 4.45, 0.28),
                         Vec3::new(0.42, 0.68, 0.42),
                         rot,
                         metal_tint,
-                    );
+                     Surface::Sheet,);
                 }
                 if lod != Lod::Far
                     && let Some(target) = util.connected_to
@@ -3420,68 +3420,68 @@ fn draw_street_utilities(decor: &mut Batch, region: &RegionalWorld, coord: Chunk
                     if len > 0.5 && len <= 48.0 {
                         let mid = base + delta * 0.5 + Vec3::Y * 5.52;
                         let wire_rot = Quat::from_rotation_y(-delta.z.atan2(delta.x));
-                        decor.oriented_box(mid, Vec3::new(len, 0.03, 0.03), wire_rot, wire_tint);
+                        decor.surface_oriented_box(mid, Vec3::new(len, 0.03, 0.03), wire_rot, wire_tint, Surface::Concrete);
                     }
                 }
             }
             UtilityKind::FireHydrant => {
-                decor.box_at(
+                decor.surface_box(
                     base + Vec3::Y * 0.34,
                     Vec3::new(0.22, 0.68, 0.22),
                     hydrant_tint,
-                );
-                decor.box_at(
+                 Surface::Concrete,);
+                decor.surface_box(
                     base + Vec3::Y * 0.70,
                     Vec3::new(0.16, 0.10, 0.16),
                     metal_tint,
-                );
+                 Surface::Sheet,);
                 if lod == Lod::Near {
-                    decor.oriented_box(
+                    decor.surface_oriented_box(
                         base + Vec3::Y * 0.50,
                         Vec3::new(0.36, 0.10, 0.10),
                         rot,
                         metal_tint,
-                    );
+                     Surface::Sheet,);
                 }
             }
             UtilityKind::StormGrate => {
-                decor.box_at(
+                decor.surface_box(
                     base + Vec3::Y * 0.012,
                     Vec3::new(0.62, 0.02, 0.42),
                     iron_tint,
-                );
+                 Surface::Sheet,);
             }
             UtilityKind::Manhole => {
-                decor.box_at(
+                decor.surface_box(
                     base + Vec3::Y * 0.012,
                     Vec3::new(0.64, 0.02, 0.64),
                     iron_tint,
-                );
+                 Surface::Sheet,);
             }
             UtilityKind::Culvert => {
-                decor.box_at(
+                decor.surface_box(
                     base + Vec3::Y * 0.22,
                     Vec3::new(0.92, 0.44, 0.34),
                     concrete_tint,
-                );
-                decor.box_at(
+                 Surface::Concrete,);
+                decor.surface_box(
                     base + Vec3::Y * 0.16,
                     Vec3::new(0.42, 0.28, 0.38),
                     iron_tint,
-                );
+                 Surface::Sheet,);
             }
             UtilityKind::RoadSign => {
-                decor.box_at(
+                decor.surface_box(
                     base + Vec3::Y * 1.05,
                     Vec3::new(0.07, 2.1, 0.07),
                     metal_tint,
-                );
-                decor.oriented_box(
+                 Surface::Sheet,);
+                decor.surface_oriented_box(
                     base + Vec3::Y * 1.95,
                     Vec3::new(0.54, 0.54, 0.04),
                     rot,
                     sign_tint,
-                );
+                 Surface::Concrete,);
             }
             UtilityKind::PowerLine => {}
         }

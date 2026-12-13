@@ -507,7 +507,7 @@ fn emit_site_connector(
             } else {
                 Vec3::new(side * (WALK_HALF_W + 0.06), 0.025, 0.0)
             };
-            batch.box_at(to_local(mid.x, mid.y) + off, Vec3::new(cx, 0.06, cz), curb);
+            batch.surface_box(to_local(mid.x, mid.y) + off, Vec3::new(cx, 0.06, cz), curb, Surface::Terrazzo);
         }
         // Subtle warm low architectural bollards flanking longer entry walks every ~7 m.
         let n_posts = (len / 7.5).floor() as usize;
@@ -549,7 +549,7 @@ fn emit_site_connector(
             } else {
                 (Vec3::new(k, 0.0, 0.0), Vec3::new(0.28, 0.018, 1.55))
             };
-            batch.box_at(base_c + off, sz, stripe);
+            batch.surface_box(base_c + off, sz, stripe, Surface::UpperLimewash);
         }
     }
 }
@@ -565,7 +565,7 @@ fn emit_flat_strip(
     let hx = sx * 0.5;
     let hz = sz * 0.5;
     let y = center.y + 0.02;
-    batch.box_at(center, Vec3::new(sx, 0.04, sz), tint);
+    batch.surface_box(center, Vec3::new(sx, 0.04, sz), tint, Surface::Concrete);
     batch.surface_face(
         [
             Vec3::new(center.x - hx, y + 0.004, center.z - hz),
@@ -581,26 +581,26 @@ fn emit_flat_strip(
 fn emit_bollard(batch: &mut Batch, base: Vec3) {
     let iron = color([0.16, 0.18, 0.21], 1.0);
     let lamp = color([1.0, 0.88, 0.58], 1.0);
-    batch.box_at(base + Vec3::Y * 0.04, Vec3::new(0.20, 0.08, 0.20), iron);
-    batch.box_at(base + Vec3::Y * 0.34, Vec3::new(0.11, 0.56, 0.11), iron);
-    batch.box_at(base + Vec3::Y * 0.65, Vec3::new(0.12, 0.10, 0.12), lamp);
-    batch.box_at(base + Vec3::Y * 0.72, Vec3::new(0.16, 0.05, 0.16), iron);
+    batch.surface_box(base + Vec3::Y * 0.04, Vec3::new(0.20, 0.08, 0.20), iron, Surface::Sheet);
+    batch.surface_box(base + Vec3::Y * 0.34, Vec3::new(0.11, 0.56, 0.11), iron, Surface::Sheet);
+    batch.surface_box(base + Vec3::Y * 0.65, Vec3::new(0.12, 0.10, 0.12), lamp, Surface::Concrete);
+    batch.surface_box(base + Vec3::Y * 0.72, Vec3::new(0.16, 0.05, 0.16), iron, Surface::Sheet);
 }
 
 /// Compact stone-rimmed planter with muted multi-tone botanical clusters (`v12b`).
 pub(super) fn emit_layered_shrub(batch: &mut Batch, base: Vec3, r: f32) {
     let rim = color([0.52, 0.49, 0.44], 1.0);
     let soil = color([0.23, 0.17, 0.12], 1.0);
-    batch.box_at(
+    batch.surface_box(
         base + Vec3::Y * 0.08,
         Vec3::new(r * 1.78, 0.16, r * 1.78),
         rim,
-    );
-    batch.box_at(
+     Surface::Concrete,);
+    batch.surface_box(
         base + Vec3::Y * 0.155,
         Vec3::new(r * 1.48, 0.05, r * 1.48),
         soil,
-    );
+     Surface::Soil,);
     for &(ox, oy, oz, sx, sy, yaw, col) in &[
         (
             0.0_f32,
@@ -684,11 +684,11 @@ pub(super) fn emit_layered_shrub(batch: &mut Batch, base: Vec3, r: f32) {
             color([0.26, 0.45, 0.21], 1.0),
         ),
     ] {
-        batch.oriented_box(
+        batch.surface_oriented_box(
             base + Vec3::new(ox * r, oy * r, oz * r),
             Vec3::new(sx * r, sy * r, sx * r * 0.90),
             Quat::from_rotation_y(yaw),
             col,
-        );
+         Surface::Concrete,);
     }
 }
