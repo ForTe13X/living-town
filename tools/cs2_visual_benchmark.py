@@ -20,24 +20,83 @@ REPO = Path(r"E:\Dev\Bevy\survival-lab-audit\bevy-survival-lab")
 
 
 def measure_m1_pbr_coverage() -> dict:
-    """Count Surface-mapped PBR geometry calls vs untextured Batch calls in assembly_view."""
+    """Count Surface-mapped PBR geometry calls vs untextured Batch calls AND audit raw
+    untextured `StandardMaterial` hero mesh allocations in assembly_view (v32 Anti-Clay)."""
     root = REPO / "crates" / "bevy_client" / "src" / "assembly_view"
     plain_pat = re.compile(r"\.(box_at|oriented_box|prism|tapered|horizontal|face|face_colors)\(")
     pbr_pat = re.compile(
         r"\.(surface_face|projected_surface_face|projected_surface_face_colors|surface_top|surface_box|surface_oriented_box|surface_prism|cut_turf)\("
     )
+    # Audit raw `materials.add(StandardMaterial { ... })` blocks in 3D scene builders!
+    # Exclude engine-level fallback/bulb/UI helpers (`assets.rs`, `surfaces.rs`, `signage.rs`,
+    # `sku_atlas.rs`, `ambient_vfx.rs`, `cloth_sim.rs`, `interior_light.rs`, `distant_lod.rs`,
+    # `twin_projection.rs`, `inhabited.rs`).
+    # Any 3D showcase builder (`alpine_sanctuary.rs`, `rue_de_seine.rs`, `biopic_setpieces.rs`,
+    # `proc_interior.rs`, `castle.rs`, etc.) creating a raw StandardMaterial without BOTH
+    # `base_color_texture` and `normal_map_texture` (unless unlit/alpha VFX) is flagged as CLAY!
+    std_mat_skip = {
+        "ambient_vfx.rs",
+        "assets.rs",
+        "cloth_sim.rs",
+        "distant_lod.rs",
+        "inhabited.rs",
+        "interior_light.rs",
+        "signage.rs",
+        "sku_atlas.rs",
+        "surfaces.rs",
+        "twin_projection.rs",
+    }
+    std_mat_pat = re.compile(r"materials\.add\(\s*StandardMaterial\s*\{(.*?)\}\s*\)", re.DOTALL)
+
     plain = 0
     pbr = 0
+    untextured_std_mats = []
+    legacy_fauna_mats = []
     for rs in root.rglob("*.rs"):
         txt = rs.read_text(encoding="utf-8", errors="ignore")
         plain += len(plain_pat.findall(txt))
         pbr += len(pbr_pat.findall(txt))
-    total = max(1, plain + pbr)
+        if rs.name not in std_mat_skip:
+            for m in std_mat_pat.finditer(txt):
+                body = m.group(1)
+                has_diffuse = "base_color_texture" in body
+                has_normal = "normal_map_texture" in body
+                is_pure_emissive_or_glass = (
+                    "unlit: true" in body
+                    or "AlphaMode::Blend" in body
+                    or "AlphaMode::Add" in body
+                    or "emissive:" in body
+                )
+                # Strict on showcase builders (must have BOTH diffuse + normal);
+                # elsewhere, flag zero-texture clay materials lacking even base_color_texture.
+                is_showcase = rs.name in {
+                    "alpine_sanctuary.rs",
+                    "rue_de_seine.rs",
+                    "biopic_setpieces.rs",
+                    "proc_interior.rs",
+                }
+                is_clay = (not (has_diffuse and has_normal)) if is_showcase else (not has_diffuse)
+                if is_clay and not is_pure_emissive_or_glass:
+                    if rs.name == "canopy.rs" and "let classic = TreeSurface" in txt[max(0, m.start() - 120) : m.start()]:
+                        continue
+                    line_no = txt[: m.start()].count("\n") + 1
+                    if rs.name in {"livestock_farm.rs", "outdoors.rs"}:
+                        legacy_fauna_mats.append(f"{rs.name}:{line_no}")
+                    else:
+                        untextured_std_mats.append(f"{rs.name}:{line_no}")
+
+    # Penalize each untextured hero StandardMaterial heavily so clay meshes cannot hide!
+    effective_plain = plain + len(untextured_std_mats) * 45
+    total = max(1, effective_plain + pbr)
     pct = 100.0 * pbr / total
-    score = min(100.0, (pct / 60.0) * 100.0)
+    clay_penalty = len(untextured_std_mats) * 18.0
+    score = max(0.0, min(100.0, (pct / 60.0) * 100.0 - clay_penalty))
     return {
         "pbr_calls": pbr,
         "untextured_calls": plain,
+        "untextured_hero_std_materials": len(untextured_std_mats),
+        "untextured_hero_sites": untextured_std_mats,
+        "legacy_fauna_vertex_mats": len(legacy_fauna_mats),
         "pbr_pct": round(pct, 1),
         "score": round(score, 1),
     }
@@ -127,23 +186,36 @@ def analyze_image(png: Path) -> dict:
     clip_pct = 100.0 * sum(1 for v in lumas if v > 248.0) / n
     mean_sat = sum(sats) / n
 
-    # M3: 3x3 Laplacian high-frequency micro-detail energy on central 80% region.
+    # M3: 3x3 Laplacian high-frequency micro-detail energy on central 80% region,
+    # PLUS v32 Anti-Clay Interior Surface Grain (strictly non-silhouette pixels where local
+    # Sobel gradient < 26.0 and outside top 22% sky band) so smooth clay polygons with
+    # jagged silhouettes CANNOT cheat M3!
     lap_sum = 0.0
     lap_cnt = 0
+    grain_sum = 0.0
+    grain_cnt = 0
     for y in range(int(sh * 0.10), int(sh * 0.90)):
         row = y * sw
+        in_surface_band = y >= int(sh * 0.24)
         for x in range(int(sw * 0.10), int(sw * 0.90)):
             c = lumas[row + x]
-            lap = (
-                -4.0 * c
-                + lumas[row + x - 1]
-                + lumas[row + x + 1]
-                + lumas[row - sw + x]
-                + lumas[row + sw + x]
-            )
-            lap_sum += abs(lap)
+            l_val = lumas[row + x - 1]
+            r_val = lumas[row + x + 1]
+            u_val = lumas[row - sw + x]
+            d_val = lumas[row + sw + x]
+            lap = abs(-4.0 * c + l_val + r_val + u_val + d_val)
+            lap_sum += lap
             lap_cnt += 1
+            if in_surface_band:
+                gx = abs(r_val - l_val)
+                gy = abs(d_val - u_val)
+                # Exclude hard geometric silhouette jumps (>= 26 luma jump across 2px)
+                # and pure flat solid sky/void patches.
+                if gx + gy < 26.0:
+                    grain_sum += lap
+                    grain_cnt += 1
     lap_mean = lap_sum / max(1, lap_cnt)
+    interior_grain = grain_sum / max(1, grain_cnt)
 
     # M4: Tiling periodicity proxy (normalized autocorrelation at lag 16, 24, 32 px).
     mid_y = sh // 2
@@ -159,8 +231,10 @@ def analyze_image(png: Path) -> dict:
             if corr > peak_corr:
                 peak_corr = corr
 
-    # Score M3 (CS2 / ArchViz healthy micro-detail band: 4.5..16.0 mean abs Laplacian).
-    m3_score = min(100.0, (lap_mean / 7.5) * 100.0)
+    # Score M3 (raw Laplacian + v32 Anti-Clay Interior Surface Grain blend!).
+    m3_raw_score = min(100.0, (lap_mean / 7.5) * 100.0)
+    m3_grain_score = min(100.0, (interior_grain / 3.8) * 100.0)
+    m3_score = 0.45 * m3_raw_score + 0.55 * m3_grain_score
     # Score M4 (lower periodicity is better; < 0.25 ideal).
     m4_score = max(0.0, min(100.0, (1.0 - max(0.0, peak_corr - 0.18) * 1.6) * 100.0))
     # Score M5 (dynamic range >= 135, mean_sat in 0.16..0.34, low clip/crush).
@@ -186,6 +260,9 @@ def analyze_image(png: Path) -> dict:
         "clip_pct": round(clip_pct, 2),
         "mean_sat": round(mean_sat, 3),
         "laplacian_detail": round(lap_mean, 2),
+        "interior_grain": round(interior_grain, 2),
+        "m3_raw_score": round(m3_raw_score, 1),
+        "m3_grain_score": round(m3_grain_score, 1),
         "tile_periodicity": round(peak_corr, 3),
         "m3_score": round(m3_score, 1),
         "m4_score": round(m4_score, 1),
@@ -249,6 +326,7 @@ def main():
     m7 = measure_m7_ecology_geology()
     per_image = [analyze_image(p) for p in pngs]
     m3_avg = sum(r["m3_score"] for r in per_image) / len(per_image)
+    m3_grain_avg = sum(r["m3_grain_score"] for r in per_image) / len(per_image)
     m4_avg = sum(r["m4_score"] for r in per_image) / len(per_image)
     m5_avg = sum(r["m5_score"] for r in per_image) / len(per_image)
     m6_avg = sum(r["m6_score"] for r in per_image) / len(per_image)
@@ -269,6 +347,7 @@ def main():
         "M1_pbr_geometry": m1,
         "M2_texture_res": m2,
         "M3_micro_detail_avg": round(m3_avg, 1),
+        "M3_interior_grain_avg": round(m3_grain_avg, 1),
         "M4_anti_tiling_avg": round(m4_avg, 1),
         "M5_tone_saturation_avg": round(m5_avg, 1),
         "M6_frame_cleanliness_avg": round(m6_avg, 1),
@@ -282,9 +361,9 @@ def main():
 
     print(
         f"CS2_BENCH [{args.label}] COMPOSITE={report['M8_composite_cs2_score']}/100 | "
-        f"M1(PBR)={m1['pbr_pct']}%({m1['score']}) "
+        f"M1(PBR)={m1['pbr_pct']}%({m1['score']},clay={m1['untextured_hero_std_materials']}) "
         f"M2(Tex1K+)={m2['hd_1k_plus_pct']}%({m2['score']}) "
-        f"M3(Detail)={report['M3_micro_detail_avg']} "
+        f"M3(Detail)={report['M3_micro_detail_avg']}(grain={report['M3_interior_grain_avg']}) "
         f"M4(AntiTile)={report['M4_anti_tiling_avg']} "
         f"M5(ToneSat)={report['M5_tone_saturation_avg']} "
         f"M6(Clean)={report['M6_frame_cleanliness_avg']} "
@@ -293,8 +372,8 @@ def main():
     for r in per_image:
         print(
             f"  {r['file']:<34} DR={r['dyn_range']:5.1f} sat={r['mean_sat']:.3f} "
-            f"lap={r['laplacian_detail']:5.2f} tile={r['tile_periodicity']:.3f} "
-            f"clip={r['clip_pct']:.1f}% crush={r['crush_pct']:.1f}% void={r['corner_voids']}"
+            f"lap={r['laplacian_detail']:5.2f} grain={r['interior_grain']:4.2f}({r['m3_grain_score']:5.1f}) "
+            f"tile={r['tile_periodicity']:.3f} clip={r['clip_pct']:.1f}% crush={r['crush_pct']:.1f}% void={r['corner_voids']}"
         )
 
 

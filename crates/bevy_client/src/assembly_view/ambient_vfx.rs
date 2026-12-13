@@ -119,6 +119,8 @@ pub(crate) fn spawn_vfx_cluster(
             Mesh3d(mesh.clone()),
             MeshMaterial3d(mat.clone()),
             Transform::from_translation(emitter_local + offset),
+            bevy::light::NotShadowCaster,
+            bevy::light::NotShadowReceiver,
             AmbientVfxParticle {
                 kind,
                 base_local: emitter_local + offset,

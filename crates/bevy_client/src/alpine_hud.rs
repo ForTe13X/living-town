@@ -1,0 +1,439 @@
+//! `v32` Interactive Live Alpine Mountaineering Ordeal & Glacial Limnology HUD (`F6`).
+//!
+//! Opens a sleek top-left translucent mountain-physiology telemetry panel (toggled via `F6` or
+//! launched open via `--pilgrimage-hud [0..4]`, stepping across all 5 altitude stages via
+//! `-`/`=` or `PgDn`/`PgUp`, and cycling weather fronts via `F8`) displaying live data directly
+//! from `sandbox_world::alpine_pilgrimage`:
+//! - **5-Stage Elevation Bar** (`1,850 m` Sacred Tarn -> `3,680 m` High-Altitude Stone Compound)
+//! - **ISA Barometric Pressure (`hPa`) & Arterial `SpO2 (%)` Hypoxia Curve**
+//! - **NOAA Wind-Chill (`°C`), Core Body Temp (`°C`) & Caloric Expenditure (`kcal`)**
+//! - **Lake Louise Acute Mountain Sickness (AMS `0..12`) Color-Coded Gauge**
+//! - **Action-Grounded Climbing Gear Badges** (`SHELL`, `POLES`, `CRAMPONS/AXE`, `ROPE`, `BROTH`)
+//! - **SIA 261 Refuge Snow-Load (`6.2 kN/m², 42°`) & Glacial Limnology (`Forel-Ule 3`)**
+//! - **Nature Reverence (`Sublimity Awe`) & Spinoza `Conatus` Vitality**
+#![warn(clippy::unwrap_used)]
+
+use bevy::prelude::*;
+use sandbox_world::alpine_pilgrimage::{
+    AlpinePilgrimageReport, AlpineRefugeCompoundSpec, AlpineWeather, GlacialLakeLimnologySpec,
+    MountaineeringKit, PilgrimageStage, simulate_alpine_pilgrimage,
+};
+
+use crate::{ACCENT, INK, MUTED, PANEL, PANEL_BORDER, PANEL_SHADOW, SimSet};
+
+const STAGE_SEGMENTS: usize = 5;
+const AMS_BAR_SEGMENTS: usize = 12;
+
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct AlpineHudLaunch {
+    pub open_on_start: bool,
+    pub initial_stage: usize,
+}
+
+#[derive(Resource, Debug)]
+pub struct AlpineHudState {
+    pub visible: bool,
+    pub stage_idx: usize,
+    pub weather_idx: usize,
+    pub dirty: bool,
+    pub report: AlpinePilgrimageReport,
+}
+
+impl AlpineHudState {
+    pub fn new(open_on_start: bool, initial_stage: usize) -> Self {
+        let weather_idx = 0;
+        let report = simulate_alpine_pilgrimage(
+            MountaineeringKit::alpine_pilgrim_standard(),
+            Self::weather_for_idx(weather_idx),
+            true,
+        );
+        Self {
+            visible: open_on_start,
+            stage_idx: initial_stage.min(STAGE_SEGMENTS - 1),
+            weather_idx,
+            dirty: true,
+            report,
+        }
+    }
+
+    pub const fn weather_for_idx(idx: usize) -> AlpineWeather {
+        match idx % 3 {
+            0 => AlpineWeather::GoldenAlpenglow,
+            1 => AlpineWeather::SpindriftGale,
+            _ => AlpineWeather::WhiteoutSquall,
+        }
+    }
+
+    pub const fn weather_label(idx: usize) -> &'static str {
+        match idx % 3 {
+            0 => "Golden Alpenglow",
+            1 => "Spindrift Gale (1.45x Wind)",
+            _ => "Whiteout Squall (1.85x Wind)",
+        }
+    }
+
+    pub const fn stage_title(stage: PilgrimageStage) -> &'static str {
+        match stage {
+            PilgrimageStage::GlacialTarnSanctuary => "Stage 1/5: Sacred Glacial Tarn Sanctuary",
+            PilgrimageStage::SubalpineLarchTrail => "Stage 2/5: Subalpine Larch Timberline Trail",
+            PilgrimageStage::MoraineScreeSwitchbacks => "Stage 3/5: Moraine Scree Switchbacks",
+            PilgrimageStage::FixedRopeIceCouloir => "Stage 4/5: 39deg Fixed-Rope Ice Couloir",
+            PilgrimageStage::AlpinePilgrimCompound => "Stage 5/5: High-Altitude Stone Compound",
+        }
+    }
+
+    pub fn recompute(&mut self) {
+        self.report = simulate_alpine_pilgrimage(
+            MountaineeringKit::alpine_pilgrim_standard(),
+            Self::weather_for_idx(self.weather_idx),
+            true,
+        );
+        self.dirty = true;
+    }
+}
+
+#[derive(Component)]
+pub struct AlpineHudRoot;
+
+#[derive(Component)]
+enum AlpineHudText {
+    StageHeader,
+    AtmospherePhysio,
+    AmsAndGear,
+    EngineeringCert,
+    ReverenceSummary,
+}
+
+#[derive(Component)]
+struct AlpineStageCell(usize);
+
+#[derive(Component)]
+struct AlpineAmsCell(usize);
+
+#[derive(Default, Clone, Copy, Debug)]
+pub struct AlpineHudPlugin;
+
+impl Plugin for AlpineHudPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(AlpineHudState::new(false, 4))
+            .add_systems(Startup, setup_alpine_hud)
+            .add_systems(
+                Update,
+                (handle_alpine_hud_keys, refresh_alpine_hud)
+                    .chain()
+                    .in_set(SimSet::Hud),
+            );
+    }
+}
+
+fn hud_text(s: &str, size: f32, color: Color) -> impl Bundle {
+    (
+        Text::new(s),
+        TextFont::from_font_size(size),
+        TextColor(color),
+    )
+}
+
+fn setup_alpine_hud(
+    mut commands: Commands,
+    launch: Option<Res<AlpineHudLaunch>>,
+    mut state: ResMut<AlpineHudState>,
+) {
+    if let Some(cfg) = launch
+        && cfg.open_on_start
+    {
+        state.visible = true;
+        state.stage_idx = cfg.initial_stage.min(STAGE_SEGMENTS - 1);
+        state.dirty = true;
+    }
+    let vis = if state.visible {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+
+    commands
+        .spawn((
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(18),
+                top: px(16),
+                width: px(406),
+                padding: UiRect {
+                    left: px(14),
+                    right: px(14),
+                    top: px(11),
+                    bottom: px(11),
+                },
+                border: UiRect {
+                    left: px(3),
+                    right: px(1),
+                    top: px(1),
+                    bottom: px(1),
+                },
+                border_radius: BorderRadius::all(px(12)),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(5),
+                ..default()
+            },
+            BackgroundColor(PANEL),
+            BorderColor {
+                left: Color::srgb(0.36, 0.78, 0.96),
+                top: Color::srgba(0.84, 0.92, 0.98, 0.28),
+                right: PANEL_BORDER,
+                bottom: PANEL_BORDER,
+            },
+            BoxShadow::new(PANEL_SHADOW, px(0), px(10), px(0), px(22)),
+            AlpineHudRoot,
+            vis,
+        ))
+        .with_children(|root| {
+            root.spawn(hud_text(
+                "ALPINE ORDEAL & LIMNOLOGY  [F6]  [-/= Stage]  [F8 Weather]",
+                12.0,
+                Color::srgb(0.56, 0.88, 1.0),
+            ));
+            root.spawn((
+                hud_text("Stage 5/5: High-Altitude Stone Compound", 11.5, ACCENT),
+                AlpineHudText::StageHeader,
+            ));
+
+            // 5-stage elevation ribbon bar (1,850m tarn -> 3,680m sanctuary)
+            root.spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    height: px(12),
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(3),
+                    margin: UiRect::vertical(px(2)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.06, 0.08, 0.12, 0.88)),
+            ))
+            .with_children(|row| {
+                for i in 0..STAGE_SEGMENTS {
+                    row.spawn((
+                        Node {
+                            flex_grow: 1.0,
+                            height: Val::Percent(100.0),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgb(0.24, 0.34, 0.44)),
+                        AlpineStageCell(i),
+                    ));
+                }
+            });
+
+            root.spawn((
+                hud_text("ISA Barometric / SpO2 / Wind-Chill / Core", 10.5, INK),
+                AlpineHudText::AtmospherePhysio,
+            ));
+
+            // 12-cell Lake Louise Acute Mountain Sickness (AMS) severity gauge
+            root.spawn((
+                Node {
+                    width: Val::Percent(100.0),
+                    height: px(8),
+                    flex_direction: FlexDirection::Row,
+                    column_gap: px(2),
+                    margin: UiRect::vertical(px(1)),
+                    ..default()
+                },
+                BackgroundColor(Color::srgba(0.06, 0.08, 0.12, 0.88)),
+            ))
+            .with_children(|row| {
+                for i in 0..AMS_BAR_SEGMENTS {
+                    row.spawn((
+                        Node {
+                            flex_grow: 1.0,
+                            height: Val::Percent(100.0),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgb(0.18, 0.22, 0.26)),
+                        AlpineAmsCell(i),
+                    ));
+                }
+            });
+
+            root.spawn((
+                hud_text("AMS & Grounded Gear", 10.2, INK),
+                AlpineHudText::AmsAndGear,
+            ));
+            root.spawn((
+                hud_text("SIA 261 Refuge & Glacial Limnology", 9.8, MUTED),
+                AlpineHudText::EngineeringCert,
+            ));
+            root.spawn((
+                hud_text("Nature Reverence & Conatus", 10.2, Color::srgb(0.96, 0.84, 0.46)),
+                AlpineHudText::ReverenceSummary,
+            ));
+        });
+}
+
+fn handle_alpine_hud_keys(
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    mut state: ResMut<AlpineHudState>,
+) {
+    let Some(keys) = keys else {
+        return;
+    };
+    if keys.just_pressed(KeyCode::F6) {
+        state.visible = !state.visible;
+        state.dirty = true;
+    }
+    if !state.visible {
+        return;
+    }
+    if keys.just_pressed(KeyCode::Equal) || keys.just_pressed(KeyCode::PageUp) {
+        state.stage_idx = (state.stage_idx + 1) % STAGE_SEGMENTS;
+        state.dirty = true;
+    } else if keys.just_pressed(KeyCode::Minus) || keys.just_pressed(KeyCode::PageDown) {
+        state.stage_idx = (state.stage_idx + STAGE_SEGMENTS - 1) % STAGE_SEGMENTS;
+        state.dirty = true;
+    } else if keys.just_pressed(KeyCode::F8) {
+        state.weather_idx = (state.weather_idx + 1) % 3;
+        state.recompute();
+    }
+}
+
+fn refresh_alpine_hud(
+    mut state: ResMut<AlpineHudState>,
+    mut root_vis: Query<&mut Visibility, With<AlpineHudRoot>>,
+    mut texts: Query<(&AlpineHudText, &mut Text)>,
+    mut stage_cells: Query<(&AlpineStageCell, &mut BackgroundColor), Without<AlpineAmsCell>>,
+    mut ams_cells: Query<(&AlpineAmsCell, &mut BackgroundColor), Without<AlpineStageCell>>,
+) {
+    if !state.dirty {
+        return;
+    }
+    state.dirty = false;
+
+    for mut vis in &mut root_vis {
+        *vis = if state.visible {
+            Visibility::Inherited
+        } else {
+            Visibility::Hidden
+        };
+    }
+    if !state.visible {
+        return;
+    }
+
+    let Some(log) = state.report.stages.get(state.stage_idx) else {
+        return;
+    };
+    let weather_str = AlpineHudState::weather_label(state.weather_idx);
+    let refuge = AlpineRefugeCompoundSpec::canonical_high_sanctuary();
+    let lake = GlacialLakeLimnologySpec::canonical_sacred_tarn();
+
+    for (cell, mut bg) in &mut stage_cells {
+        *bg = if cell.0 < state.stage_idx {
+            BackgroundColor(Color::srgb(0.28, 0.72, 0.62))
+        } else if cell.0 == state.stage_idx {
+            BackgroundColor(Color::srgb(0.96, 0.76, 0.30))
+        } else {
+            BackgroundColor(Color::srgb(0.20, 0.24, 0.30))
+        };
+    }
+
+    let ams_lit = (log.lake_louise_ams_score.ceil() as usize).min(AMS_BAR_SEGMENTS);
+    for (cell, mut bg) in &mut ams_cells {
+        *bg = if cell.0 < ams_lit {
+            if cell.0 < 3 {
+                BackgroundColor(Color::srgb(0.30, 0.80, 0.56))
+            } else if cell.0 < 6 {
+                BackgroundColor(Color::srgb(0.95, 0.72, 0.24))
+            } else {
+                BackgroundColor(Color::srgb(0.92, 0.30, 0.32))
+            }
+        } else {
+            BackgroundColor(Color::srgb(0.16, 0.20, 0.26))
+        };
+    }
+
+    let gear_status = if log.stage.requires_technical_gear() {
+        if log.gear_grounded {
+            "GEAR GROUNDED [SHELL+POLES+CRAMPONS+ICE-AXE+FIXED-ROPE]"
+        } else {
+            "BLOCKED: MISSING TECHNICAL ICE GEAR"
+        }
+    } else if log.stage.has_shelter_hearth() {
+        "SHELTER HEARTH ACTIVE [CORE RESTORED | 4,500L SNOWMELT CISTERN]"
+    } else {
+        "GEAR GROUNDED [INSULATED SHELL + TREKKING POLES + HOT BROTH]"
+    };
+
+    for (slot, mut text) in &mut texts {
+        match slot {
+            AlpineHudText::StageHeader => {
+                text.0 = format!(
+                    "{}  |  {:.0} m  ({:.0}deg)  |  {}",
+                    AlpineHudState::stage_title(log.stage),
+                    log.elevation_m,
+                    log.stage.slope_deg(),
+                    weather_str,
+                );
+            }
+            AlpineHudText::AtmospherePhysio => {
+                text.0 = format!(
+                    "ISA {:.0} hPa  |  SpO2 {:.1}%  |  Wind-Chill {:+.1}C  |  Core {:.1}C  |  {:.0} kcal",
+                    log.pressure_hpa,
+                    log.spo2_pct,
+                    log.wind_chill_c,
+                    log.core_temp_c,
+                    log.kcal_burned_stage,
+                );
+            }
+            AlpineHudText::AmsAndGear => {
+                text.0 = format!(
+                    "Lake Louise AMS {:.2}/12 (Fatigue {:.0}%)  |  {}",
+                    log.lake_louise_ams_score,
+                    log.fatigue_01 * 100.0,
+                    gear_status,
+                );
+            }
+            AlpineHudText::EngineeringCert => {
+                text.0 = format!(
+                    "SIA 261: {:.0}deg Slate / {:.1} kN/m2 / Wedge OK  |  Tarn: Forel-Ule {} / {:.1}C Hypo / {:.0}m Timberline",
+                    refuge.roof_pitch_deg,
+                    refuge.design_snow_load_kn_m2,
+                    lake.forel_ule_index,
+                    lake.hypolimnion_temp_c,
+                    lake.shoreline_timberline_m,
+                );
+            }
+            AlpineHudText::ReverenceSummary => {
+                text.0 = format!(
+                    "Sublimity Awe {:.0}%  |  Spinoza Conatus {:.2}  |  Full Ascent {:.0}m ({:.1} min playable)",
+                    log.sublimity_awe_01 * 100.0,
+                    log.conatus_01,
+                    state.report.total_vertical_gain_m,
+                    state.report.playable_session_minutes,
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alpine_hud_state_computes_all_five_pilgrimage_stages_and_weather_fronts() {
+        let mut st = AlpineHudState::new(true, 4);
+        assert!(st.report.completed);
+        assert_eq!(st.report.stages.len(), 5);
+        assert!((st.report.stages[0].elevation_m - 1_850.0).abs() < 1.0);
+        assert!((st.report.stages[4].elevation_m - 3_680.0).abs() < 1.0);
+
+        let calm_wc = st.report.stages[3].wind_chill_c;
+        st.weather_idx = 2; // WhiteoutSquall
+        st.recompute();
+        let squall_wc = st.report.stages[3].wind_chill_c;
+        assert!(
+            squall_wc < calm_wc - 8.0,
+            "Whiteout squall must sharply lower couloir wind-chill ({squall_wc:.1} vs {calm_wc:.1})"
+        );
+    }
+}

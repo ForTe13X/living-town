@@ -359,6 +359,7 @@ impl Geometry {
 }
 
 #[cfg(test)]
+#[allow(dead_code)]
 pub(super) fn supports(tile: Tile) -> bool {
     supports_geology(tile, false)
 }

@@ -108,6 +108,7 @@ pub(crate) mod outdoors;
 pub(crate) mod parking;
 pub(crate) mod postal;
 mod pottery;
+pub(crate) mod alpine_sanctuary;
 pub(crate) mod ambient_vfx;
 pub(crate) mod biopic_setpieces;
 pub(crate) mod cloth_sim;
@@ -720,6 +721,12 @@ pub(crate) fn install_room_view(app: &mut App) {
     }
     if !app.is_plugin_added::<MaterialPlugin<surfaces::ParallaxCityFacadeMaterial>>() {
         app.add_plugins(MaterialPlugin::<surfaces::ParallaxCityFacadeMaterial>::default());
+    }
+    if !app.is_plugin_added::<MaterialPlugin<surfaces::PatchyWetnessMaterial>>() {
+        app.add_plugins(MaterialPlugin::<surfaces::PatchyWetnessMaterial>::default());
+    }
+    if !app.is_plugin_added::<MaterialPlugin<surfaces::FacadeWeatheringMaterial>>() {
+        app.add_plugins(MaterialPlugin::<surfaces::FacadeWeatheringMaterial>::default());
     }
     app.add_systems(
         PostStartup,

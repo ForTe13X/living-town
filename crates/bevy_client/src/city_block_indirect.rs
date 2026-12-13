@@ -22,7 +22,9 @@ use sandbox_world::city_block_slice::{
     CompiledIndirectFrame, GpuFacadeInstancePod, HardwareStreamingProfile, InteriorLruCache,
     RealCityBlockSlice, evaluate_lod_transition,
 };
-use sandbox_world::supply_network::RegionalSupplyEngine;
+use sandbox_world::supply_network::{
+    RegionalSupplyEngine, SupplyShockConfig, TradeGatewayKind,
+};
 
 /// Path to the matched ray-box interior parallax WGSL shader (Vertical Slice 1).
 pub const PARALLAX_INTERIOR_SHADER_ASSET_PATH: &str = "shaders/parallax_interior_vs1.wgsl";
@@ -117,6 +119,13 @@ pub fn build_gpu_instance_shader_buffer(frame: &CompiledIndirectFrame) -> Shader
     buf
 }
 
+/// Launch option inserted before `ClientPlugins` to activate a live Maritime Port Blockade
+/// (`--port-shock`) immediately on start so Konbini shelves boot visibly depleted of imports.
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct PortShockLaunch {
+    pub active_on_start: bool,
+}
+
 /// Active runtime resource holding the Vertical Slice 1 & 2 living city block, GPU indirect batch
 /// stream, hardware-bounded `L3` verifiable interior LRU cache, and live supply-chain bridge.
 #[derive(Resource, Debug)]
@@ -129,6 +138,7 @@ pub struct CityBlockStreamingState {
     pub gpu_buffer_handle: Option<Handle<ShaderBuffer>>,
     pub upload_gpu_buffer: bool,
     pub last_camera_cell: IVec2,
+    pub port_shock_active: bool,
     pub dirty: bool,
 }
 
@@ -136,7 +146,10 @@ impl CityBlockStreamingState {
     pub fn new(profile: HardwareStreamingProfile) -> Self {
         let mut block = RealCityBlockSlice::canonical_rue_de_seine();
         let mut supply_engine = RegionalSupplyEngine::new_default();
-        supply_engine.step_day(None);
+        // Step 40 steady-state days so maritime container ships reach full equilibrium stock (~120/120 SKUs)!
+        for _ in 0..40 {
+            supply_engine.step_day(None);
+        }
         block.sync_konbini_shelves_from_supply(&supply_engine);
 
         let mut interior_lru = InteriorLruCache::new(profile);
@@ -151,8 +164,36 @@ impl CityBlockStreamingState {
             gpu_buffer_handle: None,
             upload_gpu_buffer: false,
             last_camera_cell: IVec2::new(i32::MIN, i32::MIN),
+            port_shock_active: false,
             dirty: false,
         }
+    }
+
+    /// Toggle a live 38-day `98%` Maritime Container Port blockade shock (`F5` / `--port-shock`),
+    /// propagating real mass-conserving supply depletion straight to the Konbini's `120`-slot
+    /// Virtual Atlas bitmask while keeping domestic bakery/orchard inventory stocked!
+    pub fn set_port_shock(&mut self, active: bool) {
+        self.port_shock_active = active;
+        let mut engine = RegionalSupplyEngine::new_default();
+        if active {
+            let shock = SupplyShockConfig {
+                start_day: 1,
+                end_day: 42,
+                affected_gateway: TradeGatewayKind::MaritimeContainerPort,
+                extra_tariff_bps: 4800,
+                throughput_multiplier: 0.02,
+            };
+            for _ in 0..38 {
+                engine.step_day(Some(&shock));
+            }
+        } else {
+            for _ in 0..40 {
+                engine.step_day(None);
+            }
+        }
+        self.supply_engine = engine;
+        self.block.sync_konbini_shelves_from_supply(&self.supply_engine);
+        self.dirty = true;
     }
 
     /// Recompile the GPU indirect SSBO batch when the camera crosses a streaming cell or the
@@ -198,7 +239,40 @@ pub struct CityBlockIndirectMetrics {
     pub fresnel_glass_only: bool,
     pub konbini_stocked_slots: u8,
     pub konbini_fill_ratio_01: f32,
+    pub konbini_imported_fill_01: f32,
+    pub konbini_domestic_fill_01: f32,
+    pub port_shock_active: bool,
     pub gpu_shader_buffer_uploaded: bool,
+}
+
+fn apply_port_shock_launch(
+    launch: Option<Res<PortShockLaunch>>,
+    mut state: ResMut<CityBlockStreamingState>,
+    mut metrics: ResMut<CityBlockIndirectMetrics>,
+) {
+    if let Some(cfg) = launch
+        && cfg.active_on_start
+    {
+        state.set_port_shock(true);
+    }
+    metrics.konbini_stocked_slots = state.block.konbini_shelves.stocked_slots;
+    metrics.konbini_fill_ratio_01 = state.block.konbini_shelves.fill_ratio_01;
+    metrics.konbini_imported_fill_01 = state.block.konbini_shelves.imported_fill_ratio_01;
+    metrics.konbini_domestic_fill_01 = state.block.konbini_shelves.domestic_fill_ratio_01;
+    metrics.port_shock_active = state.port_shock_active;
+}
+
+fn handle_port_shock_toggle(
+    keys: Option<Res<ButtonInput<KeyCode>>>,
+    mut state: ResMut<CityBlockStreamingState>,
+) {
+    let Some(keys) = keys else {
+        return;
+    };
+    if keys.just_pressed(KeyCode::F5) {
+        let next = !state.port_shock_active;
+        state.set_port_shock(next);
+    }
 }
 
 fn sync_city_block_metrics(
@@ -234,6 +308,9 @@ fn sync_city_block_metrics(
     metrics.fresnel_glass_only = state.profile.force_fresnel_glass_only();
     metrics.konbini_stocked_slots = state.block.konbini_shelves.stocked_slots;
     metrics.konbini_fill_ratio_01 = state.block.konbini_shelves.fill_ratio_01;
+    metrics.konbini_imported_fill_01 = state.block.konbini_shelves.imported_fill_ratio_01;
+    metrics.konbini_domestic_fill_01 = state.block.konbini_shelves.domestic_fill_ratio_01;
+    metrics.port_shock_active = state.port_shock_active;
     metrics.gpu_shader_buffer_uploaded = state.gpu_buffer_handle.is_some();
 }
 
@@ -263,7 +340,11 @@ impl Plugin for CityBlockIndirectPlugin {
         initial.upload_gpu_buffer = self.register_gpu_material;
         app.insert_resource(initial)
             .init_resource::<CityBlockIndirectMetrics>()
-            .add_systems(PostUpdate, sync_city_block_metrics);
+            .add_systems(Startup, apply_port_shock_launch)
+            .add_systems(
+                PostUpdate,
+                (handle_port_shock_toggle, sync_city_block_metrics).chain(),
+            );
     }
 }
 
@@ -310,6 +391,42 @@ mod tests {
             _ => 0,
         };
         assert_eq!(raw_len, metrics.instance_count * 64);
+    }
+
+    #[test]
+    fn live_port_shock_launch_and_toggle_visibly_deplete_imported_shelves() {
+        let mut app = App::new();
+        app.insert_resource(PortShockLaunch {
+            active_on_start: true,
+        });
+        app.add_plugins(CityBlockIndirectPlugin {
+            profile: HardwareStreamingProfile::DesktopRtx4090,
+            register_gpu_material: false,
+        });
+        app.update();
+
+        let shock_m = *app.world().resource::<CityBlockIndirectMetrics>();
+        assert!(shock_m.port_shock_active);
+        assert!(
+            shock_m.konbini_imported_fill_01 < 0.35,
+            "34-day maritime port blockade must sharply deplete imported shelf slots (got {:.2})",
+            shock_m.konbini_imported_fill_01
+        );
+        assert!(
+            shock_m.konbini_domestic_fill_01 > 0.70,
+            "Domestic bakery/orchard shelves must stay stocked under maritime blockade (got {:.2})",
+            shock_m.konbini_domestic_fill_01
+        );
+        assert!(shock_m.konbini_stocked_slots < 90);
+
+        // Toggle blockade off -> shelves recover to full normal supply!
+        app.world_mut()
+            .resource_mut::<CityBlockStreamingState>()
+            .set_port_shock(false);
+        app.update();
+        let calm_m = *app.world().resource::<CityBlockIndirectMetrics>();
+        assert!(!calm_m.port_shock_active);
+        assert!(calm_m.konbini_stocked_slots > shock_m.konbini_stocked_slots);
     }
 
     #[test]

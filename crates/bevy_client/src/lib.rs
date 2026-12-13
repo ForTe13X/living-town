@@ -7,9 +7,12 @@
 )]
 
 pub mod adapter;
+pub mod alpine_hud;
 pub mod assembly_view;
 pub mod audio;
 pub mod bank_service;
+pub mod character_cast;
+pub mod cinema_scope;
 pub mod city_block_indirect;
 pub mod clouds;
 pub mod construction;
@@ -300,6 +303,24 @@ pub fn ensure_headless_primitives(app: &mut App) {
     }
     if !app
         .world()
+        .contains_resource::<Assets<assembly_view::surfaces::PatchyWetnessMaterial>>()
+    {
+        app.init_asset::<assembly_view::surfaces::PatchyWetnessMaterial>();
+    }
+    if !app
+        .world()
+        .contains_resource::<Assets<assembly_view::surfaces::FacadeWeatheringMaterial>>()
+    {
+        app.init_asset::<assembly_view::surfaces::FacadeWeatheringMaterial>();
+    }
+    if !app.world().contains_resource::<Assets<AnimationGraph>>() {
+        app.init_asset::<AnimationGraph>();
+    }
+    if !app.world().contains_resource::<Assets<AnimationClip>>() {
+        app.init_asset::<AnimationClip>();
+    }
+    if !app
+        .world()
         .contains_resource::<Assets<assembly_view::outdoors::GrassWindMaterial>>()
     {
         app.init_asset::<assembly_view::outdoors::GrassWindMaterial>();
@@ -403,6 +424,9 @@ impl Plugin for ClientPlugins {
                     hidden: self.hide_hud,
                 },
                 trajectory_hud::TrajectoryHudPlugin,
+                alpine_hud::AlpineHudPlugin,
+                cinema_scope::CinemaScopePlugin,
+                character_cast::CharacterCastPlugin,
                 region_map_ui::RegionMapPlugin,
                 AudioPlugin {
                     enable_sound_bank: self.enable_sound_bank,
@@ -2602,6 +2626,11 @@ pub struct Options {
     pub hide_hud: bool,
     pub trajectory_hud: bool,
     pub trajectory_spotlight: usize,
+    pub pilgrimage_hud: bool,
+    pub pilgrimage_stage: usize,
+    pub port_shock: bool,
+    pub cinema_scope: bool,
+    pub cinema_rail_secs: Option<f32>,
     pub hero_v2_clip: Option<usize>,
     pub overview: bool,
     pub exterior: bool,
@@ -2735,6 +2764,11 @@ impl Options {
             hide_hud: false,
             trajectory_hud: false,
             trajectory_spotlight: 0,
+            pilgrimage_hud: false,
+            pilgrimage_stage: 4,
+            port_shock: false,
+            cinema_scope: false,
+            cinema_rail_secs: None,
             hero_v2_clip: None,
             overview: false,
             exterior: false,
@@ -2864,6 +2898,31 @@ impl Options {
                         let _ = iter.next();
                         options.trajectory_spotlight = idx % 12;
                     }
+                }
+                "--pilgrimage-hud" => {
+                    options.pilgrimage_hud = true;
+                    if let Some(next) = iter.peek()
+                        && !next.starts_with('-')
+                        && let Ok(idx) = next.parse::<usize>()
+                    {
+                        let _ = iter.next();
+                        options.pilgrimage_stage = idx.min(4);
+                    }
+                }
+                "--port-shock" => options.port_shock = true,
+                "--cinema-scope" => options.cinema_scope = true,
+                "--cinema-rail" => {
+                    options.cinema_scope = true;
+                    let secs = if let Some(next) = iter.peek()
+                        && !next.starts_with('-')
+                        && let Ok(parsed) = next.parse::<f32>()
+                    {
+                        let _ = iter.next();
+                        parsed.clamp(3.0, 60.0)
+                    } else {
+                        10.0
+                    };
+                    options.cinema_rail_secs = Some(secs);
                 }
                 "--hero-v2" => {
                     let clip = if let Some(next) = iter.peek()
@@ -4268,6 +4327,17 @@ pub fn run_sandbox(options: Options) -> AppExit {
     app.insert_resource(trajectory_hud::TrajectoryHudLaunch {
         open_on_start: options.trajectory_hud,
         initial_spotlight: options.trajectory_spotlight,
+    });
+    app.insert_resource(alpine_hud::AlpineHudLaunch {
+        open_on_start: options.pilgrimage_hud,
+        initial_stage: options.pilgrimage_stage,
+    });
+    app.insert_resource(city_block_indirect::PortShockLaunch {
+        active_on_start: options.port_shock,
+    });
+    app.insert_resource(cinema_scope::CinemaScopeLaunch {
+        enabled: options.cinema_scope,
+        rail_duration_s: options.cinema_rail_secs,
     });
     app.add_plugins(ClientPlugins {
         open_inventory,

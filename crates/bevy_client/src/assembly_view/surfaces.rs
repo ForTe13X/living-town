@@ -79,6 +79,62 @@ impl MaterialExtension for ParallaxCityFacadeExt {
 pub(crate) type ParallaxCityFacadeMaterial =
     ExtendedMaterial<StandardMaterial, ParallaxCityFacadeExt>;
 
+/// `v33` Report 48 Layer 3 Bimodal Patchy Rain-Puddle Wetness Uniforms (`patchy_wetness.wesl`).
+#[derive(ShaderType, Clone, Debug)]
+pub(crate) struct PatchyWetnessParams {
+    /// `.x` = wetness `[0..1]`, `.y` = puddle threshold (`0.50..0.64`), `.z` = noise freq (`0.34`), `.w` = puddle albedo dark mult (`0.40`).
+    pub wet_params: Vec4,
+    /// `.x` = puddle roughness (`0.022`), `.y` = damp stone min roughness (`0.30`), `.z` = Fresnel tint boost (`0.26`), `.w` = rain ripple strength (`0.014`).
+    pub specular_params: Vec4,
+    /// `.rgb` = marquee/sky Fresnel grazing reflection tint, `.a` = crevice depth weight (`0.42`).
+    pub reflect_tint: Vec4,
+}
+
+#[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
+pub(crate) struct PatchyWetnessExt {
+    #[uniform(100)]
+    pub wet: PatchyWetnessParams,
+    #[texture(101)]
+    #[sampler(102)]
+    pub depth_tex: Handle<Image>,
+}
+
+impl MaterialExtension for PatchyWetnessExt {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/patchy_wetness.wesl".into()
+    }
+}
+
+pub(crate) type PatchyWetnessMaterial = ExtendedMaterial<StandardMaterial, PatchyWetnessExt>;
+
+/// `v34` World-Space Anti-Immaculate Facade Weathering & Patina Uniforms (`facade_weathering.wesl`).
+#[derive(ShaderType, Clone, Debug)]
+pub(crate) struct FacadeWeatheringParams {
+    /// `.x` = base world_y, `.y` = dirt_skirt_height_m, `.z` = dirt_skirt_strength, `.w` = rain_streak_strength.
+    pub skirt_and_streaks: Vec4,
+    /// `.x` = macro_patina_strength, `.y` = macro_freq, `.z` = streak_horiz_freq, `.w` = damp_rough_shift.
+    pub patina_params: Vec4,
+    /// `.rgb` = grime/soot/rust bleed tint, `.a` = optional top cornice/rim soot height_m.
+    pub grime_tint: Vec4,
+    /// `.rgb` = warm mineral patina tint, `.a` = upward-facing ledge grime strength.
+    pub mineral_tint: Vec4,
+}
+
+#[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
+pub(crate) struct FacadeWeatheringExt {
+    #[uniform(100)]
+    pub weath: FacadeWeatheringParams,
+}
+
+impl MaterialExtension for FacadeWeatheringExt {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/facade_weathering.wesl".into()
+    }
+}
+
+pub(crate) type FacadeWeatheringMaterial =
+    ExtendedMaterial<StandardMaterial, FacadeWeatheringExt>;
+
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Surface {
     Asphalt,

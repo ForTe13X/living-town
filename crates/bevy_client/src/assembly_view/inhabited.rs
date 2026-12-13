@@ -312,6 +312,8 @@ pub(crate) struct Scene {
     lounge_trays: BTreeMap<StoreyPosition, stock::FittedTop>,
     people: BTreeMap<u64, figure::Person>,
     person_pool: Vec<figure::Person>,
+    upgraded_v35: std::collections::BTreeSet<u64>,
+    was_archviz_v35: bool,
     resident_binds: Option<Handle<bevy::mesh::skinning::SkinnedMeshInverseBindposes>>,
     machinery: Vec<machine_motion::Motion>,
 }
@@ -347,6 +349,7 @@ pub(crate) fn sync(
         Local<Scene>,
         MessageWriter<crate::footfall_audio::ResidentFootfall>,
     ),
+    mut living_cast: Option<ResMut<crate::character_cast::LivingResidentCastBridge>>,
 ) {
     let Some(live) = &assets.live else { return };
     let pottery_catalog = (expedition.world.generation_version()
@@ -496,7 +499,14 @@ pub(crate) fn sync(
         world,
         grocery_view,
     );
-    let Some(section) = section else { return };
+    let Some(section) = section else {
+        scene.upgraded_v35.clear();
+        if let Some(ref mut bridge) = living_cast {
+            bridge.active = false;
+            bridge.residents.clear();
+        }
+        return;
+    };
     let kind = world
         .active_building_kind()
         .expect("active section has a building");
@@ -766,7 +776,8 @@ pub(crate) fn sync(
         scene.stock_revision = Some(revision);
     }
     let tick = world.inhabitant_tick();
-    if scene.tick != Some(tick) || refresh_goods {
+    let use_v35_cast = expedition.is_archviz() && expedition.proc_interior.is_none();
+    if scene.tick != Some(tick) || refresh_goods || scene.was_archviz_v35 != use_v35_cast {
         let mut previous = std::mem::take(&mut scene.people);
         let mut residents = world.inhabitants();
         let resident_binds = (world.generation_version()
@@ -801,6 +812,8 @@ pub(crate) fn sync(
             let dy = i64::from(npc.at.point.y) - i64::from(player_point.y);
             (dx * dx + dy * dy, npc.id)
         });
+        scene.upgraded_v35.clear();
+        let mut bridged_residents = Vec::new();
         for resident in observed
             .into_iter()
             .take(super::crowd::MAX_LOD0_HERO_ENTITIES)
@@ -835,6 +848,27 @@ pub(crate) fn sync(
                 >= worldgen::regional::OPEN_WARD_REGION_GENERATOR_VERSION
                 && kind == BuildingKind::Hospital
                 && resident.patient_bed.is_some();
+            if use_v35_cast && !patient && resident.resting_at.is_none() {
+                use sandbox_world::site_cast_sim::{ActorArchetype, ActorPosture};
+                scene.upgraded_v35.insert(resident.id);
+                let yaw_rad = std::f32::consts::PI - FRAC_PI_2 * f32::from(resident.facing);
+                bridged_residents.push(crate::character_cast::ObservedLivingResident {
+                    resident_id: resident.id,
+                    archetype: ActorArchetype::for_living_resident(
+                        resident.appearance,
+                        resident.occupation,
+                        resident.interior_use,
+                    ),
+                    posture: ActorPosture::from_resident_activity(
+                        resident.activity,
+                        resident.seated_at.is_some(),
+                    ),
+                    world_pos: pos,
+                    yaw_rad,
+                    phase_offset_s: (resident.appearance & 31) as f32 * 0.11,
+                    visible: visibility(resident.at.point) != Visibility::Hidden,
+                });
+            }
             let mut person = if let Some(existing) = previous.remove(&resident.id) {
                 existing
             } else if resident_binds.is_some()
@@ -898,22 +932,37 @@ pub(crate) fn sync(
                 &mut visibilities,
             );
         }
+        if let Some(ref mut bridge) = living_cast {
+            bridge.active = use_v35_cast;
+            bridge.residents = bridged_residents;
+        }
         scene.tick = Some(tick);
+        scene.was_archviz_v35 = use_v35_cast;
     }
     for machine in &mut scene.machinery {
         machine.animate(time.delta_secs(), &mut transforms, &mut visibilities);
     }
-    let mut update_visibility = |id: Entity, at: Point| {
-        if let Ok(mut current) = visibilities.get_mut(id) {
-            current.set_if_neq(visibility(at));
-        }
-    };
     for (at, (_, entity)) in &scene.goods {
-        update_visibility(*entity, at.point);
+        if let Ok(mut current) = visibilities.get_mut(*entity) {
+            current.set_if_neq(visibility(at.point));
+        }
     }
-    for person in scene.people.values_mut() {
-        update_visibility(person.root, person.at);
-        person.animate(time.delta_secs(), &mut transforms);
+    let Scene {
+        people,
+        upgraded_v35,
+        ..
+    } = &mut *scene;
+    for (&id, person) in people.iter_mut() {
+        if upgraded_v35.contains(&id) {
+            if let Ok(mut current) = visibilities.get_mut(person.root) {
+                current.set_if_neq(Visibility::Hidden);
+            }
+        } else {
+            if let Ok(mut current) = visibilities.get_mut(person.root) {
+                current.set_if_neq(visibility(person.at));
+            }
+            person.animate(time.delta_secs(), &mut transforms);
+        }
     }
 }
 

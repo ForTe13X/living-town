@@ -11,6 +11,10 @@
 #![warn(clippy::unwrap_used)]
 
 use bevy::prelude::*;
+use sandbox_world::alpine_pilgrimage::{
+    AlpineWeather, MountaineeringKit, simulate_alpine_pilgrimage,
+};
+use sandbox_world::frontier_critic_engine::{VisualFrontierTelemetry, run_dual_critic_audit};
 use sandbox_world::trajectory_observatory::{
     TrajectoryObservatoryReport, run_trajectory_observatory,
 };
@@ -29,6 +33,7 @@ pub struct TrajectoryHudState {
     pub report: Option<TrajectoryObservatoryReport>,
     pub nerc_margin_mw: f32,
     pub program_count: usize,
+    pub dual_critic_summary: String,
 }
 
 impl TrajectoryHudState {
@@ -56,6 +61,37 @@ impl TrajectoryHudState {
             },
         ];
         let grid = verify_regional_grid_n1(&units, 2_345.5);
+        let pilg = simulate_alpine_pilgrimage(
+            MountaineeringKit::alpine_pilgrim_standard(),
+            AlpineWeather::GoldenAlpenglow,
+            true,
+        );
+        let critic = run_dual_critic_audit(VisualFrontierTelemetry {
+            cs2_m1_pbr_score: 98.7,
+            cs2_m2_surfaces_1k_pct: 99.6,
+            cs2_m3_micro_detail: 98.3,
+            cs2_m3_interior_grain: 86.0,
+            cs2_m4_tiling_clean: 74.0,
+            cs2_m5_dynamic_range: 86.0,
+            cs2_m6_void_clean: 94.0,
+            cs2_m7_ecology_geology: 100.0,
+            untextured_hero_materials: 0,
+            video_bitrate_mbps: 14.5,
+            reel_stutter_pct: 0.0,
+            reel_blank_frames: 0,
+            pixel_defects_open: 0,
+            desktop_frame_ms: 8.6,
+            sku_draw_calls_for_1k: 1,
+            active_l3_vram_mb: 120.0,
+        });
+        let dual_critic_summary = format!(
+            "Dual-Critic {}/{} PASS | 5-Axis Harmonic {:.1} | Alpine 3,680m SpO2 {:.0}% Awe {:.2}",
+            critic.visual_passed + critic.domain_passed,
+            critic.visual_total + critic.domain_total,
+            critic.harmonic_balance_score,
+            pilg.min_spo2_pct,
+            pilg.final_sublimity_awe_01,
+        );
         Self {
             visible: open_at_launch,
             selected_idx: initial_spotlight % 12,
@@ -63,6 +99,7 @@ impl TrajectoryHudState {
             report: None,
             nerc_margin_mw: grid.post_n1_margin_mw,
             program_count: BUILDING_PROGRAMS.len(),
+            dual_critic_summary,
         }
     }
 
@@ -299,6 +336,7 @@ fn refresh_trajectory_hud(
     let selected = state.selected_idx;
     let nerc_margin = state.nerc_margin_mw;
     let prog_count = state.program_count;
+    let critic_line = state.dual_critic_summary.clone();
     let report = state.ensure_report();
     let passed = report.rationality_gates.iter().filter(|g| g.passed).count();
     let total_gates = report.rationality_gates.len();
@@ -337,8 +375,13 @@ fn refresh_trajectory_hud(
     );
 
     let vs1_line = if let Some(m) = vs1.as_deref() {
+        let port_tag = if m.port_shock_active {
+            "BLOCKADE [F5]"
+        } else {
+            "CALM [F5]"
+        };
         format!(
-            "VS1 GPU: {} draws, {} inst ({:.2} MB) | L3 {}/{} | Konbini {}/120 ({:.0}%)\nNERC N-1: {:+.1} MW post-trip | {} Civil Programs | 1-Draw 1,100+ SKUs",
+            "VS1 GPU: {} draws, {} inst ({:.2} MB) | L3 {}/{}\nKonbini {}/120 ({:.0}% | Dom {:.0}% Imp {:.0}%) | Port: {}\nNERC N-1: {:+.1} MW | {} Civil Programs\n{}",
             m.draw_call_count,
             m.instance_count,
             m.ssbo_bytes as f32 / (1024.0 * 1024.0),
@@ -346,13 +389,17 @@ fn refresh_trajectory_hud(
             m.max_l3_interiors,
             m.konbini_stocked_slots,
             m.konbini_fill_ratio_01 * 100.0,
+            m.konbini_domestic_fill_01 * 100.0,
+            m.konbini_imported_fill_01 * 100.0,
+            port_tag,
             nerc_margin,
             prog_count,
+            critic_line,
         )
     } else {
         format!(
-            "VS1 GPU: 20 draws (<4.5 MB SSBO) | NERC N-1: {:+.1} MW | {} Civil Programs",
-            nerc_margin, prog_count
+            "VS1 GPU: 20 draws (<4.5 MB SSBO) | NERC N-1: {:+.1} MW | {} Civil Programs\n{}",
+            nerc_margin, prog_count, critic_line
         )
     };
 

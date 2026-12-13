@@ -48,6 +48,10 @@ pub enum ProcInteriorPreset {
     AtelierEmporium,
     RueDeSeineBlock,
     KonbiniInterior,
+    AlpinePilgrim,
+    GlacialLake,
+    NuclearTwin,
+    CharacterCast,
 }
 
 impl ProcInteriorPreset {
@@ -69,6 +73,10 @@ impl ProcInteriorPreset {
             "atelier-press" | "sku-emporium" | "literary-atelier" => Some(Self::AtelierEmporium),
             "rue-de-seine" | "konbini-block" | "city-block-vs1" => Some(Self::RueDeSeineBlock),
             "konbini-interior" | "konbini-l3" => Some(Self::KonbiniInterior),
+            "alpine-pilgrim" | "pilgrim-ridge" | "alpine-compound" => Some(Self::AlpinePilgrim),
+            "glacial-lake" | "sacred-lake" | "alpine-tarn" => Some(Self::GlacialLake),
+            "nuclear-twin" | "digital-twin" => Some(Self::NuclearTwin),
+            "character-cast" | "cinema-cast" | "characters" => Some(Self::CharacterCast),
             _ => None,
         }
     }
@@ -88,7 +96,11 @@ impl ProcInteriorPreset {
             | Self::ViceroyVault
             | Self::AtelierEmporium
             | Self::RueDeSeineBlock
-            | Self::KonbiniInterior => preset_tinkerer_workshop_loft(),
+            | Self::KonbiniInterior
+            | Self::AlpinePilgrim
+            | Self::GlacialLake
+            | Self::NuclearTwin
+            | Self::CharacterCast => preset_tinkerer_workshop_loft(),
         }
     }
 
@@ -108,6 +120,10 @@ impl ProcInteriorPreset {
             Self::AtelierEmporium => "atelier_emporium",
             Self::RueDeSeineBlock => "rue_de_seine_block",
             Self::KonbiniInterior => "konbini_interior",
+            Self::AlpinePilgrim => "alpine_pilgrim",
+            Self::GlacialLake => "glacial_lake",
+            Self::NuclearTwin => "nuclear_twin",
+            Self::CharacterCast => "character_cast",
         }
     }
 }
@@ -123,6 +139,8 @@ pub struct ProcInteriorShowcaseConfig {
 struct ProcInteriorSpawnState {
     spawned: bool,
     last_archviz: bool,
+    last_port_shock: bool,
+    last_stocked_slots: u8,
     root: Option<Entity>,
 }
 
@@ -132,9 +150,12 @@ impl Plugin for ProcInteriorShowcasePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ProcInteriorSpawnState>().add_systems(
             PostUpdate,
-            sync_proc_interior_showcase
-                .run_if(resource_exists::<Expedition>)
-                .run_if(resource_exists::<ViewAssets>),
+            (
+                sync_proc_interior_showcase
+                    .run_if(resource_exists::<Expedition>)
+                    .run_if(resource_exists::<ViewAssets>),
+                super::alpine_sanctuary::animate_lake_bobbing,
+            ),
         );
     }
 }
@@ -168,6 +189,9 @@ fn sync_proc_interior_showcase(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut parallax_mats: Option<ResMut<Assets<super::surfaces::ParallaxCityFacadeMaterial>>>,
+    mut wet_mats: Option<ResMut<Assets<super::surfaces::PatchyWetnessMaterial>>>,
+    mut weath_mats: Option<ResMut<Assets<super::surfaces::FacadeWeatheringMaterial>>>,
+    mut anim_graphs: Option<ResMut<Assets<AnimationGraph>>>,
     city_block_state: Option<Res<crate::city_block_indirect::CityBlockStreamingState>>,
     mut state: ResMut<ProcInteriorSpawnState>,
 ) {
@@ -175,20 +199,31 @@ fn sync_proc_interior_showcase(
         return;
     };
     let archviz = expedition.is_archviz();
-    if state.spawned && state.last_archviz == archviz {
+    let port_shock = city_block_state
+        .as_deref()
+        .is_some_and(|s| s.port_shock_active);
+    let stocked_slots = city_block_state
+        .as_deref()
+        .map_or(120, |s| s.block.konbini_shelves.stocked_slots);
+    let retail_changed = matches!(
+        cfg.preset,
+        ProcInteriorPreset::RueDeSeineBlock | ProcInteriorPreset::KonbiniInterior
+    ) && (state.last_port_shock != port_shock || state.last_stocked_slots != stocked_slots);
+    if state.spawned && state.last_archviz == archviz && !retail_changed {
         return;
     }
     if let Some(old) = state.root.take() {
         commands.entity(old).despawn();
     }
 
-    let y_lift = if matches!(
-        cfg.preset,
-        ProcInteriorPreset::RueDeSeineBlock | ProcInteriorPreset::KonbiniInterior
-    ) {
-        0.38
-    } else {
-        0.0
+    let y_lift = match cfg.preset {
+        ProcInteriorPreset::RueDeSeineBlock
+        | ProcInteriorPreset::KonbiniInterior
+        | ProcInteriorPreset::CharacterCast => 0.38,
+        ProcInteriorPreset::AlpinePilgrim
+        | ProcInteriorPreset::GlacialLake
+        | ProcInteriorPreset::NuclearTwin => 0.58,
+        _ => 0.0,
     };
     let origin_world = Vec3::new(
         cfg.anchor.x as f32 - ground(expedition.render_origin).x,
@@ -221,11 +256,21 @@ fn sync_proc_interior_showcase(
             super::biopic_setpieces::build_atelier_emporium_scene(archviz)
         }
         ProcInteriorPreset::RueDeSeineBlock => {
-            super::rue_de_seine::build_rue_de_seine_scene(archviz, false)
+            super::rue_de_seine::build_rue_de_seine_scene(archviz, false, port_shock)
         }
         ProcInteriorPreset::KonbiniInterior => {
-            super::rue_de_seine::build_rue_de_seine_scene(archviz, true)
+            super::rue_de_seine::build_rue_de_seine_scene(archviz, true, port_shock)
         }
+        ProcInteriorPreset::AlpinePilgrim => {
+            super::alpine_sanctuary::build_alpine_pilgrim_scene(archviz)
+        }
+        ProcInteriorPreset::GlacialLake => {
+            super::alpine_sanctuary::build_glacial_lake_scene(archviz)
+        }
+        ProcInteriorPreset::NuclearTwin => {
+            super::alpine_sanctuary::build_nuclear_twin_scene(archviz)
+        }
+        ProcInteriorPreset::CharacterCast => build_character_cast_scene(archviz),
         _ => {
             let interior = cfg.preset.synthesize();
             build_proc_interior_meshes(&interior, archviz)
@@ -248,6 +293,12 @@ fn sync_proc_interior_showcase(
             Transform::from_translation(pos),
             ChildOf(root),
         ));
+        if archviz
+            && ((cfg.preset == ProcInteriorPreset::RueDeSeineBlock && pos.z > 3.0 && pos.y > 3.8)
+                || (cfg.preset == ProcInteriorPreset::NuclearTwin && pos.y >= 4.6))
+        {
+            ent.insert(bevy::light::VolumetricLight);
+        }
         if matches!(
             cfg.preset,
             ProcInteriorPreset::LegendSanctuary
@@ -255,6 +306,8 @@ fn sync_proc_interior_showcase(
                 | ProcInteriorPreset::ViceroyVault
                 | ProcInteriorPreset::GlacierCellar
                 | ProcInteriorPreset::AtelierEmporium
+                | ProcInteriorPreset::AlpinePilgrim
+                | ProcInteriorPreset::GlacialLake
         ) {
             ent.insert(super::ambient_vfx::AmbientFlickerLight {
                 base_intensity: intensity,
@@ -403,6 +456,10 @@ fn sync_proc_interior_showcase(
                     &mut meshes,
                     &mut materials,
                     p_mats,
+                    wet_mats.as_deref_mut(),
+                    weath_mats.as_deref_mut(),
+                    anim_graphs.as_deref_mut(),
+                    origin_world.y,
                     root,
                     archviz,
                     cfg.preset == ProcInteriorPreset::KonbiniInterior,
@@ -410,12 +467,62 @@ fn sync_proc_interior_showcase(
                 );
             }
         }
+        ProcInteriorPreset::AlpinePilgrim => {
+            super::alpine_sanctuary::spawn_alpine_pilgrim_extras(
+                &mut commands,
+                &asset_server,
+                &mut meshes,
+                &mut materials,
+                anim_graphs.as_deref_mut(),
+                root,
+                archviz,
+            );
+        }
+        ProcInteriorPreset::GlacialLake => {
+            super::alpine_sanctuary::spawn_glacial_lake_extras(
+                &mut commands,
+                &asset_server,
+                &mut meshes,
+                &mut materials,
+                anim_graphs.as_deref_mut(),
+                root,
+                archviz,
+            );
+        }
+        ProcInteriorPreset::NuclearTwin => {
+            super::alpine_sanctuary::spawn_nuclear_twin_extras(
+                &mut commands,
+                &asset_server,
+                &mut meshes,
+                &mut materials,
+                wet_mats.as_deref_mut(),
+                weath_mats.as_deref_mut(),
+                anim_graphs.as_deref_mut(),
+                origin_world.y,
+                root,
+            );
+        }
+        ProcInteriorPreset::CharacterCast => {
+            spawn_character_cast_extras(
+                &mut commands,
+                &asset_server,
+                &mut meshes,
+                &mut materials,
+                wet_mats.as_deref_mut(),
+                weath_mats.as_deref_mut(),
+                anim_graphs.as_deref_mut(),
+                origin_world.y,
+                root,
+            );
+        }
         _ => {}
     }
 
     state.root = Some(root);
     state.spawned = true;
     state.last_archviz = archviz;
+    state.last_port_shock = port_shock;
+    state.last_stocked_slots = stocked_slots;
 }
 
 /// Bespoke eye-level 2-point ArchViz camera pose inside a [`ProcInteriorShowcaseConfig`].
@@ -429,13 +536,14 @@ pub fn proc_interior_archviz_pose(
     let interior = cfg.preset.synthesize();
     let w = interior.shell.inner_w;
     let d = interior.shell.inner_d;
-    let y_lift = if matches!(
-        cfg.preset,
-        ProcInteriorPreset::RueDeSeineBlock | ProcInteriorPreset::KonbiniInterior
-    ) {
-        0.38
-    } else {
-        0.0
+    let y_lift = match cfg.preset {
+        ProcInteriorPreset::RueDeSeineBlock
+        | ProcInteriorPreset::KonbiniInterior
+        | ProcInteriorPreset::CharacterCast => 0.38,
+        ProcInteriorPreset::AlpinePilgrim
+        | ProcInteriorPreset::GlacialLake
+        | ProcInteriorPreset::NuclearTwin => 0.58,
+        _ => 0.0,
     };
     let base = Vec3::new(
         cfg.anchor.x as f32 - ground(expedition.render_origin).x,
@@ -463,6 +571,10 @@ pub fn proc_interior_archviz_pose(
             | ProcInteriorPreset::AtelierEmporium
             | ProcInteriorPreset::RueDeSeineBlock
             | ProcInteriorPreset::KonbiniInterior
+            | ProcInteriorPreset::AlpinePilgrim
+            | ProcInteriorPreset::GlacialLake
+            | ProcInteriorPreset::NuclearTwin
+            | ProcInteriorPreset::CharacterCast
     ) {
         let (local_eye, target_local) = match cfg.preset {
             ProcInteriorPreset::BearKitchen => (
@@ -504,6 +616,30 @@ pub fn proc_interior_archviz_pose(
                 // 4x glowing `+4°C` beverage coolers, unobstructed Checkout POS, Forma counter & XPBD apron!
                 Vec3::new(-0.22, eye_h + 0.04, -0.45),
                 Vec3::new(1.15, 1.38, -4.50),
+            ),
+            ProcInteriorPreset::AlpinePilgrim => (
+                // Grand ascending pilgrimage vista looking up the cairn switchbacks, fixed rope,
+                // XPBD prayer flags & stone Pilgrim Compound against towering 34m snow peaks!
+                Vec3::new(-7.40, eye_h + 1.45, 8.20),
+                Vec3::new(1.50, 5.20, -7.00),
+            ),
+            ProcInteriorPreset::GlacialLake => (
+                // Serene lakeside pilgrimage overlook down the cedar pier & rowboat across the
+                // crystal Forel-Ule turquoise glacial tarn toward the twin snow-capped peaks!
+                Vec3::new(-1.65, eye_h + 1.15, 8.80),
+                Vec3::new(0.45, 3.60, -10.20),
+            ),
+            ProcInteriorPreset::NuclearTwin => (
+                // Elevated ArchViz engineering overview of the 2,200 MWe Gen-III+ Digital Twin
+                // (river intake, tangential turbine hall, domes, EDGs, switchyard & hyperboloid towers!)
+                Vec3::new(-4.80, eye_h + 5.80, 17.80),
+                Vec3::new(0.40, 4.20, -4.50),
+            ),
+            ProcInteriorPreset::CharacterCast => (
+                // Eye-level Cinema Portrait Gallery framing all 4 distinct rigged HM08 archetypes
+                // (`1.64 m`–`1.86 m`) side-by-side over wet `2K` flagstones & weathered `2K` limestone!
+                Vec3::new(0.0, 1.44, 4.05),
+                Vec3::new(0.0, 1.12, -0.05),
             ),
             _ => unreachable!(),
         };
@@ -2529,4 +2665,181 @@ fn build_legend_sanctuary_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32,
     lights.push((Vec3::new(2.45, 2.85, 2.00), 1_200_000.0, [1.0, 0.88, 0.68]));
 
     (batch, bulbs, lights)
+}
+
+/// `v34` Dedicated Cinema Character Upgrade & Facade Weathering Showcase Stage (`--visit character-cast`).
+/// Frames all 4 distinct 23–27-joint HM08 archetypes side-by-side (`1.64 m`–`1.86 m`) in front of
+/// a weathered `2K` Parisian limestone colonnade wall & wet `2K` flagstone courtyard with 3-point
+/// cinema portrait lighting (warm key + soft neutral fill + cool rim catchlight).
+fn build_character_cast_scene(
+    archviz: bool,
+) -> (Batch, Batch, Vec<(Vec3, f32, [f32; 3])>) {
+    let mut batch = Batch::default();
+    let mut bulbs = Batch::default();
+    let mut lights = Vec::new();
+
+    let stone_base = color([0.52, 0.50, 0.46], 1.0);
+    let stone_trim = color([0.82, 0.78, 0.71], 1.0);
+    let iron_dark = color([0.14, 0.15, 0.17], 1.0);
+    let brass_warm = color([0.84, 0.67, 0.28], 1.0);
+    let warm_globe = color([1.0, 0.86, 0.54], 1.0);
+
+    // Structural stone plinth & base courtyard floor
+    batch.surface_box(
+        Vec3::new(0.0, -0.20, 0.4),
+        Vec3::new(16.0, 0.48, 12.0),
+        stone_base,
+        Surface::TowerDressedStone,
+    );
+    // Low granite stone plinth base trim & carved stringcourse molding on backdrop wall
+    batch.surface_box(
+        Vec3::new(0.0, 3.88, -1.66),
+        Vec3::new(14.4, 0.28, 0.52),
+        stone_trim,
+        Surface::TowerDressedStone,
+    );
+    // Twin cast-iron Réverbère sconces flanking the portrait gallery stage
+    for &lx in &[-3.85_f32, 3.85] {
+        batch.surface_box(
+            Vec3::new(lx, 1.55, -1.55),
+            Vec3::new(0.11, 2.90, 0.11),
+            iron_dark,
+            Surface::Sheet,
+        );
+        batch.surface_box(
+            Vec3::new(lx, 2.88, -1.32),
+            Vec3::new(0.10, 0.08, 0.48),
+            brass_warm,
+            Surface::Sheet,
+        );
+        bulbs.box_at(Vec3::new(lx, 3.06, -1.16), Vec3::new(0.24, 0.28, 0.24), warm_globe);
+    }
+    // Engraved gallery brass header plaque (high above characters so zero portrait clutter!)
+    if archviz {
+        batch.add_sign(DiegeticSign::new(
+            Vec3::new(0.0, 3.32, -1.56),
+            Quat::IDENTITY,
+            5.8,
+            0.52,
+            SignStyle::BrushedBrass,
+            [
+                "V35 CYCLES-BAKED REALISTIC CAST  -  SIM-ENGINE DRIVEN",
+                "1K PIXEL BROWS | LIVING EYES | ALPHA HAIR | ZERO RANDOM SPAWNS",
+            ],
+        ));
+    }
+
+    // Studio 3-point cinema portrait lighting (key front-left warm, soft neutral fill right, cool rim back!)
+    lights.push((Vec3::new(-2.85, 3.10, 3.60), 1_450_000.0, [1.0, 0.90, 0.76]));
+    lights.push((Vec3::new(3.15, 2.55, 3.30), 820_000.0, [0.92, 0.96, 1.0]));
+    lights.push((Vec3::new(0.0, 3.35, -1.35), 1_150_000.0, [0.80, 0.90, 1.0]));
+
+    (batch, bulbs, lights)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_character_cast_extras(
+    commands: &mut Commands,
+    asset_server: &AssetServer,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    wet_mats: Option<&mut Assets<super::surfaces::PatchyWetnessMaterial>>,
+    weath_mats: Option<&mut Assets<super::surfaces::FacadeWeatheringMaterial>>,
+    anim_graphs: Option<&mut Assets<AnimationGraph>>,
+    base_world_y: f32,
+    root: Entity,
+) {
+    // 1. Wet `2K` Parisian Flagstone Courtyard Floor (`y = 0.128 m`) with subtle reflection puddles
+    if let Some(w_mats) = wet_mats {
+        let floor_mat = super::alpine_sanctuary::load_patchy_wet_pbr_material(
+            asset_server,
+            w_mats,
+            "cinema-parisian-flagstone",
+            Color::srgb(0.84, 0.82, 0.78),
+            0.76,
+            0.60,
+            0.42,
+            Vec3::new(0.95, 0.72, 0.42),
+            0.16,
+        );
+        commands.spawn((
+            Name::new("CharacterCastWetFlagstone2K"),
+            Mesh3d(meshes.add(super::alpine_sanctuary::build_tiled_ground_mesh(
+                Vec3::new(0.0, 0.128, 1.2),
+                14.5,
+                8.5,
+                2.2,
+            ))),
+            MeshMaterial3d(floor_mat),
+            Transform::IDENTITY,
+            ChildOf(root),
+        ));
+    }
+
+    // 2. Anti-Immaculate Weathered `2K` Lutetian Limestone Backdrop Wall + Recessed Pilasters
+    //    demonstrating sidewalk splashback dirt-skirt (`y = 0.13..1.45 m`) & vertical rain runoff streaks!
+    let wall_mesh = meshes.add(super::alpine_sanctuary::build_tiled_box_mesh(
+        Vec3::new(14.2, 5.4, 0.75),
+        2.8,
+    ));
+    let pilaster_mesh = meshes.add(super::alpine_sanctuary::build_tiled_box_mesh(
+        Vec3::new(0.62, 5.2, 0.34),
+        2.2,
+    ));
+    if let Some(f_mats) = weath_mats {
+        let wall_mat = super::alpine_sanctuary::load_weathered_facade_pbr_material(
+            asset_server,
+            f_mats,
+            "cinema-haussmann-limestone",
+            Color::srgb(0.94, 0.90, 0.83),
+            false,
+            base_world_y + 0.13,
+            1.25,
+            0.64,
+            0.68,
+            0.58,
+            Vec3::new(0.42, 0.41, 0.40),
+            4.8,
+            Vec3::new(0.90, 0.84, 0.74),
+            0.35,
+            0.16,
+        );
+        commands.spawn((
+            Name::new("CharacterCastWeatheredBackdrop2K"),
+            Mesh3d(wall_mesh),
+            MeshMaterial3d(wall_mat.clone()),
+            Transform::from_xyz(0.0, 2.75, -2.05),
+            ChildOf(root),
+        ));
+        for (pi, &px) in [-4.5_f32, -1.5, 1.5, 4.5].iter().enumerate() {
+            commands.spawn((
+                Name::new(format!("CharacterCastPilaster_{}", pi + 1)),
+                Mesh3d(pilaster_mesh.clone()),
+                MeshMaterial3d(wall_mat.clone()),
+                Transform::from_xyz(px, 2.65, -1.68),
+                ChildOf(root),
+            ));
+        }
+    } else {
+        let fallback_mat = super::alpine_sanctuary::load_tiled_pbr_material(
+            asset_server,
+            materials,
+            "cinema-haussmann-limestone",
+            Color::srgb(0.94, 0.90, 0.83),
+            false,
+        );
+        commands.spawn((
+            Name::new("CharacterCastWeatheredBackdrop2K"),
+            Mesh3d(wall_mesh),
+            MeshMaterial3d(fallback_mat),
+            Transform::from_xyz(0.0, 2.75, -2.05),
+            ChildOf(root),
+        ));
+    }
+
+    // 3. `v35` Sim-Engine-Driven 4-Archetype Cycles-Baked Character Lineup (`SiteCastSim`, `0.000 m` boot grounding!)
+    let _ = anim_graphs;
+    commands.entity(root).insert(crate::character_cast::SiteCastRoot {
+        site: sandbox_world::site_cast_sim::SiteCastSite::CharacterCast,
+    });
 }

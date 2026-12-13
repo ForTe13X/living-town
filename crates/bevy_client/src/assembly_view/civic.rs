@@ -19,10 +19,10 @@ use worldgen::{
 
 use super::{
     Batch, BuildingGeometry, BuildingPlan, ChunkCoord, Entry, ExteriorLevels, FLOOR, FRAC_PI_2,
-    FacadeFace, FloorCellKind, Kit, Lod, ModelPlacement, PAVEMENT_HEIGHT, Point, RegionalFacade,
-    Role, RoomKind, SIDES, Sandbox, Surface, Tint, WorldSource, color, cutaway_partition,
-    exterior_faces, fixture, fixture_role, ground, mix_color, partition_door_face, tile_foundation,
-    unit, visual_sample,
+    FacadeFace, FloorCellKind, ImportedFixture, Kit, Lod, ModelPlacement, PAVEMENT_HEIGHT, Point,
+    RegionalFacade, Role, RoomKind, SIDES, Sandbox, Surface, Tint, WorldSource, color,
+    cutaway_partition, exterior_faces, fixture, fixture_role, ground, mix_color,
+    partition_door_face, tile_foundation, unit, visual_sample,
 };
 
 pub(super) const WALL_HEIGHT: f32 = 3.36;
@@ -354,6 +354,85 @@ pub(super) fn assemble(
             {
                 open_book(&mut out.interior, placement, style.size, palette);
             }
+        }
+        // `v37` Civic Library Reading Table Accents (verified <=0.30 m min_y=0 GLBs)
+        if furnishings.live
+            && lod == Lod::Near
+            && site.recreation().is_none()
+            && role == Role::Table
+            && matches!(
+                room,
+                Some(FloorCellKind::Room(RoomKind::Reading | RoomKind::Reception))
+            )
+        {
+            let h = (prop.point.x.wrapping_mul(73) ^ prop.point.y.wrapping_mul(137)) as u32;
+            let (accent, accent_scale) = match h % 3 {
+                0 => ("kits/models/parlor-reading-lamp.glb", 0.58_f32),
+                1 => ("kits/models/living128-top-reading.glb", 1.05),
+                _ => ("kits/models/living128-top-greenery.glb", 0.90),
+            };
+            let ay =
+                crate::scene_kit::fixture_catalog::grounded_prop_y(style.size[1], accent);
+            out.interior_imports.push(ImportedFixture {
+                path: accent,
+                pose: Transform::from_translation(
+                    placement.origin + placement.rotation * Vec3::new(-0.18, ay, 0.04),
+                )
+                .with_rotation(placement.rotation * Quat::from_rotation_y(0.24))
+                .with_scale(Vec3::splat(accent_scale)),
+            });
+            if h.is_multiple_of(2) {
+                out.interior_imports.push(ImportedFixture {
+                    path: "kits/models/pottery-mug-indigo.glb",
+                    pose: Transform::from_translation(
+                        placement.origin
+                            + placement.rotation * Vec3::new(0.20, style.size[1], -0.08),
+                    )
+                    .with_rotation(placement.rotation)
+                    .with_scale(Vec3::splat(0.60)),
+                });
+            }
+        }
+    }
+
+    // `v37` Civic Library Reading Hall Rugs & Botanical Corner Greenery (zero-collision floor
+    // rugs along open Reading aisles + potted ficus & citrus in opposite open corners!)
+    if furnishings.live && lod == Lod::Near && site.recreation().is_none() {
+        let mut open_reading: Vec<Point> = floor
+            .cells
+            .iter()
+            .filter(|c| {
+                c.point.chunk() == coord
+                    && matches!(c.kind, FloorCellKind::Room(RoomKind::Reading))
+                    && c.point != plan.door
+                    && !floor.props.iter().any(|p| p.point == c.point)
+            })
+            .map(|c| c.point)
+            .collect();
+        open_reading.sort_by_key(|p| (p.x, p.y));
+        if open_reading.len() >= 4 {
+            let p = open_reading[open_reading.len() / 2];
+            let rbase = ground(p) - origin + Vec3::Y * (FLOOR + 0.004);
+            out.interior_imports.push(ImportedFixture {
+                path: "kits/models/parlor-hearth-rug.glb",
+                pose: Transform::from_translation(rbase).with_scale(Vec3::splat(2.35)),
+            });
+        }
+        if let Some(&c_min) = open_reading.iter().min_by_key(|p| (p.x + p.y, p.x)) {
+            let cbase = ground(c_min) - origin + Vec3::Y * FLOOR;
+            out.interior_imports.push(ImportedFixture {
+                path: "kits/models/houseplant-ficus.glb",
+                pose: Transform::from_translation(cbase + Vec3::new(-0.14, 0.0, -0.14))
+                    .with_scale(Vec3::splat(0.95)),
+            });
+        }
+        if let Some(&c_max) = open_reading.iter().max_by_key(|p| (p.x + p.y, p.x)) {
+            let cbase = ground(c_max) - origin + Vec3::Y * FLOOR;
+            out.interior_imports.push(ImportedFixture {
+                path: "kits/models/houseplant-orange.glb",
+                pose: Transform::from_translation(cbase + Vec3::new(0.14, 0.0, 0.14))
+                    .with_scale(Vec3::splat(1.80)),
+            });
         }
     }
     out

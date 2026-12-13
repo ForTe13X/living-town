@@ -208,22 +208,75 @@ pub(super) fn populate_building(
                     }
                 }
                 let plate_y = if has_r2_table { 0.76 } else { kit_table_top };
-                output.interior_imports.push(ImportedFixture {
-                    path: BREAKFAST_PLATE,
-                    pose: Transform::from_translation(base + Vec3::Y * plate_y).with_rotation(rot),
-                });
                 if has_r2_table {
+                    // `v37` Curated Brasserie Table Setting: woven ivory table runner, paired
+                    // facing ceramic place settings, stoneware mug & bottle/carafe/lamp centerpiece!
+                    output.cutaway.surface_oriented_box(
+                        base + Vec3::Y * (plate_y + 0.004),
+                        Vec3::new(0.84, 0.008, 0.36),
+                        rot,
+                        color([0.93, 0.89, 0.82], 1.0),
+                        Surface::CinemaCloth,
+                    );
+                    for side in [-0.26_f32, 0.26] {
+                        output.interior_imports.push(ImportedFixture {
+                            path: BREAKFAST_PLATE,
+                            pose: Transform::from_translation(
+                                base + rot * Vec3::new(side, plate_y + 0.008, 0.0),
+                            )
+                            .with_rotation(rot)
+                            .with_scale(Vec3::splat(0.68)),
+                        });
+                    }
                     let h = hash_point(seed ^ 0x7a1b, slot.point);
-                    let accent = match h % 3 {
+                    let mug = if h.is_multiple_of(2) {
+                        "kits/models/pottery-mug-celadon.glb"
+                    } else {
+                        "kits/models/pottery-mug-ochre.glb"
+                    };
+                    output.interior_imports.push(ImportedFixture {
+                        path: mug,
+                        pose: Transform::from_translation(
+                            base + rot * Vec3::new(-0.18, plate_y + 0.008, 0.16),
+                        )
+                        .with_rotation(rot * Quat::from_rotation_y(0.4))
+                        .with_scale(Vec3::splat(0.60)),
+                    });
+                    let accent = match h % 4 {
                         0 => VIGNETTE_SERVICE_CARAFE,
-                        1 => VIGNETTE_GUEST_WATER,
+                        1 => "kits/models/sku_archetypes/wine_bottle.glb",
+                        2 => "kits/models/survey-lamp.glb",
                         _ => VIGNETTE_LIVING_GREENERY,
                     };
-                    let gy = crate::scene_kit::fixture_catalog::grounded_prop_y(plate_y, accent);
+                    let gy =
+                        crate::scene_kit::fixture_catalog::grounded_prop_y(plate_y + 0.008, accent);
+                    let accent_scale = if accent.contains("survey-lamp") {
+                        0.44
+                    } else if accent.contains("wine_bottle") {
+                        0.92
+                    } else {
+                        0.84
+                    };
                     output.interior_imports.push(ImportedFixture {
                         path: accent,
-                        pose: Transform::from_translation(base + rot * Vec3::new(0.24, gy, -0.14))
-                            .with_rotation(rot * Quat::from_rotation_y((h as f32) * 0.45)),
+                        pose: Transform::from_translation(base + rot * Vec3::new(0.06, gy, -0.10))
+                            .with_rotation(rot * Quat::from_rotation_y((h as f32) * 0.45))
+                            .with_scale(Vec3::splat(accent_scale)),
+                    });
+                    // Anchor warm woven wool hearth rug beneath alternating restaurant dining islands
+                    if h.is_multiple_of(3) {
+                        output.interior_imports.push(ImportedFixture {
+                            path: "kits/models/parlor-hearth-rug.glb",
+                            pose: Transform::from_translation(base + Vec3::Y * 0.004)
+                                .with_rotation(rot)
+                                .with_scale(Vec3::splat(2.15)),
+                        });
+                    }
+                } else {
+                    output.interior_imports.push(ImportedFixture {
+                        path: BREAKFAST_PLATE,
+                        pose: Transform::from_translation(base + Vec3::Y * plate_y)
+                            .with_rotation(rot),
                     });
                 }
             }
@@ -398,12 +451,89 @@ pub(super) fn populate_building(
         }
     }
 
-    // Accent gallery ficus tucked cleanly into one unobstructed interior corner of R2 hospitality venues.
+    // `v37` Living-World Non-R2 Civic Building ArchViz Dressing: stacked monographs, tabletop
+    // ceramic sculptures, scaled parlor lamps, stoneware mugs & potted ficus/citrus greenery!
+    // Guarded strictly with `r2_venue.is_none()` so R2 hospitality tables (e.g. Restaurant hosted
+    // in a Civic shell) never receive duplicate tabletop clutter or oversized furniture.
+    if plan.kind == BuildingKind::Civic && r2_venue.is_none() {
+        for prop in plan.props.iter().filter(|p| {
+            p.point.chunk() == coord && matches!(p.role, PropRole::Table | PropRole::Counter)
+        }) {
+            let h = hash_point(seed ^ 0xc17c, prop.point);
+            let rot = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(prop.facing));
+            let top_y = if prop.role == PropRole::Counter {
+                kit_counter_top
+            } else {
+                kit_table_top
+            };
+            let floor_base = ground(prop.point) - origin + Vec3::Y * FLOOR;
+            let (accent, accent_scale) = match h % 3 {
+                0 => (VIGNETTE_LIVING_READING, 1.0_f32),
+                1 => ("kits/models/pottery-display64-book-form.glb", 0.72),
+                _ => (VIGNETTE_READING_LAMP, 0.56),
+            };
+            let ay = crate::scene_kit::fixture_catalog::grounded_prop_y(top_y, accent);
+            output.interior_imports.push(ImportedFixture {
+                path: accent,
+                pose: Transform::from_translation(floor_base + rot * Vec3::new(-0.18, ay, 0.04))
+                    .with_rotation(rot * Quat::from_rotation_y(0.28))
+                    .with_scale(Vec3::splat(accent_scale)),
+            });
+            if h.is_multiple_of(2) {
+                output.interior_imports.push(ImportedFixture {
+                    path: "kits/models/pottery-mug-indigo.glb",
+                    pose: Transform::from_translation(
+                        floor_base + rot * Vec3::new(0.22, top_y, -0.08),
+                    )
+                    .with_rotation(rot)
+                    .with_scale(Vec3::splat(0.60)),
+                });
+            }
+        }
+        if let Some(floor) = plan.resolved_storeys.as_deref().and_then(|s| s.floor(0)) {
+            let open_cells: Vec<_> = floor
+                .cells
+                .iter()
+                .filter(|c| {
+                    c.point.chunk() == coord
+                        && matches!(c.kind, FloorCellKind::Room(_))
+                        && c.point != plan.door
+                        && !fixtures.iter().any(|f| f.point == c.point)
+                        && !plan.props.iter().any(|p| p.point == c.point)
+                })
+                .collect();
+            if let Some(c_min) = open_cells
+                .iter()
+                .min_by_key(|c| (c.point.x + c.point.y, c.point.x))
+            {
+                let cbase = ground(c_min.point) - origin + Vec3::Y * FLOOR;
+                output.interior_imports.push(ImportedFixture {
+                    path: "kits/models/houseplant-ficus.glb",
+                    pose: Transform::from_translation(cbase + Vec3::new(-0.14, 0.0, -0.14))
+                        .with_scale(Vec3::splat(0.95)),
+                });
+            }
+            if let Some(c_max) = open_cells
+                .iter()
+                .max_by_key(|c| (c.point.x + c.point.y, c.point.x))
+            {
+                let cbase = ground(c_max.point) - origin + Vec3::Y * FLOOR;
+                output.interior_imports.push(ImportedFixture {
+                    path: "kits/models/houseplant-orange.glb",
+                    pose: Transform::from_translation(cbase + Vec3::new(0.14, 0.0, 0.14))
+                        .with_scale(Vec3::splat(1.75)),
+                });
+            }
+        }
+    }
+
+    // Accent gallery ficus + second diagonal potted ficus tucked cleanly into R2 hospitality corners!
     if matches!(
         r2_venue,
         Some(R2VenueKind::Restaurant | R2VenueKind::PartyHall | R2VenueKind::KaraokeLounge)
     ) && let Some(floor) = plan.resolved_storeys.as_deref().and_then(|s| s.floor(0))
-        && let Some(corner) = floor
+    {
+        let open_cells: Vec<_> = floor
             .cells
             .iter()
             .filter(|c| {
@@ -413,13 +543,22 @@ pub(super) fn populate_building(
                     && !fixtures.iter().any(|f| f.point == c.point)
                     && !plan.props.iter().any(|p| p.point == c.point)
             })
-            .min_by_key(|c| (c.point.x + c.point.y, c.point.x, c.point.y))
-    {
-        let cbase = ground(corner.point) - origin + Vec3::Y * FLOOR;
-        output.interior_imports.push(ImportedFixture {
-            path: VIGNETTE_GALLERY_FICUS,
-            pose: Transform::from_translation(cbase + Vec3::new(-0.16, 0.0, -0.16)),
-        });
+            .collect();
+        if let Some(corner) = open_cells.iter().min_by_key(|c| (c.point.x + c.point.y, c.point.x, c.point.y)) {
+            let cbase = ground(corner.point) - origin + Vec3::Y * FLOOR;
+            output.interior_imports.push(ImportedFixture {
+                path: VIGNETTE_GALLERY_FICUS,
+                pose: Transform::from_translation(cbase + Vec3::new(-0.16, 0.0, -0.16)),
+            });
+        }
+        if let Some(far_corner) = open_cells.iter().max_by_key(|c| (c.point.x + c.point.y, c.point.x, c.point.y)) {
+            let cbase = ground(far_corner.point) - origin + Vec3::Y * FLOOR;
+            output.interior_imports.push(ImportedFixture {
+                path: "kits/models/houseplant-orange.glb",
+                pose: Transform::from_translation(cbase + Vec3::new(0.16, 0.0, 0.16))
+                    .with_scale(Vec3::splat(1.22)),
+            });
+        }
     }
 
     // Parked bicycle outside deterministic subset of residences, shops, and R2 venues.

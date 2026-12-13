@@ -23,6 +23,7 @@ mod landscape;
 pub mod literary_archetypes;
 pub mod metro_districts;
 pub mod motel;
+pub mod physics_oracle;
 pub mod region;
 pub mod regional;
 mod settlement;

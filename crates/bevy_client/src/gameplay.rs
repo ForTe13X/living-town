@@ -788,6 +788,28 @@ fn update_panel(
     }
 }
 
+fn split_camel_lower(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 4);
+    for (i, ch) in raw.chars().enumerate() {
+        if i > 0 && ch.is_uppercase() {
+            out.push(' ');
+        }
+        for lc in ch.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out
+}
+
+fn split_camel_title(raw: &str) -> String {
+    let lower = split_camel_lower(raw);
+    let mut chars = lower.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => lower,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -842,27 +864,5 @@ mod tests {
             .press(KeyCode::F9);
         app.update();
         assert!(app.world().resource::<InventoryPanel>().last_view.is_none());
-    }
-}
-
-fn split_camel_lower(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 4);
-    for (i, ch) in raw.chars().enumerate() {
-        if i > 0 && ch.is_uppercase() {
-            out.push(' ');
-        }
-        for lc in ch.to_lowercase() {
-            out.push(lc);
-        }
-    }
-    out
-}
-
-fn split_camel_title(raw: &str) -> String {
-    let lower = split_camel_lower(raw);
-    let mut chars = lower.chars();
-    match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-        None => lower,
     }
 }
