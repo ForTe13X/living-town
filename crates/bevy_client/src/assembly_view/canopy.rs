@@ -47,6 +47,9 @@ pub(super) struct TreeAssets {
     biome_extents: [[Vec2; FORMS]; 5],
     maple_surface: TreeSurface,
     maple_fade: [Handle<StandardMaterial>; 3],
+    /// `v38` Region-wide botanical conifer needle spray (`alpine-conifer-spray-{Diffuse,nor_gl,arm}.ktx2`).
+    conifer_surface: TreeSurface,
+    conifer_fade: [Handle<StandardMaterial>; 3],
 }
 
 pub(super) struct Catalog {
@@ -261,6 +264,44 @@ impl TreeAssets {
             bark: elm_surface.bark.clone(),
             foliage: maple_foliage,
         };
+        // `v38` Propagate v37 1024x1024 mip-coverage-preserved botanical conifer needle sprays
+        // across all regional MontanePine & SubalpineConifer biomes (replacing broadleaf oak cards!).
+        let load_conifer = |suffix: &str, is_srgb: bool| {
+            server
+                .load_builder()
+                .with_settings(move |settings: &mut ImageLoaderSettings| {
+                    settings.is_srgb = is_srgb;
+                    settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                        address_mode_u: ImageAddressMode::ClampToEdge,
+                        address_mode_v: ImageAddressMode::ClampToEdge,
+                        anisotropy_clamp: 8,
+                        ..ImageSamplerDescriptor::linear()
+                    });
+                })
+                .load(format!("kits/vegetation/alpine-conifer-spray-{suffix}.ktx2"))
+        };
+        let conifer_arm = load_conifer("arm", false);
+        let conifer_foliage = materials.add(StandardMaterial {
+            base_color: Color::linear_rgb(0.92, 0.96, 0.90),
+            base_color_texture: Some(load_conifer("Diffuse", true)),
+            normal_map_texture: Some(load_conifer("nor_gl", false)),
+            metallic_roughness_texture: Some(conifer_arm.clone()),
+            occlusion_texture: Some(conifer_arm),
+            alpha_mode: AlphaMode::Mask(0.42),
+            cull_mode: None,
+            double_sided: true,
+            metallic: 0.0,
+            perceptual_roughness: 1.0,
+            reflectance: 0.24,
+            diffuse_transmission: 0.44,
+            thickness: 0.24,
+            ..default()
+        });
+        let conifer_fade = build_fade_steps(materials, &conifer_foliage);
+        let conifer_surface = TreeSurface {
+            bark: elm_surface.bark.clone(),
+            foliage: conifer_foliage,
+        };
         Self {
             classic,
             refined,
@@ -276,6 +317,8 @@ impl TreeAssets {
             biome_extents,
             maple_surface,
             maple_fade,
+            conifer_surface,
+            conifer_fade,
         }
     }
 
@@ -499,11 +542,11 @@ impl TreeAssets {
                     match g.biome {
                         WhittakerBiome::SubalpineConifer => {
                             let idx = if v.is_multiple_of(3) { 2 } else { 1 }; // AlpineFir + Spruce
-                            Some((idx, &self.elm_surface, &self.elm_fade, 1.15))
+                            Some((idx, &self.conifer_surface, &self.conifer_fade, 1.15))
                         }
                         WhittakerBiome::MontanePine => {
                             let idx = if v.is_multiple_of(3) { 1 } else { 0 }; // Spruce + MontanePine
-                            Some((idx, &self.elm_surface, &self.elm_fade, 1.22))
+                            Some((idx, &self.conifer_surface, &self.conifer_fade, 1.22))
                         }
                         WhittakerBiome::RiparianBottomland if v.is_multiple_of(2) => {
                             Some((4, &self.elm_surface, &self.elm_fade, 1.0)) // Weeping Willow

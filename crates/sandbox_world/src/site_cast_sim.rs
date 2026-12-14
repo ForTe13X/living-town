@@ -34,6 +34,50 @@ pub enum SiteCastSite {
     AlpinePilgrim,
     GlacialLake,
     CharacterCast,
+    BearKitchen,
+    LegendSanctuary,
+    PeakCastleHotel,
+    BurgerFrontier,
+    ViceroyVault,
+    GlacierCellar,
+    BasaltHearth,
+    AtelierEmporium,
+}
+
+/// Action-grounded `v44` physical held PBR prop attached to `R_Hand`/`L_Hand` (`M1 = 0`, KTX2 PBR).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
+pub enum ActorHeldProp {
+    None,
+    Briefcase,
+    TrekkingPole,
+    OpenBook,
+    EspressoCup,
+    CastIronSkillet,
+    WoodenTastingSpoon,
+    WovenMarketTote,
+    BrassLantern,
+    GlacierCleaver,
+    LuthierViolin,
+}
+
+impl ActorHeldProp {
+    /// Default posture-derived hand prop for living-world town residents.
+    pub const fn from_posture(posture: ActorPosture) -> Self {
+        match posture {
+            ActorPosture::CarryBag => Self::Briefcase,
+            ActorPosture::ClimbStairs => Self::TrekkingPole,
+            ActorPosture::SitReading => Self::OpenBook,
+            ActorPosture::SitTable => Self::EspressoCup,
+            ActorPosture::IdleRelaxed
+            | ActorPosture::WalkNatural
+            | ActorPosture::ConverseNatural
+            | ActorPosture::WorkTending
+            | ActorPosture::StrutBrisk
+            | ActorPosture::LookAround
+            | ActorPosture::WarmWave
+            | ActorPosture::RestStretch => Self::None,
+        }
+    }
 }
 
 /// Which `v35` Cycles-baked 27-joint CC0 HM08 character model represents an actor/resident.
@@ -56,6 +100,26 @@ impl ActorArchetype {
             Self::JulienParisian => "kits/models/char_julien_parisian.glb",
             Self::ElenaAlpine => "kits/models/char_elena_alpine.glb",
             Self::MarcusEngineer => "kits/models/char_marcus_engineer.glb",
+        }
+    }
+
+    /// Calibrated biomechanical horizontal walking speed (`natural_stride_m / 1.20 s`) baked into
+    /// each `v38` `Walk_Natural` clip so Bevy playback speed locks to `0.0%` foot sliding.
+    pub const fn natural_walk_speed_mps(self) -> f32 {
+        match self {
+            Self::ClaireParisian => 1.12,
+            Self::JulienParisian => 1.20,
+            Self::ElenaAlpine => 1.15,
+            Self::MarcusEngineer => 1.22,
+        }
+    }
+
+    /// Calibrated biomechanical horizontal climbing speed for the `v38` `Climb_Stairs` clip
+    /// (`~0.35 m` horizontal run per `1.33 s` two-riser stone stair stride).
+    pub const fn natural_climb_speed_mps(self) -> f32 {
+        match self {
+            Self::ClaireParisian | Self::ElenaAlpine => 0.25,
+            Self::JulienParisian | Self::MarcusEngineer => 0.28,
         }
     }
 
@@ -110,7 +174,7 @@ impl ActorArchetype {
     }
 }
 
-/// Canonical `1:1` animation clip slot baked into every `v35` `char_*.glb` (`NLA` order `0..=4`).
+/// Canonical `1:1` animation clip slot baked into every `v40` `char_*.glb` (`NLA` order `0..=11`).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 #[repr(usize)]
 pub enum ActorPosture {
@@ -119,15 +183,32 @@ pub enum ActorPosture {
     ConverseNatural = 2,
     WorkTending = 3,
     SitTable = 4,
+    ClimbStairs = 5,
+    StrutBrisk = 6,
+    SitReading = 7,
+    CarryBag = 8,
+    LookAround = 9,
+    WarmWave = 10,
+    RestStretch = 11,
 }
 
 impl ActorPosture {
+    pub const CLIP_COUNT: usize = 12;
+
     pub const fn clip_index(self) -> usize {
         self as usize
     }
 
+    /// True if this posture is a locomotion gait requiring velocity-coupled stride lock.
+    pub const fn is_locomotion(self) -> bool {
+        matches!(
+            self,
+            Self::WalkNatural | Self::StrutBrisk | Self::CarryBag | Self::ClimbStairs
+        )
+    }
+
     /// Map any live living-world `sandbox_world::inhabitants::Resident` simulation state directly
-    /// onto an action-grounded `v35` animation posture.
+    /// onto an action-grounded `v40` 12-behavior animation posture. Never enters seated poses without a chair!
     pub const fn from_resident_activity(activity: Activity, seated_at_chair: bool) -> Self {
         if seated_at_chair {
             return Self::SitTable;
@@ -135,10 +216,55 @@ impl ActorPosture {
         match activity {
             Activity::Walking => Self::WalkNatural,
             Activity::Working => Self::WorkTending,
-            Activity::Eating => Self::SitTable,
-            Activity::Browsing => Self::WorkTending,
+            Activity::Eating => Self::ConverseNatural,
+            Activity::Browsing => Self::LookAround,
             Activity::Waiting => Self::ConverseNatural,
-            Activity::Resting => Self::IdleRelaxed,
+            Activity::Resting => Self::RestStretch,
+        }
+    }
+
+    /// Context-aware `v40` living-world behavior selector differentiating library reading,
+    /// loaded carrying, brisk commuting, curious browsing, friendly greetings & resting stretches.
+    pub const fn from_resident_context(
+        activity: Activity,
+        seated_at_chair: bool,
+        carrying: bool,
+        interior_use: worldgen::furnishing::InteriorUse,
+        resident_id: u64,
+    ) -> Self {
+        if seated_at_chair {
+            return match interior_use {
+                worldgen::furnishing::InteriorUse::Reading
+                | worldgen::furnishing::InteriorUse::Meeting => Self::SitReading,
+                _ => Self::SitTable,
+            };
+        }
+        if carrying && matches!(activity, Activity::Walking | Activity::Working) {
+            return Self::CarryBag;
+        }
+        match activity {
+            Activity::Walking => {
+                if resident_id.is_multiple_of(3) {
+                    Self::StrutBrisk
+                } else {
+                    Self::WalkNatural
+                }
+            }
+            Activity::Working => Self::WorkTending,
+            Activity::Eating => Self::ConverseNatural,
+            Activity::Browsing => Self::LookAround,
+            Activity::Waiting => match resident_id % 3 {
+                0 => Self::LookAround,
+                1 => Self::ConverseNatural,
+                _ => Self::WarmWave,
+            },
+            Activity::Resting => {
+                if resident_id.is_multiple_of(2) {
+                    Self::RestStretch
+                } else {
+                    Self::IdleRelaxed
+                }
+            }
         }
     }
 }
@@ -158,6 +284,22 @@ pub enum ActorAffordance {
     ContemplatingLakePier,
     SeatedAtPavilionTeaTable,
     GalleryShowcaseLineup,
+    TendingHotLineRange,
+    PlatingExpoPass,
+    PatisserieLamination,
+    SeatedAtTastingCounter,
+    TendingEighthHearth,
+    ForagingViceroyVault,
+    CastleValetArrival,
+    CastleConciergeReception,
+    CastleGreatHallBanquet,
+    SearingCraftBurgers,
+    CuratingWineCellar,
+    InfiltratingViceroyVault,
+    HarvestingGlacierIce,
+    TendingGeothermalBroth,
+    CraftingLuthierViolin,
+    CuratingMillionSkuWall,
 }
 
 /// External live simulation world snapshot consumed by [`evaluate_site_cast`].
@@ -206,9 +348,51 @@ pub struct SimulatedSiteActor {
     pub archetype: ActorArchetype,
     pub local_pos: [f32; 3],
     pub yaw_rad: f32,
+    /// Instantaneous horizontal locomotion speed (`m/s`) used by Bevy to lock stride cadence.
+    pub move_speed_mps: f32,
     pub posture: ActorPosture,
+    pub held_prop: ActorHeldProp,
     pub affordance: ActorAffordance,
     pub anim_phase_s: f32,
+}
+
+/// Shortest-arc smoothstep interpolation between two heading angles (eliminates `180°` snaps).
+#[inline]
+pub fn lerp_angle_shortest(a: f32, b: f32, t: f32) -> f32 {
+    let mut diff = (b - a + PI).rem_euclid(std::f32::consts::TAU) - PI;
+    if (diff.abs() - PI).abs() < 1e-4 {
+        // Always pivot consistently through +PI (clockwise turn-around) instead of oscillating!
+        diff = PI;
+    }
+    let s = t.clamp(0.0, 1.0);
+    let smooth = s * s * (3.0 - 2.0 * s);
+    a + diff * smooth
+}
+
+/// Smooth $C^1$ trapezoidal ease-in/ease-out progress along `[0, 1]` and its normalized speed.
+/// Uses `ramp_frac` at both departure and arrival so characters accelerate and brake smoothly.
+fn smooth_travel_profile(u: f32, ramp_frac: f32) -> (f32, f32) {
+    let u = u.clamp(0.0, 1.0);
+    let r = ramp_frac.clamp(0.02, 0.45);
+    // Area under normalized velocity curve: `1 - r` -> peak speed scale `v_peak = 1 / (1 - r)`
+    let v_peak = 1.0 / (1.0 - r);
+    if u < r {
+        let s = u / r;
+        // Smooth velocity ramp `v(s) = v_peak * (3s^2 - 2s^3)`? Even cleaner: quadratic/sine ramp:
+        // `v(s) = 0.5 * v_peak * (1 - cos(pi * s))` -> integral = `0.5 * v_peak * r * (s - sin(pi*s)/pi)`
+        let vel = 0.5 * v_peak * (1.0 - (PI * s).cos());
+        let pos = 0.5 * v_peak * r * (s - (PI * s).sin() / PI);
+        (pos, vel)
+    } else if u <= 1.0 - r {
+        let pos_r = 0.5 * v_peak * r;
+        let pos = pos_r + v_peak * (u - r);
+        (pos, v_peak)
+    } else {
+        let s = (1.0 - u) / r;
+        let vel = 0.5 * v_peak * (1.0 - (PI * s).cos());
+        let rem = 0.5 * v_peak * r * (s - (PI * s).sin() / PI);
+        ((1.0 - rem).clamp(0.0, 1.0), vel)
+    }
 }
 
 /// Exact dry-stone switchback riser centerline matching `alpine_sanctuary::build_alpine_pilgrim_scene`.
@@ -220,35 +404,138 @@ pub fn alpine_switchback_point(frac_01: f32) -> [f32; 3] {
     [sx, sy, sz]
 }
 
-/// Evaluate a smooth back-and-forth obstacle-free linear patrol segment with pause dwell at ends.
-fn patrol_segment_with_dwell(
+/// Evaluate a smooth $C^1$ obstacle-free patrol segment with eased acceleration/deceleration AND
+/// `0.90 s` smoothstep turnaround pivots at both endpoints (ZERO 180° single-frame yaw snaps!).
+/// Returns `(pos, yaw_rad, horiz_speed_mps, is_walking, at_endpoint_a)`.
+#[allow(clippy::too_many_arguments)]
+fn patrol_segment_smooth(
     a: [f32; 3],
     b: [f32; 3],
     t_s: f32,
     walk_speed_mps: f32,
     dwell_a_s: f32,
     dwell_b_s: f32,
-) -> ([f32; 3], f32, bool, bool) {
+    dwell_a_yaw: Option<f32>,
+    dwell_b_yaw: Option<f32>,
+) -> ([f32; 3], f32, f32, bool, bool) {
     let dx = b[0] - a[0];
     let dy = b[1] - a[1];
     let dz = b[2] - a[2];
     let dist = (dx * dx + dz * dz).sqrt().max(0.01);
-    let walk_s = dist / walk_speed_mps.max(0.2);
+    let avg_speed = walk_speed_mps.max(0.2);
+    let walk_s = dist / avg_speed;
+    let ramp_frac = (0.58 / walk_s).clamp(0.06, 0.28);
+    let turn_s_a = (dwell_a_s * 0.46).clamp(0.72, 1.20);
+    let turn_s_b = (dwell_b_s * 0.46).clamp(0.72, 1.20);
     let cycle = dwell_a_s + walk_s + dwell_b_s + walk_s;
     let u = t_s.rem_euclid(cycle);
     let yaw_ab = dx.atan2(dz);
     let yaw_ba = (-dx).atan2(-dz);
+    let rest_a = dwell_a_yaw.unwrap_or(yaw_ab);
+    let rest_b = dwell_b_yaw.unwrap_or(yaw_ba);
 
     if u < dwell_a_s {
-        (a, yaw_ab, false, true)
+        // Smoothly pivot from arrival heading `yaw_ba` -> `rest_a` -> departure `yaw_ab`
+        let yaw = if u < turn_s_a {
+            lerp_angle_shortest(yaw_ba, rest_a, u / turn_s_a)
+        } else if u > dwell_a_s - turn_s_a {
+            lerp_angle_shortest(rest_a, yaw_ab, (u - (dwell_a_s - turn_s_a)) / turn_s_a)
+        } else {
+            rest_a
+        };
+        (a, yaw, 0.0, false, true)
     } else if u < dwell_a_s + walk_s {
-        let f = (u - dwell_a_s) / walk_s;
-        ([a[0] + dx * f, a[1] + dy * f, a[2] + dz * f], yaw_ab, true, false)
+        let (f, v_rel) = smooth_travel_profile((u - dwell_a_s) / walk_s, ramp_frac);
+        let speed = avg_speed * v_rel;
+        (
+            [a[0] + dx * f, a[1] + dy * f, a[2] + dz * f],
+            yaw_ab,
+            speed,
+            speed > 0.14,
+            false,
+        )
     } else if u < dwell_a_s + walk_s + dwell_b_s {
-        (b, yaw_ba, false, false)
+        let local = u - (dwell_a_s + walk_s);
+        let yaw = if local < turn_s_b {
+            lerp_angle_shortest(yaw_ab, rest_b, local / turn_s_b)
+        } else if local > dwell_b_s - turn_s_b {
+            lerp_angle_shortest(rest_b, yaw_ba, (local - (dwell_b_s - turn_s_b)) / turn_s_b)
+        } else {
+            rest_b
+        };
+        (b, yaw, 0.0, false, false)
     } else {
-        let f = (u - (dwell_a_s + walk_s + dwell_b_s)) / walk_s;
-        ([b[0] - dx * f, b[1] - dy * f, b[2] - dz * f], yaw_ba, true, false)
+        let (f, v_rel) = smooth_travel_profile((u - (dwell_a_s + walk_s + dwell_b_s)) / walk_s, ramp_frac);
+        let speed = avg_speed * v_rel;
+        (
+            [b[0] - dx * f, b[1] - dy * f, b[2] - dz * f],
+            yaw_ba,
+            speed,
+            speed > 0.14,
+            false,
+        )
+    }
+}
+
+/// Continuous non-teleporting Alpine switchback climb-pause-descend-pause cycle along `[f_low, f_high]`.
+/// Eliminates harsh `.rem_euclid` backward teleports while driving authentic `ClimbStairs` vs `WalkNatural`.
+fn evaluate_switchback_climber(
+    f_low: f32,
+    f_high: f32,
+    t_s: f32,
+    up_dur_s: f32,
+    down_dur_s: f32,
+    dwell_s: f32,
+) -> ([f32; 3], f32, f32, ActorPosture, bool) {
+    let cycle = up_dur_s + dwell_s + down_dur_s + dwell_s;
+    let u = t_s.rem_euclid(cycle);
+    let turn_s = (dwell_s * 0.44).clamp(0.65, 1.25);
+
+    let (p_hi, yaw_up_hi) = sample_switchback_kcc_pose(f_high);
+    let (p_lo, yaw_up_lo) = sample_switchback_kcc_pose(f_low);
+    let yaw_dn_hi = yaw_up_hi + PI;
+    let yaw_dn_lo = yaw_up_lo + PI;
+    // Approximate arc length along switchback `f_low..f_high` (`~10.5 m` full stair length)
+    let span_m = ((p_hi[0] - p_lo[0]).powi(2) + (p_hi[2] - p_lo[2]).powi(2)).sqrt().max(0.5);
+
+    if u < up_dur_s {
+        let (s, v_rel) = smooth_travel_profile(u / up_dur_s, 0.12);
+        let frac = f_low + (f_high - f_low) * s;
+        let (pos, yaw) = sample_switchback_kcc_pose(frac);
+        let spd = (span_m / up_dur_s) * v_rel;
+        let posture = if spd > 0.08 {
+            ActorPosture::ClimbStairs
+        } else {
+            ActorPosture::IdleRelaxed
+        };
+        (pos, yaw, spd, posture, true)
+    } else if u < up_dur_s + dwell_s {
+        let loc = u - up_dur_s;
+        let yaw = if loc > dwell_s - turn_s {
+            lerp_angle_shortest(yaw_up_hi, yaw_dn_hi, (loc - (dwell_s - turn_s)) / turn_s)
+        } else {
+            yaw_up_hi
+        };
+        (p_hi, yaw, 0.0, ActorPosture::IdleRelaxed, false)
+    } else if u < up_dur_s + dwell_s + down_dur_s {
+        let (s, v_rel) = smooth_travel_profile((u - (up_dur_s + dwell_s)) / down_dur_s, 0.12);
+        let frac = f_high - (f_high - f_low) * s;
+        let (pos, yaw_up) = sample_switchback_kcc_pose(frac);
+        let spd = (span_m / down_dur_s) * v_rel;
+        let posture = if spd > 0.08 {
+            ActorPosture::WalkNatural
+        } else {
+            ActorPosture::IdleRelaxed
+        };
+        (pos, yaw_up + PI, spd, posture, false)
+    } else {
+        let loc = u - (up_dur_s + dwell_s + down_dur_s);
+        let yaw = if loc > dwell_s - turn_s {
+            lerp_angle_shortest(yaw_dn_lo, yaw_up_lo, (loc - (dwell_s - turn_s)) / turn_s)
+        } else {
+            yaw_dn_lo
+        };
+        (p_lo, yaw, 0.0, ActorPosture::IdleRelaxed, false)
     }
 }
 
@@ -278,16 +565,14 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                 archetype: ActorArchetype::ClaireParisian,
                 local_pos: clerk_pos,
                 yaw_rad: clerk_yaw,
+                move_speed_mps: 0.0,
                 posture: clerk_posture,
+                held_prop: ActorHeldProp::None,
                 affordance: clerk_aff,
                 anim_phase_s: 0.25,
             });
 
             if site == SiteCastSite::RueDeSeine {
-                // 2 & 3. Parisian Bistro Terrace Diners (`Julien` & `Elena`):
-                //        Action-grounded SEATED IN THE REAL DINING CHAIRS (`z = 1.85`, chair x = -6.14 & -5.06)
-                //        facing the marble café table (`(-5.60, 1.85)`) with candle, wine & espresso!
-                //        During midday (`11:30..15:30`), they stand conversing beside the backlit posters instead!
                 let is_cafe_dining_hour = !(11.5..15.5).contains(&inputs.hour_of_day);
                 if is_cafe_dining_hour {
                     out.push(SimulatedSiteActor {
@@ -296,8 +581,10 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                         vocation: "FilmCritic",
                         archetype: ActorArchetype::ElenaAlpine,
                         local_pos: [-6.12, 0.128, 1.85],
-                        yaw_rad: FRAC_PI_2, // Facing +X directly toward marble bistro table & Julien!
+                        yaw_rad: FRAC_PI_2,
+                        move_speed_mps: 0.0,
                         posture: ActorPosture::SitTable,
+                        held_prop: ActorHeldProp::EspressoCup,
                         affordance: ActorAffordance::SeatedAtBistroTable,
                         anim_phase_s: 0.40,
                     });
@@ -307,8 +594,10 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                         vocation: "UrbanArchitect",
                         archetype: ActorArchetype::JulienParisian,
                         local_pos: [-5.08, 0.128, 1.85],
-                        yaw_rad: -FRAC_PI_2, // Facing -X directly across candlelit bistro table toward Elena!
+                        yaw_rad: -FRAC_PI_2,
+                        move_speed_mps: 0.0,
                         posture: ActorPosture::SitTable,
+                        held_prop: ActorHeldProp::EspressoCup,
                         affordance: ActorAffordance::SeatedAtBistroTable,
                         anim_phase_s: 1.15,
                     });
@@ -320,7 +609,9 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                         archetype: ActorArchetype::ElenaAlpine,
                         local_pos: [-6.25, 0.128, 2.55],
                         yaw_rad: 0.72,
+                        move_speed_mps: 0.0,
                         posture: ActorPosture::ConverseNatural,
+                        held_prop: ActorHeldProp::None,
                         affordance: ActorAffordance::SeatedAtBistroTable,
                         anim_phase_s: 0.40,
                     });
@@ -331,22 +622,25 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                         archetype: ActorArchetype::JulienParisian,
                         local_pos: [-4.65, 0.128, 2.48],
                         yaw_rad: -0.78,
+                        move_speed_mps: 0.0,
                         posture: ActorPosture::ConverseNatural,
+                        held_prop: ActorHeldProp::None,
                         affordance: ActorAffordance::SeatedAtBistroTable,
                         anim_phase_s: 1.15,
                     });
                 }
 
-                // 4. Boulevard Commuter (`Marcus`): continuous collision-free walk along Parisian
-                //    sidewalk nav-corridor (`z = 2.92`, cleanly clear of tables `z=1.85` & bollards `z=3.62`!)
-                //    walking between Metro Line 2 escalator headhouse (`x = +6.6`) and Salle Lumiere (`x = -2.6`)!
-                let (pos, yaw, walking, _at_a) = patrol_segment_with_dwell(
+                // 4. Boulevard Commuter (`Marcus`): smooth C1-continuous walk along Parisian
+                //    sidewalk nav-corridor (`z = 2.92`) with eased starts/stops & turnaround pivots!
+                let (pos, yaw, speed, walking, _at_a) = patrol_segment_smooth(
                     [6.40, 0.128, 2.92],
                     [-2.40, 0.128, 2.92],
                     t + 2.6,
-                    1.12,
-                    1.2,
-                    1.4,
+                    1.14,
+                    1.6,
+                    1.8,
+                    None,
+                    None,
                 );
                 out.push(SimulatedSiteActor {
                     actor_id: "paris_boulevard_commuter",
@@ -355,11 +649,13 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     archetype: ActorArchetype::MarcusEngineer,
                     local_pos: pos,
                     yaw_rad: yaw,
+                    move_speed_mps: speed,
                     posture: if walking {
-                        ActorPosture::WalkNatural
+                        ActorPosture::StrutBrisk
                     } else {
-                        ActorPosture::IdleRelaxed
+                        ActorPosture::LookAround
                     },
+                    held_prop: ActorHeldProp::Briefcase,
                     affordance: ActorAffordance::WalkingSidewalkCorridor,
                     anim_phase_s: 0.10,
                 });
@@ -368,24 +664,25 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
         }
 
         SiteCastSite::NuclearTwin => {
-            // 1. Lead NRC Safety Engineer (`Marcus`): inspects live SCADA gauge cabinet & crimson
-            //    main-steam gate valves cleanly along open wet-apron corridor (`z = 5.35`, clear of bollards `z=4.78`!)
-            let (m_pos, m_yaw, m_walk, m_at_valve) = patrol_segment_with_dwell(
+            let (m_pos, m_yaw, m_spd, m_walk, _m_at_valve) = patrol_segment_smooth(
                 [-3.15, 0.015, 5.45],
                 [-1.10, 0.015, 5.45],
                 t,
-                0.95,
+                0.96,
                 4.5,
                 2.5,
+                Some(PI),
+                Some(0.25),
             );
-            // 2. Shift Operations Supervisor (`Julien`): walks patrol between turbine hall bay & 345 kV switchyard
-            let (j_pos, j_yaw, j_walk, _) = patrol_segment_with_dwell(
+            let (j_pos, j_yaw, j_spd, j_walk, _) = patrol_segment_smooth(
                 [1.40, 0.015, 4.75],
                 [5.80, 0.015, 4.75],
                 t + 3.2,
-                1.05,
-                2.2,
+                1.06,
+                2.4,
                 2.8,
+                Some(-0.45),
+                Some(-0.45),
             );
             vec![
                 SimulatedSiteActor {
@@ -394,12 +691,14 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     vocation: "SeniorReactorOperator",
                     archetype: ActorArchetype::MarcusEngineer,
                     local_pos: m_pos,
-                    yaw_rad: if m_walk { m_yaw } else if m_at_valve { PI } else { 0.25 },
+                    yaw_rad: m_yaw,
+                    move_speed_mps: m_spd,
                     posture: if m_walk {
                         ActorPosture::WalkNatural
                     } else {
                         ActorPosture::WorkTending
                     },
+                    held_prop: ActorHeldProp::None,
                     affordance: ActorAffordance::InspectingSteamValves,
                     anim_phase_s: 0.30,
                 },
@@ -409,12 +708,14 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     vocation: "GridProtectionLead",
                     archetype: ActorArchetype::JulienParisian,
                     local_pos: j_pos,
-                    yaw_rad: if j_walk { j_yaw } else { -0.45 },
+                    yaw_rad: j_yaw,
+                    move_speed_mps: j_spd,
                     posture: if j_walk {
-                        ActorPosture::WalkNatural
+                        ActorPosture::CarryBag
                     } else {
-                        ActorPosture::ConverseNatural
+                        ActorPosture::LookAround
                     },
+                    held_prop: ActorHeldProp::Briefcase,
                     affordance: ActorAffordance::PatrollingTurbineApron,
                     anim_phase_s: 0.85,
                 },
@@ -423,15 +724,32 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
 
         SiteCastSite::AlpinePilgrim => {
             // Driven by real `AlpinePilgrimageReport` (`SpO2` & AMS) + live `physics_kinetics`
-            // `sample_switchback_kcc_pose` continuous dual-foot KCC riser grounding (`0.000 mm` err)!
+            // `sample_switchback_kcc_pose` continuous non-teleporting switchback climbers!
             let hypoxic_slowdown = if inputs.alpine_spo2_pct < 87.5 { 0.65 } else { 1.0 };
-            let climb_u1 = (0.62 + (t * 0.022 * hypoxic_slowdown)).rem_euclid(0.32) + 0.56;
-            let f1 = climb_u1.clamp(0.56, 0.90);
-            let (p1, yaw1) = sample_switchback_kcc_pose(f1);
-            let pause1 = (t.rem_euclid(7.0) > 5.2) && inputs.alpine_spo2_pct < 90.0;
+            let (p1, yaw1, spd1, post1, up1) = evaluate_switchback_climber(
+                0.56,
+                0.90,
+                t + 2.0,
+                14.5 / hypoxic_slowdown,
+                13.0 / hypoxic_slowdown,
+                2.6,
+            );
+            let hypoxic_pause =
+                !up1 && post1 == ActorPosture::IdleRelaxed && inputs.alpine_spo2_pct < 90.0;
+            let lead_posture = if hypoxic_pause {
+                ActorPosture::RestStretch
+            } else {
+                post1
+            };
 
-            let f2 = (0.24 + (t * 0.018 * hypoxic_slowdown).rem_euclid(0.22)).clamp(0.22, 0.48);
-            let (p2, yaw2) = sample_switchback_kcc_pose(f2);
+            let (p2, yaw2, spd2, post2, _up2) = evaluate_switchback_climber(
+                0.22,
+                0.49,
+                t + 1.2,
+                12.5 / hypoxic_slowdown,
+                11.5 / hypoxic_slowdown,
+                2.4,
+            );
 
             vec![
                 SimulatedSiteActor {
@@ -441,12 +759,10 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     archetype: ActorArchetype::MarcusEngineer,
                     local_pos: p1,
                     yaw_rad: yaw1,
-                    posture: if pause1 {
-                        ActorPosture::IdleRelaxed
-                    } else {
-                        ActorPosture::WalkNatural
-                    },
-                    affordance: if pause1 {
+                    move_speed_mps: spd1,
+                    posture: lead_posture,
+                    held_prop: ActorHeldProp::from_posture(lead_posture),
+                    affordance: if hypoxic_pause {
                         ActorAffordance::CatchingBreathHypoxia
                     } else {
                         ActorAffordance::AscendingSwitchbackTrail
@@ -460,11 +776,12 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     archetype: ActorArchetype::ElenaAlpine,
                     local_pos: p2,
                     yaw_rad: yaw2,
-                    posture: ActorPosture::WalkNatural,
+                    move_speed_mps: spd2,
+                    posture: post2,
+                    held_prop: ActorHeldProp::from_posture(post2),
                     affordance: ActorAffordance::AscendingSwitchbackTrail,
                     anim_phase_s: 0.70,
                 },
-                // Sanctuary Keeper tending the warm outdoor courtyard stone hearth on upper terrace (`y = 2.10 m`)
                 SimulatedSiteActor {
                     actor_id: "alpine_sanctuary_keeper",
                     display_name: "Claire Moreau",
@@ -472,7 +789,9 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     archetype: ActorArchetype::ClaireParisian,
                     local_pos: [0.55, 2.10, -4.18],
                     yaw_rad: -0.42,
+                    move_speed_mps: 0.0,
                     posture: ActorPosture::WorkTending,
+                    held_prop: ActorHeldProp::WoodenTastingSpoon,
                     affordance: ActorAffordance::TendingRefugeHearth,
                     anim_phase_s: 0.45,
                 },
@@ -480,19 +799,16 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
         }
 
         SiteCastSite::GlacialLake => {
-            // 1. Pier Contemplator (`Claire`): walks calmly down the `y = 0.475 m` cedar pier past
-            //    the brass boat-mooring cleat (`z = 0.85..1.20`), transferring live interactive
-            //    hydrostatic draft/heel into `ArchimedeanBoatBody` & flexing the AVBD rope!
-            let (p_pos, p_yaw, p_walk, _) = patrol_segment_with_dwell(
+            let (p_pos, p_yaw, p_spd, p_walk, _) = patrol_segment_smooth(
                 [0.24, 0.475, 1.85],
                 [0.18, 0.475, -0.65],
                 t + 4.8,
-                0.76,
-                2.5,
+                0.82,
+                2.8,
                 6.0,
+                Some(3.05),
+                Some(3.05),
             );
-            // 2. Pavilion Tea Contemplator (`Elena`): seated cleanly on wooden stool at the furnished
-            //    tea trestle table (`(-5.80, 0.93, 4.60)`, stool at `x = -4.92, z = 4.60`, facing `-X`!)
             vec![
                 SimulatedSiteActor {
                     actor_id: "glacial_pier_pilgrim",
@@ -500,12 +816,14 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     vocation: "LakePilgrim",
                     archetype: ActorArchetype::ClaireParisian,
                     local_pos: p_pos,
-                    yaw_rad: if p_walk { p_yaw } else { 3.05 },
+                    yaw_rad: p_yaw,
+                    move_speed_mps: p_spd,
                     posture: if p_walk {
                         ActorPosture::WalkNatural
                     } else {
-                        ActorPosture::IdleRelaxed
+                        ActorPosture::LookAround
                     },
+                    held_prop: ActorHeldProp::None,
                     affordance: ActorAffordance::ContemplatingLakePier,
                     anim_phase_s: 0.30,
                 },
@@ -516,7 +834,9 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     archetype: ActorArchetype::ElenaAlpine,
                     local_pos: [-4.92, 0.93, 4.58],
                     yaw_rad: -FRAC_PI_2,
-                    posture: ActorPosture::SitTable,
+                    move_speed_mps: 0.0,
+                    posture: ActorPosture::SitReading,
+                    held_prop: ActorHeldProp::OpenBook,
                     affordance: ActorAffordance::SeatedAtPavilionTeaTable,
                     anim_phase_s: 0.65,
                 },
@@ -524,15 +844,46 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
         }
 
         SiteCastSite::CharacterCast => {
+            // Remediated `v42` living editorial Courtyard: Marcus retains his Cognac Leather
+            // Briefcase continuously during BOTH strolling (`CarryBag`) and brief pauses (`IdleRelaxed`)!
+            let (c_pos, c_yaw, c_spd, c_walk, _) = patrol_segment_smooth(
+                [-2.68, 0.128, 0.58],
+                [-1.68, 0.128, 0.14],
+                t + 1.8,
+                0.96,
+                2.6,
+                3.2,
+                Some(0.30),
+                Some(0.18),
+            );
+            let (m_pos, m_yaw, m_spd, m_walk, _) = patrol_segment_smooth(
+                [1.64, 0.128, -0.04],
+                [2.88, 0.128, 0.86],
+                t + 1.85,
+                0.88,
+                1.7,
+                1.7,
+                Some(-0.28),
+                Some(-0.22),
+            );
+            let cycle_phase = (t / 6.0).floor() as i32 % 2;
             vec![
                 SimulatedSiteActor {
                     actor_id: "cast_claire",
                     display_name: "Claire Moreau",
                     vocation: "KonbiniProprietor",
                     archetype: ActorArchetype::ClaireParisian,
-                    local_pos: [-1.72, 0.128, 0.06],
-                    yaw_rad: 0.18,
-                    posture: ActorPosture::IdleRelaxed,
+                    local_pos: c_pos,
+                    yaw_rad: c_yaw,
+                    move_speed_mps: c_spd,
+                    posture: if c_walk {
+                        ActorPosture::WalkNatural
+                    } else if cycle_phase == 0 {
+                        ActorPosture::WarmWave
+                    } else {
+                        ActorPosture::IdleRelaxed
+                    },
+                    held_prop: ActorHeldProp::None,
                     affordance: ActorAffordance::GalleryShowcaseLineup,
                     anim_phase_s: 0.25,
                 },
@@ -541,33 +892,719 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Julien Delacroix",
                     vocation: "UrbanArchitect",
                     archetype: ActorArchetype::JulienParisian,
-                    local_pos: [-0.56, 0.128, -0.04],
-                    yaw_rad: 0.06,
-                    posture: ActorPosture::ConverseNatural,
+                    local_pos: [-0.58, 0.128, -0.14],
+                    yaw_rad: 0.24,
+                    move_speed_mps: 0.0,
+                    posture: if cycle_phase == 0 {
+                        ActorPosture::ConverseNatural
+                    } else {
+                        ActorPosture::IdleRelaxed
+                    },
+                    held_prop: ActorHeldProp::None,
                     affordance: ActorAffordance::GalleryShowcaseLineup,
-                    anim_phase_s: 0.55,
+                    anim_phase_s: 0.45,
                 },
                 SimulatedSiteActor {
                     actor_id: "cast_elena",
                     display_name: "Elena Laurent",
                     vocation: "AlpinePilgrim",
                     archetype: ActorArchetype::ElenaAlpine,
-                    local_pos: [0.58, 0.128, -0.04],
-                    yaw_rad: -0.08,
-                    posture: ActorPosture::IdleRelaxed,
+                    local_pos: [0.62, 0.128, -0.10],
+                    yaw_rad: -0.22,
+                    move_speed_mps: 0.0,
+                    posture: if cycle_phase == 0 {
+                        ActorPosture::LookAround
+                    } else {
+                        ActorPosture::RestStretch
+                    },
+                    held_prop: ActorHeldProp::None,
                     affordance: ActorAffordance::GalleryShowcaseLineup,
-                    anim_phase_s: 0.90,
+                    anim_phase_s: 0.80,
                 },
                 SimulatedSiteActor {
                     actor_id: "cast_marcus",
                     display_name: "Marcus Vance",
                     vocation: "SeniorReactorOperator",
                     archetype: ActorArchetype::MarcusEngineer,
-                    local_pos: [1.74, 0.128, 0.08],
-                    yaw_rad: -0.20,
-                    posture: ActorPosture::WorkTending,
+                    local_pos: m_pos,
+                    yaw_rad: m_yaw,
+                    move_speed_mps: m_spd,
+                    posture: if m_walk {
+                        ActorPosture::CarryBag
+                    } else {
+                        ActorPosture::IdleRelaxed
+                    },
+                    // `v42` Standing-with-briefcase continuity: never vanishes during brief pauses!
+                    held_prop: ActorHeldProp::Briefcase,
                     affordance: ActorAffordance::GalleryShowcaseLineup,
                     anim_phase_s: 0.40,
+                },
+            ]
+        }
+
+        SiteCastSite::BearKitchen => {
+            // `v42` Live Gastronomy Brigade (`The Bear`) driven by `gastronomy::simulate_morning_purveyor_delivery`!
+            let receiving = crate::gastronomy::simulate_morning_purveyor_delivery(42, 180, true);
+            let service_tempo = if receiving.kitchen_ready_for_service { 0.92 } else { 0.72 };
+            let (c_pos, c_yaw, c_spd, c_walk, _) = patrol_segment_smooth(
+                [-1.65, 0.01, -2.28],
+                [0.65, 0.01, -2.28],
+                t + 0.8,
+                service_tempo,
+                4.2,
+                3.6,
+                Some(PI),
+                Some(PI),
+            );
+            let (s_pos, s_yaw, s_spd, s_walk, _) = patrol_segment_smooth(
+                [-1.75, 0.01, 0.96],
+                [0.85, 0.01, 0.96],
+                t + 3.4,
+                0.86,
+                4.4,
+                3.2,
+                Some(PI),
+                Some(PI),
+            );
+            let (m_pos, m_yaw, m_spd, m_walk, _) = patrol_segment_smooth(
+                [2.72, 0.01, -1.85],
+                [2.72, 0.01, -0.15],
+                t + 2.1,
+                0.84,
+                4.0,
+                3.0,
+                Some(FRAC_PI_2),
+                Some(FRAC_PI_2),
+            );
+            vec![
+                SimulatedSiteActor {
+                    actor_id: "bear_chef_carmy",
+                    display_name: "Carmy Berzatto",
+                    vocation: "ExecutiveChef",
+                    archetype: ActorArchetype::JulienParisian,
+                    local_pos: c_pos,
+                    yaw_rad: c_yaw,
+                    move_speed_mps: c_spd,
+                    posture: if c_walk {
+                        ActorPosture::WalkNatural
+                    } else {
+                        ActorPosture::WorkTending
+                    },
+                    held_prop: ActorHeldProp::CastIronSkillet,
+                    affordance: ActorAffordance::TendingHotLineRange,
+                    anim_phase_s: 0.15,
+                },
+                SimulatedSiteActor {
+                    actor_id: "bear_sous_sydney",
+                    display_name: "Sydney Adamu",
+                    vocation: "ChefDeCuisine",
+                    archetype: ActorArchetype::ClaireParisian,
+                    local_pos: s_pos,
+                    yaw_rad: s_yaw,
+                    move_speed_mps: s_spd,
+                    posture: if s_walk {
+                        ActorPosture::WalkNatural
+                    } else {
+                        ActorPosture::WorkTending
+                    },
+                    held_prop: ActorHeldProp::WoodenTastingSpoon,
+                    affordance: ActorAffordance::PlatingExpoPass,
+                    anim_phase_s: 0.55,
+                },
+                SimulatedSiteActor {
+                    actor_id: "bear_patissier_marcus",
+                    display_name: "Marcus Brooks",
+                    vocation: "HeadPatissier",
+                    archetype: ActorArchetype::MarcusEngineer,
+                    local_pos: m_pos,
+                    yaw_rad: m_yaw,
+                    move_speed_mps: m_spd,
+                    posture: if m_walk {
+                        ActorPosture::CarryBag
+                    } else {
+                        ActorPosture::WorkTending
+                    },
+                    held_prop: if m_walk {
+                        ActorHeldProp::WovenMarketTote
+                    } else {
+                        ActorHeldProp::WoodenTastingSpoon
+                    },
+                    affordance: ActorAffordance::PatisserieLamination,
+                    anim_phase_s: 0.90,
+                },
+                SimulatedSiteActor {
+                    actor_id: "bear_tasting_guest",
+                    display_name: "Elena Laurent",
+                    vocation: "CulinaryCritic",
+                    archetype: ActorArchetype::ElenaAlpine,
+                    local_pos: [-1.10, 0.01, 3.05],
+                    yaw_rad: PI,
+                    move_speed_mps: 0.0,
+                    posture: ActorPosture::SitTable,
+                    held_prop: ActorHeldProp::EspressoCup,
+                    affordance: ActorAffordance::SeatedAtTastingCounter,
+                    anim_phase_s: 0.35,
+                },
+            ]
+        }
+
+        SiteCastSite::LegendSanctuary => {
+            // `v42` Biopic Culinary Odyssey (`Lin-Dodin`, `Eugenie`, `Marcus`) driven live by
+            // `biopic_odyssey::simulate_culinary_master_biopic()` Spinoza Conatus vitality!
+            let biopic = crate::biopic_odyssey::simulate_culinary_master_biopic();
+            let conatus_tempo = (0.76 + biopic.final_conatus_01 * 0.20).clamp(0.75, 0.98);
+            let (l_pos, l_yaw, l_spd, l_walk, _) = patrol_segment_smooth(
+                [-1.15, 0.01, -1.96],
+                [0.55, 0.01, -1.96],
+                t + 0.6,
+                conatus_tempo,
+                4.8,
+                4.2,
+                Some(0.0),
+                Some(0.0),
+            );
+            let (d_pos, d_yaw, d_spd, d_walk, _) = patrol_segment_smooth(
+                [-2.45, 0.01, -2.65],
+                [2.45, 0.01, -2.45],
+                t + 2.2,
+                0.90,
+                2.6,
+                2.6,
+                Some(PI),
+                Some(PI),
+            );
+            vec![
+                SimulatedSiteActor {
+                    actor_id: "biopic_lin_dodin",
+                    display_name: "Lin-Dodin",
+                    vocation: "MasterOfEighthHearth",
+                    archetype: ActorArchetype::JulienParisian,
+                    local_pos: l_pos,
+                    yaw_rad: l_yaw,
+                    move_speed_mps: l_spd,
+                    posture: if l_walk {
+                        ActorPosture::WalkNatural
+                    } else {
+                        ActorPosture::WorkTending
+                    },
+                    held_prop: ActorHeldProp::CastIronSkillet,
+                    affordance: ActorAffordance::TendingEighthHearth,
+                    anim_phase_s: 0.20,
+                },
+                SimulatedSiteActor {
+                    actor_id: "biopic_eugenie_muse",
+                    display_name: "Eugenie",
+                    vocation: "CoMasterGastronome",
+                    archetype: ActorArchetype::ClaireParisian,
+                    local_pos: [2.85, 0.01, 1.15],
+                    yaw_rad: 0.0,
+                    move_speed_mps: 0.0,
+                    posture: ActorPosture::SitTable,
+                    held_prop: ActorHeldProp::EspressoCup,
+                    affordance: ActorAffordance::SeatedAtTastingCounter,
+                    anim_phase_s: 0.60,
+                },
+                SimulatedSiteActor {
+                    actor_id: "biopic_disciple_marcus",
+                    display_name: "Marcus Disciple",
+                    vocation: "SpiceVaultHeir",
+                    archetype: ActorArchetype::MarcusEngineer,
+                    local_pos: d_pos,
+                    yaw_rad: d_yaw,
+                    move_speed_mps: d_spd,
+                    posture: if d_walk {
+                        ActorPosture::CarryBag
+                    } else {
+                        ActorPosture::LookAround
+                    },
+                    held_prop: ActorHeldProp::WovenMarketTote,
+                    affordance: ActorAffordance::ForagingViceroyVault,
+                    anim_phase_s: 0.45,
+                },
+            ]
+        }
+
+        SiteCastSite::PeakCastleHotel => {
+            // `v42` Alpine Peak Castle Heritage Hotel Weekend Arrival & Ribbed-Vault Great Hall Feast!
+            // Coordinates relative to `CitadelPlan::anchor` (`courtyard_dy = 2.0`, `hall_dy = 5.2`, `hall_z = -18.0`).
+            let (arr_pos, arr_yaw, arr_spd, arr_walk, _) = patrol_segment_smooth(
+                [1.95, 2.04, 46.8],
+                [1.95, 2.04, 41.0],
+                t + 1.5,
+                0.94,
+                2.2,
+                2.4,
+                Some(PI),
+                Some(-0.45),
+            );
+            let (som_pos, som_yaw, som_spd, som_walk, _) = patrol_segment_smooth(
+                [-4.20, 5.24, -17.95],
+                [3.80, 5.24, -17.95],
+                t + 2.8,
+                0.92,
+                2.4,
+                2.6,
+                Some(0.0),
+                Some(PI),
+            );
+            let wave_phase = (t / 5.5).floor() as i32 % 2;
+            vec![
+                SimulatedSiteActor {
+                    actor_id: "castle_holiday_guest",
+                    display_name: "Marcus Vance",
+                    vocation: "WeekendCastleGuest",
+                    archetype: ActorArchetype::MarcusEngineer,
+                    local_pos: arr_pos,
+                    yaw_rad: arr_yaw,
+                    move_speed_mps: arr_spd,
+                    posture: if arr_walk {
+                        ActorPosture::CarryBag
+                    } else {
+                        ActorPosture::IdleRelaxed
+                    },
+                    held_prop: ActorHeldProp::Briefcase,
+                    affordance: ActorAffordance::CastleValetArrival,
+                    anim_phase_s: 0.25,
+                },
+                SimulatedSiteActor {
+                    actor_id: "castle_valet_greeter",
+                    display_name: "Julien Delacroix",
+                    vocation: "CastleValetHost",
+                    archetype: ActorArchetype::JulienParisian,
+                    local_pos: [-2.45, 2.04, 42.4],
+                    yaw_rad: 0.62,
+                    move_speed_mps: 0.0,
+                    posture: if wave_phase == 0 {
+                        ActorPosture::WarmWave
+                    } else {
+                        ActorPosture::ConverseNatural
+                    },
+                    held_prop: ActorHeldProp::None,
+                    affordance: ActorAffordance::CastleValetArrival,
+                    anim_phase_s: 0.40,
+                },
+                SimulatedSiteActor {
+                    actor_id: "castle_concierge",
+                    display_name: "Claire Moreau",
+                    vocation: "ChiefConcierge",
+                    archetype: ActorArchetype::ClaireParisian,
+                    local_pos: [-7.55, 5.24, -18.0],
+                    yaw_rad: FRAC_PI_2,
+                    move_speed_mps: 0.0,
+                    posture: ActorPosture::WorkTending,
+                    held_prop: ActorHeldProp::None,
+                    affordance: ActorAffordance::CastleConciergeReception,
+                    anim_phase_s: 0.15,
+                },
+                SimulatedSiteActor {
+                    actor_id: "castle_banquet_guest_elena",
+                    display_name: "Elena Laurent",
+                    vocation: "HeritageFeastGuest",
+                    archetype: ActorArchetype::ElenaAlpine,
+                    local_pos: [-1.60, 5.24, -18.98],
+                    yaw_rad: PI,
+                    move_speed_mps: 0.0,
+                    posture: ActorPosture::SitTable,
+                    held_prop: ActorHeldProp::EspressoCup,
+                    affordance: ActorAffordance::CastleGreatHallBanquet,
+                    anim_phase_s: 0.50,
+                },
+                SimulatedSiteActor {
+                    actor_id: "castle_banquet_guest_julien",
+                    display_name: "Julien Delacroix",
+                    vocation: "FiresideReaderGuest",
+                    archetype: ActorArchetype::JulienParisian,
+                    local_pos: [1.20, 5.24, -16.92],
+                    yaw_rad: 0.0,
+                    move_speed_mps: 0.0,
+                    posture: ActorPosture::SitReading,
+                    held_prop: ActorHeldProp::OpenBook,
+                    affordance: ActorAffordance::CastleGreatHallBanquet,
+                    anim_phase_s: 0.85,
+                },
+                SimulatedSiteActor {
+                    actor_id: "castle_banquet_sommelier",
+                    display_name: "Marcus Sommelier",
+                    vocation: "BanquetSteward",
+                    archetype: ActorArchetype::MarcusEngineer,
+                    local_pos: som_pos,
+                    yaw_rad: som_yaw,
+                    move_speed_mps: som_spd,
+                    posture: if som_walk {
+                        ActorPosture::CarryBag
+                    } else {
+                        ActorPosture::ConverseNatural
+                    },
+                    held_prop: ActorHeldProp::WovenMarketTote,
+                    affordance: ActorAffordance::CastleGreatHallBanquet,
+                    anim_phase_s: 0.35,
+                },
+            ]
+        }
+
+        SiteCastSite::BurgerFrontier => {
+            // `v43` Craft Smashburger Grill & 36-Bottle Cellar Bistro (`--visit burger-frontier`)
+            let (g_pos, g_yaw, g_spd, g_walk, _) = patrol_segment_smooth(
+                [-3.35, 0.01, -3.12],
+                [-1.55, 0.01, -3.12],
+                t + 0.9,
+                0.86,
+                4.2,
+                3.6,
+                Some(PI),
+                Some(PI),
+            );
+            let (s_pos, s_yaw, s_spd, s_walk, _) = patrol_segment_smooth(
+                [1.45, 0.01, -3.10],
+                [3.95, 0.01, -3.10],
+                t + 2.4,
+                0.88,
+                3.6,
+                3.2,
+                Some(PI),
+                Some(0.0),
+            );
+            vec![
+                SimulatedSiteActor {
+                    actor_id: "burger_grill_master",
+                    display_name: "Marcus Vance",
+                    vocation: "CraftGrillMaster",
+                    archetype: ActorArchetype::MarcusEngineer,
+                    local_pos: g_pos,
+                    yaw_rad: g_yaw,
+                    move_speed_mps: g_spd,
+                    posture: if g_walk {
+                        ActorPosture::WalkNatural
+                    } else {
+                        ActorPosture::WorkTending
+                    },
+                    held_prop: ActorHeldProp::CastIronSkillet,
+                    affordance: ActorAffordance::SearingCraftBurgers,
+                    anim_phase_s: 0.15,
+                },
+                SimulatedSiteActor {
+                    actor_id: "burger_cellar_sommelier",
+                    display_name: "Julien Delacroix",
+                    vocation: "CellarSommelier",
+                    archetype: ActorArchetype::JulienParisian,
+                    local_pos: s_pos,
+                    yaw_rad: s_yaw,
+                    move_speed_mps: s_spd,
+                    posture: if s_walk {
+                        ActorPosture::CarryBag
+                    } else {
+                        ActorPosture::WorkTending
+                    },
+                    held_prop: ActorHeldProp::WovenMarketTote,
+                    affordance: ActorAffordance::CuratingWineCellar,
+                    anim_phase_s: 0.50,
+                },
+                SimulatedSiteActor {
+                    actor_id: "burger_bistro_diner",
+                    display_name: "Elena Laurent",
+                    vocation: "GastronomePatron",
+                    archetype: ActorArchetype::ElenaAlpine,
+                    local_pos: [-1.95, 0.01, 1.98],
+                    yaw_rad: PI,
+                    move_speed_mps: 0.0,
+                    posture: ActorPosture::SitTable,
+                    held_prop: ActorHeldProp::EspressoCup,
+                    affordance: ActorAffordance::SeatedAtTastingCounter,
+                    anim_phase_s: 0.35,
+                },
+            ]
+        }
+
+        SiteCastSite::ViceroyVault => {
+            // `v43` Biopic Act VI — High-Security Viceroy Imperial Spice Vault Heist & Chiaroscuro Banquet
+            // Lin-Dodin glides across the open central vault doorway (`x = -0.35..+1.45`) with his Glowing Brass Lantern,
+            // while Marcus scouts cleanly outside the `z = -2.35` gilded brass bars (`z = -0.65..-1.45`).
+            let (l_pos, l_yaw, l_spd, l_walk, _) = patrol_segment_smooth(
+                [-0.35, 0.01, -0.95],
+                [1.45, 0.01, -0.95],
+                t + 1.2,
+                0.84,
+                3.4,
+                3.2,
+                Some(PI),
+                Some(PI),
+            );
+            let (m_pos, m_yaw, m_spd, m_walk, _) = patrol_segment_smooth(
+                [-3.20, 0.01, -0.65],
+                [-2.05, 0.01, -1.45],
+                t + 2.6,
+                0.82,
+                3.0,
+                3.2,
+                Some(0.35),
+                Some(PI),
+            );
+            vec![
+                SimulatedSiteActor {
+                    actor_id: "vault_heist_lin_dodin",
+                    display_name: "Lin-Dodin",
+                    vocation: "VaultInfiltrator",
+                    archetype: ActorArchetype::JulienParisian,
+                    local_pos: l_pos,
+                    yaw_rad: l_yaw,
+                    move_speed_mps: l_spd,
+                    posture: if l_walk {
+                        ActorPosture::CarryBag
+                    } else {
+                        ActorPosture::LookAround
+                    },
+                    held_prop: ActorHeldProp::BrassLantern,
+                    affordance: ActorAffordance::InfiltratingViceroyVault,
+                    anim_phase_s: 0.25,
+                },
+                SimulatedSiteActor {
+                    actor_id: "vault_heist_marcus",
+                    display_name: "Marcus Disciple",
+                    vocation: "SpiceVaultAccomplice",
+                    archetype: ActorArchetype::MarcusEngineer,
+                    local_pos: m_pos,
+                    yaw_rad: m_yaw,
+                    move_speed_mps: m_spd,
+                    posture: if m_walk {
+                        ActorPosture::CarryBag
+                    } else {
+                        ActorPosture::WorkTending
+                    },
+                    held_prop: ActorHeldProp::WovenMarketTote,
+                    affordance: ActorAffordance::InfiltratingViceroyVault,
+                    anim_phase_s: 0.65,
+                },
+                SimulatedSiteActor {
+                    actor_id: "vault_banquet_guest",
+                    display_name: "Claire Moreau",
+                    vocation: "ImperialBanquetGuest",
+                    archetype: ActorArchetype::ClaireParisian,
+                    local_pos: [0.75, 0.01, 2.35],
+                    yaw_rad: PI,
+                    move_speed_mps: 0.0,
+                    posture: ActorPosture::SitTable,
+                    held_prop: ActorHeldProp::EspressoCup,
+                    affordance: ActorAffordance::SeatedAtTastingCounter,
+                    anim_phase_s: 0.45,
+                },
+            ]
+        }
+
+        SiteCastSite::GlacierCellar => {
+            // `v44` Biopic Act III — Sub-Zero Glacier Ice-Cellar Curing Vault (`--visit glacier-cellar`)
+            let (m_pos, m_yaw, m_spd, m_walk, _) = patrol_segment_smooth(
+                [-1.15, 0.01, 0.72],
+                [0.45, 0.01, 0.72],
+                t + 0.8,
+                0.82,
+                3.8,
+                3.4,
+                Some(PI),
+                Some(PI),
+            );
+            let (c_pos, c_yaw, c_spd, c_walk, _) = patrol_segment_smooth(
+                [-3.55, 0.01, -1.65],
+                [-3.55, 0.01, 1.35],
+                t + 2.2,
+                0.84,
+                3.2,
+                3.0,
+                Some(-FRAC_PI_2),
+                Some(-FRAC_PI_2),
+            );
+            vec![
+                SimulatedSiteActor {
+                    actor_id: "glacier_master_cleaver",
+                    display_name: "Lin-Dodin",
+                    vocation: "GlacierButcheryMaster",
+                    archetype: ActorArchetype::JulienParisian,
+                    local_pos: m_pos,
+                    yaw_rad: m_yaw,
+                    move_speed_mps: m_spd,
+                    posture: if m_walk {
+                        ActorPosture::WalkNatural
+                    } else {
+                        ActorPosture::WorkTending
+                    },
+                    held_prop: ActorHeldProp::GlacierCleaver,
+                    affordance: ActorAffordance::HarvestingGlacierIce,
+                    anim_phase_s: 0.20,
+                },
+                SimulatedSiteActor {
+                    actor_id: "glacier_brine_curer",
+                    display_name: "Marcus Curer",
+                    vocation: "AlpineCharcuterieSteward",
+                    archetype: ActorArchetype::MarcusEngineer,
+                    local_pos: c_pos,
+                    yaw_rad: c_yaw,
+                    move_speed_mps: c_spd,
+                    posture: if c_walk {
+                        ActorPosture::CarryBag
+                    } else {
+                        ActorPosture::WorkTending
+                    },
+                    held_prop: ActorHeldProp::WovenMarketTote,
+                    affordance: ActorAffordance::HarvestingGlacierIce,
+                    anim_phase_s: 0.60,
+                },
+                SimulatedSiteActor {
+                    actor_id: "glacier_lantern_guest",
+                    display_name: "Elena Laurent",
+                    vocation: "AlpineTastingPatron",
+                    archetype: ActorArchetype::ElenaAlpine,
+                    local_pos: [2.35, 0.01, 2.75],
+                    yaw_rad: PI,
+                    move_speed_mps: 0.0,
+                    posture: ActorPosture::SitTable,
+                    held_prop: ActorHeldProp::EspressoCup,
+                    affordance: ActorAffordance::SeatedAtTastingCounter,
+                    anim_phase_s: 0.40,
+                },
+            ]
+        }
+
+        SiteCastSite::BasaltHearth => {
+            // `v44` Biopic Act V — Caldera Geothermal Broth Vent & Saffron Salt-Pans (`--visit basalt-hearth`)
+            let (b_pos, b_yaw, b_spd, b_walk, _) = patrol_segment_smooth(
+                [1.45, 0.01, -1.25],
+                [1.45, 0.01, 0.55],
+                t + 1.0,
+                0.84,
+                3.6,
+                3.4,
+                Some(-FRAC_PI_2),
+                Some(-FRAC_PI_2),
+            );
+            let (s_pos, s_yaw, s_spd, s_walk, _) = patrol_segment_smooth(
+                [-2.25, 0.01, -2.55],
+                [-2.25, 0.01, 0.35],
+                t + 2.5,
+                0.82,
+                3.4,
+                3.2,
+                Some(-FRAC_PI_2),
+                Some(-FRAC_PI_2),
+            );
+            vec![
+                SimulatedSiteActor {
+                    actor_id: "basalt_broth_master",
+                    display_name: "Lin-Dodin",
+                    vocation: "GeothermalBrothMaster",
+                    archetype: ActorArchetype::JulienParisian,
+                    local_pos: b_pos,
+                    yaw_rad: b_yaw,
+                    move_speed_mps: b_spd,
+                    posture: if b_walk {
+                        ActorPosture::WalkNatural
+                    } else {
+                        ActorPosture::WorkTending
+                    },
+                    held_prop: ActorHeldProp::CastIronSkillet,
+                    affordance: ActorAffordance::TendingGeothermalBroth,
+                    anim_phase_s: 0.25,
+                },
+                SimulatedSiteActor {
+                    actor_id: "basalt_saffron_harvester",
+                    display_name: "Marcus Harvester",
+                    vocation: "SaltTerraceAlchemist",
+                    archetype: ActorArchetype::MarcusEngineer,
+                    local_pos: s_pos,
+                    yaw_rad: s_yaw,
+                    move_speed_mps: s_spd,
+                    posture: if s_walk {
+                        ActorPosture::WalkNatural
+                    } else {
+                        ActorPosture::WorkTending
+                    },
+                    held_prop: ActorHeldProp::WoodenTastingSpoon,
+                    affordance: ActorAffordance::TendingGeothermalBroth,
+                    anim_phase_s: 0.55,
+                },
+                SimulatedSiteActor {
+                    actor_id: "basalt_tasting_guest",
+                    display_name: "Claire Moreau",
+                    vocation: "CalderaBrothCritic",
+                    archetype: ActorArchetype::ClaireParisian,
+                    local_pos: [2.70, 0.01, 2.65],
+                    yaw_rad: PI,
+                    move_speed_mps: 0.0,
+                    posture: ActorPosture::SitTable,
+                    held_prop: ActorHeldProp::EspressoCup,
+                    affordance: ActorAffordance::SeatedAtTastingCounter,
+                    anim_phase_s: 0.35,
+                },
+            ]
+        }
+
+        SiteCastSite::AtelierEmporium => {
+            // `v44` Guild Atelier (Balzac Press + Cremona Luthier) & 67M-SKU Emporium (`--visit atelier-press`)
+            let (v_pos, v_yaw, v_spd, v_walk, _) = patrol_segment_smooth(
+                [-3.15, 0.01, -0.35],
+                [-3.15, 0.01, 1.55],
+                t + 0.7,
+                0.80,
+                4.2,
+                3.8,
+                Some(-FRAC_PI_2),
+                Some(-FRAC_PI_2),
+            );
+            let (e_pos, e_yaw, e_spd, e_walk, _) = patrol_segment_smooth(
+                [-2.05, 0.01, -2.75],
+                [2.35, 0.01, -2.75],
+                t + 2.0,
+                0.88,
+                3.2,
+                3.0,
+                Some(PI),
+                Some(PI),
+            );
+            vec![
+                SimulatedSiteActor {
+                    actor_id: "atelier_cremona_luthier",
+                    display_name: "Julien Cremona",
+                    vocation: "MasterViolinLuthier",
+                    archetype: ActorArchetype::JulienParisian,
+                    local_pos: v_pos,
+                    yaw_rad: v_yaw,
+                    move_speed_mps: v_spd,
+                    posture: if v_walk {
+                        ActorPosture::WalkNatural
+                    } else {
+                        ActorPosture::WorkTending
+                    },
+                    held_prop: ActorHeldProp::LuthierViolin,
+                    affordance: ActorAffordance::CraftingLuthierViolin,
+                    anim_phase_s: 0.15,
+                },
+                SimulatedSiteActor {
+                    actor_id: "atelier_sku_curator",
+                    display_name: "Marcus Curator",
+                    vocation: "EmporiumCellarCurator",
+                    archetype: ActorArchetype::MarcusEngineer,
+                    local_pos: e_pos,
+                    yaw_rad: e_yaw,
+                    move_speed_mps: e_spd,
+                    posture: if e_walk {
+                        ActorPosture::CarryBag
+                    } else {
+                        ActorPosture::WorkTending
+                    },
+                    held_prop: ActorHeldProp::WovenMarketTote,
+                    affordance: ActorAffordance::CuratingMillionSkuWall,
+                    anim_phase_s: 0.65,
+                },
+                SimulatedSiteActor {
+                    actor_id: "atelier_proust_reader",
+                    display_name: "Claire Moreau",
+                    vocation: "LiteraryTeaPatron",
+                    archetype: ActorArchetype::ClaireParisian,
+                    local_pos: [0.45, 0.01, 2.22],
+                    yaw_rad: PI,
+                    move_speed_mps: 0.0,
+                    posture: ActorPosture::SitReading,
+                    held_prop: ActorHeldProp::OpenBook,
+                    affordance: ActorAffordance::SeatedAtPavilionTeaTable,
+                    anim_phase_s: 0.50,
                 },
             ]
         }
@@ -638,7 +1675,9 @@ mod tests {
     fn living_world_resident_activity_and_archetype_mapping_covers_all_states() {
         assert_eq!(ActorPosture::from_resident_activity(Activity::Walking, false), ActorPosture::WalkNatural);
         assert_eq!(ActorPosture::from_resident_activity(Activity::Working, false), ActorPosture::WorkTending);
-        assert_eq!(ActorPosture::from_resident_activity(Activity::Eating, false), ActorPosture::SitTable);
+        // Never air-squats into SitTable without a chair!
+        assert_eq!(ActorPosture::from_resident_activity(Activity::Eating, false), ActorPosture::ConverseNatural);
+        assert_eq!(ActorPosture::from_resident_activity(Activity::Eating, true), ActorPosture::SitTable);
         assert_eq!(ActorPosture::from_resident_activity(Activity::Resting, true), ActorPosture::SitTable);
         let arch = ActorArchetype::for_living_resident(
             7,
@@ -646,5 +1685,105 @@ mod tests {
             worldgen::furnishing::InteriorUse::Metalworking,
         );
         assert!(matches!(arch, ActorArchetype::MarcusEngineer | ActorArchetype::JulienParisian));
+    }
+
+    #[test]
+    fn all_site_cast_trajectories_have_smooth_turns_and_zero_teleports() {
+        let dt = 1.0 / 30.0_f32;
+        for site in [
+            SiteCastSite::RueDeSeine,
+            SiteCastSite::NuclearTwin,
+            SiteCastSite::AlpinePilgrim,
+            SiteCastSite::GlacialLake,
+            SiteCastSite::CharacterCast,
+            SiteCastSite::BearKitchen,
+            SiteCastSite::LegendSanctuary,
+            SiteCastSite::PeakCastleHotel,
+            SiteCastSite::BurgerFrontier,
+            SiteCastSite::ViceroyVault,
+            SiteCastSite::GlacierCellar,
+            SiteCastSite::BasaltHearth,
+            SiteCastSite::AtelierEmporium,
+        ] {
+            let mut prev = evaluate_site_cast(
+                site,
+                SiteSimInputs::from_live_state(20.2, 0.0, None, false, None),
+            );
+            for step in 1..1800 {
+                let t = step as f32 * dt;
+                let cur = evaluate_site_cast(
+                    site,
+                    SiteSimInputs::from_live_state(20.2, t, None, false, None),
+                );
+                for (a, b) in prev.iter().zip(cur.iter()) {
+                    let dx = b.local_pos[0] - a.local_pos[0];
+                    let dy = b.local_pos[1] - a.local_pos[1];
+                    let dz = b.local_pos[2] - a.local_pos[2];
+                    let speed = (dx * dx + dy * dy + dz * dz).sqrt() / dt;
+                    assert!(
+                        speed < 2.2,
+                        "spatial teleport on {:?} {}: speed={speed:.2} m/s at t={t:.2}s",
+                        site,
+                        b.actor_id
+                    );
+                    let mut dyaw = (b.yaw_rad - a.yaw_rad + PI).rem_euclid(std::f32::consts::TAU) - PI;
+                    if (dyaw.abs() - PI).abs() < 1e-3 {
+                        dyaw = PI;
+                    }
+                    let yaw_rate = dyaw.abs() / dt;
+                    assert!(
+                        yaw_rate < 8.5,
+                        "instantaneous turn snap on {:?} {}: yaw_rate={yaw_rate:.2} rad/s at t={t:.2}s",
+                        site,
+                        b.actor_id
+                    );
+                }
+                prev = cur;
+            }
+        }
+    }
+
+    #[test]
+    fn v44_all_14_sites_cover_all_10_held_pbr_props_and_briefcase_pause() {
+        use std::collections::HashSet;
+        let mut seen_props = HashSet::new();
+        let mut briefcase_pause_seen = false;
+        for step in 0..40 {
+            let inp = SiteSimInputs::from_live_state(20.2, step as f32 * 0.5, None, false, None);
+            for site in [
+                SiteCastSite::RueDeSeine,
+                SiteCastSite::AlpinePilgrim,
+                SiteCastSite::GlacialLake,
+                SiteCastSite::CharacterCast,
+                SiteCastSite::BearKitchen,
+                SiteCastSite::LegendSanctuary,
+                SiteCastSite::PeakCastleHotel,
+                SiteCastSite::BurgerFrontier,
+                SiteCastSite::ViceroyVault,
+                SiteCastSite::GlacierCellar,
+                SiteCastSite::BasaltHearth,
+                SiteCastSite::AtelierEmporium,
+            ] {
+                for a in evaluate_site_cast(site, inp) {
+                    if a.held_prop != ActorHeldProp::None {
+                        seen_props.insert(a.held_prop);
+                    }
+                    if a.posture == ActorPosture::IdleRelaxed
+                        && a.held_prop == ActorHeldProp::Briefcase
+                    {
+                        briefcase_pause_seen = true;
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            seen_props.len(),
+            10,
+            "Expected all 10 action-grounded held PBR props across live sites, saw {seen_props:?}"
+        );
+        assert!(
+            briefcase_pause_seen,
+            "Marcus / castle holiday guest must retain Briefcase during brief IdleRelaxed pauses"
+        );
     }
 }

@@ -301,11 +301,11 @@ pub(super) fn build_glacier_cellar_scene(
     add_glb(&mut batch, "kits/models/service-carafe.glb", Vec3::new(2.75, 0.78, 1.95), 0.4, 1.0);
     bulbs.box_at(Vec3::new(2.35, 0.94, 1.95), Vec3::new(0.14, 0.18, 0.14), lantern_glow);
 
-    // Cool glacial uplights on north ice wall + warm amber pool over central lantern & tasting nook!
-    lights.push((Vec3::new(-2.80, 2.80, -2.55), 880_000.0, [0.62, 0.86, 1.0]));
-    lights.push((Vec3::new(2.75, 2.80, -2.45), 780_000.0, [0.70, 0.88, 1.0]));
-    lights.push((Vec3::new(0.25, 2.45, -0.30), 1_050_000.0, [1.0, 0.82, 0.54]));
-    lights.push((Vec3::new(2.75, 2.70, 2.00), 1_150_000.0, [1.0, 0.78, 0.46]));
+    // Cool glacial uplights on north ice wall + warm amber pool over central lantern & tasting nook (`v44`)!
+    lights.push((Vec3::new(-2.80, 2.80, -2.55), 500_000.0, [0.62, 0.86, 1.0]));
+    lights.push((Vec3::new(2.75, 2.80, -2.45), 460_000.0, [0.70, 0.88, 1.0]));
+    lights.push((Vec3::new(0.25, 2.45, -0.30), 580_000.0, [1.0, 0.82, 0.54]));
+    lights.push((Vec3::new(2.75, 2.70, 2.00), 620_000.0, [1.0, 0.78, 0.46]));
 
     (batch, bulbs, lights)
 }
@@ -559,11 +559,11 @@ pub(super) fn build_basalt_hearth_scene(
         ],
     ));
 
-    // Dramatic fiery volcanic uplight + warm copper hood bounce + teal mineral shimmer!
-    lights.push((Vec3::new(-0.35, 1.85, -0.40), 1_650_000.0, [1.0, 0.62, 0.30]));
-    lights.push((Vec3::new(-3.85, 2.65, -2.10), 1_250_000.0, [0.76, 0.94, 0.88]));
-    lights.push((Vec3::new(3.15, 2.75, -2.35), 1_300_000.0, [1.0, 0.76, 0.48]));
-    lights.push((Vec3::new(3.10, 2.75, 1.90), 1_350_000.0, [1.0, 0.86, 0.62]));
+    // Dramatic fiery volcanic uplight + warm copper hood bounce + teal mineral shimmer (`v44` balanced)!
+    lights.push((Vec3::new(-0.35, 1.85, -0.40), 680_000.0, [1.0, 0.62, 0.30]));
+    lights.push((Vec3::new(-3.85, 2.65, -2.10), 520_000.0, [0.76, 0.94, 0.88]));
+    lights.push((Vec3::new(3.15, 2.75, -2.35), 540_000.0, [1.0, 0.76, 0.48]));
+    lights.push((Vec3::new(3.10, 2.75, 1.90), 580_000.0, [1.0, 0.86, 0.62]));
 
     (batch, bulbs, lights)
 }
@@ -832,11 +832,11 @@ pub(super) fn build_viceroy_vault_scene(
         ],
     ));
 
-    // Dramatic warm golden-amber baroque chiaroscuro spotlights on vault reliquaries & banquet table!
-    lights.push((Vec3::new(0.0, 2.95, -2.95), 1_550_000.0, [1.0, 0.84, 0.46]));
-    lights.push((Vec3::new(-2.15, 2.65, -2.85), 1_150_000.0, [1.0, 0.78, 0.36]));
-    lights.push((Vec3::new(2.15, 2.65, -2.85), 1_150_000.0, [1.0, 0.82, 0.54]));
-    lights.push((Vec3::new(0.15, 2.95, 1.35), 1_600_000.0, [1.0, 0.86, 0.60]));
+    // Dramatic warm golden-amber baroque chiaroscuro spotlights on vault reliquaries & banquet table (`v43`)!
+    lights.push((Vec3::new(0.0, 2.95, -2.95), 580_000.0, [1.0, 0.84, 0.46]));
+    lights.push((Vec3::new(-2.15, 2.65, -2.85), 460_000.0, [1.0, 0.78, 0.36]));
+    lights.push((Vec3::new(2.15, 2.65, -2.85), 480_000.0, [1.0, 0.82, 0.54]));
+    lights.push((Vec3::new(0.15, 2.95, 1.35), 620_000.0, [1.0, 0.86, 0.60]));
 
     (batch, bulbs, lights)
 }
@@ -1147,11 +1147,12 @@ pub(super) fn build_atelier_emporium_scene(
         add_glb(&mut batch, "kits/models/home-activity-dining-chair.glb", Vec3::new(cx, 0.02, cz), yaw, 0.98);
     }
 
-    // Warm sunlit gallery & shelf lighting
-    lights.push((Vec3::new(0.0, 2.95, -2.55), 1_550_000.0, [1.0, 0.90, 0.72]));
-    lights.push((Vec3::new(-3.45, 2.85, 0.45), 1_300_000.0, [1.0, 0.86, 0.64]));
-    lights.push((Vec3::new(3.55, 2.85, 0.15), 1_200_000.0, [0.94, 0.96, 0.84]));
-    lights.push((Vec3::new(0.45, 2.80, 1.25), 1_500_000.0, [1.0, 0.88, 0.66]));
+    // Warm sunlit gallery & shelf lighting (`v44`–`v46` balanced museum fill + SW reading-corner bounce: zero shadow crush!)
+    lights.push((Vec3::new(0.0, 2.95, -2.55), 940_000.0, [1.0, 0.91, 0.74]));
+    lights.push((Vec3::new(-3.45, 2.85, 0.45), 860_000.0, [1.0, 0.88, 0.68]));
+    lights.push((Vec3::new(3.55, 2.85, 0.15), 820_000.0, [0.95, 0.96, 0.86]));
+    lights.push((Vec3::new(0.45, 2.80, 1.25), 900_000.0, [1.0, 0.89, 0.70]));
+    lights.push((Vec3::new(-2.40, 2.35, 2.45), 540_000.0, [1.0, 0.90, 0.74]));
 
     (batch, bulbs, lights)
 }

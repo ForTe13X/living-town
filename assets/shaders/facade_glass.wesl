@@ -17,10 +17,19 @@ struct FacadeGlassParams {
 
 @group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> glass_cfg: FacadeGlassParams;
 
+// Report 59 cross-vendor bit-exact u32 PCG hash for deterministic room seeds across NVIDIA & AMD GPUs.
+fn pcg_u32(v: u32) -> u32 {
+    let state = v * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
 fn hash31(p: vec3<f32>) -> f32 {
-    var q = fract(p * 0.1031);
-    q += dot(q, q.yzx + 33.33);
-    return fract((q.x + q.y) * q.z);
+    let ix = bitcast<u32>(i32(p.x));
+    let iy = bitcast<u32>(i32(p.y));
+    let iz = bitcast<u32>(i32(p.z));
+    let h = pcg_u32(ix ^ pcg_u32(iy ^ pcg_u32(iz + 0x9e3779b9u)));
+    return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
 }
 
 @fragment

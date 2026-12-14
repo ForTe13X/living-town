@@ -247,15 +247,15 @@ pub fn compute_circadian_lighting(
         _ => lerp_rgb([0.60, 0.72, 0.90], [0.74, 0.86, 1.00], solar_presence),
     };
     let ambient_color = Color::srgb(ambient_rgb[0], ambient_rgb[1], ambient_rgb[2]);
-    // v17 Photographic sky fill: restrained ambient lets directional sun, GTAO room crevices,
-    // and warm architectural lamps carve rich contrast instead of washing rooms pale.
-    let ambient_brightness = lerp(165.0, 560.0, solar_presence)
+    // v45 Report 58/59 Indirect Sky-Bounce Calibration: lift daylight shadow floor in open-air town
+    // plazas (`CivicPlaza` crush 15.5% -> < 4%) while keeping crisp directional sun highlights.
+    let ambient_brightness = lerp(225.0, 960.0, solar_presence)
         * match weather.kind {
             WeatherKind::Storm => lerp(1.08, 1.48, solar_presence),
             WeatherKind::Rain | WeatherKind::Fog | WeatherKind::Overcast => {
                 lerp(1.12, 1.56, solar_presence)
             }
-            _ => lerp(1.02, 1.14, solar_presence),
+            _ => lerp(1.04, 1.18, solar_presence),
         };
 
     let ibl_cloud_boost = match weather.kind {
@@ -264,7 +264,7 @@ pub fn compute_circadian_lighting(
         WeatherKind::Storm => lerp(1.0, 1.14, solar_presence),
         _ => 1.0,
     };
-    let atmosphere_ibl_intensity = lerp(0.46, 1.30, solar_presence) * ibl_cloud_boost;
+    let atmosphere_ibl_intensity = lerp(0.56, 1.58, solar_presence) * ibl_cloud_boost;
 
     // Couple EV100 smoothly to effective scene luminance so overcast dawn/midday lift cleanly
     // while clear noon preserves texture relief on bright sunlit limestone and concrete.

@@ -145,7 +145,7 @@ fn add_prop_glb(batch: &mut Batch, path: &'static str, pos: Vec3, yaw: f32, scal
 /// Load a full repeating `1K`/`2K` BC7/BC5 PBR material triplet (`Diffuse + nor_gl + arm`)
 /// with `16×` anisotropic filtering so steep mountain cliffs, conifer boughs, snow slopes,
 /// Haussmann masonry, turbine steel, and curved nuclear shells preserve crisp micro-texture.
-pub(super) fn load_tiled_pbr_material(
+pub(crate) fn load_tiled_pbr_material(
     asset_server: &AssetServer,
     materials: &mut Assets<StandardMaterial>,
     stem: &str,
@@ -247,7 +247,7 @@ pub(super) fn load_patchy_wet_pbr_material(
 /// (`16×` anisotropic filtering) with continuous world-space sidewalk/basin splashback dirt-skirts,
 /// vertical rainwater runoff & soot/rust streaks, macro patina hue aging, and upward-ledge grime!
 #[allow(clippy::too_many_arguments)]
-pub(super) fn load_weathered_facade_pbr_material(
+pub(crate) fn load_weathered_facade_pbr_material(
     asset_server: &AssetServer,
     weath_mats: &mut Assets<FacadeWeatheringMaterial>,
     stem: &str,
@@ -323,7 +323,7 @@ pub(super) fn load_weathered_facade_pbr_material(
 }
 
 /// Build a horizontal subdivided `Mesh` with world-metric repeating UVs & generated tangents!
-pub(super) fn build_tiled_ground_mesh(
+pub(crate) fn build_tiled_ground_mesh(
     center: Vec3,
     width_x: f32,
     depth_z: f32,
@@ -367,7 +367,7 @@ pub(super) fn build_tiled_ground_mesh(
 }
 
 /// Build an outward-facing box mesh with metric-tiled UVs & generated tangents for `2K` hero walls.
-pub(super) fn build_tiled_box_mesh(size: Vec3, uv_tile_m: f32) -> Mesh {
+pub(crate) fn build_tiled_box_mesh(size: Vec3, uv_tile_m: f32) -> Mesh {
     let hx = size.x * 0.5;
     let hy = size.y * 0.5;
     let hz = size.z * 0.5;
@@ -415,6 +415,127 @@ fn ridged_alpine_height(x: f32, z: f32, seed: f32) -> f32 {
     let ridge2 = 1.0 - b;
     let ridge3 = 1.0 - c;
     (ridge1 * ridge1 * 0.54 + ridge2 * ridge2 * 0.30 + ridge3 * 0.16).clamp(0.0, 1.0)
+}
+
+/// `v39` Multi-Kilometer Layered Alpine Cirque & Valley Horizon Ring (`r = 34 m..540 m`,
+/// `1.08 km` seamless open-world alpine amphitheater in 1 GPU draw call, zero map-box edges!).
+/// Blends 2nd-tier subalpine ridges and 3rd-tier snow-capped horizon peaks with subtle Rayleigh
+/// blue-slate aerial perspective so distant summits dissolve organically into the sky dome.
+fn build_distant_alpine_horizon_ring(
+    inner_r: f32,
+    outer_r: f32,
+    peak_height: f32,
+    snowline_y: f32,
+    seed: f32,
+) -> Mesh {
+    let n_az = 96usize;
+    let n_rad = 14usize;
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity((n_az + 1) * n_rad);
+    let mut colors: Vec<[f32; 4]> = Vec::with_capacity((n_az + 1) * n_rad);
+    let mut uvs: Vec<[f32; 2]> = Vec::with_capacity((n_az + 1) * n_rad);
+
+    let mut heights = vec![0.0_f32; (n_az + 1) * n_rad];
+    let mut pts = vec![Vec3::ZERO; (n_az + 1) * n_rad];
+
+    for ir in 0..n_rad {
+        let vr = ir as f32 / (n_rad - 1) as f32;
+        // Exponential radial spacing: dense near `inner_r`, wide sweeping ridges toward `outer_r = 540 m`
+        let r = inner_r + (outer_r - inner_r) * vr.powf(1.55);
+        for ia in 0..=n_az {
+            let az = (ia % n_az) as f32 / n_az as f32 * std::f32::consts::TAU;
+            let x = r * az.cos();
+            let z = r * az.sin();
+            let f1 = ridged_alpine_height(x * 0.22, z * 0.22, seed + 11.3);
+            let f2 = ridged_alpine_height(x * 0.085, z * 0.085, seed + 27.9);
+            // Layered 2nd-tier (`vr ~ 0.45`) and towering 3rd-tier (`vr ~ 0.85`) mountain cordilleras;
+            // keep southern approach valley slightly lower (`z > 0`) for natural open valley vista!
+            let north_bias = 0.72 + 0.42 * (-az.sin()).max(-0.55);
+            let tier2 = (-(vr - 0.44).powi(2) * 18.0).exp() * 0.48;
+            let tier3 = (-(vr - 0.86).powi(2) * 12.0).exp() * 1.15;
+            let base_valley = -2.2 * (1.0 - vr).powf(1.8);
+            let h = if ir == 0 {
+                -4.5 // Tuck inner skirt cleanly underneath foreground terrain/massif so zero seams show!
+            } else {
+                base_valley
+                    + (tier2 * (0.45 + 0.55 * f1) + tier3 * (0.42 + 0.58 * f2))
+                        * peak_height
+                        * north_bias
+            };
+            let idx = ir * (n_az + 1) + ia;
+            heights[idx] = h;
+            pts[idx] = Vec3::new(x, h, z);
+        }
+    }
+
+    let mut normals = vec![Vec3::Y; (n_az + 1) * n_rad];
+    for ir in 0..n_rad {
+        let ir0 = ir.saturating_sub(1);
+        let ir1 = (ir + 1).min(n_rad - 1);
+        for ia in 0..=n_az {
+            let ia0 = if ia == 0 { n_az - 1 } else { ia - 1 };
+            let ia1 = if ia == n_az { 1 } else { ia + 1 };
+            let p_r = pts[ir1 * (n_az + 1) + ia] - pts[ir0 * (n_az + 1) + ia];
+            let p_a = pts[ir * (n_az + 1) + ia1] - pts[ir * (n_az + 1) + ia0];
+            let mut n = p_a.cross(p_r).normalize_or_zero();
+            if n.y < 0.0 {
+                n = -n;
+            }
+            normals[ir * (n_az + 1) + ia] = if n.length_squared() < 1e-4 { Vec3::Y } else { n };
+        }
+    }
+
+    for ir in 0..n_rad {
+        let vr = ir as f32 / (n_rad - 1) as f32;
+        let haze = (vr * 0.72).clamp(0.0, 0.68);
+        for ia in 0..=n_az {
+            let idx = ir * (n_az + 1) + ia;
+            let p = pts[idx];
+            let n = normals[idx];
+            let snow_blend = ((p.y - snowline_y) / 14.0).clamp(0.0, 1.0)
+                * (0.35 + 0.65 * n.y.clamp(0.0, 1.0));
+            // Alpine slate-granite -> crisp neve snow -> Rayleigh blue-silver atmospheric horizon haze
+            let rock = [0.34, 0.37, 0.43];
+            let snow = [0.90, 0.93, 0.98];
+            let sky_haze = [0.64, 0.75, 0.88];
+            let base = [
+                rock[0] + (snow[0] - rock[0]) * snow_blend,
+                rock[1] + (snow[1] - rock[1]) * snow_blend,
+                rock[2] + (snow[2] - rock[2]) * snow_blend,
+            ];
+            let col = [
+                base[0] + (sky_haze[0] - base[0]) * haze,
+                base[1] + (sky_haze[1] - base[1]) * haze,
+                base[2] + (sky_haze[2] - base[2]) * haze,
+                1.0,
+            ];
+            positions.push([p.x, p.y, p.z]);
+            colors.push(col);
+            uvs.push([p.x * 0.035, p.z * 0.035]);
+        }
+    }
+
+    let mut indices = Vec::with_capacity(n_az * (n_rad - 1) * 6);
+    for ir in 0..(n_rad - 1) {
+        for ia in 0..n_az {
+            let i00 = (ir * (n_az + 1) + ia) as u32;
+            let i10 = i00 + 1;
+            let i01 = ((ir + 1) * (n_az + 1) + ia) as u32;
+            let i11 = i01 + 1;
+            indices.extend_from_slice([i00, i01, i10, i10, i01, i11].as_slice());
+        }
+    }
+
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
+    mesh.insert_attribute(
+        Mesh::ATTRIBUTE_NORMAL,
+        normals.iter().map(|n| [n.x, n.y, n.z]).collect::<Vec<_>>(),
+    );
+    mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+    mesh.insert_indices(Indices::U32(indices));
+    let _ = mesh.generate_tangents();
+    mesh
 }
 
 /// Build a soaring, 1K-PBR normal-mapped ridged-multifractal granite mountain amphitheater &
@@ -913,10 +1034,11 @@ fn load_alpine_conifer_spray_material(
         double_sided: true,
         cull_mode: None,
         metallic: 0.0,
-        perceptual_roughness: 1.0,
-        reflectance: 0.26,
-        diffuse_transmission: transmission,
-        thickness: 0.28,
+        perceptual_roughness: 0.72,
+        reflectance: 0.36,
+        diffuse_transmission: transmission.max(0.42),
+        thickness: 0.22,
+        emissive: LinearRgba::new(0.024, 0.036, 0.018, 1.0),
         ..default()
     })
 }
@@ -1105,11 +1227,11 @@ fn build_botanical_alpine_forest_meshes(
         };
         bark.push_tube(&trunk_rings, 7, seed, bark_tint);
 
-        // Species foliage tint palette calibrated for our neutral light-green 1K needle spray!
+        // Report 60 backlit translucent canopy calibration: luminous golden-honey larch & sunlit emerald spruce!
         let (col_inner, col_outer) = if is_golden_larch {
-            ([0.82, 0.54, 0.14, 1.0], [1.24, 0.94, 0.26, 1.0])
+            ([0.92, 0.62, 0.16, 1.0], [1.36, 1.04, 0.30, 1.0])
         } else {
-            ([0.22, 0.40, 0.24, 1.0], [0.42, 0.68, 0.40, 1.0])
+            ([0.26, 0.46, 0.28, 1.0], [0.48, 0.76, 0.44, 1.0])
         };
         let (snow_inner, snow_outer) = if is_golden_larch {
             ([0.92, 0.80, 0.56, 1.0], [1.14, 1.08, 0.96, 1.0])
@@ -1941,12 +2063,20 @@ pub(super) fn spawn_alpine_pilgrim_extras(
         ));
     }
 
-    // 3. Soaring 34-meter 1K-PBR Normal-Mapped Alpine Granite Peak Massif & Textured Krummholz Trees!
+    // 3. Soaring 34-meter 1K-PBR Normal-Mapped Alpine Granite Peak Massif + 1.08 km Layered Horizon Ring & Textured Krummholz Trees!
     if archviz {
         let massif = build_alpine_massif_mesh(0.0, -14.0, 74.0, 56.0, 34.0, 6.8, false, 1.35);
         commands.spawn((
             Name::new("AlpinePilgrimMassifCirque"),
             Mesh3d(meshes.add(massif)),
+            MeshMaterial3d(granite_mat.clone()),
+            Transform::IDENTITY,
+            ChildOf(root),
+        ));
+        let horizon_ring = build_distant_alpine_horizon_ring(34.0, 540.0, 128.0, 18.0, 1.35);
+        commands.spawn((
+            Name::new("AlpinePilgrimKilometerHorizonCirque"),
+            Mesh3d(meshes.add(horizon_ring)),
             MeshMaterial3d(granite_mat),
             Transform::IDENTITY,
             ChildOf(root),
@@ -2429,12 +2559,20 @@ pub(super) fn spawn_glacial_lake_extras(
         ChildOf(root),
     ));
 
-    // 3. Soaring 1K-PBR Twin Snow-Crowned Granite Cathedral Peaks & Textured Subalpine Conifers!
+    // 3. Soaring 1K-PBR Twin Snow-Crowned Granite Cathedral Peaks + 1.08 km Layered Alpine Valley Horizon & Subalpine Conifers!
     if archviz {
         let peaks = build_alpine_massif_mesh(0.0, -14.5, 76.0, 54.0, 32.0, 6.2, true, 2.75);
         commands.spawn((
             Name::new("GlacialTarnCathedralPeaks"),
             Mesh3d(meshes.add(peaks)),
+            MeshMaterial3d(granite_mat.clone()),
+            Transform::IDENTITY,
+            ChildOf(root),
+        ));
+        let valley_horizon = build_distant_alpine_horizon_ring(34.0, 540.0, 118.0, 16.0, 2.75);
+        commands.spawn((
+            Name::new("GlacialTarnKilometerHorizonRange"),
+            Mesh3d(meshes.add(valley_horizon)),
             MeshMaterial3d(granite_mat),
             Transform::IDENTITY,
             ChildOf(root),

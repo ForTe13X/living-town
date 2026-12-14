@@ -491,7 +491,7 @@ pub fn run_anthropological_ethical_historical_critic(
             }
             if (actor.affordance == ActorAffordance::SeatedAtBistroTable
                 || actor.affordance == ActorAffordance::SeatedAtPavilionTeaTable)
-                && actor.posture != ActorPosture::SitTable
+                && !matches!(actor.posture, ActorPosture::SitTable | ActorPosture::SitReading)
             {
                 grounding_valid = false;
             }

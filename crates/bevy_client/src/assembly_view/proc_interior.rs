@@ -331,6 +331,19 @@ fn sync_proc_interior_showcase(
                 1.25,
                 0.14,
             );
+            commands.entity(root).insert(crate::character_cast::SiteCastRoot {
+                site: sandbox_world::site_cast_sim::SiteCastSite::BasaltHearth,
+            });
+            spawn_v43_2k_interior_surfaces(
+                &mut commands,
+                &asset_server,
+                &mut meshes,
+                &mut materials,
+                weath_mats.as_deref_mut(),
+                origin_world.y,
+                root,
+                ProcInteriorPreset::BasaltHearth,
+            );
         }
         ProcInteriorPreset::LegendSanctuary => {
             super::ambient_vfx::spawn_vfx_cluster(
@@ -355,6 +368,19 @@ fn sync_proc_interior_showcase(
                 1.20,
                 0.022,
             );
+            commands.entity(root).insert(crate::character_cast::SiteCastRoot {
+                site: sandbox_world::site_cast_sim::SiteCastSite::LegendSanctuary,
+            });
+            spawn_v43_2k_interior_surfaces(
+                &mut commands,
+                &asset_server,
+                &mut meshes,
+                &mut materials,
+                weath_mats.as_deref_mut(),
+                origin_world.y,
+                root,
+                ProcInteriorPreset::LegendSanctuary,
+            );
         }
         ProcInteriorPreset::GlacierCellar => {
             super::ambient_vfx::spawn_vfx_cluster(
@@ -367,6 +393,19 @@ fn sync_proc_interior_showcase(
                 14,
                 1.30,
                 0.020,
+            );
+            commands.entity(root).insert(crate::character_cast::SiteCastRoot {
+                site: sandbox_world::site_cast_sim::SiteCastSite::GlacierCellar,
+            });
+            spawn_v43_2k_interior_surfaces(
+                &mut commands,
+                &asset_server,
+                &mut meshes,
+                &mut materials,
+                weath_mats.as_deref_mut(),
+                origin_world.y,
+                root,
+                ProcInteriorPreset::GlacierCellar,
             );
         }
         ProcInteriorPreset::ViceroyVault => {
@@ -381,6 +420,19 @@ fn sync_proc_interior_showcase(
                 1.30,
                 0.022,
             );
+            commands.entity(root).insert(crate::character_cast::SiteCastRoot {
+                site: sandbox_world::site_cast_sim::SiteCastSite::ViceroyVault,
+            });
+            spawn_v43_2k_interior_surfaces(
+                &mut commands,
+                &asset_server,
+                &mut meshes,
+                &mut materials,
+                weath_mats.as_deref_mut(),
+                origin_world.y,
+                root,
+                ProcInteriorPreset::ViceroyVault,
+            );
         }
         ProcInteriorPreset::AtelierEmporium => {
             super::ambient_vfx::spawn_vfx_cluster(
@@ -389,10 +441,10 @@ fn sync_proc_interior_showcase(
                 &mut materials,
                 root,
                 super::ambient_vfx::AmbientVfxKind::SteamWisp,
-                Vec3::new(0.18, 1.15, 1.42),
-                6,
-                0.78,
-                0.075,
+                Vec3::new(0.18, 1.12, 1.42),
+                5,
+                0.55,
+                0.048,
             );
             super::ambient_vfx::spawn_vfx_cluster(
                 &mut commands,
@@ -404,6 +456,19 @@ fn sync_proc_interior_showcase(
                 14,
                 1.30,
                 0.022,
+            );
+            commands.entity(root).insert(crate::character_cast::SiteCastRoot {
+                site: sandbox_world::site_cast_sim::SiteCastSite::AtelierEmporium,
+            });
+            spawn_v43_2k_interior_surfaces(
+                &mut commands,
+                &asset_server,
+                &mut meshes,
+                &mut materials,
+                weath_mats.as_deref_mut(),
+                origin_world.y,
+                root,
+                ProcInteriorPreset::AtelierEmporium,
             );
         }
         ProcInteriorPreset::BearKitchen => {
@@ -417,6 +482,45 @@ fn sync_proc_interior_showcase(
                 7,
                 0.95,
                 0.09,
+            );
+            commands.entity(root).insert(crate::character_cast::SiteCastRoot {
+                site: sandbox_world::site_cast_sim::SiteCastSite::BearKitchen,
+            });
+            spawn_v43_2k_interior_surfaces(
+                &mut commands,
+                &asset_server,
+                &mut meshes,
+                &mut materials,
+                weath_mats.as_deref_mut(),
+                origin_world.y,
+                root,
+                ProcInteriorPreset::BearKitchen,
+            );
+        }
+        ProcInteriorPreset::BurgerFrontier => {
+            super::ambient_vfx::spawn_vfx_cluster(
+                &mut commands,
+                &mut meshes,
+                &mut materials,
+                root,
+                super::ambient_vfx::AmbientVfxKind::SteamWisp,
+                Vec3::new(-2.45, 0.96, -3.22),
+                5,
+                0.52,
+                0.045,
+            );
+            commands.entity(root).insert(crate::character_cast::SiteCastRoot {
+                site: sandbox_world::site_cast_sim::SiteCastSite::BurgerFrontier,
+            });
+            spawn_v43_2k_interior_surfaces(
+                &mut commands,
+                &asset_server,
+                &mut meshes,
+                &mut materials,
+                weath_mats.as_deref_mut(),
+                origin_world.y,
+                root,
+                ProcInteriorPreset::BurgerFrontier,
             );
         }
         ProcInteriorPreset::RueDeSeineBlock | ProcInteriorPreset::KonbiniInterior => {
@@ -1959,11 +2063,11 @@ fn build_bear_kitchen_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32, [f3
     add_plated_craft_burger(&mut batch, Vec3::new(-1.1, 1.10, 2.32));
     add_glb(&mut batch, "kits/models/houseplant-ficus.glb", Vec3::new(4.2, 0.02, 2.95), 0.2, 1.05);
 
-    // Warm balanced brigade kitchen lighting (zero blow-out!).
-    lights.push((Vec3::new(-0.8, 2.95, -2.5), 1_450_000.0, [1.0, 0.95, 0.88]));
-    lights.push((Vec3::new(-0.6, 2.35, 0.2), 1_250_000.0, [1.0, 0.84, 0.62]));
-    lights.push((Vec3::new(3.6, 2.85, -1.2), 1_150_000.0, [1.0, 0.92, 0.80]));
-    lights.push((Vec3::new(0.4, 2.90, 2.5), 1_050_000.0, [1.0, 0.90, 0.76]));
+    // Rich cinematic *The Bear* brigade lighting (`v42`: zero chalky plaster/sign blowout!).
+    lights.push((Vec3::new(-0.8, 2.95, -2.5), 540_000.0, [1.0, 0.94, 0.85]));
+    lights.push((Vec3::new(-0.6, 2.35, 0.2), 480_000.0, [1.0, 0.84, 0.62]));
+    lights.push((Vec3::new(3.6, 2.85, -1.2), 440_000.0, [1.0, 0.91, 0.78]));
+    lights.push((Vec3::new(0.4, 2.90, 2.5), 420_000.0, [1.0, 0.89, 0.74]));
 
     (batch, bulbs, lights)
 }
@@ -2295,14 +2399,14 @@ fn build_burger_frontier_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32, 
     add_glb(&mut batch, "kits/models/houseplant-orange.glb", Vec3::new(4.1, 0.02, 3.2), 0.4, 1.05);
     add_glb(&mut batch, "kits/models/bedroom136-floor-lamps.glb", Vec3::new(-4.4, 0.02, 2.2), 0.0, 1.05);
 
-    // Warm golden bistro pendant globes + cellar backlight illumination!
+    // Warm golden bistro pendant globes + cellar backlight illumination (`v43` calibrated chiaroscuro!).
     for &(px, pz) in &[(-2.2_f32, -2.2_f32), (2.5, -2.4), (-1.6, 1.2), (1.8, 1.5)] {
         bulbs.box_at(Vec3::new(px, 2.75, pz), Vec3::new(0.24, 0.22, 0.24), backlight_gold);
     }
-    lights.push((Vec3::new(-2.4, 2.75, -2.5), 1_350_000.0, [1.0, 0.86, 0.64]));
-    lights.push((Vec3::new(2.7, 2.55, -2.8), 1_550_000.0, [1.0, 0.82, 0.52]));
-    lights.push((Vec3::new(-1.5, 2.65, 1.4), 1_200_000.0, [1.0, 0.88, 0.70]));
-    lights.push((Vec3::new(2.2, 2.65, 1.4), 1_150_000.0, [1.0, 0.88, 0.70]));
+    lights.push((Vec3::new(-2.4, 2.75, -2.5), 520_000.0, [1.0, 0.86, 0.64]));
+    lights.push((Vec3::new(2.7, 2.55, -2.8), 590_000.0, [1.0, 0.82, 0.52]));
+    lights.push((Vec3::new(-1.5, 2.65, 1.4), 480_000.0, [1.0, 0.88, 0.70]));
+    lights.push((Vec3::new(2.2, 2.65, 1.4), 460_000.0, [1.0, 0.88, 0.70]));
 
     (batch, bulbs, lights)
 }
@@ -2658,11 +2762,11 @@ fn build_legend_sanctuary_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32,
         ],
     ));
 
-    // Warm sanctuary illumination emphasizing the Volcanic Hearth, Vault & Tasting Table!
-    lights.push((Vec3::new(-0.35, 2.65, -0.55), 1_450_000.0, [1.0, 0.82, 0.56]));
-    lights.push((Vec3::new(-3.05, 2.70, -2.65), 1_350_000.0, [1.0, 0.86, 0.60]));
-    lights.push((Vec3::new(2.85, 2.75, -2.55), 1_250_000.0, [1.0, 0.90, 0.72]));
-    lights.push((Vec3::new(2.45, 2.85, 2.00), 1_200_000.0, [1.0, 0.88, 0.68]));
+    // Warm golden sanctuary chiaroscuro emphasizing Volcanic Hearth, Vault & Tasting Table (`v42`).
+    lights.push((Vec3::new(-0.35, 2.65, -0.55), 580_000.0, [1.0, 0.81, 0.54]));
+    lights.push((Vec3::new(-3.05, 2.70, -2.65), 540_000.0, [1.0, 0.85, 0.58]));
+    lights.push((Vec3::new(2.85, 2.75, -2.55), 490_000.0, [1.0, 0.89, 0.70]));
+    lights.push((Vec3::new(2.45, 2.85, 2.00), 480_000.0, [1.0, 0.87, 0.66]));
 
     (batch, bulbs, lights)
 }
@@ -2714,25 +2818,26 @@ fn build_character_cast_scene(
         );
         bulbs.box_at(Vec3::new(lx, 3.06, -1.16), Vec3::new(0.24, 0.28, 0.24), warm_globe);
     }
-    // Engraved gallery brass header plaque (high above characters so zero portrait clutter!)
+    // Engraved gallery brass header plaque (`z = -1.45`: 6 cm proud of the pilasters at `z = -1.51` -> ZERO letter clipping!)
     if archviz {
         batch.add_sign(DiegeticSign::new(
-            Vec3::new(0.0, 3.32, -1.56),
+            Vec3::new(0.0, 3.36, -1.45),
             Quat::IDENTITY,
-            5.8,
+            6.2,
             0.52,
             SignStyle::BrushedBrass,
             [
-                "V35 CYCLES-BAKED REALISTIC CAST  -  SIM-ENGINE DRIVEN",
-                "1K PIXEL BROWS | LIVING EYES | ALPHA HAIR | ZERO RANDOM SPAWNS",
+                "V42 SOTA 12-BEHAVIOR CAST  -  7 HELD PROPS & SAVILE ROW WOOL",
+                "0 DORSAL POKES | BRIEFCASE | SKILLET | PEAK CASTLE | 64-GATE CRITIC",
             ],
         ));
     }
 
-    // Studio 3-point cinema portrait lighting (key front-left warm, soft neutral fill right, cool rim back!)
-    lights.push((Vec3::new(-2.85, 3.10, 3.60), 1_450_000.0, [1.0, 0.90, 0.76]));
-    lights.push((Vec3::new(3.15, 2.55, 3.30), 820_000.0, [0.92, 0.96, 1.0]));
-    lights.push((Vec3::new(0.0, 3.35, -1.35), 1_150_000.0, [0.80, 0.90, 1.0]));
+    // Calibrated 3-point Leica editorial studio portrait lighting:
+    // High overhead hair-rim (`y = 4.45, z = -0.35`) eliminates the v38 plaque solar-flare blowout!
+    lights.push((Vec3::new(-3.20, 2.95, 3.45), 440_000.0, [1.0, 0.91, 0.78]));
+    lights.push((Vec3::new(3.35, 2.40, 3.15), 210_000.0, [0.93, 0.96, 1.0]));
+    lights.push((Vec3::new(0.0, 4.45, -0.35), 240_000.0, [0.84, 0.92, 1.0]));
 
     (batch, bulbs, lights)
 }
@@ -2842,4 +2947,482 @@ fn spawn_character_cast_extras(
     commands.entity(root).insert(crate::character_cast::SiteCastRoot {
         site: sandbox_world::site_cast_sim::SiteCastSite::CharacterCast,
     });
+}
+
+/// `v43` Epic Fab Benchmark `2K` BC7/BC5 PBR Surface & Architectural Weathering Sweep across
+/// `BearKitchen`, `LegendSanctuary`, `BurgerFrontier`, and `ViceroyVault` (`M1 = 0`, zero Z-fighting).
+#[allow(clippy::too_many_arguments)]
+fn spawn_v43_2k_interior_surfaces(
+    commands: &mut Commands,
+    asset_server: &AssetServer,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+    weath_mats: Option<&mut Assets<super::surfaces::FacadeWeatheringMaterial>>,
+    base_world_y: f32,
+    root: Entity,
+    preset: ProcInteriorPreset,
+) {
+    use super::alpine_sanctuary::{
+        build_tiled_box_mesh, build_tiled_ground_mesh, load_tiled_pbr_material,
+        load_weathered_facade_pbr_material,
+    };
+
+    match preset {
+        ProcInteriorPreset::BearKitchen => {
+            // 2K Speckled Terrazzo Quarry Floor (`y = 0.014`, 4 mm proud of base slab -> 0 Z-fighting!)
+            let quarry = load_tiled_pbr_material(
+                asset_server,
+                materials,
+                "terrazzo_tiles",
+                Color::srgb(0.76, 0.78, 0.80),
+                false,
+            );
+            commands.spawn((
+                Name::new("BearKitchenQuarryFloor2K"),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(0.0, 0.014, 0.0), 10.9, 8.3, 1.35))),
+                MeshMaterial3d(quarry),
+                Transform::IDENTITY,
+                ChildOf(root),
+            ));
+
+            // 2K Brushed Commercial Stainless Steel Hood + Island Aprons (`cinema-industrial-steel`)
+            let steel = load_tiled_pbr_material(
+                asset_server,
+                materials,
+                "cinema-industrial-steel",
+                Color::srgb(0.86, 0.89, 0.92),
+                false,
+            );
+            for (lbl, pos, sz, tile) in [
+                ("BearHoodSteel2K", Vec3::new(-0.8, 2.75, -2.865), Vec3::new(5.76, 0.70, 0.03), 1.4),
+                ("BearIslandSouth2K", Vec3::new(-0.6, 0.46, 0.305), Vec3::new(5.58, 0.90, 0.03), 1.3),
+                ("BearIslandNorth2K", Vec3::new(-0.6, 0.46, -1.205), Vec3::new(5.58, 0.90, 0.03), 1.3),
+                ("BearRangeFront2K", Vec3::new(-0.8, 0.45, -3.015), Vec3::new(5.58, 0.88, 0.03), 1.3),
+            ] {
+                commands.spawn((
+                    Name::new(lbl),
+                    Mesh3d(meshes.add(build_tiled_box_mesh(sz, tile))),
+                    MeshMaterial3d(steel.clone()),
+                    Transform::from_translation(pos),
+                    ChildOf(root),
+                ));
+            }
+
+            // 2K Weathered Chicago Red Brick West Wall (`red_brick_03` with grease/splashback patina!)
+            let brick_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(0.04, 3.60, 8.26), 1.65));
+            if let Some(f_mats) = weath_mats {
+                let brick_mat = load_weathered_facade_pbr_material(
+                    asset_server,
+                    f_mats,
+                    "red_brick_03",
+                    Color::srgb(0.92, 0.76, 0.68),
+                    false,
+                    base_world_y + 0.02,
+                    0.95,
+                    0.56,
+                    0.52,
+                    0.46,
+                    Vec3::new(0.32, 0.24, 0.20),
+                    3.6,
+                    Vec3::new(0.86, 0.74, 0.64),
+                    0.26,
+                    0.12,
+                );
+                commands.spawn((
+                    Name::new("BearChicagoBrickWest2K"),
+                    Mesh3d(brick_mesh.clone()),
+                    MeshMaterial3d(brick_mat.clone()),
+                    Transform::from_xyz(-5.435, 1.81, 0.0),
+                    ChildOf(root),
+                ));
+                commands.spawn((
+                    Name::new("BearChicagoBrickEast2K"),
+                    Mesh3d(brick_mesh),
+                    MeshMaterial3d(brick_mat),
+                    Transform::from_xyz(5.435, 1.81, 0.0),
+                    ChildOf(root),
+                ));
+            } else {
+                let fallback = load_tiled_pbr_material(
+                    asset_server,
+                    materials,
+                    "red_brick_03",
+                    Color::srgb(0.92, 0.76, 0.68),
+                    false,
+                );
+                commands.spawn((
+                    Name::new("BearChicagoBrickWest2K"),
+                    Mesh3d(brick_mesh.clone()),
+                    MeshMaterial3d(fallback.clone()),
+                    Transform::from_xyz(-5.435, 1.81, 0.0),
+                    ChildOf(root),
+                ));
+                commands.spawn((
+                    Name::new("BearChicagoBrickEast2K"),
+                    Mesh3d(brick_mesh),
+                    MeshMaterial3d(fallback),
+                    Transform::from_xyz(5.435, 1.81, 0.0),
+                    ChildOf(root),
+                ));
+            }
+        }
+
+        ProcInteriorPreset::LegendSanctuary => {
+            // 2K Hand-Cut Flagstone Hearth Floor (West) + 2K Warm Wood Floor (East Tasting Bay)
+            let stone_fl = load_tiled_pbr_material(
+                asset_server,
+                materials,
+                "cinema-parisian-flagstone",
+                Color::srgb(0.64, 0.65, 0.68),
+                false,
+            );
+            let wood_fl = load_tiled_pbr_material(
+                asset_server,
+                materials,
+                "wood_floor",
+                Color::srgb(0.84, 0.70, 0.54),
+                false,
+            );
+            commands.spawn((
+                Name::new("LegendSanctuaryFlagstone2K"),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(-2.85, 0.014, 0.0), 5.65, 8.65, 1.65))),
+                MeshMaterial3d(stone_fl),
+                Transform::IDENTITY,
+                ChildOf(root),
+            ));
+            commands.spawn((
+                Name::new("LegendSanctuaryWoodFloor2K"),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(2.85, 0.014, 0.0), 5.65, 8.65, 1.45))),
+                MeshMaterial3d(wood_fl),
+                Transform::IDENTITY,
+                ChildOf(root),
+            ));
+
+            // 2K Dark Forged Basalt-Iron Hearth Apron (`cinema-industrial-steel`)
+            let hearth_iron = load_tiled_pbr_material(
+                asset_server,
+                materials,
+                "cinema-industrial-steel",
+                Color::srgb(0.30, 0.31, 0.34),
+                false,
+            );
+            for (lbl, pos, sz) in [
+                ("LegendHearthSouth2K", Vec3::new(-0.35, 0.46, 0.24), Vec3::new(3.78, 0.90, 0.03)),
+                ("LegendHearthNorth2K", Vec3::new(-0.35, 0.46, -1.34), Vec3::new(3.78, 0.90, 0.03)),
+            ] {
+                commands.spawn((
+                    Name::new(lbl),
+                    Mesh3d(meshes.add(build_tiled_box_mesh(sz, 1.2))),
+                    MeshMaterial3d(hearth_iron.clone()),
+                    Transform::from_translation(pos),
+                    ChildOf(root),
+                ));
+            }
+
+            // 2K Weathered Haussmann Limestone North Shrine Backdrop
+            let wall_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(11.2, 3.88, 0.04), 2.1));
+            if let Some(f_mats) = weath_mats {
+                let wall_mat = load_weathered_facade_pbr_material(
+                    asset_server,
+                    f_mats,
+                    "cinema-haussmann-limestone",
+                    Color::srgb(0.84, 0.80, 0.74),
+                    false,
+                    base_world_y + 0.02,
+                    1.15,
+                    0.54,
+                    0.58,
+                    0.46,
+                    Vec3::new(0.34, 0.32, 0.30),
+                    3.9,
+                    Vec3::new(0.84, 0.78, 0.70),
+                    0.30,
+                    0.14,
+                );
+                commands.spawn((
+                    Name::new("LegendNorthLimestone2K"),
+                    Mesh3d(wall_mesh),
+                    MeshMaterial3d(wall_mat),
+                    Transform::from_xyz(0.0, 1.95, -4.335),
+                    ChildOf(root),
+                ));
+            }
+        }
+
+        ProcInteriorPreset::BurgerFrontier => {
+            // 2K Warm Bistro Wood Floor + Behind-Grill Terrazzo Quarry
+            let wood_fl = load_tiled_pbr_material(
+                asset_server,
+                materials,
+                "wood_floor",
+                Color::srgb(0.76, 0.60, 0.44),
+                false,
+            );
+            let quarry = load_tiled_pbr_material(
+                asset_server,
+                materials,
+                "terrazzo_tiles",
+                Color::srgb(0.62, 0.64, 0.66),
+                false,
+            );
+            commands.spawn((
+                Name::new("BurgerFrontierWoodFloor2K"),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(0.0, 0.014, 0.90), 10.9, 6.55, 1.45))),
+                MeshMaterial3d(wood_fl),
+                Transform::IDENTITY,
+                ChildOf(root),
+            ));
+            commands.spawn((
+                Name::new("BurgerFrontierQuarry2K"),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(0.0, 0.014, -3.35), 10.9, 1.75, 1.25))),
+                MeshMaterial3d(quarry),
+                Transform::IDENTITY,
+                ChildOf(root),
+            ));
+
+            // 2K Weathered Red Brick North & East Bistro Backdrop (`red_brick_03`)
+            let north_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(10.9, 3.60, 0.04), 1.65));
+            let east_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(0.04, 3.60, 8.26), 1.65));
+            if let Some(f_mats) = weath_mats {
+                let brick_mat = load_weathered_facade_pbr_material(
+                    asset_server,
+                    f_mats,
+                    "red_brick_03",
+                    Color::srgb(0.88, 0.68, 0.58),
+                    false,
+                    base_world_y + 0.02,
+                    0.95,
+                    0.54,
+                    0.50,
+                    0.44,
+                    Vec3::new(0.30, 0.22, 0.18),
+                    3.6,
+                    Vec3::new(0.82, 0.68, 0.58),
+                    0.26,
+                    0.12,
+                );
+                commands.spawn((
+                    Name::new("BurgerBrickNorth2K"),
+                    Mesh3d(north_mesh),
+                    MeshMaterial3d(brick_mat.clone()),
+                    Transform::from_xyz(0.0, 1.81, -4.14),
+                    ChildOf(root),
+                ));
+                commands.spawn((
+                    Name::new("BurgerBrickEast2K"),
+                    Mesh3d(east_mesh),
+                    MeshMaterial3d(brick_mat),
+                    Transform::from_xyz(5.435, 1.81, 0.0),
+                    ChildOf(root),
+                ));
+            }
+        }
+
+        ProcInteriorPreset::ViceroyVault => {
+            // 2K Weathered Imperial Limestone Treasury Backdrop (North & West — unobstructed golden vault grille!)
+            if let Some(f_mats) = weath_mats {
+                let wall_mat = load_weathered_facade_pbr_material(
+                    asset_server,
+                    f_mats,
+                    "cinema-haussmann-limestone",
+                    Color::srgb(0.84, 0.76, 0.62),
+                    false,
+                    base_world_y + 0.02,
+                    1.20,
+                    0.56,
+                    0.58,
+                    0.46,
+                    Vec3::new(0.32, 0.28, 0.24),
+                    4.0,
+                    Vec3::new(0.84, 0.76, 0.64),
+                    0.30,
+                    0.14,
+                );
+                commands.spawn((
+                    Name::new("ViceroyNorthLimestone2K"),
+                    Mesh3d(meshes.add(build_tiled_box_mesh(Vec3::new(11.4, 3.98, 0.04), 2.0))),
+                    MeshMaterial3d(wall_mat.clone()),
+                    Transform::from_xyz(0.0, 2.00, -4.32),
+                    ChildOf(root),
+                ));
+                commands.spawn((
+                    Name::new("ViceroyWestLimestone2K"),
+                    Mesh3d(meshes.add(build_tiled_box_mesh(Vec3::new(0.04, 3.98, 8.65), 2.0))),
+                    MeshMaterial3d(wall_mat),
+                    Transform::from_xyz(-5.80, 2.00, 0.0),
+                    ChildOf(root),
+                ));
+            }
+        }
+
+        ProcInteriorPreset::GlacierCellar => {
+            // `v44` 2K Frost-Tinted Parisian Flagstone Vault Floor + Weathered Sub-Zero Cavern Masonry
+            let frost_fl = load_tiled_pbr_material(
+                asset_server,
+                materials,
+                "cinema-parisian-flagstone",
+                Color::srgb(0.68, 0.78, 0.86),
+                false,
+            );
+            commands.spawn((
+                Name::new("GlacierCellarFlagstone2K"),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(0.0, 0.014, 0.0), 11.4, 8.5, 1.75))),
+                MeshMaterial3d(frost_fl),
+                Transform::IDENTITY,
+                ChildOf(root),
+            ));
+            if let Some(f_mats) = weath_mats {
+                let ice_wall = load_weathered_facade_pbr_material(
+                    asset_server,
+                    f_mats,
+                    "cinema-nuclear-concrete",
+                    Color::srgb(0.64, 0.76, 0.86),
+                    false,
+                    base_world_y + 0.02,
+                    1.15,
+                    0.54,
+                    0.60,
+                    0.46,
+                    Vec3::new(0.24, 0.34, 0.44),
+                    3.9,
+                    Vec3::new(0.72, 0.84, 0.94),
+                    0.28,
+                    0.14,
+                );
+                commands.spawn((
+                    Name::new("GlacierNorthCavern2K"),
+                    Mesh3d(meshes.add(build_tiled_box_mesh(Vec3::new(11.4, 3.85, 0.04), 2.1))),
+                    MeshMaterial3d(ice_wall.clone()),
+                    Transform::from_xyz(0.0, 1.94, -4.31),
+                    ChildOf(root),
+                ));
+                commands.spawn((
+                    Name::new("GlacierWestCavern2K"),
+                    Mesh3d(meshes.add(build_tiled_box_mesh(Vec3::new(0.04, 3.85, 8.6), 2.1))),
+                    MeshMaterial3d(ice_wall),
+                    Transform::from_xyz(-5.80, 1.94, 0.0),
+                    ChildOf(root),
+                ));
+            }
+        }
+
+        ProcInteriorPreset::BasaltHearth => {
+            // `v44` 2K Dark Volcanic Basalt Flagstone Floor + Weathered Caldera Masonry + Copper-Steel Hood
+            let basalt_fl = load_tiled_pbr_material(
+                asset_server,
+                materials,
+                "cinema-parisian-flagstone",
+                Color::srgb(0.40, 0.39, 0.42),
+                false,
+            );
+            commands.spawn((
+                Name::new("BasaltHearthFlagstone2K"),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(0.0, 0.014, 0.0), 11.4, 8.5, 1.65))),
+                MeshMaterial3d(basalt_fl),
+                Transform::IDENTITY,
+                ChildOf(root),
+            ));
+            let copper_steel = load_tiled_pbr_material(
+                asset_server,
+                materials,
+                "cinema-industrial-steel",
+                Color::srgb(0.84, 0.50, 0.28),
+                false,
+            );
+            commands.spawn((
+                Name::new("BasaltCopperHood2K"),
+                Mesh3d(meshes.add(build_tiled_box_mesh(Vec3::new(2.44, 0.28, 2.44), 1.2))),
+                MeshMaterial3d(copper_steel),
+                Transform::from_xyz(-0.35, 2.68, -0.40),
+                ChildOf(root),
+            ));
+            if let Some(f_mats) = weath_mats {
+                let basalt_wall = load_weathered_facade_pbr_material(
+                    asset_server,
+                    f_mats,
+                    "cinema-haussmann-limestone",
+                    Color::srgb(0.38, 0.36, 0.38),
+                    false,
+                    base_world_y + 0.02,
+                    1.20,
+                    0.62,
+                    0.62,
+                    0.50,
+                    Vec3::new(0.16, 0.14, 0.14),
+                    3.9,
+                    Vec3::new(0.46, 0.42, 0.40),
+                    0.34,
+                    0.16,
+                );
+                commands.spawn((
+                    Name::new("BasaltNorthWall2K"),
+                    Mesh3d(meshes.add(build_tiled_box_mesh(Vec3::new(11.4, 3.85, 0.04), 1.9))),
+                    MeshMaterial3d(basalt_wall.clone()),
+                    Transform::from_xyz(0.0, 1.94, -4.31),
+                    ChildOf(root),
+                ));
+                commands.spawn((
+                    Name::new("BasaltWestWall2K"),
+                    Mesh3d(meshes.add(build_tiled_box_mesh(Vec3::new(0.04, 3.85, 8.6), 1.9))),
+                    MeshMaterial3d(basalt_wall),
+                    Transform::from_xyz(-5.80, 1.94, 0.0),
+                    ChildOf(root),
+                ));
+            }
+        }
+
+        ProcInteriorPreset::AtelierEmporium => {
+            // `v44` 2K Herringbone Honey-Oak Gallery Floor + Weathered Parisian Limestone Upper Walls
+            let oak_fl = load_tiled_pbr_material(
+                asset_server,
+                materials,
+                "wood_floor",
+                Color::srgb(0.84, 0.68, 0.48),
+                false,
+            );
+            commands.spawn((
+                Name::new("AtelierWoodFloor2K"),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(0.0, 0.014, 0.0), 11.4, 8.5, 1.45))),
+                MeshMaterial3d(oak_fl),
+                Transform::IDENTITY,
+                ChildOf(root),
+            ));
+            if let Some(f_mats) = weath_mats {
+                let plaster_wall = load_weathered_facade_pbr_material(
+                    asset_server,
+                    f_mats,
+                    "cinema-haussmann-limestone",
+                    Color::srgb(0.90, 0.86, 0.78),
+                    false,
+                    base_world_y + 0.02,
+                    1.05,
+                    0.46,
+                    0.52,
+                    0.40,
+                    Vec3::new(0.40, 0.36, 0.32),
+                    4.0,
+                    Vec3::new(0.92, 0.88, 0.80),
+                    0.24,
+                    0.12,
+                );
+                commands.spawn((
+                    Name::new("AtelierNorthLimestone2K"),
+                    Mesh3d(meshes.add(build_tiled_box_mesh(Vec3::new(11.4, 3.92, 0.04), 2.1))),
+                    MeshMaterial3d(plaster_wall.clone()),
+                    Transform::from_xyz(0.0, 1.98, -4.31),
+                    ChildOf(root),
+                ));
+                // Upper West wall starts cleanly above `y = 1.12` preserving the forest-green wainscot!
+                commands.spawn((
+                    Name::new("AtelierWestUpperLimestone2K"),
+                    Mesh3d(meshes.add(build_tiled_box_mesh(Vec3::new(0.04, 2.86, 8.6), 2.1))),
+                    MeshMaterial3d(plaster_wall),
+                    Transform::from_xyz(-5.80, 2.55, 0.0),
+                    ChildOf(root),
+                ));
+            }
+        }
+
+        _ => {}
+    }
 }

@@ -29,9 +29,11 @@ use crate::{Expedition, SimSet, streaming::StreamingState};
 pub const RING2_CELL_M: i32 = CHUNK_SIZE * 4; // 96 m
 pub const RING3_CELL_M: i32 = RING2_CELL_M * 4; // 384 m
 pub const RING2_OUTER_RADIUS_M: i32 = 500;
-pub const RING3_OUTER_RADIUS_M: i32 = 1_500;
-pub const MAX_INFLIGHT_LOD_TASKS: usize = 8;
-pub const MAX_LOD_COMMITS_PER_FRAME: usize = 6;
+/// `v39` Seamless Open-World Horizon: Ring 3 extends `>= 2.6 km` radius (`> 6.1 km` diameter!)
+/// around the viewer so wide panoramas never expose a small square map-box cutoff!
+pub const RING3_OUTER_RADIUS_M: i32 = 2_600;
+pub const MAX_INFLIGHT_LOD_TASKS: usize = 12;
+pub const MAX_LOD_COMMITS_PER_FRAME: usize = 10;
 pub const LOD_COMMIT_BUDGET: Duration = Duration::from_micros(600);
 
 const RING2_SUBDIV: usize = 8; // 12 m step inside 96 m cell
@@ -255,10 +257,10 @@ pub fn desired_ring_cells(player: Point) -> Vec<(LodRing, Point, u8)> {
     let r2_min_z3 = c3z - 2;
     let r2_max_z3 = c3z + 2;
 
-    let r3_min_x3 = c3x - 5;
-    let r3_max_x3 = c3x + 5; // exclusive, spans >= 1,728 m (> 1.5 km) in all directions
-    let r3_min_z3 = c3z - 5;
-    let r3_max_z3 = c3z + 5;
+    let r3_min_x3 = c3x - 8;
+    let r3_max_x3 = c3x + 8; // exclusive, spans >= 2,880 m (> 6.14 km full horizon diameter!)
+    let r3_min_z3 = c3z - 8;
+    let r3_max_z3 = c3z + 8;
 
     let r2_min_x = r2_min_x3 * 4;
     let r2_max_x = r2_max_x3 * 4;

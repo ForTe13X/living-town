@@ -31,10 +31,18 @@ fn unpack_bc5_normal(rg: vec2<f32>) -> vec3<f32> {
     return vec3(xy, z);
 }
 
+// Report 59 cross-vendor bit-exact u32 PCG hash for water foam parity across NVIDIA & AMD GPUs.
+fn pcg_u32(v: u32) -> u32 {
+    let state = v * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
 fn hash21(p: vec2<f32>) -> f32 {
-    let p3 = fract(vec3(p.xyx) * 0.1031);
-    let q = p3 + dot(p3, p3.yzx + 33.33);
-    return fract((q.x + q.y) * q.z);
+    let ix = bitcast<u32>(i32(p.x));
+    let iy = bitcast<u32>(i32(p.y));
+    let h = pcg_u32(ix ^ pcg_u32(iy + 0x9e3779b9u));
+    return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
 }
 
 fn foam_noise(p: vec2<f32>) -> f32 {

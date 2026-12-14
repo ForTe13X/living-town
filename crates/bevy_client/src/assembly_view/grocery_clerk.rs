@@ -1,6 +1,6 @@
 //! Native grocery handling poses in the signed worker root, facing local -Z.
 use super::{Commands, Entity, Mesh, Mesh3d, MeshMaterial3d, Transform, ViewAssets, inhabited};
-use bevy::prelude::{Assets, ChildOf, Handle, Quat, Query, StandardMaterial, Vec3, Visibility};
+use bevy::prelude::{Assets, ChildOf, Component, Handle, Quat, Query, StandardMaterial, Vec3, Visibility};
 use std::f32::consts::{PI, TAU};
 
 const HANDLE_X: f32 = 0.209;
@@ -108,6 +108,15 @@ fn contact(hips: Vec3, carry: Vec3, deck: f32, reach: f32, portion: f32) -> Pose
     pose(hips.lerp(station_hips, lean), LEAN * lean, Some(lug), grip)
 }
 
+/// Marker placed on every legacy procedural `Clerk` torso root (`grocery_clerk::Clerk`) so
+/// `CharacterCastPlugin` can hide it in `ArchVizPerspective` and seamlessly project a `v39`
+/// Cycles-baked tailored-wardrobe rigged character at the exact live world transform.
+#[derive(Component, Clone, Copy, Debug)]
+pub struct LegacyClerkBody {
+    pub appearance: u64,
+    pub interior_use: worldgen::furnishing::InteriorUse,
+}
+
 pub(in crate::assembly_view) struct Clerk {
     body: Entity,
     arms: [[Entity; 2]; 2],
@@ -144,7 +153,12 @@ impl Clerk {
         use_: worldgen::furnishing::InteriorUse,
     ) -> Self {
         let handles = pool.get_or_build_porter_parts(appearance, use_, meshes);
-        Self::attach_with_handles(commands, assets, parent, handles)
+        let clerk = Self::attach_with_handles(commands, assets, parent, handles);
+        commands.entity(clerk.body).insert(LegacyClerkBody {
+            appearance,
+            interior_use: use_,
+        });
+        clerk
     }
 
     fn attach_with_handles(

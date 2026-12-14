@@ -36,16 +36,29 @@ struct GroundLayer {
     ao_roughness: vec2<f32>,
 };
 
+// Report 59 cross-vendor bit-exact u32 PCG hash for terrain soil micro-tiling parity across NVIDIA & AMD.
+fn pcg_u32(v: u32) -> u32 {
+    let state = v * 747796405u + 2891336453u;
+    let word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+
 fn hash22(p: vec2<f32>) -> vec2<f32> {
-    let p3 = fract(vec3(p.xyx) * vec3(0.1031, 0.1030, 0.0973));
-    let q = p3 + dot(p3, p3.yzx + 33.33);
-    return fract((q.xx + q.yz) * q.zy);
+    let ix = bitcast<u32>(i32(p.x));
+    let iy = bitcast<u32>(i32(p.y));
+    let h1 = pcg_u32(ix ^ pcg_u32(iy + 0x9e3779b9u));
+    let h2 = pcg_u32(h1 ^ 0x85ebca6bu);
+    return vec2<f32>(
+        f32(h1 & 0x00ffffffu) * (1.0 / 16777216.0),
+        f32(h2 & 0x00ffffffu) * (1.0 / 16777216.0),
+    );
 }
 
 fn hash21(p: vec2<f32>) -> f32 {
-    let p3 = fract(vec3(p.xyx) * 0.1031);
-    let q = p3 + dot(p3, p3.yzx + 33.33);
-    return fract((q.x + q.y) * q.z);
+    let ix = bitcast<u32>(i32(p.x));
+    let iy = bitcast<u32>(i32(p.y));
+    let h = pcg_u32(ix ^ pcg_u32(iy + 0x9e3779b9u));
+    return f32(h & 0x00ffffffu) * (1.0 / 16777216.0);
 }
 
 fn value_noise(p: vec2<f32>) -> f32 {

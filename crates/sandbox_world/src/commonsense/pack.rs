@@ -16,6 +16,9 @@ use std::sync::OnceLock;
 
 /// Embedded baseline rule pack (`assets/rules/commonsense_v1.json`) for zero-setup builds.
 pub const DEFAULT_PACK_JSON: &str = include_str!("../../../../assets/rules/commonsense_v1.json");
+/// Embedded Report 17 `v9c` modular venue variants soft-clause overlay (`13` clauses, `V9_S01..V9_S13`).
+pub const MODULAR_VARIANTS_OVERLAY_JSON: &str =
+    include_str!("../../../../assets/rules/overlays/modular_variants_v9c.json");
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RawPack {
@@ -127,6 +130,11 @@ impl CompiledDiagram {
     /// Compile and validate a JSON commonsense pack with deterministic `blake3` prefix stamp.
     pub fn from_json_str(raw_json: &str) -> Result<Self, String> {
         Self::from_json_with_overlays(raw_json, &[])
+    }
+
+    /// Compile the embedded baseline pack merged in-memory with `modular_variants_v9c.json` (`v45`).
+    pub fn with_modular_variants_overlay() -> Result<Self, String> {
+        Self::from_json_with_overlays(DEFAULT_PACK_JSON, &[MODULAR_VARIANTS_OVERLAY_JSON])
     }
 
     /// Compile a base JSON commonsense pack merged in-memory with zero or more optional overlay
@@ -357,6 +365,15 @@ pub fn default_diagram() -> &'static CompiledDiagram {
     })
 }
 
+/// Process-wide lazily compiled baseline pack + `modular_variants_v9c.json` overlay (`v45` Option 3).
+pub fn modular_variants_diagram() -> &'static CompiledDiagram {
+    static CELL: OnceLock<CompiledDiagram> = OnceLock::new();
+    CELL.get_or_init(|| match CompiledDiagram::with_modular_variants_overlay() {
+        Ok(d) => d,
+        Err(msg) => panic!("embedded commonsense + modular_variants_v9c overlay is invalid: {msg}"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,5 +393,15 @@ mod tests {
             .soft_clauses
             .iter()
             .any(|c| c.id == "V9_S01_dress_smart_formal_bonus"));
+    }
+
+    #[test]
+    fn v45_embedded_modular_variants_diagram_compiles_deterministically() {
+        let base = default_diagram();
+        let merged = modular_variants_diagram();
+        assert_eq!(merged.hard_axioms.len(), base.hard_axioms.len());
+        assert_eq!(merged.soft_clauses.len(), base.soft_clauses.len() + 13);
+        assert_ne!(merged.hash_prefix, base.hash_prefix);
+        assert!(merged.soft_clauses.iter().any(|c| c.id == "V9_S13_late_night_youth_unaccompanied_penalty"));
     }
 }

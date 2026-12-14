@@ -31,6 +31,7 @@ use bevy::{
 };
 
 use crate::assembly_view::proc_interior::ProcInteriorPreset;
+use crate::lighting_cycle::CircadianLightingState;
 use crate::{Expedition, SimSet, ground};
 
 #[derive(Resource, Default, Clone, Copy, Debug)]
@@ -188,44 +189,457 @@ pub fn cinema_rail_keyframes(preset: ProcInteriorPreset) -> &'static [RailKeyfra
         },
     ];
 
+    static GLACIAL_RAIL: [RailKeyframe; 5] = [
+        // 1. Unobstructed open-shoreline framing of Elena seated inside the furnished Tea Pavilion + kilim rug
+        RailKeyframe {
+            eye: Vec3::new(-2.20, 2.15, 8.80),
+            target: Vec3::new(-4.90, 1.45, 4.55),
+            fov_deg: 50.0,
+        },
+        // 2. Gliding smoothly east past the tarn depth plaque toward Claire walking down the cedar pier
+        RailKeyframe {
+            eye: Vec3::new(-1.40, 2.25, 6.60),
+            target: Vec3::new(0.45, 1.25, 0.90),
+            fov_deg: 50.0,
+        },
+        // 3. Sweeping around the live Archimedean moored rowboat, starboard boarding heel & AVBD mooring rope
+        RailKeyframe {
+            eye: Vec3::new(3.60, 2.15, 4.90),
+            target: Vec3::new(1.30, 0.95, 0.35),
+            fov_deg: 48.0,
+        },
+        // 4. Slow crane rise framing the feathered botanical spruce & golden larch grove beneath Cathedral Peaks
+        RailKeyframe {
+            eye: Vec3::new(6.20, 3.85, 7.80),
+            target: Vec3::new(-0.80, 4.10, -14.0),
+            fov_deg: 52.0,
+        },
+        // 5. Grand open-valley horizon reveal uniting pavilion, pier, boat, forest & 1.08 km layered cirque
+        RailKeyframe {
+            eye: Vec3::new(-0.60, 4.95, 11.40),
+            target: Vec3::new(0.0, 4.40, -18.0),
+            fov_deg: 52.0,
+        },
+    ];
+
     static CHARACTER_CAST_RAIL: [RailKeyframe; 5] = [
-        // 1. Intimate portrait close-up on Mei (`1.64 m`, sage wool-tweed & 1K skin micro-pores)
+        // 1. Low oblique 3/4 tracking Claire strolling on wet 2K flagstones (v42: +12cm crown headroom!)
         RailKeyframe {
-            eye: Vec3::new(-2.10, 1.48, 1.85),
-            target: Vec3::new(-1.72, 1.38, 0.06),
-            fov_deg: 36.0,
-        },
-        // 2. Smooth lateral dolly past Vivid (`1.84 m`, 10-FACS crimson tweed muse, corneal eye catchlights!)
-        RailKeyframe {
-            eye: Vec3::new(-0.62, 1.56, 1.72),
-            target: Vec3::new(-0.60, 1.48, -0.06),
-            fov_deg: 35.0,
-        },
-        // 3. Continuing smoothly across Lucas (charcoal herringbone trench) & Daniel (alpine ochre parka)
-        RailKeyframe {
-            eye: Vec3::new(1.18, 1.54, 1.88),
-            target: Vec3::new(1.22, 1.46, 0.02),
-            fov_deg: 38.0,
-        },
-        // 4. Low 3/4 boot-grounding & wet flagstone reflection sweep showing exact 0.000 m contact
-        RailKeyframe {
-            eye: Vec3::new(2.45, 0.96, 3.05),
-            target: Vec3::new(-0.25, 1.05, -0.05),
+            eye: Vec3::new(-3.35, 1.48, 3.05),
+            target: Vec3::new(-1.60, 1.14, 0.22),
             fov_deg: 44.0,
         },
-        // 5. Full 4-archetype theatrical ensemble reveal against weathered 2K Haussmann limestone
+        // 2. Gliding smoothly into editorial portrait close-up past Julien & Elena with full tall-male headroom
         RailKeyframe {
-            eye: Vec3::new(0.0, 1.46, 4.35),
-            target: Vec3::new(0.0, 1.15, -0.05),
+            eye: Vec3::new(-0.65, 1.56, 2.75),
+            target: Vec3::new(0.0, 1.32, -0.08),
             fov_deg: 42.0,
+        },
+        // 3. Continuing past Elena's panoramic gaze & Marcus's leather-briefcase promenade (v42: +12cm headroom!)
+        RailKeyframe {
+            eye: Vec3::new(2.15, 1.56, 3.10),
+            target: Vec3::new(1.55, 1.24, 0.24),
+            fov_deg: 44.0,
+        },
+        // 4. Low boot-grounding & 3-rocker stride reflection sweep across wet Parisian flagstones
+        RailKeyframe {
+            eye: Vec3::new(2.95, 1.08, 3.75),
+            target: Vec3::new(0.0, 1.10, 0.05),
+            fov_deg: 45.0,
+        },
+        // 5. Full 4-archetype editorial courtyard ensemble reveal (proud plaque + continuous leather briefcase!)
+        RailKeyframe {
+            eye: Vec3::new(0.0, 1.58, 4.95),
+            target: Vec3::new(0.0, 1.28, -0.10),
+            fov_deg: 44.0,
+        },
+    ];
+
+    static BEAR_KITCHEN_RAIL: [RailKeyframe; 5] = [
+        // 1. Diagonal entry across walnut tasting counter (Elena) toward Copper Expo Pass (Sydney) & Hot Line (Carmy)
+        RailKeyframe {
+            eye: Vec3::new(3.45, 1.82, 3.15),
+            target: Vec3::new(-0.85, 1.28, -2.25),
+            fov_deg: 52.0,
+        },
+        // 2. Intimate glide past Copper Expo Pass & heat-lamped Risotto/Scallop plates toward Carmy's Cast-Iron Skillet
+        RailKeyframe {
+            eye: Vec3::new(1.65, 1.62, 1.65),
+            target: Vec3::new(-0.55, 1.22, -2.40),
+            fov_deg: 48.0,
+        },
+        // 3. North Hot Line close-up: blue gas flames, simmering copper pots, Cast-Iron Skillet & Brigade Chalkboard
+        RailKeyframe {
+            eye: Vec3::new(-2.25, 1.58, -1.45),
+            target: Vec3::new(0.45, 1.26, -2.65),
+            fov_deg: 48.0,
+        },
+        // 4. Sweeping East into Marcus's Carrara Marble Patisserie Lab (Chocolate Cake, Basque Cheesecake & Market Tote)
+        RailKeyframe {
+            eye: Vec3::new(1.30, 1.68, -1.45),
+            target: Vec3::new(3.75, 1.22, -1.15),
+            fov_deg: 48.0,
+        },
+        // 5. Full brigade reveal uniting Hot Line, Copper Expo Pass, Patisserie Lab & Walnut Tasting Counter
+        RailKeyframe {
+            eye: Vec3::new(3.15, 2.08, 2.95),
+            target: Vec3::new(-1.05, 1.24, -0.80),
+            fov_deg: 54.0,
+        },
+    ];
+
+    static LEGEND_SANCTUARY_RAIL: [RailKeyframe; 5] = [
+        // 1. Diagonal sanctuary entry framing Eugenie at the Saffron Consomme Table, Eighth Hearth & Viceroy Vault
+        RailKeyframe {
+            eye: Vec3::new(3.65, 1.92, 3.25),
+            target: Vec3::new(-0.65, 1.28, -1.20),
+            fov_deg: 54.0,
+        },
+        // 2. Intimate pass beside Lin-Dodin tending the glowing Meteoric Star-Iron Wok & Copper Consomme Still
+        RailKeyframe {
+            eye: Vec3::new(-0.45, 1.64, 2.35),
+            target: Vec3::new(-0.85, 1.24, -1.65),
+            fov_deg: 48.0,
+        },
+        // 3. Gilded NW Viceroy Spice Vault (9 Extreme-Biome Specimens) & Disciple Marcus carrying Woven Market Tote
+        RailKeyframe {
+            eye: Vec3::new(-3.05, 1.68, 0.85),
+            target: Vec3::new(-2.35, 1.38, -3.55),
+            fov_deg: 48.0,
+        },
+        // 4. Sweeping past NE Legendary Cookware Relic Shrine (Glacier Cleaver, Bamboo Pagoda, Obsidian Mortar)
+        RailKeyframe {
+            eye: Vec3::new(0.20, 1.68, -0.95),
+            target: Vec3::new(2.75, 1.28, -3.55),
+            fov_deg: 48.0,
+        },
+        // 5. Closing golden ensemble uniting Beloved Tasting Table, Eighth Hearth & Bergson/Spinoza Archive Wall
+        RailKeyframe {
+            eye: Vec3::new(3.80, 1.96, 3.15),
+            target: Vec3::new(0.20, 1.24, 0.40),
+            fov_deg: 52.0,
+        },
+    ];
+
+    static BURGER_FRONTIER_RAIL: [RailKeyframe; 5] = [
+        // 1. Diagonal bistro arrival across oak dining floor & craft burger table (Elena) toward Smashburger Pass
+        RailKeyframe {
+            eye: Vec3::new(-3.40, 1.78, 3.30),
+            target: Vec3::new(0.45, 1.35, -2.50),
+            fov_deg: 54.0,
+        },
+        // 2. Close glide past blistering cast-iron smashburger griddle (Marcus + Skillet) & menu chalkboard
+        RailKeyframe {
+            eye: Vec3::new(-0.35, 1.58, -1.25),
+            target: Vec3::new(-2.45, 1.28, -3.45),
+            fov_deg: 50.0,
+        },
+        // 3. Sweeping East into the backlit 36-bottle Wine, Stout & Bourbon Cellar Wall (Sommelier Julien + Tote)
+        RailKeyframe {
+            eye: Vec3::new(0.25, 1.66, -0.95),
+            target: Vec3::new(2.75, 1.48, -3.55),
+            fov_deg: 50.0,
+        },
+        // 4. Turning past the East Orchard Fruit & Patisserie Vitrine back toward the cozy dining lounge
+        RailKeyframe {
+            eye: Vec3::new(3.15, 1.76, 1.65),
+            target: Vec3::new(-1.45, 1.18, 0.85),
+            fov_deg: 52.0,
+        },
+        // 5. Warm closing bistro panorama uniting Grill Pass, 36-Bottle Cellar Wall & Seated Craft Burger Dining
+        RailKeyframe {
+            eye: Vec3::new(2.80, 1.98, 3.25),
+            target: Vec3::new(-0.85, 1.32, -1.80),
+            fov_deg: 54.0,
+        },
+    ];
+
+    static VICEROY_VAULT_RAIL: [RailKeyframe; 5] = [
+        // 1. Chiaroscuro treasury entrance over checkered ebony-ivory marble floor toward Banquet & Brass Vault
+        RailKeyframe {
+            eye: Vec3::new(3.85, 1.92, 3.35),
+            target: Vec3::new(-0.25, 1.34, -1.40),
+            fov_deg: 54.0,
+        },
+        // 2. Gliding beside the silver-cloche chiaroscuro Grand Banquet Table (Claire) toward open golden vault gate
+        RailKeyframe {
+            eye: Vec3::new(2.75, 1.68, 1.55),
+            target: Vec3::new(-0.15, 1.30, -1.60),
+            fov_deg: 48.0,
+        },
+        // 3. Intimate heist close-up on Lin-Dodin carrying Glowing Brass Lantern before the backlit spice reliquaries
+        RailKeyframe {
+            eye: Vec3::new(1.65, 1.58, 0.25),
+            target: Vec3::new(0.15, 1.24, -1.45),
+            fov_deg: 46.0,
+        },
+        // 4. Sweeping cleanly south of the ajar brass-wheel vault gate toward Disciple Marcus (Market Tote) & Saffron
+        RailKeyframe {
+            eye: Vec3::new(-0.45, 1.66, 0.05),
+            target: Vec3::new(-1.95, 1.32, -2.85),
+            fov_deg: 48.0,
+        },
+        // 5. Dramatic baroque closing reveal framing Imperial Decree plaque, Golden Vault Grille & Candlelit Banquet
+        RailKeyframe {
+            eye: Vec3::new(-3.35, 1.92, 3.05),
+            target: Vec3::new(0.35, 1.35, -0.85),
+            fov_deg: 54.0,
+        },
+    ];
+
+    static GLACIER_CELLAR_RAIL: [RailKeyframe; 5] = [
+        // 1. Warm amber oil-lantern nook vs sub-zero glacial cyan vault entrance
+        RailKeyframe {
+            eye: Vec3::new(3.65, 1.85, 3.20),
+            target: Vec3::new(-0.80, 1.25, -1.20),
+            fov_deg: 54.0,
+        },
+        // 2. Close glide onto Lin-Dodin wielding the Glacier Cleaver over the central ice butchery block
+        RailKeyframe {
+            eye: Vec3::new(1.65, 1.62, 1.95),
+            target: Vec3::new(-0.55, 1.22, -0.35),
+            fov_deg: 48.0,
+        },
+        // 3. Sweeping smoothly West toward translucent ice curing shelves & Marcus tending cedar brine barrels
+        RailKeyframe {
+            eye: Vec3::new(-0.35, 1.66, 1.45),
+            target: Vec3::new(-2.45, 1.38, -2.65),
+            fov_deg: 48.0,
+        },
+        // 4. Panning cleanly East across hanging alpine charcuterie rail & crystal glacier harvesting plinth
+        RailKeyframe {
+            eye: Vec3::new(0.85, 1.72, -0.55),
+            target: Vec3::new(2.55, 1.52, -3.25),
+            fov_deg: 50.0,
+        },
+        // 5. Closing glacial chiaroscuro panorama uniting Ice Wall, Butchery Block & Tasting Nook
+        RailKeyframe {
+            eye: Vec3::new(3.40, 1.92, 2.95),
+            target: Vec3::new(-0.45, 1.28, -0.85),
+            fov_deg: 54.0,
+        },
+    ];
+
+    static BASALT_HEARTH_RAIL: [RailKeyframe; 5] = [
+        // 1. Arrival over SE geothermal tasting table toward central 96C caldera broth cauldron & copper hood
+        RailKeyframe {
+            eye: Vec3::new(3.75, 1.88, 3.25),
+            target: Vec3::new(-0.45, 1.32, -0.85),
+            fov_deg: 54.0,
+        },
+        // 2. Intimate pass beside Lin-Dodin tending the glowing caldera cauldron with Cast-Iron Skillet
+        RailKeyframe {
+            eye: Vec3::new(2.55, 1.62, 1.25),
+            target: Vec3::new(-0.25, 1.26, -0.45),
+            fov_deg: 48.0,
+        },
+        // 3. Gliding cleanly past the steaming mineral vent toward Marcus harvesting saffron & sea-salt terraces
+        RailKeyframe {
+            eye: Vec3::new(2.15, 1.72, -1.35),
+            target: Vec3::new(-3.45, 1.18, -2.05),
+            fov_deg: 50.0,
+        },
+        // 4. Sweeping cleanly East across open hearth aisle framing volcanic amphorae & crimson ember peppers
+        RailKeyframe {
+            eye: Vec3::new(0.45, 1.74, -1.85),
+            target: Vec3::new(3.05, 1.50, -3.45),
+            fov_deg: 50.0,
+        },
+        // 5. Dramatic closing volcanic chiaroscuro ensemble
+        RailKeyframe {
+            eye: Vec3::new(3.45, 1.94, 3.10),
+            target: Vec3::new(-0.55, 1.30, -0.75),
+            fov_deg: 54.0,
+        },
+    ];
+
+    static ATELIER_EMPORIUM_RAIL: [RailKeyframe; 5] = [
+        // 1. Sunlit gallery arrival across Proustian tea & Forma still-life table toward 67M-SKU wall
+        RailKeyframe {
+            eye: Vec3::new(3.55, 1.88, 3.25),
+            target: Vec3::new(-0.45, 1.35, -1.65),
+            fov_deg: 54.0,
+        },
+        // 2. Gliding West past Claire reading toward Cremona Luthier Julien beside the Balzac Press
+        RailKeyframe {
+            eye: Vec3::new(1.85, 1.64, 2.35),
+            target: Vec3::new(-2.95, 1.28, 0.65),
+            fov_deg: 48.0,
+        },
+        // 3. Hero close-up on Julien holding the amber-varnished Luthier Violin (10th KTX2 hand prop!)
+        RailKeyframe {
+            eye: Vec3::new(-1.15, 1.58, 1.35),
+            target: Vec3::new(-3.85, 1.24, 0.55),
+            fov_deg: 46.0,
+        },
+        // 4. Sweeping North-East past backlit 36-SKU Factorized Emporium wall & Curator Marcus
+        RailKeyframe {
+            eye: Vec3::new(-1.65, 1.68, -1.65),
+            target: Vec3::new(0.45, 1.48, -3.65),
+            fov_deg: 48.0,
+        },
+        // 5. Closing museum panorama uniting Press, Luthier Bench, Million-SKU Wall & Tea Table
+        RailKeyframe {
+            eye: Vec3::new(3.40, 1.92, 3.05),
+            target: Vec3::new(-0.35, 1.30, -0.85),
+            fov_deg: 54.0,
         },
     ];
 
     match preset {
         ProcInteriorPreset::RueDeSeineBlock | ProcInteriorPreset::KonbiniInterior => &PARIS_RAIL,
         ProcInteriorPreset::NuclearTwin => &NUCLEAR_RAIL,
+        ProcInteriorPreset::GlacialLake => &GLACIAL_RAIL,
         ProcInteriorPreset::CharacterCast => &CHARACTER_CAST_RAIL,
+        ProcInteriorPreset::BearKitchen => &BEAR_KITCHEN_RAIL,
+        ProcInteriorPreset::LegendSanctuary => &LEGEND_SANCTUARY_RAIL,
+        ProcInteriorPreset::BurgerFrontier => &BURGER_FRONTIER_RAIL,
+        ProcInteriorPreset::ViceroyVault => &VICEROY_VAULT_RAIL,
+        ProcInteriorPreset::GlacierCellar => &GLACIER_CELLAR_RAIL,
+        ProcInteriorPreset::BasaltHearth => &BASALT_HEARTH_RAIL,
+        ProcInteriorPreset::AtelierEmporium => &ATELIER_EMPORIUM_RAIL,
         _ => &ALPINE_RAIL,
+    }
+}
+
+/// Curated unbroken `v42` Catmull-Rom `Plan-Séquence` rails for the Alpine Peak Castle Heritage Hotel
+/// (coordinates relative to `CitadelPlan::anchor`, with `courtyard_dy = 2.0`, `hall_dy = 5.2`).
+pub fn peak_castle_rail_keyframes(arrival_focus: bool) -> &'static [RailKeyframe] {
+    static PEAK_CASTLE_HALL_RAIL: [RailKeyframe; 5] = [
+        // 1. Opening past Claire at the oak Concierge Reception Desk beneath the brass check-in plaque
+        RailKeyframe {
+            eye: Vec3::new(-9.30, 7.05, -14.20),
+            target: Vec3::new(-5.60, 6.75, -18.20),
+            fov_deg: 52.0,
+        },
+        // 2. Gliding down the stone nave beside candlelit Heritage Banquet Tables (Elena & strolling Sommelier)
+        RailKeyframe {
+            eye: Vec3::new(-5.40, 6.98, -15.60),
+            target: Vec3::new(-0.40, 6.58, -19.10),
+            fov_deg: 50.0,
+        },
+        // 3. Passing Julien reading by the South Banquet Table toward the blazing Hooded Stone Hearth
+        RailKeyframe {
+            eye: Vec3::new(0.45, 6.95, -19.80),
+            target: Vec3::new(2.80, 6.55, -16.80),
+            fov_deg: 48.0,
+        },
+        // 4. Dramatic reverse nave sweep beneath circular wrought-iron wheel chandeliers & Gothic rib vaults
+        RailKeyframe {
+            eye: Vec3::new(6.10, 7.60, -14.80),
+            target: Vec3::new(-2.40, 7.60, -18.40),
+            fov_deg: 54.0,
+        },
+        // 5. Monumental vaulted reveal framing Concierge Desk, twin candlelit banquet tables & live holiday cast
+        RailKeyframe {
+            eye: Vec3::new(-8.60, 9.05, -14.80),
+            target: Vec3::new(4.80, 8.00, -18.60),
+            fov_deg: 56.0,
+        },
+    ];
+
+    static PEAK_CASTLE_ARRIVAL_RAIL: [RailKeyframe; 4] = [
+        // 1. Porte-Cochere Motor Court approach past parked touring sedans, stone bollards & arrival lanterns
+        RailKeyframe {
+            eye: Vec3::new(-6.60, 4.15, 52.60),
+            target: Vec3::new(0.40, 3.65, 44.20),
+            fov_deg: 52.0,
+        },
+        // 2. Close welcome under slate canopy: Marcus arriving with Leather Briefcase greeted by Valet Host Julien
+        RailKeyframe {
+            eye: Vec3::new(-1.80, 3.75, 48.60),
+            target: Vec3::new(0.80, 3.45, 42.80),
+            fov_deg: 48.0,
+        },
+        // 3. Sweeping past the Porte-Cochere down the arched gorge viaduct toward twin Barbican drum towers
+        RailKeyframe {
+            eye: Vec3::new(4.60, 4.25, 46.20),
+            target: Vec3::new(-0.40, 6.80, 26.00),
+            fov_deg: 52.0,
+        },
+        // 4. Heroic Cordillera alpine castle crane reveal uniting viaduct, conical slate spires & glaciated summits
+        RailKeyframe {
+            eye: Vec3::new(7.20, 7.80, 48.00),
+            target: Vec3::new(0.0, 12.50, 8.00),
+            fov_deg: 54.0,
+        },
+    ];
+
+    if arrival_focus {
+        &PEAK_CASTLE_ARRIVAL_RAIL
+    } else {
+        &PEAK_CASTLE_HALL_RAIL
+    }
+}
+
+/// Curated unbroken 3D `Plan-Séquence` keyframes for open-world living towns & interiors
+/// (`exp.proc_interior.is_none()`), anchored relative to the live player tile.
+pub fn living_world_rail_keyframes(inside_building: bool) -> &'static [RailKeyframe] {
+    static LIVING_INTERIOR_RAIL: [RailKeyframe; 5] = [
+        RailKeyframe {
+            eye: Vec3::new(-3.40, 2.15, 3.60),
+            target: Vec3::new(0.40, 1.15, -0.40),
+            fov_deg: 54.0,
+        },
+        RailKeyframe {
+            eye: Vec3::new(-1.10, 2.25, 4.10),
+            target: Vec3::new(0.20, 1.15, -0.60),
+            fov_deg: 54.0,
+        },
+        RailKeyframe {
+            eye: Vec3::new(2.20, 2.35, 3.55),
+            target: Vec3::new(-0.20, 1.18, -0.35),
+            fov_deg: 54.0,
+        },
+        RailKeyframe {
+            eye: Vec3::new(3.60, 2.50, 1.20),
+            target: Vec3::new(-0.40, 1.15, -0.10),
+            fov_deg: 52.0,
+        },
+        RailKeyframe {
+            eye: Vec3::new(1.80, 2.65, -2.10),
+            target: Vec3::new(-0.30, 1.15, 0.50),
+            fov_deg: 52.0,
+        },
+    ];
+
+    static LIVING_TOWN_OUTDOOR_RAIL: [RailKeyframe; 5] = [
+        // 1. Human street-level boulevard approach past storefronts, sidewalks & upgraded Cycles walkers
+        RailKeyframe {
+            eye: Vec3::new(-8.50, 2.45, 9.20),
+            target: Vec3::new(1.50, 1.80, -1.50),
+            fov_deg: 52.0,
+        },
+        // 2. Smooth sidewalk glide past civic frontage & botanical street trees
+        RailKeyframe {
+            eye: Vec3::new(-1.80, 3.10, 10.80),
+            target: Vec3::new(1.20, 2.20, -2.50),
+            fov_deg: 52.0,
+        },
+        // 3. Diagonal oblique rise across town intersection & rooflines
+        RailKeyframe {
+            eye: Vec3::new(6.40, 6.20, 12.60),
+            target: Vec3::new(-0.80, 2.60, -4.50),
+            fov_deg: 52.0,
+        },
+        // 4. Elevated architectural sweep exposing multi-block urban morphology & green corridors
+        RailKeyframe {
+            eye: Vec3::new(12.20, 11.20, 17.80),
+            target: Vec3::new(-2.00, 2.80, -10.00),
+            fov_deg: 50.0,
+        },
+        // 5. High crane reveal across the seamless 6.14 km Ring-3 open-world horizon (zero map-box edge!)
+        RailKeyframe {
+            eye: Vec3::new(3.50, 16.40, 24.50),
+            target: Vec3::new(-1.00, 2.40, -22.00),
+            fov_deg: 48.0,
+        },
+    ];
+
+    if inside_building {
+        &LIVING_INTERIOR_RAIL
+    } else {
+        &LIVING_TOWN_OUTDOOR_RAIL
     }
 }
 
@@ -249,14 +663,18 @@ pub fn cinema_scope_hero_pose(preset: ProcInteriorPreset) -> Option<(Vec3, Vec3,
             54.0,
         )),
         ProcInteriorPreset::CharacterCast => Some((
-            // Crisp theatrical 42 deg full-ensemble framing of all 4 HM08 character archetypes
-            Vec3::new(0.0, 1.46, 4.25),
-            Vec3::new(0.0, 1.14, -0.05),
-            42.0,
+            // Crisp theatrical 44 deg full-courtyard framing of all 4 v40 12-behavior heroes + clean header plaque
+            Vec3::new(0.0, 1.56, 4.85),
+            Vec3::new(0.0, 1.24, -0.10),
+            44.0,
         )),
         _ => None,
     }
 }
+
+/// `PostUpdate` set for CinemaScope grade & rail so resident follow-cam runs cleanly afterwards.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CinemaScopePostSet;
 
 #[derive(Default, Clone, Copy, Debug)]
 pub struct CinemaScopePlugin;
@@ -272,7 +690,8 @@ impl Plugin for CinemaScopePlugin {
                     sync_cinema_scope_overlay,
                     apply_cinema_scope_grade_and_rail,
                 )
-                    .chain(),
+                    .chain()
+                    .in_set(CinemaScopePostSet),
             );
     }
 }
@@ -351,6 +770,7 @@ fn apply_cinema_scope_grade_and_rail(
     time: Res<Time>,
     mut state: ResMut<CinemaScopeState>,
     expedition: Option<Res<Expedition>>,
+    circadian: Option<Res<CircadianLightingState>>,
     mut cameras: Query<
         (
             &mut Transform,
@@ -373,57 +793,116 @@ fn apply_cinema_scope_grade_and_rail(
     let Some(exp) = expedition.as_deref() else {
         return;
     };
-    let Some(cfg) = exp.proc_interior else {
-        return;
+    let (base, active_keys, static_hero_pose) = if let Some(cfg) = exp.proc_interior {
+        let y_lift = match cfg.preset {
+            ProcInteriorPreset::RueDeSeineBlock
+            | ProcInteriorPreset::KonbiniInterior
+            | ProcInteriorPreset::CharacterCast => 0.38,
+            ProcInteriorPreset::AlpinePilgrim
+            | ProcInteriorPreset::GlacialLake
+            | ProcInteriorPreset::NuclearTwin => 0.58,
+            _ => 0.0,
+        };
+        let base = Vec3::new(
+            cfg.anchor.x as f32 - ground(exp.render_origin).x,
+            cfg.base_y + y_lift,
+            cfg.anchor.y as f32 - ground(exp.render_origin).z,
+        );
+        (
+            base,
+            cinema_rail_keyframes(cfg.preset),
+            cinema_scope_hero_pose(cfg.preset),
+        )
+    } else if let sandbox_world::WorldSource::Region(region) = exp.world.worldgen()
+        && region.features().geology_v3
+        && matches!(
+            exp.castle_focus,
+            Some(
+                crate::CastleVisitFocus::GreatHall
+                    | crate::CastleVisitFocus::Arrival
+                    | crate::CastleVisitFocus::Bridge
+                    | crate::CastleVisitFocus::Courtyard
+            )
+        )
+    {
+        let castle = worldgen::citadel::peak_castle_for_seed(region.seed());
+        let ro = ground(exp.render_origin);
+        let base = Vec3::new(
+            castle.anchor.x as f32 - ro.x,
+            castle.base_elevation_m,
+            castle.anchor.y as f32 - ro.z,
+        );
+        let is_arrival = !matches!(exp.castle_focus, Some(crate::CastleVisitFocus::GreatHall));
+        (base, peak_castle_rail_keyframes(is_arrival), None)
+    } else {
+        let inside = exp.world.active_building_plan().is_some();
+        let p = ground(exp.world.player()) - ground(exp.render_origin);
+        let floor_y = if inside {
+            crate::assembly_view::FLOOR
+        } else {
+            crate::assembly_view::terrain_y(&exp.world, exp.render_origin, p.x, p.z)
+        };
+        (
+            Vec3::new(p.x, floor_y, p.z),
+            living_world_rail_keyframes(inside),
+            None,
+        )
     };
-    let y_lift = match cfg.preset {
-        ProcInteriorPreset::RueDeSeineBlock
-        | ProcInteriorPreset::KonbiniInterior
-        | ProcInteriorPreset::CharacterCast => 0.38,
-        ProcInteriorPreset::AlpinePilgrim
-        | ProcInteriorPreset::GlacialLake
-        | ProcInteriorPreset::NuclearTwin => 0.58,
-        _ => 0.0,
-    };
-    let base = Vec3::new(
-        cfg.anchor.x as f32 - ground(exp.render_origin).x,
-        cfg.base_y + y_lift,
-        cfg.anchor.y as f32 - ground(exp.render_origin).z,
+
+    let is_castle_hall = exp.proc_interior.is_none()
+        && matches!(exp.castle_focus, Some(crate::CastleVisitFocus::GreatHall));
+    let is_paris_nocturne = matches!(
+        exp.proc_interior.map(|c| c.preset),
+        Some(ProcInteriorPreset::RueDeSeineBlock | ProcInteriorPreset::KonbiniInterior)
     );
+    let hour = circadian
+        .as_deref()
+        .map_or(20.2, |c| f32::from(c.minute_of_day) / 60.0);
+    let is_daytime = (7.5..=17.5).contains(&hour);
 
     for (mut tf, mut proj, exposure, bloom, grading) in &mut cameras {
-        // 1. Report 48/49 Optical Halation (`FOG_GLOW` equivalent) + Punchy AgX Filmic Grade
-        //    + Nocturnal Exposure Discipline (floors EV100 >= 10.65 so 2400K Edison marquee bulbs,
-        //    streetlamps & lit Konbini aisles glow with deep chiaroscuro and ZERO whiteout!)
+        // 1. Report 48/49 Optical Halation + Circadian-Aware AgX Filmic Grade (`v42`):
+        //    - Castle Great Hall (`is_castle_hall`): preserve warm candlelit stone visibility (`ev100 <= 7.25`)!
+        //    - Daytime (`07:30..17:30`): lifted shaded brick/foliage readability & clean natural contrast
+        //    - Nocturnal Paris marquee: deep chiaroscuro (`EV100 >= 10.65`) so 2400K Edison bulbs glow crisply!
         if state.enabled {
-            if let Some(mut exp) = exposure
-                && exp.ev100 < 10.65
-            {
-                exp.ev100 = 10.65;
+            if let Some(mut exp_c) = exposure {
+                if is_castle_hall {
+                    // `v43` Golden candlelit Gothic chiaroscuro sweet spot (`L ~ 85..110`, zero airy wash & 0 spikes!)
+                    exp_c.ev100 = 8.45;
+                } else if is_daytime {
+                    // Gently brighten shaded outdoor living-town alleys (`ev100 <= 12.65`) without clipping sky
+                    if exp_c.ev100 > 12.65 {
+                        exp_c.ev100 = 12.65;
+                    }
+                } else if is_paris_nocturne && exp_c.ev100 < 10.65 {
+                    exp_c.ev100 = 10.65;
+                }
             }
             if let Some(mut b) = bloom {
-                b.intensity = 0.16;
+                b.intensity = if is_daytime { 0.11 } else { 0.16 };
                 b.low_frequency_boost = 0.65;
                 b.low_frequency_boost_curvature = 0.88;
                 b.high_pass_frequency = 0.94;
             }
             if let Some(mut g) = grading {
-                g.global.post_saturation = 1.11;
-                g.midtones.contrast = 1.18;
-                g.shadows.contrast = 1.10;
-                g.shadows.gain = 0.94;
-                g.highlights.gain = 1.04;
+                g.global.post_saturation = if is_daytime { 1.09 } else { 1.11 };
+                g.midtones.contrast = if is_daytime { 1.07 } else { 1.18 };
+                g.shadows.contrast = if is_daytime { 1.02 } else { 1.10 };
+                g.shadows.gain = if is_daytime { 1.08 } else { 0.94 };
+                g.highlights.gain = if is_daytime { 1.02 } else { 1.04 };
             }
         }
 
         // 2. Continuous Unbroken Catmull-Rom `Plan-Séquence` Camera Rail (OR static oblique CinemaScope hero pose!)
         if state.rail_active && exp.is_archviz() {
-            let keys = cinema_rail_keyframes(cfg.preset);
+            let keys = active_keys;
             let eyes: Vec<Vec3> = keys.iter().map(|k| k.eye).collect();
             let targets: Vec<Vec3> = keys.iter().map(|k| k.target).collect();
             let raw_u = (state.rail_elapsed_s / state.rail_duration_s.max(1.0)).clamp(0.0, 1.0);
-            // Smooth ease-in-out S-curve for Steadicam acceleration/deceleration
-            let u = raw_u * raw_u * (3.0 - 2.0 * raw_u);
+            // Hybrid linear + smoothstep ease (`du/dt >= 0.25` at endpoints so long 22s takes never stall!)
+            let smooth = raw_u * raw_u * (3.0 - 2.0 * raw_u);
+            let u = 0.25 * raw_u + 0.75 * smooth;
             let eye_w = base + eval_catmull_rom_vec3(&eyes, u);
             let tgt_w = base + eval_catmull_rom_vec3(&targets, u);
             *tf = Transform::from_translation(eye_w).looking_at(tgt_w, Vec3::Y);
@@ -439,7 +918,7 @@ fn apply_cinema_scope_grade_and_rail(
         } else if state.enabled
             && exp.is_archviz()
             && exp.archviz_yaw_deg.is_none()
-            && let Some((eye_l, tgt_l, fov_deg)) = cinema_scope_hero_pose(cfg.preset)
+            && let Some((eye_l, tgt_l, fov_deg)) = static_hero_pose
         {
             let orbit_rad = if exp.camera_orbit_deg.abs() > 0.01 {
                 let t = (exp.camera_orbit_elapsed / 12.0).clamp(0.0, 1.0);
@@ -472,7 +951,15 @@ mod tests {
             ProcInteriorPreset::RueDeSeineBlock,
             ProcInteriorPreset::NuclearTwin,
             ProcInteriorPreset::AlpinePilgrim,
+            ProcInteriorPreset::GlacialLake,
             ProcInteriorPreset::CharacterCast,
+            ProcInteriorPreset::BearKitchen,
+            ProcInteriorPreset::LegendSanctuary,
+            ProcInteriorPreset::BurgerFrontier,
+            ProcInteriorPreset::ViceroyVault,
+            ProcInteriorPreset::GlacierCellar,
+            ProcInteriorPreset::BasaltHearth,
+            ProcInteriorPreset::AtelierEmporium,
         ] {
             let keys = cinema_rail_keyframes(preset);
             assert!(keys.len() >= 4);
@@ -490,6 +977,28 @@ mod tests {
                 prev = cur;
             }
             assert!((prev - keys[keys.len() - 1].eye).length() < 1e-4);
+        }
+        for inside in [false, true] {
+            let keys = living_world_rail_keyframes(inside);
+            assert!(keys.len() >= 5);
+            let eyes: Vec<Vec3> = keys.iter().map(|k| k.eye).collect();
+            let mut prev = eval_catmull_rom_vec3(&eyes, 0.0);
+            for step in 1..=100 {
+                let cur = eval_catmull_rom_vec3(&eyes, step as f32 / 100.0);
+                assert!(cur.is_finite() && (cur - prev).length() < 1.2);
+                prev = cur;
+            }
+        }
+        for arrival in [false, true] {
+            let keys = peak_castle_rail_keyframes(arrival);
+            assert!(keys.len() >= 4);
+            let eyes: Vec<Vec3> = keys.iter().map(|k| k.eye).collect();
+            let mut prev = eval_catmull_rom_vec3(&eyes, 0.0);
+            for step in 1..=100 {
+                let cur = eval_catmull_rom_vec3(&eyes, step as f32 / 100.0);
+                assert!(cur.is_finite() && (cur - prev).length() < 1.2);
+                prev = cur;
+            }
         }
     }
 }

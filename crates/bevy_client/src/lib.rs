@@ -14,6 +14,7 @@ pub mod bank_service;
 pub mod character_cast;
 pub mod cinema_scope;
 pub mod city_block_indirect;
+pub mod life_sim_hud;
 pub mod clouds;
 pub mod construction;
 pub mod corrugated;
@@ -425,6 +426,7 @@ impl Plugin for ClientPlugins {
                 },
                 trajectory_hud::TrajectoryHudPlugin,
                 alpine_hud::AlpineHudPlugin,
+                life_sim_hud::LifeSimHudPlugin,
                 cinema_scope::CinemaScopePlugin,
                 character_cast::CharacterCastPlugin,
                 region_map_ui::RegionMapPlugin,
@@ -2628,6 +2630,10 @@ pub struct Options {
     pub trajectory_spotlight: usize,
     pub pilgrimage_hud: bool,
     pub pilgrimage_stage: usize,
+    pub life_hud: bool,
+    pub life_hud_tab: usize,
+    pub life_hud_resident_idx: usize,
+    pub follow_resident: bool,
     pub port_shock: bool,
     pub cinema_scope: bool,
     pub cinema_rail_secs: Option<f32>,
@@ -2766,6 +2772,10 @@ impl Options {
             trajectory_spotlight: 0,
             pilgrimage_hud: false,
             pilgrimage_stage: 4,
+            life_hud: false,
+            life_hud_tab: 0,
+            life_hud_resident_idx: 0,
+            follow_resident: false,
             port_shock: false,
             cinema_scope: false,
             cinema_rail_secs: None,
@@ -2907,6 +2917,36 @@ impl Options {
                     {
                         let _ = iter.next();
                         options.pilgrimage_stage = idx.min(4);
+                    }
+                }
+                "--life-hud" => {
+                    options.life_hud = true;
+                    if let Some(next) = iter.peek()
+                        && !next.starts_with('-')
+                        && let Ok(idx) = next.parse::<usize>()
+                    {
+                        let _ = iter.next();
+                        options.life_hud_tab = idx % life_sim_hud::TAB_COUNT;
+                    }
+                }
+                "--inspect-resident" => {
+                    options.life_hud = true;
+                    if let Some(next) = iter.peek()
+                        && !next.starts_with('-')
+                        && let Ok(idx) = next.parse::<usize>()
+                    {
+                        let _ = iter.next();
+                        options.life_hud_resident_idx = idx;
+                    }
+                }
+                "--follow-resident" => {
+                    options.follow_resident = true;
+                    if let Some(next) = iter.peek()
+                        && !next.starts_with('-')
+                        && let Ok(idx) = next.parse::<usize>()
+                    {
+                        let _ = iter.next();
+                        options.life_hud_resident_idx = idx;
                     }
                 }
                 "--port-shock" => options.port_shock = true,
@@ -4331,6 +4371,12 @@ pub fn run_sandbox(options: Options) -> AppExit {
     app.insert_resource(alpine_hud::AlpineHudLaunch {
         open_on_start: options.pilgrimage_hud,
         initial_stage: options.pilgrimage_stage,
+    });
+    app.insert_resource(life_sim_hud::LifeSimHudLaunch {
+        open_on_start: options.life_hud,
+        initial_tab: options.life_hud_tab,
+        initial_resident_idx: options.life_hud_resident_idx,
+        follow_on_start: options.follow_resident,
     });
     app.insert_resource(city_block_indirect::PortShockLaunch {
         active_on_start: options.port_shock,

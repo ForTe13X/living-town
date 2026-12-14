@@ -1249,16 +1249,25 @@ pub(super) fn spawn_rue_de_seine_extras(
                 Vec3::new(0.95, 0.68, 0.36),
                 0.14,
             );
+            // `v39` Seamless Boulevard Continuation (`190 m` unbroken wet Parisian cobblestone roadway
+            // & twin North/South granite sidewalks — eliminates `x = -11 m` small map-box drop-off!)
             commands.spawn((
                 Name::new("ParisianWetCobblestoneStreet2K"),
-                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(5.0, 0.052, 8.10), 42.0, 8.6, 2.6))),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(5.0, 0.052, 9.60), 192.0, 11.6, 2.6))),
                 MeshMaterial3d(cobble_wet_mat),
                 Transform::IDENTITY,
                 ChildOf(root),
             ));
             commands.spawn((
                 Name::new("ParisianWetFlagstoneSidewalk2K"),
-                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(5.0, 0.128, 1.90), 42.0, 4.05, 2.4))),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(5.0, 0.128, 1.90), 192.0, 4.05, 2.4))),
+                MeshMaterial3d(flagstone_wet_mat.clone()),
+                Transform::IDENTITY,
+                ChildOf(root),
+            ));
+            commands.spawn((
+                Name::new("ParisianSouthBoulevardSidewalk2K"),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(5.0, 0.128, 16.95), 192.0, 3.60, 2.4))),
                 MeshMaterial3d(flagstone_wet_mat),
                 Transform::IDENTITY,
                 ChildOf(root),
@@ -1357,10 +1366,56 @@ pub(super) fn spawn_rue_de_seine_extras(
                 commands.spawn((
                     Name::new("HaussmannCrossingReturnBlock2K"),
                     Mesh3d(return_block_mesh),
-                    MeshMaterial3d(limestone_weath),
+                    MeshMaterial3d(limestone_weath.clone()),
                     Transform::from_xyz(25.2, 7.10, 3.20),
                     ChildOf(root),
                 ));
+                // `v39` Seamless West Haussmann Continuation (`x = -12..-86 m`), Opposite South
+                // Boulevard Blocks (`z = +21.8 m`, cleanly behind `PARIS_RAIL`), & Distant Parisian
+                // Mansard Skyline (`±170 m`) — completely eliminates small-box city drop-off!
+                let west_cont_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(68.0, 14.2, 8.6), 3.4));
+                let east_cont_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(64.0, 13.8, 8.6), 3.4));
+                let south_opp_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(152.0, 13.6, 8.8), 3.4));
+                let far_skyline_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(260.0, 18.5, 16.0), 4.2));
+                commands.spawn((
+                    Name::new("HaussmannWestBoulevardContinuation2K"),
+                    Mesh3d(west_cont_mesh),
+                    MeshMaterial3d(limestone_weath.clone()),
+                    Transform::from_xyz(-44.6, 7.10, -4.10),
+                    ChildOf(root),
+                ));
+                commands.spawn((
+                    Name::new("HaussmannEastFarContinuation2K"),
+                    Mesh3d(east_cont_mesh),
+                    MeshMaterial3d(limestone_weath.clone()),
+                    Transform::from_xyz(56.0, 6.90, -4.10),
+                    ChildOf(root),
+                ));
+                commands.spawn((
+                    Name::new("HaussmannOppositeBoulevardSouth2K"),
+                    Mesh3d(south_opp_mesh),
+                    MeshMaterial3d(limestone_weath.clone()),
+                    Transform::from_xyz(4.0, 6.80, 22.80),
+                    ChildOf(root),
+                ));
+                for (sname, spos) in [
+                    ("ParisianSkylineNorth2K", Vec3::new(0.0, 9.2, -78.0)),
+                    ("ParisianSkylineWest2K", Vec3::new(-98.0, 9.2, 8.0)),
+                    ("ParisianSkylineEast2K", Vec3::new(108.0, 9.2, 8.0)),
+                ] {
+                    let srot = if sname.contains("North") {
+                        Quat::IDENTITY
+                    } else {
+                        Quat::from_rotation_y(FRAC_PI_2)
+                    };
+                    commands.spawn((
+                        Name::new(sname),
+                        Mesh3d(far_skyline_mesh.clone()),
+                        MeshMaterial3d(limestone_weath.clone()),
+                        Transform::from_translation(spos).with_rotation(srot),
+                        ChildOf(root),
+                    ));
+                }
             } else {
                 let limestone_2k = load_tiled_pbr_material(
                     asset_server,
@@ -1386,10 +1441,60 @@ pub(super) fn spawn_rue_de_seine_extras(
                 commands.spawn((
                     Name::new("HaussmannCrossingReturnBlock2K"),
                     Mesh3d(return_block_mesh),
-                    MeshMaterial3d(limestone_2k),
+                    MeshMaterial3d(limestone_2k.clone()),
                     Transform::from_xyz(25.2, 7.10, 3.20),
                     ChildOf(root),
                 ));
+                let west_cont_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(68.0, 14.2, 8.6), 3.4));
+                let south_opp_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(152.0, 13.6, 8.8), 3.4));
+                commands.spawn((
+                    Name::new("HaussmannWestBoulevardContinuation2K"),
+                    Mesh3d(west_cont_mesh),
+                    MeshMaterial3d(limestone_2k.clone()),
+                    Transform::from_xyz(-44.6, 7.10, -4.10),
+                    ChildOf(root),
+                ));
+                commands.spawn((
+                    Name::new("HaussmannOppositeBoulevardSouth2K"),
+                    Mesh3d(south_opp_mesh),
+                    MeshMaterial3d(limestone_2k),
+                    Transform::from_xyz(4.0, 6.80, 22.80),
+                    ChildOf(root),
+                ));
+            }
+
+            // Warm receding parallax apartment windows along the NEW West boulevard continuation (`x = -13..-48 m`)!
+            let west_pane = meshes.add(Rectangle::new(1.26, 2.25));
+            let west_block = RealCityBlockSlice::canonical_rue_de_seine();
+            for (wi, &wx) in [-13.4_f32, -16.2, -19.0, -22.2, -25.4, -29.0, -33.0, -37.5, -42.5].iter().enumerate() {
+                for (fi, &wy) in [2.6_f32, 5.6, 8.8, 11.8].iter().enumerate() {
+                    let sig = west_block.haussmann_res.matched_interior_signature()
+                        ^ ((wi as u32 + 29) * 2654435761)
+                        ^ ((fi as u32 + 11) * 374761393);
+                    let pal = matched_parallax_room_palette(sig);
+                    let w_mat = parallax_mats.add(ParallaxCityFacadeMaterial {
+                        base: StandardMaterial {
+                            base_color: Color::WHITE,
+                            alpha_mode: AlphaMode::Opaque,
+                            opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
+                            perceptual_roughness: 0.08,
+                            ..default()
+                        },
+                        extension: ParallaxCityFacadeExt {
+                            vs1: ParallaxCityFacadeParams {
+                                interior_rgba: Vec4::new(pal[0], pal[1], pal[2], 0.84),
+                                room_params: Vec4::new(1.65, 1.0, 0.0, 1.18),
+                                sky_fresnel: Vec4::new(0.46, 0.62, 0.86, 0.06),
+                            },
+                        },
+                    });
+                    commands.spawn((
+                        Mesh3d(west_pane.clone()),
+                        MeshMaterial3d(w_mat),
+                        Transform::from_xyz(wx, wy, 0.24),
+                        ChildOf(root),
+                    ));
+                }
             }
 
             // Warm receding parallax apartment windows along the East horizon block!

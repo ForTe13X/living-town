@@ -859,9 +859,12 @@ pub(crate) fn sync(
                         resident.occupation,
                         resident.interior_use,
                     ),
-                    posture: ActorPosture::from_resident_activity(
+                    posture: ActorPosture::from_resident_context(
                         resident.activity,
                         resident.seated_at.is_some(),
+                        resident.carrying.is_some(),
+                        resident.interior_use,
+                        resident.id,
                     ),
                     world_pos: pos,
                     yaw_rad,

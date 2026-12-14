@@ -1201,6 +1201,13 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
     }
     add_lantern_brazier(batch, bulbs, lights, p(-4.8, courtyard_dy, -4.8), true);
     add_lantern_brazier(batch, bulbs, lights, p(4.8, courtyard_dy, -4.8), true);
+    // `v43` Warm Outer Bailey Courtyard Brazier Lanterns (lifts late-afternoon courtyard out of dark shadow!)
+    add_lantern_brazier(batch, bulbs, lights, p(-7.2, courtyard_dy, 2.0), true);
+    add_lantern_brazier(batch, bulbs, lights, p(7.2, courtyard_dy, 2.0), true);
+    add_lantern_brazier(batch, bulbs, lights, p(-4.2, courtyard_dy, 8.5), true);
+    add_lantern_brazier(batch, bulbs, lights, p(4.2, courtyard_dy, 8.5), true);
+    lights.push(p(-5.5, courtyard_dy + 4.8, 1.5));
+    lights.push(p(5.5, courtyard_dy + 4.8, 1.5));
 
     // -------------------------------------------------------------------------
     // 5. DOUBLE-HEIGHT RIBBED-VAULT GREAT HALL — CONCIERGE & HERITAGE BANQUET (z = -25..-11)

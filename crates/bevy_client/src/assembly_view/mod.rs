@@ -56,6 +56,7 @@ mod corner_commons;
 mod county_edges;
 mod courts;
 pub mod crowd;
+pub use compound_grocery::grocery_clerk::LegacyClerkBody;
 pub use inhabited::{CharacterAssetPool, MAX_CHARACTER_ARCHETYPES};
 pub(crate) mod curtains;
 mod design;
