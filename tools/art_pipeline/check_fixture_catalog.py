@@ -18,6 +18,13 @@ if str(ART_PIPELINE_DIR) not in sys.path:
     sys.path.insert(0, str(ART_PIPELINE_DIR))
 
 from check_normal_polarity import check_mipmaps, check_normal_polarity
+from ktx2_io import read_ktx2
+
+
+CHAR_VRAM_BUDGET_MIB = 58.0
+ALLOWED_CHARACTER_JOINT_COUNTS = {18, 38, 72}
+GLTF_COMPONENT_SIZES = {5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4}
+GLTF_TYPE_COMPONENTS = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4, 'MAT2': 4, 'MAT3': 9, 'MAT4': 16}
 
 
 TOLERANCE_M = 0.001
@@ -420,6 +427,333 @@ def _audit_single_glb(path: Path, assets: Path) -> dict:
     }
 
 
+def _parse_glb_document(path: Path) -> tuple[dict, memoryview | bytes]:
+    data = path.read_bytes()
+    if len(data) < 20:
+        raise ValueError('GLB smaller than 20 bytes')
+    magic, version, length = struct.unpack_from('<4sII', data)
+    if (magic, version, length) != (b'glTF', 2, len(data)):
+        raise ValueError('expected a complete glTF 2 binary file')
+    size, kind = struct.unpack_from('<I4s', data, 12)
+    start = 20 + size
+    if kind != b'JSON' or size % 4 or start > len(data):
+        raise ValueError('expected aligned JSON chunk')
+    document = mapping(json.loads(data[20:start]), 'GLB JSON')
+    if document['asset']['version'] != '2.0':
+        raise ValueError('expected glTF asset version 2.0')
+    buffer: memoryview | bytes = b''
+    if start < len(data):
+        if start + 8 > len(data):
+            raise ValueError('truncated BIN chunk header')
+        binary_size, bin_kind = struct.unpack_from('<I4s', data, start)
+        if bin_kind != b'BIN\0' or binary_size % 4 or start + 8 + binary_size != len(data):
+            raise ValueError('expected complete BIN chunk after JSON')
+        buffer = memoryview(data)[start + 8:start + 8 + binary_size]
+    return document, buffer
+
+
+def _accessor_byte_span(document: dict, acc_idx: int) -> int:
+    acc = item(document.get('accessors', []), acc_idx, 'accessor')
+    comp_bytes = GLTF_COMPONENT_SIZES.get(acc.get('componentType'), 0)
+    n_comp = GLTF_TYPE_COMPONENTS.get(acc.get('type'), 0)
+    count = int(acc.get('count', 0))
+    if comp_bytes <= 0 or n_comp <= 0 or count < 0:
+        raise ValueError(f'invalid accessor[{acc_idx}] layout')
+    return count * comp_bytes * n_comp
+
+
+def audit_character_glb(path: Path, assets: Path) -> dict:
+    """Validate skinned/morphed/animated character & modular wardrobe GLBs."""
+    document, buffer = _parse_glb_document(path)
+    scenes = document.get('scenes', [])
+    nodes = document.get('nodes', [])
+    meshes = document.get('meshes', [])
+    skins = document.get('skins', [])
+    animations = document.get('animations', [])
+    materials = document.get('materials', [])
+    textures = document.get('textures', [])
+    images = document.get('images', [])
+    samplers = document.get('samplers', [])
+    accessors = document.get('accessors', [])
+    buffer_views = document.get('bufferViews', [])
+    buffers = document.get('buffers', [])
+
+    if 'scene' in document:
+        item(scenes, document['scene'], 'scene')
+    for si, sc in enumerate(scenes):
+        for ni in sc.get('nodes', []):
+            item(nodes, ni, f'scenes[{si}].nodes')
+
+    for ni, node in enumerate(nodes):
+        if 'mesh' in node:
+            item(meshes, node['mesh'], f'nodes[{ni}].mesh')
+        if 'skin' in node:
+            item(skins, node['skin'], f'nodes[{ni}].skin')
+        if 'weights' in node:
+            weights = node['weights']
+            if not isinstance(weights, list) or not all(
+                type(w) in (int, float) and math.isfinite(w) for w in weights
+            ):
+                raise ValueError(f'nodes[{ni}].weights must contain finite numbers')
+        for ci in node.get('children', []):
+            item(nodes, ci, f'nodes[{ni}].children')
+
+    for bi, bv in enumerate(buffer_views):
+        if 'buffer' in bv:
+            item(buffers, bv['buffer'], f'bufferViews[{bi}].buffer')
+        bv_off = bv.get('byteOffset', 0)
+        bv_len = bv.get('byteLength', 0)
+        if bv_off < 0 or bv_len < 0 or bv_off + bv_len > len(buffer):
+            raise ValueError(f'bufferViews[{bi}] exceeds BIN chunk')
+
+    for ai, acc in enumerate(accessors):
+        if 'bufferView' in acc:
+            item(buffer_views, acc['bufferView'], f'accessors[{ai}].bufferView')
+
+    for ti, tex in enumerate(textures):
+        if 'source' in tex:
+            item(images, tex['source'], f'textures[{ti}].source')
+        if 'sampler' in tex:
+            item(samplers, tex['sampler'], f'textures[{ti}].sampler')
+
+    if not skins:
+        raise ValueError('character GLB missing skin hierarchy')
+
+    joint_counts: list[int] = []
+    for si, sk in enumerate(skins):
+        joints = sk.get('joints', [])
+        if len(joints) not in ALLOWED_CHARACTER_JOINT_COUNTS:
+            raise ValueError(
+                f'skins[{si}].joints count {len(joints)} not in {sorted(ALLOWED_CHARACTER_JOINT_COUNTS)}'
+            )
+        joint_counts.append(len(joints))
+        for ji in joints:
+            item(nodes, ji, f'skins[{si}].joints')
+        if 'skeleton' in sk:
+            item(nodes, sk['skeleton'], f'skins[{si}].skeleton')
+        if 'inverseBindMatrices' in sk:
+            ibm_acc = item(accessors, sk['inverseBindMatrices'], f'skins[{si}].inverseBindMatrices')
+            if ibm_acc.get('type') != 'MAT4' or ibm_acc.get('componentType') != 5126:
+                raise ValueError(f'skins[{si}].inverseBindMatrices must be f32 MAT4')
+            if type(ibm_acc.get('count')) is not int or ibm_acc['count'] < len(joints):
+                raise ValueError(f'skins[{si}].inverseBindMatrices count < joints count')
+
+    for ai, anim in enumerate(animations):
+        samplers_anim = anim.get('samplers', [])
+        for si_a, smp in enumerate(samplers_anim):
+            item(accessors, smp['input'], f'animations[{ai}].samplers[{si_a}].input')
+            item(accessors, smp['output'], f'animations[{ai}].samplers[{si_a}].output')
+        for ci_a, ch in enumerate(anim.get('channels', [])):
+            item(samplers_anim, ch['sampler'], f'animations[{ai}].channels[{ci_a}].sampler')
+            tgt = ch.get('target', {})
+            if 'node' in tgt:
+                item(nodes, tgt['node'], f'animations[{ai}].channels[{ci_a}].target.node')
+
+    total_verts = 0
+    total_tris = 0
+    missing_tangents = 0
+    max_morph_targets = 0
+    primitives_missing_color0 = 0
+    for mesh in meshes:
+        for primitive in mesh.get('primitives', []):
+            attrs = primitive.get('attributes', {})
+            pos_idx = attrs.get('POSITION')
+            if pos_idx is None:
+                raise ValueError('primitive missing POSITION attribute')
+            for attr_name, acc_idx in attrs.items():
+                item(accessors, acc_idx, f'attribute {attr_name} accessor')
+            if 'JOINTS_0' not in attrs or 'WEIGHTS_0' not in attrs:
+                raise ValueError('character primitive missing JOINTS_0 or WEIGHTS_0')
+            if 'COLOR_0' not in attrs:
+                primitives_missing_color0 += 1
+            pos_acc = item(accessors, pos_idx, 'accessor')
+            v_count = pos_acc['count']
+            if type(v_count) is not int or v_count < 1:
+                raise ValueError('invalid POSITION count')
+            total_verts += v_count
+            if 'indices' in primitive:
+                idx_acc = item(accessors, primitive['indices'], 'accessor')
+                i_count = idx_acc['count']
+                if type(i_count) is not int or i_count % 3 != 0:
+                    raise ValueError('invalid triangle index count')
+                total_tris += i_count // 3
+            else:
+                total_tris += v_count // 3
+
+            targets = primitive.get('targets', [])
+            max_morph_targets = max(max_morph_targets, len(targets))
+            for ti, tgt in enumerate(targets):
+                for t_attr, t_acc_idx in tgt.items():
+                    t_acc = item(accessors, t_acc_idx, f'morph target[{ti}].{t_attr}')
+                    if t_acc.get('count') != v_count:
+                        raise ValueError(
+                            f'morph target[{ti}].{t_attr} count {t_acc.get("count")} != {v_count}'
+                        )
+
+            mat_idx = primitive.get('material')
+            if mat_idx is not None:
+                mat = item(materials, mat_idx, 'material')
+                if 'normalTexture' in mat and 'TANGENT' not in attrs:
+                    missing_tangents += 1
+
+    if total_tris < 1:
+        raise ValueError('character GLB contains no triangles')
+
+    fname = path.name
+    if fname == 'cc0_human_v2_lod0.glb':
+        if joint_counts[0] != 72:
+            raise ValueError(f'{fname}: expected 72 joints, got {joint_counts[0]}')
+        if max_morph_targets != 42:
+            raise ValueError(f'{fname}: expected 42 morph targets, got {max_morph_targets}')
+    elif fname == 'cc0_human_v2_lod1.glb':
+        if joint_counts[0] != 38:
+            raise ValueError(f'{fname}: expected 38 joints, got {joint_counts[0]}')
+        if max_morph_targets != 6:
+            raise ValueError(f'{fname}: expected 6 morph targets, got {max_morph_targets}')
+    elif fname == 'humanoid_lod1.glb':
+        if joint_counts[0] != 18:
+            raise ValueError(f'{fname}: expected 18 joints, got {joint_counts[0]}')
+    elif fname == 'modular_wardrobe_v2.glb':
+        if joint_counts[0] != 72:
+            raise ValueError(f'{fname}: expected 72 joints, got {joint_counts[0]}')
+        mesh_names = [m.get('name', '') for m in meshes]
+        n_garments = sum(1 for n in mesh_names if n.startswith('garment_'))
+        n_hair = sum(1 for n in mesh_names if n.startswith('hair_'))
+        n_shoes = sum(1 for n in mesh_names if n.startswith('shoe_'))
+        if n_garments < 36 or n_hair < 48 or n_shoes < 16:
+            raise ValueError(
+                f'{fname}: expected >=36 garments, 48 hair, 16 shoes; got {n_garments}/{n_hair}/{n_shoes}'
+            )
+        if primitives_missing_color0 > 0:
+            raise ValueError(
+                f'{fname}: {primitives_missing_color0} modular primitives missing OGC COLOR_0 attribute'
+            )
+
+    untextured = 0
+    double_roughness = 0
+    for mi, mat in enumerate(materials):
+        pbr = mat.get('pbrMetallicRoughness', {})
+        for tex_info in (
+            pbr.get('baseColorTexture'),
+            pbr.get('metallicRoughnessTexture'),
+            mat.get('normalTexture'),
+            mat.get('occlusionTexture'),
+            mat.get('emissiveTexture'),
+        ):
+            if isinstance(tex_info, dict) and 'index' in tex_info:
+                item(textures, tex_info['index'], f'materials[{mi}].texture')
+        if 'baseColorTexture' not in pbr and fname != 'humanoid_lod1.glb':
+            untextured += 1
+        if 'metallicRoughnessTexture' in pbr and pbr.get('roughnessFactor', 1.0) != 1.0:
+            double_roughness += 1
+
+    embedded_images = 0
+    external_uri_images = 0
+    for ii, im in enumerate(images):
+        if 'bufferView' in im:
+            item(buffer_views, im['bufferView'], f'images[{ii}].bufferView')
+            embedded_images += 1
+        if 'uri' in im:
+            uri = im['uri']
+            if not isinstance(uri, str) or not uri:
+                raise ValueError(f'images[{ii}].uri must be a nonempty string')
+            external_uri_images += 1
+            if not uri.startswith('data:'):
+                target = (path.parent / unquote(uri)).resolve()
+                if not target.is_file():
+                    raise ValueError(f'images[{ii}].uri missing on disk: {uri}')
+                if target.suffix.lower() == '.ktx2':
+                    read_ktx2(target)
+
+    return {
+        'model': path.relative_to(assets).as_posix(),
+        'character_glb': True,
+        'joints': joint_counts[0],
+        'morph_targets': max_morph_targets,
+        'animations': len(animations),
+        'vertices': total_verts,
+        'triangles': total_tris,
+        'verts_per_tri': round(total_verts / total_tris, 3),
+        'materials': len(materials),
+        'untextured_materials': untextured,
+        'missing_tangents': missing_tangents,
+        'double_roughness_materials': double_roughness,
+        'embedded_images': embedded_images,
+        'external_uri_images': external_uri_images,
+        'has_buffer': len(buffer) > 0,
+    }
+
+
+def check_char_vram(assets: Path, *, max_mib: float = CHAR_VRAM_BUDGET_MIB) -> dict:
+    """Sum decoded GPU footprint across assets/kits/characters/ and enforce <= 58.0 MiB."""
+    char_dir = assets / 'kits' / 'characters'
+    errors: list[str] = []
+    if not char_dir.is_dir():
+        return {
+            'glb_geometry_bytes': 0,
+            'glb_morph_bytes': 0,
+            'vat_ktx2_bytes': 0,
+            'wardrobe_ktx2_bytes': 0,
+            'total_bytes': 0,
+            'total_mib': 0.0,
+            'budget_mib': max_mib,
+            'passed': False,
+            'errors': [f'missing character assets directory: {char_dir}'],
+        }
+
+    glb_geom_bytes = 0
+    glb_morph_bytes = 0
+    for glb_path in sorted(char_dir.rglob('*.glb')):
+        doc, _ = _parse_glb_document(glb_path)
+        geom_accs: set[int] = set()
+        morph_accs: set[int] = set()
+        for mesh in doc.get('meshes', []):
+            for prim in mesh.get('primitives', []):
+                for acc_idx in prim.get('attributes', {}).values():
+                    geom_accs.add(int(acc_idx))
+                if 'indices' in prim:
+                    geom_accs.add(int(prim['indices']))
+                for tgt in prim.get('targets', []):
+                    for acc_idx in tgt.values():
+                        morph_accs.add(int(acc_idx))
+        for sk in doc.get('skins', []):
+            if 'inverseBindMatrices' in sk:
+                geom_accs.add(int(sk['inverseBindMatrices']))
+        glb_geom_bytes += sum(_accessor_byte_span(doc, idx) for idx in geom_accs)
+        glb_morph_bytes += sum(_accessor_byte_span(doc, idx) for idx in morph_accs)
+
+    vat_ktx2_bytes = 0
+    wardrobe_ktx2_bytes = 0
+    ktx2_files = sorted(char_dir.rglob('*.ktx2'))
+    for ktx_path in ktx2_files:
+        img = read_ktx2(ktx_path)
+        gpu_b = img.uncompressed_gpu_bytes()
+        if ktx_path.parent == char_dir and ktx_path.name in ('vat_pos.ktx2', 'vat_nrm.ktx2', 'billboard_impostor.ktx2'):
+            vat_ktx2_bytes += gpu_b
+        else:
+            wardrobe_ktx2_bytes += gpu_b
+
+    total_bytes = glb_geom_bytes + glb_morph_bytes + vat_ktx2_bytes + wardrobe_ktx2_bytes
+    total_mib = total_bytes / (1024.0 * 1024.0)
+    if total_bytes == 0:
+        errors.append('no character geometry or KTX2 textures found under assets/kits/characters/')
+    if total_mib > max_mib:
+        errors.append(f'character GPU VRAM {total_mib:.2f} MiB exceeds {max_mib:.1f} MiB budget')
+
+    return {
+        'glb_geometry_bytes': glb_geom_bytes,
+        'glb_morph_bytes': glb_morph_bytes,
+        'vat_ktx2_bytes': vat_ktx2_bytes,
+        'wardrobe_ktx2_bytes': wardrobe_ktx2_bytes,
+        'ktx2_count': len(ktx2_files),
+        'total_bytes': total_bytes,
+        'total_mib': round(total_mib, 3),
+        'budget_mib': max_mib,
+        'passed': not errors,
+        'errors': errors,
+    }
+
+
 def audit_all_glbs(assets: Path, *, strict_p2: bool = False) -> dict:
     kits = assets / 'kits'
     glbs = sorted(kits.rglob('*.glb')) if kits.is_dir() else []
@@ -434,12 +768,17 @@ def audit_all_glbs(assets: Path, *, strict_p2: bool = False) -> dict:
     high_ratio = 0
     missing_tangent_glbs = 0
     double_roughness_mats = 0
+    character_glbs_audited = 0
     for path in glbs:
+        rel_posix = path.relative_to(assets).as_posix()
+        is_char = rel_posix.startswith('kits/characters/')
         try:
-            row = _audit_single_glb(path, assets)
+            row = audit_character_glb(path, assets) if is_char else _audit_single_glb(path, assets)
         except CHECK_ERRORS as exc:
-            errors.append(f'{path.relative_to(assets).as_posix()}: {exc}')
+            errors.append(f'{rel_posix}: {exc}')
             continue
+        if is_char:
+            character_glbs_audited += 1
         rows.append(row)
         total_materials += row['materials']
         total_untextured += row['untextured_materials']
@@ -467,6 +806,7 @@ def audit_all_glbs(assets: Path, *, strict_p2: bool = False) -> dict:
     return {
         'glbs_checked': len(glbs),
         'valid_glbs': len(rows),
+        'character_glbs_audited': character_glbs_audited,
         'total_vertices': total_vertices,
         'total_triangles': total_triangles,
         'total_materials': total_materials,
@@ -518,6 +858,7 @@ def main():
     parser.add_argument('--check-normals', action='store_true', help='Verify OpenGL (+G = up) normal-map polarity')
     parser.add_argument('--check-mipmaps', action='store_true', help='Verify KTX2 mipmap chains under --assets/kits')
     parser.add_argument('--strict-p2', action='store_true', help='Enforce Wave 2 GLB/PNG optimization thresholds')
+    parser.add_argument('--check-char-vram', action='store_true', help='Verify character/wardrobe GPU VRAM <= 58.0 MiB')
     args = parser.parse_args()
     assets = args.assets.resolve()
     path = args.catalog or assets / 'kits/fixture_catalog.json'
@@ -540,6 +881,10 @@ def main():
             mipmap_audit = check_mipmaps(assets, strict_p2=args.strict_p2)
             receipt['mipmaps'] = mipmap_audit
             all_errors.extend(mipmap_audit['errors'])
+        if args.check_char_vram:
+            char_vram_audit = check_char_vram(assets)
+            receipt['char_vram'] = char_vram_audit
+            all_errors.extend(char_vram_audit['errors'])
         receipt['errors'] = all_errors
         receipt['passed'] = not all_errors
         result = json.dumps(receipt, indent=2, allow_nan=False) + '\n'

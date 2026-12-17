@@ -4,8 +4,8 @@ use bevy::prelude::*;
 use worldgen::{ChunkCoord, CourtKind, CourtTile, Point, PublicCourt};
 
 use super::{
-    Batch, FRAC_PI_2, Kit, Lod, ModelPlacement, PAVEMENT_HEIGHT, Role, SIDES, Surface, Tint, ground,
-    mix_color, tree, unit, visual_sample,
+    Batch, FRAC_PI_2, Kit, Lod, ModelPlacement, PAVEMENT_HEIGHT, Role, SIDES, Surface, Tint,
+    ground, mix_color, tree, unit, visual_sample,
 };
 
 const FINISH_SALT: u64 = 0x43cb_f96e_51b7_18ae;
@@ -278,12 +278,14 @@ fn planter(batch: &mut Batch, center: Vec3, palette: &Palette, kit: &Kit, lod: L
         center + Vec3::Y * 0.19,
         Vec3::new(0.83, 0.38, 0.83),
         palette.stone,
-     Surface::TowerDressedStone,);
+        Surface::TowerDressedStone,
+    );
     batch.surface_box(
         center + Vec3::Y * 0.39,
         Vec3::new(0.89, 0.09, 0.89),
         shade(palette.stone, 1.10),
-     Surface::TowerDressedStone,);
+        Surface::TowerDressedStone,
+    );
     let soil = mix_color(kit.style(Role::Grass).accent, [0.29, 0.23, 0.17], 0.86);
     batch.horizontal(center + Vec3::Y * 0.437, Vec2::splat(0.70), soil);
     let style = kit.style(Role::Tree);
@@ -302,7 +304,13 @@ fn planter(batch: &mut Batch, center: Vec3, palette: &Palette, kit: &Kit, lod: L
 
 pub(super) fn bench(batch: &mut Batch, center: Vec3, rotation: Quat, palette: &Palette, lod: Lod) {
     let mut piece = |x, y, z, size, tint| {
-        batch.surface_oriented_box(center + rotation * Vec3::new(x, y, z), size, rotation, tint, Surface::Concrete);
+        batch.surface_oriented_box(
+            center + rotation * Vec3::new(x, y, z),
+            size,
+            rotation,
+            tint,
+            Surface::Concrete,
+        );
     };
     for x in [-0.33, 0.33] {
         for z in [-0.17, 0.17] {
@@ -349,14 +357,16 @@ fn stall(
                 Vec3::new(0.053, height, 0.053),
                 rotation,
                 palette.metal,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
         }
         batch.surface_oriented_box(
             at(0.0, height - 0.027, z),
             Vec3::new(0.83, 0.047, 0.052),
             rotation,
             palette.metal,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
     }
     // Slender posts and the tabletop define the same solid footprint with
     // an open leg bay visible below the counter.
@@ -365,13 +375,15 @@ fn stall(
         Vec3::new(0.83, 0.09, 0.46),
         rotation,
         palette.wood,
-     Surface::Oak,);
+        Surface::Oak,
+    );
     batch.surface_oriented_box(
         at(0.0, 0.47, -0.26),
         Vec3::new(0.79, 0.06, 0.22),
         rotation,
         palette.wood,
-     Surface::Oak,);
+        Surface::Oak,
+    );
     let dyed = match key % 3 {
         0 => [0.33, 0.48, 0.47],
         1 => [0.62, 0.31, 0.23],
@@ -417,7 +429,8 @@ fn stall(
                 Vec3::new(0.24, 0.16, 0.21),
                 rotation,
                 tint,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
     }
 }

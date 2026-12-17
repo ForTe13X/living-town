@@ -156,31 +156,42 @@ impl VenuesV2Atlas {
         let mut placed_per_kind = vec![0usize; spec_entries.len()];
         let mut cand_idx = 0usize;
         // Guarantee >= 1 placement per kind in round 0, then fill up to per_1000_km2 targets.
+        use rayon::prelude::*;
+        const PAR_BATCH: usize = 64;
         for round in 0..max_target {
             for (s_idx, entry) in spec_entries.iter().enumerate() {
                 if round > 0 && placed_per_kind[s_idx] >= entry.target_count {
                     continue;
                 }
                 while cand_idx < candidates.len() {
-                    let (_, pt) = candidates[cand_idx];
-                    cand_idx += 1;
-                    if let Some(placed) = Self::try_place(
-                        world,
-                        &atlas,
-                        pt,
-                        &entry.id,
-                        entry.width_m,
-                        entry.depth_m,
-                        entry.storeys,
-                        entry.era,
-                        &entry.rooms,
-                        &entry.fixtures,
-                        entry.category.clone(),
-                    ) {
+                    let batch_end = (cand_idx + PAR_BATCH).min(candidates.len());
+                    let batch = &candidates[cand_idx..batch_end];
+                    let found = batch
+                        .par_iter()
+                        .enumerate()
+                        .find_map_first(|(rel_i, &(_, pt))| {
+                            Self::try_place(
+                                world,
+                                &atlas,
+                                pt,
+                                &entry.id,
+                                entry.width_m,
+                                entry.depth_m,
+                                entry.storeys,
+                                entry.era,
+                                &entry.rooms,
+                                &entry.fixtures,
+                                entry.category.clone(),
+                            )
+                            .map(|placed| (rel_i, placed))
+                        });
+                    if let Some((rel_i, placed)) = found {
+                        cand_idx += rel_i + 1;
                         atlas.insert(placed);
                         placed_per_kind[s_idx] += 1;
                         break;
                     }
+                    cand_idx = batch_end;
                 }
             }
         }
@@ -209,22 +220,37 @@ impl VenuesV2Atlas {
             return None;
         }
         // Check dry buildable ground with no pre-existing SiteLayer, studio, road, or building overlap.
+        let check_tile = |p: Point| -> bool {
+            let Some(sample) = world.atlas.sample(p) else {
+                return false;
+            };
+            if sample.road.is_some()
+                || sample.water
+                || !world.atlas.is_dry_ground(p)
+                || world.atlas.county_road(p)
+                || world.projected_site_tile(p, sample.elevation_m).is_some()
+                || world.studio_at_envelope(p).is_some()
+            {
+                return false;
+            }
+            let t = world.unfitted_base_tile_with_sample(p, sample);
+            t.feature.is_none()
+                && matches!(t.terrain, Terrain::Grass | Terrain::Field | Terrain::Forest)
+        };
+        // Fast probe of 4 corners + center before full rectangle scan (100% bit-exact pure predicate).
+        let probe_pts = [
+            min,
+            Point::new(max.x - 1, min.y),
+            Point::new(min.x, max.y - 1),
+            Point::new(max.x - 1, max.y - 1),
+            Point::new((min.x + max.x) / 2, (min.y + max.y) / 2),
+        ];
+        if !probe_pts.into_iter().all(check_tile) {
+            return None;
+        }
         for y in min.y..max.y {
             for x in min.x..max.x {
-                let p = Point::new(x, y);
-                let sample = world.atlas.sample(p)?;
-                if !world.atlas.is_dry_ground(p)
-                    || sample.road.is_some()
-                    || world.atlas.county_road(p)
-                    || world.projected_site_tile(p, sample.elevation_m).is_some()
-                    || world.studio_at_envelope(p).is_some()
-                {
-                    return None;
-                }
-                let t = world.unfitted_corner_tile(p);
-                if t.feature.is_some()
-                    || !matches!(t.terrain, Terrain::Grass | Terrain::Field | Terrain::Forest)
-                {
+                if !check_tile(Point::new(x, y)) {
                     return None;
                 }
             }

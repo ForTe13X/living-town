@@ -511,8 +511,8 @@ def _collect_procedural_surfaces(surfaces_dir: Path, veg_dir: Path, tier: str, f
     _, bcfab = reload_at(512, "build_character_fabrics")
     bcfab.build(surfaces_dir, None)
 
-    # 4. Water normal map (512^2 periodic wave field -> BC5_UNORM)
-    w_size = 512
+    # 4. Water normal map (1024^2 periodic wave field -> BC5_UNORM)
+    w_size = 1024
     wy, wx = np.mgrid[0:w_size, 0:w_size] * (2.0 * np.pi / w_size)
     slope_x = np.zeros_like(wx)
     slope_y = np.zeros_like(wx)
@@ -717,12 +717,114 @@ def _collect_png_jobs(
     return jobs, consumed_pngs
 
 
+def _build_water_normal_job(surfaces_dir: Path, *, size: int = 1024, fast: bool = True) -> dict:
+    wy, wx = np.mgrid[0:size, 0:size] * (2.0 * np.pi / size)
+    slope_x = np.zeros_like(wx)
+    slope_y = np.zeros_like(wx)
+    for fx, fy, amplitude, phase in ((6, 2, 0.023, 1.2), (4, -3, 0.014, 2.1), (11, 4, 0.006, 0.3)):
+        v = amplitude * np.cos(fx * wx + fy * wy + phase + 0.95 * np.sin(wy) + 0.5 * np.sin(2 * wx - wy))
+        slope_x += (fx + np.cos(2 * wx - wy)) * v
+        slope_y += (fy + 0.95 * np.cos(wy) - 0.5 * np.cos(2 * wx - wy)) * v
+    wn = np.stack((-slope_x, slope_y, np.ones_like(wx)), axis=2)
+    wn /= np.linalg.norm(wn, axis=2, keepdims=True)
+    w_mips = []
+    cur_n = wn.astype(np.float32)
+    while True:
+        n_len = np.clip(np.linalg.norm(cur_n, axis=2), 1e-4, 1.0)
+        n_u = cur_n / n_len[..., None]
+        rgba = np.concatenate((n_u * 0.5 + 0.5, np.ones((*n_u.shape[:2], 1), dtype=np.float32)), axis=2)
+        w_mips.append(np.rint(np.clip(rgba, 0.0, 1.0) * 255.0).astype(np.uint8))
+        if cur_n.shape[0] == 1:
+            break
+        cur_n = (cur_n[0::2, 0::2] + cur_n[0::2, 1::2] + cur_n[1::2, 0::2] + cur_n[1::2, 1::2]) * 0.25
+    return {
+        "format": "bc5-unorm",
+        "levels": w_mips,
+        "output": surfaces_dir / "water-nor_gl.ktx2",
+        "preserve_alpha": False,
+        "fast": fast,
+        "writer": "Survival Lab water normal generator",
+    }
+
+
+def _collect_rgba8_vegetation_upgrade_jobs(veg_dir: Path, *, fast: bool = True) -> list[dict]:
+    """Transcode any remaining uncompressed RGBA8 vegetation KTX2 files to BC7/BC5 + Zstd."""
+    jobs: list[dict] = []
+    if not veg_dir.is_dir():
+        return jobs
+    for path in sorted(veg_dir.glob("*.ktx2")):
+        img = read_ktx2(path)
+        if not img.is_rgba8:
+            continue
+        levels = img.level_arrays()
+        name = path.name
+        if name.endswith("-nor_gl.ktx2") or name.endswith("-normal.ktx2"):
+            fmt = "bc5-unorm"
+            preserve_alpha = False
+        elif name.endswith("-arm.ktx2"):
+            fmt = "bc7-unorm"
+            preserve_alpha = False
+            for lvl in levels:
+                lvl[..., 2] = np.where(lvl[..., 2] < 31, 0, lvl[..., 2])
+        else:
+            fmt = "bc7-srgb"
+            preserve_alpha = True
+        jobs.append({
+            "format": fmt,
+            "levels": levels,
+            "output": path,
+            "preserve_alpha": preserve_alpha,
+            "fast": fast,
+            "writer": "Survival Lab vegetation BC7/BC5 compiler",
+        })
+    return jobs
+
+
+def repair_vegetation_rgba8_and_water(assets_dir: Path, *, fast: bool = True) -> dict:
+    """Transcode RGBA8 vegetation KTX2s to BC7/BC5 and re-bake water-nor_gl.ktx2 at 1024^2."""
+    surfaces_dir = assets_dir / "kits/surfaces"
+    veg_dir = assets_dir / "kits/vegetation"
+    jobs = _collect_rgba8_vegetation_upgrade_jobs(veg_dir, fast=fast)
+    jobs.append(_build_water_normal_job(surfaces_dir, size=1024, fast=fast))
+    print(f"[repair] encoding {len(jobs)} KTX2 textures via art_baker (BC7/BC5 + Zstd)...")
+    batch_encode_raw_mips(jobs, zstd_level=9)
+    return {"encoded": [j["output"].relative_to(assets_dir).as_posix() for j in jobs]}
+
+
+def compile_characters(
+    assets_dir: Path,
+    *,
+    fast: bool = True,
+    rebake_vat: bool = True,
+) -> dict:
+    """Compile CC0 character/wardrobe KTX2 BC7/BC5 texture arrays and v13 VAT textures."""
+    from bake_vat import bake_vat_assets
+    from build_cc0_human_v2 import build_character_ktx2_textures
+    from check_fixture_catalog import check_char_vram
+
+    char_dir = assets_dir / "kits/characters"
+    tex_dir = char_dir / "textures"
+    print("[compile] baking CC0 character & wardrobe KTX2 BC7/BC5 texture arrays...")
+    tex_paths = build_character_ktx2_textures(tex_dir, fast=fast)
+    vat_manifest = bake_vat_assets(char_dir, encode_billboard_bc7=True) if rebake_vat else None
+    vram_report = check_char_vram(assets_dir)
+    print(
+        f"[verify-characters] ktx2_textures={len(tex_paths)} "
+        f"vram={vram_report['total_mib']:.2f}/{vram_report['budget_mib']:.1f} MiB "
+        f"passed={vram_report['passed']}"
+    )
+    if not vram_report["passed"]:
+        raise RuntimeError(f"character VRAM check failed: {vram_report['errors'][:5]}")
+    return {"textures": len(tex_paths), "vat": vat_manifest is not None, "vram": vram_report}
+
+
 def compile_all(
     assets_dir: Path,
     *,
     tier: str = "2k-hero",
     fast: bool = True,
     with_decals: bool = True,
+    with_characters: bool = False,
     remove_source_pngs: bool = True,
 ) -> None:
     surfaces_dir = assets_dir / "kits/surfaces"
@@ -745,6 +847,9 @@ def compile_all(
 
     if with_decals:
         build_decals(decals_dir, zstd_level=9)
+
+    if with_characters:
+        compile_characters(assets_dir, fast=fast, rebake_vat=True)
 
     # Verify gates
     norm_report = check_normal_polarity(assets_dir)
@@ -769,13 +874,25 @@ def main() -> int:
     parser.add_argument("--tier", choices=("2k-hero", "1k"), default="2k-hero")
     parser.add_argument("--high-quality", action="store_true", help="Use slower BC7 basic profile instead of fast")
     parser.add_argument("--skip-decals", action="store_true")
+    parser.add_argument("--with-characters", action="store_true", help="Also compile character/wardrobe KTX2 arrays & VAT")
+    parser.add_argument("--characters-only", action="store_true", help="Only compile character/wardrobe KTX2 arrays & VAT")
+    parser.add_argument("--repair-foliage-water", action="store_true", help="Transcode RGBA8 vegetation KTX2s to BC7/BC5 and re-bake 1024^2 water-nor_gl.ktx2")
     parser.add_argument("--keep-pngs", action="store_true")
     args = parser.parse_args()
+    assets = args.assets.resolve()
+    if args.repair_foliage_water:
+        rep = repair_vegetation_rgba8_and_water(assets, fast=not args.high_quality)
+        print(f"[repair] updated {len(rep['encoded'])} KTX2 files: {rep['encoded']}")
+        return 0
+    if args.characters_only:
+        compile_characters(assets, fast=not args.high_quality, rebake_vat=True)
+        return 0
     compile_all(
-        args.assets.resolve(),
+        assets,
         tier=args.tier,
         fast=not args.high_quality,
         with_decals=not args.skip_decals,
+        with_characters=args.with_characters,
         remove_source_pngs=not args.keep_pngs,
     )
     return 0

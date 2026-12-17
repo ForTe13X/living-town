@@ -21,48 +21,62 @@ pub(super) struct CourtAtlas {
 
 impl CourtAtlas {
     pub(super) fn plan(world: &RegionalWorld) -> Self {
+        use rayon::prelude::*;
+        let per_settlement: Vec<Vec<PublicCourt>> = world
+            .atlas
+            .settlements()
+            .par_iter()
+            .copied()
+            .map(|anchor| {
+                let radius = match anchor.kind {
+                    SettlementKind::Metro => 1_850,
+                    SettlementKind::Regional => 460,
+                    SettlementKind::Town => 185,
+                    SettlementKind::Village => return Vec::new(),
+                };
+                let district = world.district(anchor);
+                let radius_squared = i64::from(radius).pow(2);
+                let mut local = Vec::new();
+                for block in district.blocks_near_center(radius) {
+                    let Some(court) = district.court_candidate(block) else {
+                        continue;
+                    };
+                    if distance_squared(court.id, anchor.center) > radius_squared {
+                        continue;
+                    }
+                    let lots: Vec<_> = world
+                        .lots_in(district, block, anchor, court.min, court.max)
+                        .collect();
+                    let supported = |point| {
+                        let sample = world.atlas.sample(point)?;
+                        let tile = world.compose(point, sample, None);
+                        (sample.settlement?.id == anchor.id
+                            && !sample.water
+                            && tile.walkable()
+                            && tile.feature.is_none()
+                            && matches!(tile.terrain, Terrain::Grass | Terrain::Pavement)
+                            && !lots.iter().any(|lot| lot.contains(point)))
+                        .then_some(tile)
+                    };
+                    // A through path opens onto the sidewalk in both directions
+                    // along each street. A road overlay cannot occupy either mouth.
+                    let sidewalks = court.entrances.into_iter().all(|point| {
+                        [-2, 0, 2].into_iter().all(|dy| {
+                            supported(Point::new(point.x, point.y + dy))
+                                .is_some_and(|tile| tile.terrain == Terrain::Pavement)
+                        })
+                    });
+                    if sidewalks && court.tiles().all(|(point, _)| supported(point).is_some()) {
+                        local.push(court);
+                    }
+                }
+                local
+            })
+            .collect();
         let mut atlas = Self::default();
-        for anchor in world.atlas.settlements().iter().copied() {
-            let radius = match anchor.kind {
-                SettlementKind::Metro => 1_850,
-                SettlementKind::Regional => 460,
-                SettlementKind::Town => 185,
-                SettlementKind::Village => continue,
-            };
-            let district = world.district(anchor);
-            let radius_squared = i64::from(radius).pow(2);
-            for block in district.blocks_near_center(radius) {
-                let Some(court) = district.court_candidate(block) else {
-                    continue;
-                };
-                if distance_squared(court.id, anchor.center) > radius_squared {
-                    continue;
-                }
-                let lots: Vec<_> = world
-                    .lots_in(district, block, anchor, court.min, court.max)
-                    .collect();
-                let supported = |point| {
-                    let sample = world.atlas.sample(point)?;
-                    let tile = world.compose(point, sample, None);
-                    (sample.settlement?.id == anchor.id
-                        && !sample.water
-                        && tile.walkable()
-                        && tile.feature.is_none()
-                        && matches!(tile.terrain, Terrain::Grass | Terrain::Pavement)
-                        && !lots.iter().any(|lot| lot.contains(point)))
-                    .then_some(tile)
-                };
-                // A through path opens onto the sidewalk in both directions
-                // along each street. A road overlay cannot occupy either mouth.
-                let sidewalks = court.entrances.into_iter().all(|point| {
-                    [-2, 0, 2].into_iter().all(|dy| {
-                        supported(Point::new(point.x, point.y + dy))
-                            .is_some_and(|tile| tile.terrain == Terrain::Pavement)
-                    })
-                });
-                if sidewalks && court.tiles().all(|(point, _)| supported(point).is_some()) {
-                    atlas.insert(court);
-                }
+        for courts in per_settlement {
+            for court in courts {
+                atlas.insert(court);
             }
         }
         atlas

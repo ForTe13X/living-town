@@ -1618,8 +1618,16 @@ mod tests {
             sauce: SignatureSauce::CognacPeppercornDemi,
         });
         assert_ne!(smash.display_name, alpine.display_name);
-        assert!(smash.balance_score >= 70, "smash balance: {}", smash.balance_score);
-        assert!(alpine.balance_score >= 70, "alpine balance: {}", alpine.balance_score);
+        assert!(
+            smash.balance_score >= 70,
+            "smash balance: {}",
+            smash.balance_score
+        );
+        assert!(
+            alpine.balance_score >= 70,
+            "alpine balance: {}",
+            alpine.balance_score
+        );
         assert!(alpine.suggested_menu_price_cents > smash.suggested_menu_price_cents);
         assert!(find_dish(smash.best_non_alcoholic_pairing).is_some());
         assert!(find_dish(alpine.best_cellar_pairing).is_some());

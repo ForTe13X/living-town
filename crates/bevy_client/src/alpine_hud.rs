@@ -264,7 +264,11 @@ fn setup_alpine_hud(
                 AlpineHudText::EngineeringCert,
             ));
             root.spawn((
-                hud_text("Nature Reverence & Conatus", 10.2, Color::srgb(0.96, 0.84, 0.46)),
+                hud_text(
+                    "Nature Reverence & Conatus",
+                    10.2,
+                    Color::srgb(0.96, 0.84, 0.46),
+                ),
                 AlpineHudText::ReverenceSummary,
             ));
         });

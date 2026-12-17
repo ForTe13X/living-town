@@ -42,10 +42,10 @@ impl MegaregionMasterplan {
         let residential_buildings_est = (population / 11).max(50);
 
         // Christaller / Zipf minimum economic hinterland thresholds from BUILDING_PROGRAMS:
-        let euv_min = BUILDING_PROGRAMS[19].min_region_population;   // 10,000,000
-        let aero_min = BUILDING_PROGRAMS[20].min_region_population;  // 12,000,000
-        let air_min = BUILDING_PROGRAMS[27].min_region_population;   //  2,000,000
-        let nuc_min = BUILDING_PROGRAMS[23].min_region_population;   //  3,000,000
+        let euv_min = BUILDING_PROGRAMS[19].min_region_population; // 10,000,000
+        let aero_min = BUILDING_PROGRAMS[20].min_region_population; // 12,000,000
+        let air_min = BUILDING_PROGRAMS[27].min_region_population; //  2,000,000
+        let nuc_min = BUILDING_PROGRAMS[23].min_region_population; //  3,000,000
 
         let euv_gigafabs = (population / euv_min).min(4) as u8;
         let aerospace_fals = (population / aero_min).min(2) as u8;
@@ -67,7 +67,8 @@ impl MegaregionMasterplan {
         // Size fast-start peakers to cover both N-1 + staggered nuclear refueling!
         let nuc_gen = twin_nuclear_plants as f32 * 2200.0;
         let hydro_gen = canyon_hydro_dams as f32 * 480.0;
-        let post_n1_plus_refuel = (nuc_gen - if twin_nuclear_plants > 0 { 2200.0 } else { 0.0 }).max(0.0) + hydro_gen;
+        let post_n1_plus_refuel =
+            (nuc_gen - if twin_nuclear_plants > 0 { 2200.0 } else { 0.0 }).max(0.0) + hydro_gen;
         let gap_mw = (total_peak_demand_mw * 1.15 - post_n1_plus_refuel).max(0.0);
         let fast_start_peakers = (gap_mw / 420.0).ceil().max(1.0) as u8;
 

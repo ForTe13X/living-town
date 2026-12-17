@@ -291,7 +291,8 @@ pub(super) fn populate_building(
                     Vec3::new(2.2, 0.024, 1.8),
                     rot,
                     color([0.16, 0.18, 0.21], 1.0),
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
                 output.interior_imports.push(ImportedFixture {
                     path: GYM_EQUIPMENT,
                     pose: Transform::from_translation(base).with_rotation(rot * row_flip),
@@ -308,46 +309,53 @@ pub(super) fn populate_building(
                     Vec3::new(2.5, 0.16, 1.7),
                     rot,
                     color([0.32, 0.19, 0.25], 1.0),
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
                 // Front brass-trimmed access step & side wedge monitor speakers + mic stand.
                 output.cutaway.surface_oriented_box(
                     base + rot * Vec3::new(0.0, 0.04, 0.96),
                     Vec3::new(1.4, 0.08, 0.26),
                     rot,
                     color([0.52, 0.40, 0.26], 1.0),
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
                 for sx in [-0.95_f32, 0.95_f32] {
                     output.cutaway.surface_oriented_box(
                         base + rot * Vec3::new(sx, 0.30, 0.56),
                         Vec3::new(0.36, 0.28, 0.28),
                         rot,
                         color([0.14, 0.15, 0.18], 1.0),
-                     Surface::Oak,);
+                        Surface::Oak,
+                    );
                 }
                 output.cutaway.surface_oriented_box(
                     base + rot * Vec3::new(0.0, 0.80, 0.42),
                     Vec3::new(0.03, 1.28, 0.03),
                     rot,
                     color([0.78, 0.80, 0.84], 1.0),
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
                 output.cutaway.surface_oriented_box(
                     base + rot * Vec3::new(0.0, 0.96, -0.58),
                     Vec3::new(2.15, 1.62, 0.10),
                     rot,
                     color([0.38, 0.21, 0.32], 1.0),
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
                 output.cutaway.surface_oriented_box(
                     base + rot * Vec3::new(0.0, 1.18, -0.52),
                     Vec3::new(1.28, 0.74, 0.04),
                     rot,
                     color([0.12, 0.13, 0.17], 1.0),
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
                 output.cutaway.surface_oriented_box(
                     base + rot * Vec3::new(0.0, 1.18, -0.49),
                     Vec3::new(1.18, 0.64, 0.03),
                     rot,
                     color([0.36, 0.78, 0.86], 1.0),
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
             }
             FixtureKind::BarCounter
                 if r2_venue.is_some()
@@ -544,14 +552,20 @@ pub(super) fn populate_building(
                     && !plan.props.iter().any(|p| p.point == c.point)
             })
             .collect();
-        if let Some(corner) = open_cells.iter().min_by_key(|c| (c.point.x + c.point.y, c.point.x, c.point.y)) {
+        if let Some(corner) = open_cells
+            .iter()
+            .min_by_key(|c| (c.point.x + c.point.y, c.point.x, c.point.y))
+        {
             let cbase = ground(corner.point) - origin + Vec3::Y * FLOOR;
             output.interior_imports.push(ImportedFixture {
                 path: VIGNETTE_GALLERY_FICUS,
                 pose: Transform::from_translation(cbase + Vec3::new(-0.16, 0.0, -0.16)),
             });
         }
-        if let Some(far_corner) = open_cells.iter().max_by_key(|c| (c.point.x + c.point.y, c.point.x, c.point.y)) {
+        if let Some(far_corner) = open_cells
+            .iter()
+            .max_by_key(|c| (c.point.x + c.point.y, c.point.x, c.point.y))
+        {
             let cbase = ground(far_corner.point) - origin + Vec3::Y * FLOOR;
             output.interior_imports.push(ImportedFixture {
                 path: "kits/models/houseplant-orange.glb",
@@ -662,7 +676,8 @@ pub(super) fn draw_r2_venue_cutaway_walls(
                 tile_base + Vec3::Y * 0.012,
                 Vec3::new(0.99, 0.014, 0.99),
                 color(mat_rgb, 1.0),
-             Surface::Oak,);
+                Surface::Oak,
+            );
         }
         // North far perimeter wall (full height with door opening and periodic framed windows).
         if p.y == min_y {
@@ -675,57 +690,67 @@ pub(super) fn draw_r2_venue_cutaway_walls(
                     Vec3::new(tile_base.x, base_y + 2.74, z),
                     Vec3::new(1.02, 1.00, t),
                     color(wall_rgb, 1.0),
-                 Surface::UpperLimewash,);
+                    Surface::UpperLimewash,
+                );
                 for sx in [-0.46_f32, 0.46] {
                     batch.surface_box(
                         Vec3::new(tile_base.x + sx, base_y + 1.12, z),
                         Vec3::new(0.10, 2.24, t + 0.04),
                         frame_col,
-                     Surface::Sheet,);
+                        Surface::Sheet,
+                    );
                 }
             } else if has_window {
                 batch.surface_box(
                     Vec3::new(tile_base.x, base_y + 0.52, z),
                     Vec3::new(1.02, 1.04, t),
                     color(wainscot_rgb, 1.0),
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
                 batch.surface_box(
                     Vec3::new(tile_base.x, base_y + 1.76, z),
                     Vec3::new(0.92, 1.38, t * 0.45),
                     glass_col,
-                 Surface::FacadeGlass,);
+                    Surface::FacadeGlass,
+                );
                 batch.surface_box(
                     Vec3::new(tile_base.x, base_y + 1.06, z),
                     Vec3::new(1.04, 0.09, t + 0.06),
                     frame_col,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
                 batch.surface_box(
                     Vec3::new(tile_base.x, base_y + 2.46, z),
                     Vec3::new(1.04, 0.09, t + 0.06),
                     frame_col,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
                 batch.surface_box(
                     Vec3::new(tile_base.x, base_y + 2.86, z),
                     Vec3::new(1.02, 0.76, t),
                     color(wall_rgb, 1.0),
-                 Surface::UpperLimewash,);
+                    Surface::UpperLimewash,
+                );
             } else {
                 batch.surface_box(
                     Vec3::new(tile_base.x, base_y + 0.48, z),
                     Vec3::new(1.02, 0.96, t),
                     color(wainscot_rgb, 1.0),
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
                 batch.surface_box(
                     Vec3::new(tile_base.x, base_y + 2.10, z),
                     Vec3::new(1.02, 2.28, t),
                     color(wall_rgb, 1.0),
-                 Surface::UpperLimewash,);
+                    Surface::UpperLimewash,
+                );
             }
             batch.surface_box(
                 Vec3::new(tile_base.x, base_y + h + 0.04, z),
                 Vec3::new(1.04, 0.08, t + 0.04),
                 color(cap_rgb, 1.0),
-             Surface::Oak,);
+                Surface::Oak,
+            );
             // On upper storeys, extend an opaque interior wall face downward behind the north edge
             // so sightlines down through a stairwell opening never look straight onto outdoor grass.
             if is_upper_floor && p.x <= min_x + 8 {
@@ -733,7 +758,8 @@ pub(super) fn draw_r2_venue_cutaway_walls(
                     Vec3::new(tile_base.x, base_y - h * 0.5, z),
                     Vec3::new(1.04, h, t),
                     well_wall_col,
-                 Surface::UpperLimewash,);
+                    Surface::UpperLimewash,
+                );
             }
         }
         // West far perimeter wall (full height with periodic framed windows).
@@ -745,50 +771,59 @@ pub(super) fn draw_r2_venue_cutaway_walls(
                     Vec3::new(x, base_y + 0.52, tile_base.z),
                     Vec3::new(t, 1.04, 1.02),
                     color(wainscot_rgb, 1.0),
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
                 batch.surface_box(
                     Vec3::new(x, base_y + 1.76, tile_base.z),
                     Vec3::new(t * 0.45, 1.38, 0.92),
                     glass_col,
-                 Surface::FacadeGlass,);
+                    Surface::FacadeGlass,
+                );
                 batch.surface_box(
                     Vec3::new(x, base_y + 1.06, tile_base.z),
                     Vec3::new(t + 0.06, 0.09, 1.04),
                     frame_col,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
                 batch.surface_box(
                     Vec3::new(x, base_y + 2.46, tile_base.z),
                     Vec3::new(t + 0.06, 0.09, 1.04),
                     frame_col,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
                 batch.surface_box(
                     Vec3::new(x, base_y + 2.86, tile_base.z),
                     Vec3::new(t, 0.76, 1.02),
                     color(wall_rgb, 1.0),
-                 Surface::UpperLimewash,);
+                    Surface::UpperLimewash,
+                );
             } else {
                 batch.surface_box(
                     Vec3::new(x, base_y + 0.48, tile_base.z),
                     Vec3::new(t, 0.96, 1.02),
                     color(wainscot_rgb, 1.0),
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
                 batch.surface_box(
                     Vec3::new(x, base_y + 2.10, tile_base.z),
                     Vec3::new(t, 2.28, 1.02),
                     color(wall_rgb, 1.0),
-                 Surface::UpperLimewash,);
+                    Surface::UpperLimewash,
+                );
             }
             batch.surface_box(
                 Vec3::new(x, base_y + h + 0.04, tile_base.z),
                 Vec3::new(t + 0.04, 0.08, 1.04),
                 color(cap_rgb, 1.0),
-             Surface::Oak,);
+                Surface::Oak,
+            );
             if is_upper_floor && p.y <= min_y + 5 {
                 batch.surface_box(
                     Vec3::new(x, base_y - h * 0.5, tile_base.z),
                     Vec3::new(t, h, 1.04),
                     well_wall_col,
-                 Surface::UpperLimewash,);
+                    Surface::UpperLimewash,
+                );
             }
         }
         // Low cutaway foreground rims along south and east sides.
@@ -798,7 +833,8 @@ pub(super) fn draw_r2_venue_cutaway_walls(
                 Vec3::new(tile_base.x, base_y + curb_h * 0.5, z),
                 Vec3::new(1.02, curb_h, t),
                 color(cap_rgb, 1.0),
-             Surface::Oak,);
+                Surface::Oak,
+            );
         }
         if p.x == max_x {
             let x = tile_base.x + 0.5 - t * 0.5;
@@ -806,7 +842,8 @@ pub(super) fn draw_r2_venue_cutaway_walls(
                 Vec3::new(x, base_y + curb_h * 0.5, tile_base.z),
                 Vec3::new(t, curb_h, 1.02),
                 color(cap_rgb, 1.0),
-             Surface::Oak,);
+                Surface::Oak,
+            );
         }
         // Opaque sub-floor lobby slab beneath upper-storey stairwell openings.
         if is_upper_floor && cell.kind == FloorCellKind::Opening {
@@ -814,7 +851,8 @@ pub(super) fn draw_r2_venue_cutaway_walls(
                 Vec3::new(tile_base.x, base_y - h + 0.06, tile_base.z),
                 Vec3::new(3.2, 0.14, 3.2),
                 well_floor_col,
-             Surface::Oak,);
+                Surface::Oak,
+            );
         }
     }
 }

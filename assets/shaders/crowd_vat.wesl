@@ -174,8 +174,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
 @else
     let raw_col = vec4<f32>(0.55, 0.58, 0.62, 1.0);
 
-    // Per-material micro-contrast + soft fabric grazing sheen so LOD1 VAT crowd blends
-    // seamlessly with LOD0 hero residents across midday, golden hour, and night.
+    // Per-instance deterministic PCG micro-contrast + soft fabric grazing sheen so LOD2 VAT crowd
+    // blends seamlessly with LOD0/LOD1 CC0 residents across midday, golden hour, and night.
     let luma = dot(raw_col.rgb, vec3<f32>(0.299, 0.587, 0.114));
     let ndotv = clamp(dot(pbr.N, pbr.V), 0.0, 1.0);
     let cloth_sheen = pow(1.0 - ndotv, 3.2) * 0.095;

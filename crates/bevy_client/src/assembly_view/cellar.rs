@@ -159,7 +159,8 @@ pub(crate) fn draw_parcel_foundation(
                             Vec3::new(0.20, pier_h, 0.14),
                             rotation,
                             coping_tint,
-                         Surface::Concrete,);
+                            Surface::Concrete,
+                        );
                     }
                 }
                 FoundationKind::RetainingWall => {
@@ -181,14 +182,16 @@ pub(crate) fn draw_parcel_foundation(
                         Vec3::new(1.06, 0.08, 0.28),
                         rotation,
                         coping_tint,
-                     Surface::Concrete,);
+                        Surface::Concrete,
+                    );
                     if (point.x + point.y).rem_euclid(3) == 0 {
                         batch.surface_oriented_box(
                             center + rotation * Vec3::new(0.0, bot_y + wall_h * 0.5, -0.66),
                             Vec3::new(0.22, wall_h, 0.16),
                             rotation,
                             skirt_tint,
-                         Surface::Concrete,);
+                            Surface::Concrete,
+                        );
                     }
                 }
             }
@@ -496,13 +499,15 @@ pub(super) fn section(
                     Vec3::new(1.0, height, 0.14),
                     rotation,
                     foundation,
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
                 mesh.surface_oriented_box(
                     center + rotation * Vec3::new(0.0, height, -0.43),
                     Vec3::new(1.0, 0.04, 0.18),
                     rotation,
                     color(kit.style(Role::Wall).color, 0.79),
-                 Surface::UpperLimewash,);
+                    Surface::UpperLimewash,
+                );
             }
         }
     }

@@ -192,7 +192,7 @@ pub fn setup_hud(
                 panel.spawn((label("", 13.0, INK), HudField::Status));
                 if !is_tour && !studio_walk {
                     let controls = if expedition.world.atlas().is_some() {
-                        "[WASD] Move   [E] Use   [I] Bag   [K] Talk   [J] Rest   [M] Map   [X] Speed   [Wheel] Zoom   [F8] HUD"
+                        "[WASD] Move   [E] Use   [I] Bag   [K] Talk   [J] Rest   [M] Map   [V] ISO/ArchViz   [X] Speed   [Wheel] Zoom   [F8] HUD"
                     } else {
                         "[WASD] Move   [E] Use   [I] Bag   [M] Overview   [Wheel] Zoom   [F5/F9] Save/Load   [F8] HUD"
                     };

@@ -7,6 +7,7 @@ pub mod relations;
 pub mod spatial;
 
 use crate::needs::{ConditionFlags, NeedsPacked};
+use crate::resident_dna::ResidentDNA;
 use crate::stock::{ItemKind, ItemStack};
 use relations::RelationMap;
 use rustc_hash::FxHashMap;
@@ -207,6 +208,8 @@ pub struct AgentStore {
     pub(crate) work_orders: FxHashMap<AgentId, WorkOrder>,
     pub(crate) memories: FxHashMap<AgentId, SmallVec<[AgentMemory; 4]>>,
     pub(crate) relations: FxHashMap<AgentId, RelationMap>,
+    pub(crate) dnas: FxHashMap<AgentId, ResidentDNA>,
+    pub(crate) restored_stable_dnas: BTreeMap<u64, ResidentDNA>,
 }
 
 impl AgentStore {
@@ -230,6 +233,8 @@ impl AgentStore {
             work_orders: FxHashMap::default(),
             memories: FxHashMap::default(),
             relations: FxHashMap::default(),
+            dnas: FxHashMap::default(),
+            restored_stable_dnas: BTreeMap::new(),
         }
     }
 
@@ -296,6 +301,9 @@ impl AgentStore {
         self.active_count += 1;
         if warm.stable_id != 0 {
             self.stable_to_slot.insert(warm.stable_id, id);
+            if let Some(dna) = self.restored_stable_dnas.get(&warm.stable_id).copied() {
+                self.dnas.insert(id, dna);
+            }
         }
         Ok(id)
     }
@@ -344,6 +352,9 @@ impl AgentStore {
         let id = AgentId(slot);
         if warm.stable_id != 0 {
             self.stable_to_slot.insert(warm.stable_id, id);
+            if let Some(dna) = self.restored_stable_dnas.get(&warm.stable_id).copied() {
+                self.dnas.insert(id, dna);
+            }
         }
         Ok(id)
     }
@@ -404,6 +415,9 @@ impl AgentStore {
                 }
                 if let Some(r) = self.relations.remove(&AgentId(0)) {
                     self.relations.insert(new_id, r);
+                }
+                if let Some(dna) = self.dnas.remove(&AgentId(0)) {
+                    self.dnas.insert(new_id, dna);
                 }
             }
         } else {
@@ -510,6 +524,7 @@ impl AgentStore {
         self.work_orders.remove(&id);
         self.memories.remove(&id);
         self.relations.remove(&id);
+        self.dnas.remove(&id);
         self.free_slots.push(id.0);
         self.active_count = self.active_count.saturating_sub(1);
         true
@@ -618,6 +633,80 @@ impl AgentStore {
 
     pub fn relations_of(&self, id: AgentId) -> Option<&RelationMap> {
         self.relations.get(&id)
+    }
+
+    pub fn dna_of(&self, id: AgentId) -> Option<ResidentDNA> {
+        if !self.is_alive(id) {
+            return None;
+        }
+        self.dnas.get(&id).copied()
+    }
+
+    pub fn set_dna(&mut self, id: AgentId, dna: ResidentDNA) {
+        if !self.is_alive(id) {
+            return;
+        }
+        if let Some(warm) = self.get_warm(id)
+            && warm.stable_id != 0
+        {
+            self.restored_stable_dnas.insert(warm.stable_id, dna);
+        }
+        self.dnas.insert(id, dna);
+    }
+
+    pub fn dna_for_stable_id(&self, stable_id: u64) -> Option<ResidentDNA> {
+        if let Some(id) = self.slot_for_stable_id(stable_id)
+            && let Some(dna) = self.dnas.get(&id).copied()
+        {
+            return Some(dna);
+        }
+        self.restored_stable_dnas.get(&stable_id).copied()
+    }
+
+    pub fn dna_or_derive(&self, id: AgentId) -> Option<ResidentDNA> {
+        let warm = self.get_warm(id)?;
+        if let Some(dna) = self.dnas.get(&id).copied() {
+            return Some(dna);
+        }
+        if warm.stable_id != 0
+            && let Some(dna) = self.restored_stable_dnas.get(&warm.stable_id).copied()
+        {
+            return Some(dna);
+        }
+        let temp = match warm.temperament {
+            1 => crate::inhabitants::Temperament::Industrious,
+            2 => crate::inhabitants::Temperament::Easygoing,
+            _ => crate::inhabitants::Temperament::Steady,
+        };
+        Some(ResidentDNA::from_stable_id(
+            warm.stable_id.max(u64::from(id.0) + 1),
+            warm.age_years,
+            temp,
+        ))
+    }
+
+    pub fn saved_dnas(&self) -> Vec<(u64, ResidentDNA)> {
+        let mut merged: BTreeMap<u64, ResidentDNA> = self.restored_stable_dnas.clone();
+        for (&id, &dna) in &self.dnas {
+            if let Some(w) = self.get_warm(id)
+                && w.stable_id != 0
+            {
+                merged.insert(w.stable_id, dna);
+            }
+        }
+        merged.into_iter().collect()
+    }
+
+    pub(crate) fn restore_stable_dnas(&mut self, entries: Vec<(u64, ResidentDNA)>) {
+        self.restored_stable_dnas.clear();
+        for (stable_id, dna) in entries {
+            if stable_id != 0 {
+                self.restored_stable_dnas.insert(stable_id, dna);
+                if let Some(id) = self.slot_for_stable_id(stable_id) {
+                    self.dnas.insert(id, dna);
+                }
+            }
+        }
     }
 
     pub fn bag_of(&self, id: AgentId) -> &[ItemStack] {
@@ -763,6 +852,10 @@ impl AgentStore {
                 .values()
                 .map(RelationMap::memory_bytes)
                 .sum::<usize>();
+        let cold_dnas = self.dnas.capacity()
+            * (std::mem::size_of::<AgentId>() + std::mem::size_of::<ResidentDNA>() + 1)
+            + self.restored_stable_dnas.len()
+                * (std::mem::size_of::<u64>() + std::mem::size_of::<ResidentDNA>());
         hot + warm
             + free
             + stable_map
@@ -772,6 +865,7 @@ impl AgentStore {
             + cold_orders
             + cold_memories
             + cold_relations
+            + cold_dnas
     }
 }
 

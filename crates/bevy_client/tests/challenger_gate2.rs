@@ -277,3 +277,226 @@ fn gate2_repair_round1_r2_venues_on_seed_573114_and_ferry_glb_symmetry() {
         "expected Y-up hull+cabin bounds"
     );
 }
+
+#[test]
+fn gate2_lisp_film_adversarial_depth_size_16_forbidden_and_fps_drift() {
+    use bevy_client::lisp_film::{
+        FORBIDDEN, MAX_LISP_DEPTH, MAX_LISP_SPEC_BYTES, audit_lisp_sandbox, eval_shot_camera,
+        load_film_spec,
+    };
+
+    assert_eq!(FORBIDDEN.len(), 16);
+    let (blocked, total) = audit_lisp_sandbox();
+    assert_eq!((blocked, total), (8, 8));
+
+    // 1. Exact depth boundary: 24 accepted, 25 rejected
+    let valid_shot = r#"(shot 1 "s" 0 24 35 35 0 0 1.6 5 0 1.6 5 0 1.2 0 0 1.2 0 0 0 0.016)"#;
+    let d24 = format!(
+        "(defrender {}1{} (total-frames 24))\n(defshots {valid_shot})",
+        "(".repeat(23),
+        ")".repeat(23)
+    );
+    // Top-level (defrender ...) is depth 0 -> child list depth 1 -> 23 more '(' reaches depth 24.
+    assert!(
+        load_film_spec(&d24).is_ok(),
+        "depth == {MAX_LISP_DEPTH} should be allowed"
+    );
+    let d25 = format!(
+        "{}1{}",
+        "(".repeat(MAX_LISP_DEPTH + 1),
+        ")".repeat(MAX_LISP_DEPTH + 1)
+    );
+    assert!(
+        load_film_spec(&d25).is_err(),
+        "depth > {MAX_LISP_DEPTH} must be rejected"
+    );
+
+    // 2. Exact size boundary: 65,536 bytes accepted, 65,537 bytes rejected
+    let base_spec = format!("(defrender (fps 24) (total-frames 24))\n(defshots {valid_shot})\n");
+    assert!(base_spec.len() < MAX_LISP_SPEC_BYTES);
+    let exact_64k = format!(
+        "{base_spec}{}",
+        " ".repeat(MAX_LISP_SPEC_BYTES - base_spec.len())
+    );
+    assert_eq!(exact_64k.len(), MAX_LISP_SPEC_BYTES);
+    assert!(load_film_spec(&exact_64k).is_ok());
+    let over_64k = format!("{exact_64k} ");
+    assert_eq!(over_64k.len(), MAX_LISP_SPEC_BYTES + 1);
+    assert!(load_film_spec(&over_64k).is_err());
+
+    // 3. All 16 forbidden ops (top-level, nested, colon-prefixed, uppercase)
+    for &op in FORBIDDEN {
+        for payload in [
+            format!("({op} \"arg\")"),
+            format!("(defrender ({op} 1))"),
+            format!("(defrender ({op}:call 1))"),
+            format!("(defrender ({} 1))", op.to_ascii_uppercase()),
+        ] {
+            assert!(
+                load_film_spec(&payload).is_err(),
+                "forbidden op '{op}' slipped through payload: {payload}"
+            );
+        }
+    }
+
+    // 4. Non-24fps specs & cut-budget drift checks
+    for fps in [12u32, 25, 30, 60] {
+        let spec_src = format!(
+            "(defrender (fps {fps}) (total-frames 48))\n(defshots (shot 1 \"A\" 0 24 35 50 0 0 1 5 0 1 5 0 1 0 0 1 0 0 0 0.02) (shot 2 \"B\" 24 48 50 35 0 0 1 5 0 1 5 0 1 0 0 1 0 0 0 0.02))"
+        );
+        let spec = load_film_spec(&spec_src).expect("non-24fps valid spec");
+        assert_eq!(spec.fps, fps);
+        let c = eval_shot_camera(&spec, 24);
+        assert_eq!(c.shot_id, 2);
+        assert_eq!(c.local_s, 0.0);
+        let c_last = eval_shot_camera(&spec, 47);
+        assert!((c_last.local_u - 1.0).abs() < 1e-5);
+    }
+    // Non-integer fps (23.976) must not silently truncate to 23 (causing 1s drift every 24s)
+    let frac_fps_spec = load_film_spec(
+        "(defrender (fps 23.976) (total-frames 24))\n(defshots (shot 1 \"A\" 0 24 35 35 0 0 1 5 0 1 5 0 1 0 0 1 0 0 0 0.02))",
+    );
+    if let Ok(spec) = frac_fps_spec {
+        assert_ne!(
+            spec.fps, 23,
+            "fractional fps 23.976 silently truncated to 23"
+        );
+    }
+    // Total-frames gap/overlap/mismatch must error
+    assert!(
+        load_film_spec("(defrender (total-frames 48))\n(defshots (shot 1 \"A\" 0 25 35 35 0 0 1 5 0 1 5 0 1 0 0 1 0 0 0 0.02) (shot 2 \"B\" 24 48 35 35 0 0 1 5 0 1 5 0 1 0 0 1 0 0 0 0.02))").is_err()
+    );
+}
+
+#[test]
+fn gate2_rgba_pack_avx2_lengths_0_to_67_misaligned_and_odd_tails() {
+    #[cfg(all(target_arch = "x86_64", has_avx2_asm))]
+    {
+        unsafe extern "C" {
+            fn whiteout_avx2_rgba_to_rgb24(src: *const u8, dst: *mut u8, num_pixels: u64);
+            fn whiteout_avx2_version() -> i32;
+        }
+        if std::arch::is_x86_feature_detected!("avx2") {
+            assert_eq!(unsafe { whiteout_avx2_version() }, 20261214);
+            for num_pixels in 0..=67usize {
+                for src_off in 0..4usize {
+                    for dst_off in 0..4usize {
+                        let mut src_buf = vec![0x77u8; src_off + num_pixels * 4 + 32];
+                        let mut expected = vec![0u8; num_pixels * 3];
+                        for p in 0..num_pixels {
+                            let r = ((p * 37 + num_pixels * 3 + 11) & 0xff) as u8;
+                            let g = ((p * 59 + src_off * 17 + 23) & 0xff) as u8;
+                            let b = ((p * 83 + dst_off * 29 + 41) & 0xff) as u8;
+                            let a = ((p * 13) & 0xff) as u8;
+                            let sb = src_off + p * 4;
+                            src_buf[sb] = r;
+                            src_buf[sb + 1] = g;
+                            src_buf[sb + 2] = b;
+                            src_buf[sb + 3] = a;
+                            let db = p * 3;
+                            expected[db] = r;
+                            expected[db + 1] = g;
+                            expected[db + 2] = b;
+                        }
+                        let guard_pre = 16usize;
+                        let guard_post = 16usize;
+                        let mut dst_buf =
+                            vec![0x5Au8; dst_off + guard_pre + num_pixels * 3 + guard_post];
+                        dst_buf[..dst_off + guard_pre].fill(0xA5);
+
+                        unsafe {
+                            whiteout_avx2_rgba_to_rgb24(
+                                src_buf.as_ptr().add(src_off),
+                                dst_buf.as_mut_ptr().add(dst_off + guard_pre),
+                                num_pixels as u64,
+                            );
+                        }
+                        assert!(
+                            dst_buf[..dst_off + guard_pre].iter().all(|&b| b == 0xA5),
+                            "AVX2 underflow write at n={num_pixels}, src_off={src_off}, dst_off={dst_off}"
+                        );
+                        assert!(
+                            dst_buf[dst_off + guard_pre + num_pixels * 3..]
+                                .iter()
+                                .all(|&b| b == 0x5A),
+                            "AVX2 overflow write at n={num_pixels}, src_off={src_off}, dst_off={dst_off}"
+                        );
+                        let actual =
+                            &dst_buf[dst_off + guard_pre..dst_off + guard_pre + num_pixels * 3];
+                        assert_eq!(
+                            actual,
+                            expected.as_slice(),
+                            "AVX2 mismatch at n={num_pixels}, src_off={src_off}, dst_off={dst_off}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn gate2_v16_audit_json_and_mp4_48khz_stereo_96_frames_integrity() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let v16_dir = manifest_dir
+        .join("..")
+        .join("..")
+        .join("..")
+        .join("local")
+        .join("research")
+        .join("sota_cinematic_zeroclip_v15");
+    let audit_path = v16_dir.join("v16_cinematic_zeroclip_audit.json");
+    let mp4_path = v16_dir.join("v16_rohmer_cinematic_chair_pullback_zeroclip_4s_1080p24.mp4");
+
+    let audit_raw =
+        std::fs::read_to_string(&audit_path).expect("read v16_cinematic_zeroclip_audit.json");
+    let audit: serde_json::Value = serde_json::from_str(&audit_raw).expect("parse v16 audit JSON");
+    let rohmer = &audit["rohmer_v16"];
+    assert_eq!(rohmer["n_frames"].as_u64(), Some(96));
+    assert_eq!(rohmer["trousers_vs_tablecloth_sum_tris"].as_u64(), Some(0));
+    assert_eq!(rohmer["shoes_vs_chair_sum_tris"].as_u64(), Some(0));
+    assert_eq!(rohmer["trousers_vs_chair_sum_tris"].as_u64(), Some(0));
+    for f_key in ["frame190_audit", "frame228_audit", "frame366_audit"] {
+        assert_eq!(rohmer[f_key]["ov_trousers_table"].as_u64(), Some(0));
+        assert_eq!(rohmer[f_key]["ov_shoes_chair"].as_u64(), Some(0));
+        assert_eq!(rohmer[f_key]["ov_trousers_chair"].as_u64(), Some(0));
+    }
+    let ccd = &rohmer["whole_scene_ccd"];
+    assert_eq!(ccd["frames_checked"].as_u64(), Some(95));
+    assert_eq!(ccd["substeps"].as_u64(), Some(4));
+    assert_eq!(ccd["table_ccd_tunnels"].as_u64(), Some(0));
+    assert_eq!(ccd["chair_legs_stretcher_ccd_tunnels"].as_u64(), Some(0));
+    assert_eq!(ccd["passed_whole_scene_ccd"].as_bool(), Some(true));
+
+    assert!(
+        mp4_path.is_file(),
+        "missing v16 MP4 at {}",
+        mp4_path.display()
+    );
+    if let Ok(out) = std::process::Command::new("ffprobe")
+        .args(["-v", "quiet", "-print_format", "json", "-show_streams"])
+        .arg(&mp4_path)
+        .output()
+        && out.status.success()
+    {
+        let probe: serde_json::Value =
+            serde_json::from_slice(&out.stdout).expect("parse ffprobe JSON");
+        let streams = probe["streams"].as_array().expect("streams array");
+        let v = streams
+            .iter()
+            .find(|s| s["codec_type"] == "video")
+            .expect("video stream");
+        assert_eq!(v["nb_frames"].as_str(), Some("96"));
+        assert_eq!(v["r_frame_rate"].as_str(), Some("24/1"));
+        assert_eq!(v["width"].as_u64(), Some(1920));
+        assert_eq!(v["height"].as_u64(), Some(1080));
+
+        let a = streams
+            .iter()
+            .find(|s| s["codec_type"] == "audio")
+            .expect("audio stream");
+        assert_eq!(a["sample_rate"].as_str(), Some("48000"));
+        assert_eq!(a["channels"].as_u64(), Some(2));
+        assert_eq!(a["channel_layout"].as_str(), Some("stereo"));
+    }
+}

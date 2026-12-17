@@ -434,7 +434,8 @@ impl Joinery {
             Vec3::from_array(size),
             self.frame,
             tint,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
 
     fn glazing(self, mesh: &mut Batch, left: f32, right: f32, bottom: f32, top: f32, z: f32) {
@@ -625,7 +626,8 @@ impl Joinery {
             Vec3::new(0.036, axis.length(), 0.029),
             self.frame * Quat::from_rotation_arc(Vec3::Y, axis.normalize()),
             tint,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
 
     fn tube(self, mesh: &mut Batch, from: Vec3, to: Vec3, radius: f32, tint: Tint) {

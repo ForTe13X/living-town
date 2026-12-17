@@ -47,6 +47,15 @@ pub struct CitadelPlan {
     pub suite_floor_y: f32,
     /// Full Stormveil 12-zone / 16-edge interlocking 3D spatial graph.
     pub graph: SpatialGraph,
+    /// Compile-time physics-oracle structural BVH, SIA-261 roof truss & 6-DoF scree verdict.
+    pub oracle: crate::site_oracle::CitadelOracleVerdict,
+}
+
+impl CitadelPlan {
+    /// Re-run or inspect the compile-time physics-oracle validation for this citadel.
+    pub fn validate_site_oracle(&self) -> Result<(), String> {
+        self.oracle.validate()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -91,8 +100,7 @@ pub struct CastleHotelStageSpec {
 /// Complete 14-stage continuous vacation itinerary (Day 1 `09:00` → Day 2 `10:30`).
 pub const fn castle_hotel_holiday_stages() -> [CastleHotelStageSpec; 14] {
     use crate::interior_program::space_traits as st;
-    const INDOOR: u64 =
-        st::OVERHEAD_SHELTER | st::ENCLOSED_INDOOR | st::POWERED | st::WATER_ACTIVE;
+    const INDOOR: u64 = st::OVERHEAD_SHELTER | st::ENCLOSED_INDOOR | st::POWERED | st::WATER_ACTIVE;
     const OBJ_PLATED: u64 = 1 << 2;
     const OBJ_HOT_BEV: u64 = 1 << 4;
     const OBJ_CARRY_BAG: u64 = 1 << 8;
@@ -122,7 +130,10 @@ pub const fn castle_hotel_holiday_stages() -> [CastleHotelStageSpec; 14] {
             action: "CommuteTravel",
             location: "regional_highway",
             temp_c_tenths: 140,
-            space_traits: st::VEHICLE_CABIN | st::OVERHEAD_SHELTER | st::ENCLOSED_INDOOR | st::SEAT_SUPPORT,
+            space_traits: st::VEHICLE_CABIN
+                | st::OVERHEAD_SHELTER
+                | st::ENCLOSED_INDOOR
+                | st::SEAT_SUPPORT,
             object_traits: 0,
             vehicle: VehicleHolidayState::DrivingHighway,
             luggage: LuggageState::StowedInCarTrunk,
@@ -137,7 +148,12 @@ pub const fn castle_hotel_holiday_stages() -> [CastleHotelStageSpec; 14] {
             action: "UseToilet",
             location: "valley_rest_stop",
             temp_c_tenths: 20,
-            space_traits: INDOOR | st::PUBLIC_ZONE | st::PRIVATE_ENCLOSURE | st::EXCLUSIVE_SLOT | st::PLUMBING_TOILET | st::PLUMBING_BASIN,
+            space_traits: INDOOR
+                | st::PUBLIC_ZONE
+                | st::PRIVATE_ENCLOSURE
+                | st::EXCLUSIVE_SLOT
+                | st::PLUMBING_TOILET
+                | st::PLUMBING_BASIN,
             object_traits: 0,
             vehicle: VehicleHolidayState::RestStopBay,
             luggage: LuggageState::StowedInCarTrunk,
@@ -152,7 +168,10 @@ pub const fn castle_hotel_holiday_stages() -> [CastleHotelStageSpec; 14] {
             action: "Idle",
             location: "castle_motor_court",
             temp_c_tenths: -60,
-            space_traits: st::OVERHEAD_SHELTER | st::PUBLIC_ZONE | st::VALET_ARRIVAL | st::FORMAL_VENUE,
+            space_traits: st::OVERHEAD_SHELTER
+                | st::PUBLIC_ZONE
+                | st::VALET_ARRIVAL
+                | st::FORMAL_VENUE,
             object_traits: 0,
             vehicle: VehicleHolidayState::PorteCochereDropoff,
             luggage: LuggageState::OnBellCart,
@@ -182,7 +201,12 @@ pub const fn castle_hotel_holiday_stages() -> [CastleHotelStageSpec; 14] {
             action: "ChangeClothes",
             location: "castle_tower_suite",
             temp_c_tenths: 215,
-            space_traits: INDOOR | st::HOME_DWELLING | st::PRIVATE_ENCLOSURE | st::GARMENT_STORAGE | st::SUPINE_SUPPORT | st::PLUMBING_BASIN,
+            space_traits: INDOOR
+                | st::HOME_DWELLING
+                | st::PRIVATE_ENCLOSURE
+                | st::GARMENT_STORAGE
+                | st::SUPINE_SUPPORT
+                | st::PLUMBING_BASIN,
             object_traits: 0,
             vehicle: VehicleHolidayState::ValetParkingBay,
             luggage: LuggageState::UnpackedInSuiteWardrobe,
@@ -197,7 +221,12 @@ pub const fn castle_hotel_holiday_stages() -> [CastleHotelStageSpec; 14] {
             action: "EatMeal",
             location: "castle_mezzanine_library",
             temp_c_tenths: 210,
-            space_traits: INDOOR | st::PUBLIC_ZONE | st::QUIET_NORM | st::SEAT_SUPPORT | st::TABLE_SUPPORT | st::THIRD_PLACE,
+            space_traits: INDOOR
+                | st::PUBLIC_ZONE
+                | st::QUIET_NORM
+                | st::SEAT_SUPPORT
+                | st::TABLE_SUPPORT
+                | st::THIRD_PLACE,
             object_traits: OBJ_PLATED | OBJ_HOT_BEV,
             vehicle: VehicleHolidayState::ValetParkingBay,
             luggage: LuggageState::UnpackedInSuiteWardrobe,
@@ -212,7 +241,12 @@ pub const fn castle_hotel_holiday_stages() -> [CastleHotelStageSpec; 14] {
             action: "TakeShower",
             location: "castle_undercroft_spa",
             temp_c_tenths: 280,
-            space_traits: INDOOR | st::POOL_SPA | st::PLUMBING_HYGIENE | st::PRIVATE_ENCLOSURE | st::EXCLUSIVE_SLOT | st::GARMENT_STORAGE,
+            space_traits: INDOOR
+                | st::POOL_SPA
+                | st::PLUMBING_HYGIENE
+                | st::PRIVATE_ENCLOSURE
+                | st::EXCLUSIVE_SLOT
+                | st::GARMENT_STORAGE,
             object_traits: OBJ_HYGIENE,
             vehicle: VehicleHolidayState::ValetParkingBay,
             luggage: LuggageState::UnpackedInSuiteWardrobe,
@@ -227,7 +261,11 @@ pub const fn castle_hotel_holiday_stages() -> [CastleHotelStageSpec; 14] {
             action: "ChangeClothes",
             location: "castle_tower_suite",
             temp_c_tenths: 215,
-            space_traits: INDOOR | st::HOME_DWELLING | st::PRIVATE_ENCLOSURE | st::GARMENT_STORAGE | st::PLUMBING_BASIN,
+            space_traits: INDOOR
+                | st::HOME_DWELLING
+                | st::PRIVATE_ENCLOSURE
+                | st::GARMENT_STORAGE
+                | st::PLUMBING_BASIN,
             object_traits: 0,
             vehicle: VehicleHolidayState::ValetParkingBay,
             luggage: LuggageState::UnpackedInSuiteWardrobe,
@@ -242,7 +280,13 @@ pub const fn castle_hotel_holiday_stages() -> [CastleHotelStageSpec; 14] {
             action: "EatMeal",
             location: "castle_great_hall_banquet",
             temp_c_tenths: 215,
-            space_traits: INDOOR | st::FORMAL_VENUE | st::CO_DINING | st::DRESS_SMART | st::SEAT_SUPPORT | st::TABLE_SUPPORT | st::COOKING_HEAT,
+            space_traits: INDOOR
+                | st::FORMAL_VENUE
+                | st::CO_DINING
+                | st::DRESS_SMART
+                | st::SEAT_SUPPORT
+                | st::TABLE_SUPPORT
+                | st::COOKING_HEAT,
             object_traits: OBJ_PLATED | OBJ_HOT_BEV,
             vehicle: VehicleHolidayState::ValetParkingBay,
             luggage: LuggageState::UnpackedInSuiteWardrobe,
@@ -257,7 +301,12 @@ pub const fn castle_hotel_holiday_stages() -> [CastleHotelStageSpec; 14] {
             action: "LeisureActivity",
             location: "castle_hearth_and_rampart",
             temp_c_tenths: -90,
-            space_traits: st::PUBLIC_ZONE | st::LIVE_MUSIC | st::STAGE_VIEW | st::OUTDOOR_PATIO | st::SEAT_SUPPORT | st::THIRD_PLACE,
+            space_traits: st::PUBLIC_ZONE
+                | st::LIVE_MUSIC
+                | st::STAGE_VIEW
+                | st::OUTDOOR_PATIO
+                | st::SEAT_SUPPORT
+                | st::THIRD_PLACE,
             object_traits: 0,
             vehicle: VehicleHolidayState::ValetParkingBay,
             luggage: LuggageState::UnpackedInSuiteWardrobe,
@@ -272,7 +321,12 @@ pub const fn castle_hotel_holiday_stages() -> [CastleHotelStageSpec; 14] {
             action: "Sleep",
             location: "castle_tower_suite",
             temp_c_tenths: 195,
-            space_traits: INDOOR | st::HOME_DWELLING | st::PRIVATE_ENCLOSURE | st::SUPINE_SUPPORT | st::QUIET_RESIDENTIAL | st::GARMENT_STORAGE,
+            space_traits: INDOOR
+                | st::HOME_DWELLING
+                | st::PRIVATE_ENCLOSURE
+                | st::SUPINE_SUPPORT
+                | st::QUIET_RESIDENTIAL
+                | st::GARMENT_STORAGE,
             object_traits: 0,
             vehicle: VehicleHolidayState::ValetParkingBay,
             luggage: LuggageState::UnpackedInSuiteWardrobe,
@@ -287,7 +341,12 @@ pub const fn castle_hotel_holiday_stages() -> [CastleHotelStageSpec; 14] {
             action: "EatMeal",
             location: "castle_hall_and_bailey",
             temp_c_tenths: 205,
-            space_traits: INDOOR | st::PUBLIC_ZONE | st::CO_DINING | st::SEAT_SUPPORT | st::TABLE_SUPPORT | st::COOKING_HEAT,
+            space_traits: INDOOR
+                | st::PUBLIC_ZONE
+                | st::CO_DINING
+                | st::SEAT_SUPPORT
+                | st::TABLE_SUPPORT
+                | st::COOKING_HEAT,
             object_traits: OBJ_PLATED | OBJ_HOT_BEV | OBJ_CARRY_BAG,
             vehicle: VehicleHolidayState::ValetParkingBay,
             luggage: LuggageState::UnpackedInSuiteWardrobe,
@@ -302,7 +361,11 @@ pub const fn castle_hotel_holiday_stages() -> [CastleHotelStageSpec; 14] {
             action: "CommuteTravel",
             location: "castle_motor_court_to_home",
             temp_c_tenths: -40,
-            space_traits: st::VEHICLE_CABIN | st::OVERHEAD_SHELTER | st::ENCLOSED_INDOOR | st::SEAT_SUPPORT | st::VALET_ARRIVAL,
+            space_traits: st::VEHICLE_CABIN
+                | st::OVERHEAD_SHELTER
+                | st::ENCLOSED_INDOOR
+                | st::SEAT_SUPPORT
+                | st::VALET_ARRIVAL,
             object_traits: 0,
             vehicle: VehicleHolidayState::DrivingHome,
             luggage: LuggageState::RepackedWithSouvenir,
@@ -558,7 +621,7 @@ pub fn peak_castle_for_seed(seed: u64) -> CitadelPlan {
         },
     ];
 
-    CitadelPlan {
+    let mut plan = CitadelPlan {
         seed,
         anchor: peak,
         owner_chunk: peak.chunk(),
@@ -574,7 +637,57 @@ pub fn peak_castle_for_seed(seed: u64) -> CitadelPlan {
         spa_floor_y: base_y - 4.5,
         suite_floor_y: hall_y + 11.5,
         graph: SpatialGraph { zones, edges },
-    }
+        oracle: crate::site_oracle::CitadelOracleVerdict {
+            anchor: peak,
+            bvh_part_count: 0,
+            structural_overlaps: Vec::new(),
+            alpine_roof_truss: crate::physics_oracle::StructuralTrussVerdict {
+                structure_name: "pending",
+                passed: false,
+                max_deflection_mm: 0.0,
+                max_stress_ratio: 0.0,
+                factor_of_safety: 0.0,
+                limit_deflection_mm: 0.0,
+                member_count: 0,
+            },
+            great_hall_vault: crate::physics_oracle::StructuralTrussVerdict {
+                structure_name: "pending",
+                passed: false,
+                max_deflection_mm: 0.0,
+                max_stress_ratio: 0.0,
+                factor_of_safety: 0.0,
+                limit_deflection_mm: 0.0,
+                member_count: 0,
+            },
+            barbican_bridge_truss: crate::physics_oracle::StructuralTrussVerdict {
+                structure_name: "pending",
+                passed: false,
+                max_deflection_mm: 0.0,
+                max_stress_ratio: 0.0,
+                factor_of_safety: 0.0,
+                limit_deflection_mm: 0.0,
+                member_count: 0,
+            },
+            slope_scree: crate::site_oracle::SettledSlopeSite {
+                site_label: "pending",
+                anchor: peak,
+                chunk: peak.chunk(),
+                poses: Vec::new(),
+                audit: crate::physics_oracle::SettlingAudit {
+                    prop_count: 0,
+                    remaining_overlaps: 0,
+                    max_ground_clip_mm: 0.0,
+                    max_ground_gap_mm: 0.0,
+                    mean_slope_tilt_deg: 0.0,
+                    determinism_hash64: 0,
+                },
+            },
+            blake3_digest: [0u8; 32],
+            passed: false,
+        },
+    };
+    plan.oracle = crate::site_oracle::compile_and_validate_citadel(&plan);
+    plan
 }
 
 #[cfg(test)]
@@ -619,5 +732,15 @@ mod tests {
             "One-Way Barred Gate must unlock from Undercroft side"
         );
         assert_eq!(reached.len(), 12, "all 12 fortress zones must be reachable");
+
+        assert!(
+            plan.validate_site_oracle().is_ok(),
+            "citadel site oracle failed: {:?}",
+            plan.oracle
+        );
+        assert_eq!(plan.oracle.structural_overlaps.len(), 0);
+        assert!(plan.oracle.alpine_roof_truss.factor_of_safety >= 2.0);
+        assert!(plan.oracle.great_hall_vault.factor_of_safety >= 1.45);
+        assert!(plan.oracle.slope_scree.audit.max_ground_clip_mm < 2.0);
     }
 }

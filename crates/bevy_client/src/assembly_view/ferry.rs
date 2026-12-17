@@ -1,8 +1,8 @@
 //! Waterway ferry, timber pier berth, and enclosed cabin cutaway projection.
 #![warn(clippy::unwrap_used)]
 
-use super::{Surface, 
-    Batch, VehicleCutawayLight, VehicleCutawayRoof, ViewAssets, color,
+use super::{
+    Batch, Surface, VehicleCutawayLight, VehicleCutawayRoof, ViewAssets, color,
     compound_grocery::grocery_clerk::{Clerk, ClerkLoad, ClerkMotion},
     ground, terrain_y,
 };
@@ -122,7 +122,8 @@ fn spawn_pier(
             Vec3::new(2.4, 0.16, 12.4),
             rot,
             deck_tint,
-         Surface::Oak,);
+            Surface::Oak,
+        );
         for side in [-1.0_f32, 1.0] {
             for along in [-5.4_f32, -1.8, 1.8, 5.4] {
                 batch.surface_oriented_box(
@@ -130,7 +131,8 @@ fn spawn_pier(
                     Vec3::new(0.24, 1.65, 0.24),
                     rot,
                     post_tint,
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
             }
         }
     };

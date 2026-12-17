@@ -452,7 +452,8 @@ impl StoreyGeometry {
                                 ground(p) + translation + Vec3::Y * height,
                                 Vec3::new(1., 0.16, 1.),
                                 roof,
-                             Surface::Slate,);
+                                Surface::Slate,
+                            );
                         }
                     }
                     let mut section = floor.clone();
@@ -1021,7 +1022,8 @@ fn assemble_support(
                 Vec3::new(1.0, height, 0.12),
                 rotation,
                 facade.accent,
-             Surface::Oak,);
+                Surface::Oak,
+            );
         }
     }
 }
@@ -1321,21 +1323,30 @@ fn opening_guard(
             Vec3::new(1.01, 0.065, 0.07),
             rotation,
             tint,
-         Surface::Oak,);
+            Surface::Oak,
+        );
         mesh.surface_oriented_box(
             rail(0.0, 0.33),
             Vec3::new(1.0, 0.036, 0.045),
             rotation,
             tint,
-         Surface::Oak,);
-        mesh.surface_oriented_box(rail(0.5, 0.34), Vec3::new(0.07, 0.68, 0.07), rotation, tint, Surface::Oak);
+            Surface::Oak,
+        );
+        mesh.surface_oriented_box(
+            rail(0.5, 0.34),
+            Vec3::new(0.07, 0.68, 0.07),
+            rotation,
+            tint,
+            Surface::Oak,
+        );
         if floor.cell(Point::new(hole.x + dy, hole.y - dx)) != Some(FloorCellKind::Opening) {
             mesh.surface_oriented_box(
                 rail(-0.5, 0.34),
                 Vec3::new(0.07, 0.68, 0.07),
                 rotation,
                 tint,
-             Surface::Oak,);
+                Surface::Oak,
+            );
         }
     }
 }
@@ -1373,7 +1384,12 @@ pub(super) fn outside_flight(
             rail_segment(mesh, a + Vec3::Y * 0.98, b + Vec3::Y * 0.98, 0.061, safety);
             for i in 0..=15 {
                 let q = a.lerp(b, i as f32 / 15.);
-                mesh.surface_box(q + Vec3::Y * 0.49, Vec3::new(0.036, 0.98, 0.036), steel, Surface::Sheet);
+                mesh.surface_box(
+                    q + Vec3::Y * 0.49,
+                    Vec3::new(0.036, 0.98, 0.036),
+                    steel,
+                    Surface::Sheet,
+                );
             }
         }
         let count = flight.treads.len() * TREADS_PER_TILE;
@@ -1388,7 +1404,8 @@ pub(super) fn outside_flight(
                 Vec3::new(0.76, 0.013, 0.042),
                 Quat::from_rotation_y(dir.x.atan2(dir.z)),
                 safety,
-             Surface::Oak,);
+                Surface::Oak,
+            );
         }
     }
     for side in [-0.37, 0.37] {
@@ -1399,7 +1416,8 @@ pub(super) fn outside_flight(
                 Vec3::new(q.x, q.y * 0.5, q.z),
                 Vec3::new(0.075, q.y, 0.075),
                 steel,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
         }
     }
 }
@@ -1423,7 +1441,12 @@ pub(super) fn outside_gallery(
             continue;
         }
         let q = ground(cell.point) - origin + Vec3::Y * y;
-        mesh.surface_box(q - Vec3::Y * 0.075, Vec3::new(1., 0.15, 1.), steel, Surface::Sheet);
+        mesh.surface_box(
+            q - Vec3::Y * 0.075,
+            Vec3::new(1., 0.15, 1.),
+            steel,
+            Surface::Sheet,
+        );
         for strip in 0..5 {
             mesh.surface_box(
                 q + Vec3::new(0., 0.009, -0.4 + strip as f32 * 0.2),
@@ -1433,7 +1456,8 @@ pub(super) fn outside_gallery(
                 } else {
                     color(finish.color, 1.02)
                 },
-             Surface::UpperLimewash,);
+                Surface::UpperLimewash,
+            );
         }
         for (dx, dy) in SIDES {
             let next = Point::new(cell.point.x + dx, cell.point.y + dy);
@@ -1460,7 +1484,8 @@ pub(super) fn outside_gallery(
                         mid + side * (-0.4 + i as f32 * 0.2) + Vec3::Y * 0.50,
                         Vec3::new(0.035, 1.0, 0.035),
                         steel,
-                     Surface::Sheet,);
+                        Surface::Sheet,
+                    );
                 }
                 mesh.surface_box(
                     mid - Vec3::Y * 0.135,
@@ -1470,7 +1495,8 @@ pub(super) fn outside_gallery(
                         if dx == 0 { 0.09 } else { 1. },
                     ),
                     steel,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
             }
             for h in [0.45, 0.91] {
                 rail_segment(
@@ -1483,7 +1509,12 @@ pub(super) fn outside_gallery(
             }
             for t in [-0.43, 0.43] {
                 let post = mid + side * t;
-                mesh.surface_box(post + Vec3::Y * 0.455, Vec3::new(0.07, 0.91, 0.07), steel, Surface::Sheet);
+                mesh.surface_box(
+                    post + Vec3::Y * 0.455,
+                    Vec3::new(0.07, 0.91, 0.07),
+                    steel,
+                    Surface::Sheet,
+                );
             }
             let leg = mid - out * 0.06 - side * 0.39 - Vec3::Y * (y * 0.5);
             mesh.surface_box(leg, Vec3::new(0.095, y, 0.095), steel, Surface::Sheet);
@@ -1552,7 +1583,8 @@ fn assemble_flight(
             Vec3::new(0.78, riser_height, tread_depth),
             rotation,
             finish,
-         Surface::Oak,);
+            Surface::Oak,
+        );
         if let Some(skin) = common {
             skin.stair_tread(
                 mesh,
@@ -1563,7 +1595,13 @@ fn assemble_flight(
             );
         }
         let nose = at - direction * (tread_depth * 0.35) + Vec3::Y * (top + 0.003);
-        mesh.surface_oriented_box(nose, Vec3::new(0.79, 0.014, 0.048), rotation, trim, Surface::Oak);
+        mesh.surface_oriented_box(
+            nose,
+            Vec3::new(0.79, 0.014, 0.048),
+            rotation,
+            trim,
+            Surface::Oak,
+        );
     }
     for side in [-0.42, 0.42] {
         let low = first + across * side + Vec3::Y * lower;
@@ -1578,7 +1616,12 @@ fn assemble_flight(
         );
         for t in [0.0, 0.5, 1.0] {
             let at = low.lerp(high, t);
-            mesh.surface_box(at + Vec3::Y * 0.36, Vec3::new(0.065, 0.72, 0.065), trim, Surface::Oak);
+            mesh.surface_box(
+                at + Vec3::Y * 0.36,
+                Vec3::new(0.065, 0.72, 0.065),
+                trim,
+                Surface::Oak,
+            );
         }
     }
 }
@@ -1591,7 +1634,8 @@ fn rail_segment(mesh: &mut Batch, a: Vec3, b: Vec3, thickness: f32, tint: Tint) 
         Vec3::new(thickness, thickness, segment.length()),
         rotation,
         tint,
-     Surface::Oak,);
+        Surface::Oak,
+    );
 }
 
 fn mark_landing(mesh: &mut Batch, at: Vec3, direction: Vec3, ascending: bool) {
@@ -1609,7 +1653,8 @@ fn mark_landing(mesh: &mut Batch, at: Vec3, direction: Vec3, ascending: bool) {
             Vec3::new(0.055, 0.018, 0.32),
             arrow,
             color(marker, 1.12),
-         Surface::Oak,);
+            Surface::Oak,
+        );
     }
 }
 

@@ -70,7 +70,10 @@ fn spawn_hero_v2(
         let yaw = to_cam.x.atan2(to_cam.z);
         (pos, Quat::from_rotation_y(yaw))
     } else {
-        (base + Vec3::new(1.05, 0.0, 0.85), Quat::from_rotation_y(-0.55))
+        (
+            base + Vec3::new(1.05, 0.0, 0.85),
+            Quat::from_rotation_y(-0.55),
+        )
     };
 
     if let Some(root) = state.root {

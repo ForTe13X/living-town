@@ -7,11 +7,12 @@ use worldgen::{
     storeys::{FloorCellKind, FloorPlan},
 };
 
-use super::{Surface, 
+use super::{
     Batch, BuildingGeometry, BuildingPlan, CHUNK_SIZE, ChunkCoord, Entry, ExteriorLevels, FLOOR,
     FRAC_PI_2, FacadeFace, Feature, Kit, Lod, ModelPlacement, PAVEMENT_HEIGHT, Point, Role,
-    RoomKind, SIDES, Sandbox, StoreyView, Tint, color, exterior_faces, fixture, fixture_role,
-    ground, mix_color, partition_door_face, storey_elevation, tile_foundation, unit, visual_sample,
+    RoomKind, SIDES, Sandbox, StoreyView, Surface, Tint, color, exterior_faces, fixture,
+    fixture_role, ground, mix_color, partition_door_face, storey_elevation, tile_foundation, unit,
+    visual_sample,
 };
 
 const SIDE: usize = CHUNK_SIZE as usize;
@@ -548,12 +549,14 @@ impl<'a> Mezzanine<'a> {
                 base + Vec3::Y * (underside * 0.5),
                 Vec3::new(0.24, underside, 0.24),
                 tint,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             batch.surface_box(
                 base + Vec3::Y * (underside - 0.11),
                 Vec3::new(0.63, 0.22, 0.57),
                 tint,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
     }
 }
@@ -722,7 +725,8 @@ impl Roof {
                 Vec3::new(0.65, 0.23, 0.69),
                 rotation,
                 skin.trim,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
     }
 }
@@ -880,7 +884,8 @@ impl ShellSkin {
             Vec3::new(1.0, 0.35, 0.18),
             rotation,
             self.trim,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
 
     fn entry_shelter(&self, batch: &mut Batch, base: Vec3, side: usize, lod: Lod) {
@@ -890,14 +895,16 @@ impl ShellSkin {
             Vec3::new(0.98, 0.12, 0.38),
             rotation,
             self.trim,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         if lod == Lod::Near {
             batch.surface_oriented_box(
                 base + rotation * Vec3::new(0.0, self.height - 0.22, -0.60),
                 Vec3::new(0.24, 0.064, 0.12),
                 rotation,
                 color([0.82, 0.70, 0.46], 1.16),
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
     }
 
@@ -929,7 +936,8 @@ impl ShellSkin {
                 Vec3::new(width, height, depth),
                 placement.rotation,
                 tint,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         };
         if kind != EstateBuildingKind::Office && placement.role == Role::Shelf {
             for x in [-0.38, 0.38] {

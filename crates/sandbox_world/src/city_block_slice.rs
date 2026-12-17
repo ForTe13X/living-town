@@ -362,10 +362,10 @@ impl InteriorLruCache {
         let prog = genome.program_id();
         let style = genome.cultural_style();
         let (sales, boh, cooler, haccp, egress) = match prog {
-            6 => (0.727, 0.273, Some(4.0), true, 2.4),  // RET_KONBINI 72/28 rear-stocked +4C cooler!
-            10 => (0.62, 0.38, Some(3.0), true, 2.2),   // HOS_BISTRO strict HACCP non-crossing pass!
-            11 => (0.80, 0.20, None, true, 3.6),        // CUL_CINEMA_A Arthouse 35mm
-            26 => (0.75, 0.25, None, true, 9.5),        // TRN_METRO >= 9.0m upward stairs (NFPA 130)
+            6 => (0.727, 0.273, Some(4.0), true, 2.4), // RET_KONBINI 72/28 rear-stocked +4C cooler!
+            10 => (0.62, 0.38, Some(3.0), true, 2.2),  // HOS_BISTRO strict HACCP non-crossing pass!
+            11 => (0.80, 0.20, None, true, 3.6),       // CUL_CINEMA_A Arthouse 35mm
+            26 => (0.75, 0.25, None, true, 9.5),       // TRN_METRO >= 9.0m upward stairs (NFPA 130)
             _ => (0.85, 0.15, None, true, 1.8),
         };
         let nc = if near_deep_bore_metro {
@@ -431,38 +431,64 @@ pub struct RealCityBlockSlice {
 impl RealCityBlockSlice {
     /// Construct the canonical Vertical Slice 1 Parisian/Neo-Tokyo Real City Block (`Rue de Seine / Line 2`).
     pub fn canonical_rue_de_seine() -> Self {
-        let haussmann_res = BuildingGenomeId::try_pack(
-            1, 4, CulturalStyle::HaussmannParisian as u8, 5, 4, 2, 7, 6,
-        )
-        .expect("haussmann")
-        .with_instance_id(1001);
+        let haussmann_res =
+            BuildingGenomeId::try_pack(1, 4, CulturalStyle::HaussmannParisian as u8, 5, 4, 2, 7, 6)
+                .expect("haussmann")
+                .with_instance_id(1001);
 
         let konbini_24h = BuildingGenomeId::try_pack(
-            6, 2, CulturalStyle::HaussmannParisian as u8, 4, 2, 3, 12, 6,
+            6,
+            2,
+            CulturalStyle::HaussmannParisian as u8,
+            4,
+            2,
+            3,
+            12,
+            6,
         )
         .expect("konbini")
         .with_instance_id(1002);
 
         let arthouse_cinema = BuildingGenomeId::try_pack(
-            11, 3, CulturalStyle::HaussmannParisian as u8, 5, 2, 2, 9, 11,
+            11,
+            3,
+            CulturalStyle::HaussmannParisian as u8,
+            5,
+            2,
+            2,
+            9,
+            11,
         )
         .expect("cinema")
         .with_instance_id(1003);
 
         let haccp_bistro = BuildingGenomeId::try_pack(
-            10, 3, CulturalStyle::HaussmannParisian as u8, 5, 2, 2, 4, 10,
+            10,
+            3,
+            CulturalStyle::HaussmannParisian as u8,
+            5,
+            2,
+            2,
+            4,
+            10,
         )
         .expect("bistro")
         .with_instance_id(1004);
 
-        let deep_bore_metro = BuildingGenomeId::try_pack(
-            26, 5, CulturalStyle::BrutalistCivic as u8, 4, 8, 1, 3, 0,
-        )
-        .expect("metro")
-        .with_instance_id(1005);
+        let deep_bore_metro =
+            BuildingGenomeId::try_pack(26, 5, CulturalStyle::BrutalistCivic as u8, 4, 8, 1, 3, 0)
+                .expect("metro")
+                .with_instance_id(1005);
 
         let district_substation = BuildingGenomeId::try_pack(
-            25, 3, CulturalStyle::HeavyIndustrialSteel as u8, 3, 5, 0, 1, 0,
+            25,
+            3,
+            CulturalStyle::HeavyIndustrialSteel as u8,
+            3,
+            5,
+            0,
+            1,
+            0,
         )
         .expect("substation")
         .with_instance_id(1006);
@@ -485,7 +511,7 @@ impl RealCityBlockSlice {
             district_substation,
             metro_up_stair_width_m: 9.6, // >= 9.0 m NFPA 130 4-min clear for 1,800 pax
             metro_has_twin_tvs: true,
-            metro_track_grade_pct: 3.2,  // <= 4.0% heavy rail grade ceiling
+            metro_track_grade_pct: 3.2, // <= 4.0% heavy rail grade ceiling
             cinema_has_elastomeric_isolation: true,
             konbini_shelves: KonbiniLiveShelfState {
                 total_slots: 120,
@@ -615,7 +641,10 @@ mod tests {
         // Smooth 6m L1->L2 dither transition check (no discontinuous binary snap!)
         let mid_fade = evaluate_lod_transition(35.0, false, false);
         assert!((mid_fade.l1_to_l2_dither_alpha - 0.5).abs() < 1e-4);
-        assert_eq!(mid_fade.active_tier, BuildingStreamingTier::L2DiegeticStorefront);
+        assert_eq!(
+            mid_fade.active_tier,
+            BuildingStreamingTier::L2DiegeticStorefront
+        );
     }
 
     #[test]

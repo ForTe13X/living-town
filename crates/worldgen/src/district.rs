@@ -179,6 +179,15 @@ pub(crate) enum Ground {
     Yard,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct BlockV2GroundInfo {
+    pub(crate) pattern: StreetPattern,
+    pub(crate) alley_y: Option<i32>,
+    pub(crate) cul_de_sac_center: Option<Point>,
+    pub(crate) roundabout_center: Option<Point>,
+    pub(crate) contour_shift_y: i32,
+}
+
 impl District {
     pub(crate) fn new(seed: u64, anchor: Settlement) -> Self {
         let (width, depth, half_street, lot_width) = match anchor.kind {
@@ -329,6 +338,7 @@ impl District {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn ground_v2(
         self,
         block: Block,
@@ -339,22 +349,22 @@ impl District {
         if !self.ew_lots {
             return base;
         }
-        let features = self.block_v2_features(block, elev_fn);
-        self.ground_v2_with_features(block, point, &features)
+        let info = self.block_v2_ground_info(block, elev_fn);
+        self.ground_v2_with_info(block, point, info)
     }
 
-    pub(crate) fn ground_v2_with_features(
+    pub(crate) fn ground_v2_with_info(
         self,
         block: Block,
         point: Point,
-        features: &UrbanBlockV2Features,
+        info: BlockV2GroundInfo,
     ) -> Ground {
         let base = self.ground(block, point);
         if !self.ew_lots {
             return base;
         }
         let center = block.rect.center();
-        if let Some(center) = features.roundabout_center {
+        if let Some(center) = info.roundabout_center {
             let d2 = crate::geom::distance_squared(point, center);
             if (9..=64).contains(&d2) {
                 return Ground::Street;
@@ -363,7 +373,7 @@ impl District {
                 return Ground::Yard;
             }
         }
-        if let Some(cul) = features.cul_de_sac_center {
+        if let Some(cul) = info.cul_de_sac_center {
             let d2 = crate::geom::distance_squared(point, cul);
             if d2 <= 25 {
                 return Ground::Street;
@@ -372,7 +382,7 @@ impl District {
                 return Ground::Street;
             }
         }
-        if features.pattern == StreetPattern::TeeJunction
+        if info.pattern == StreetPattern::TeeJunction
             && base == Ground::Yard
             && (((point.x - center.x).abs() <= 1
                 && point.y >= block.rect.min.y
@@ -381,15 +391,15 @@ impl District {
         {
             return Ground::Street;
         }
-        if features.pattern == StreetPattern::ContourAligned
+        if info.pattern == StreetPattern::ContourAligned
             && base == Ground::Yard
-            && (point.y - (center.y + features.contour_shift_y)).abs() <= 1
+            && (point.y - (center.y + info.contour_shift_y)).abs() <= 1
             && point.x >= block.rect.min.x + self.half_street
             && point.x < block.rect.max.x - self.half_street
         {
             return Ground::Street;
         }
-        if let Some(alley_y) = features.alley_y
+        if let Some(alley_y) = info.alley_y
             && base == Ground::Yard
             && (point.y - alley_y).abs() <= 1
             && point.x >= block.rect.min.x + self.half_street
@@ -400,6 +410,48 @@ impl District {
         base
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn ground_v2_with_features(
+        self,
+        block: Block,
+        point: Point,
+        features: &UrbanBlockV2Features,
+    ) -> Ground {
+        self.ground_v2_with_info(
+            block,
+            point,
+            BlockV2GroundInfo {
+                pattern: features.pattern,
+                alley_y: features.alley_y,
+                cul_de_sac_center: features.cul_de_sac_center,
+                roundabout_center: features.roundabout_center,
+                contour_shift_y: features.contour_shift_y,
+            },
+        )
+    }
+
+    pub(crate) fn lot_clear_of_v2_streets_info(
+        self,
+        block: Block,
+        lot: BuildingLot,
+        info: BlockV2GroundInfo,
+    ) -> bool {
+        if !self.ew_lots {
+            return true;
+        }
+        let rect = lot.rect();
+        for y in rect.min.y..rect.max.y {
+            for x in rect.min.x..rect.max.x {
+                let p = Point::new(x, y);
+                if lot.contains(p) && self.ground_v2_with_info(block, p, info) != Ground::Yard {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn lot_clear_of_v2_streets(
         self,
         block: Block,
@@ -423,38 +475,53 @@ impl District {
         true
     }
 
-    pub(crate) fn block_v2_features(
+    pub(crate) fn block_v2_ground_info(
         self,
         block: Block,
         elev_fn: impl Fn(Point) -> i32,
-    ) -> UrbanBlockV2Features {
+    ) -> BlockV2GroundInfo {
         let draw = sample(self.seed, BLOCK ^ 0x44a1, block.key.x, block.key.y);
         let center = block.rect.center();
-        let h_n = elev_fn(Point::new(center.x, block.rect.min.y));
-        let h_s = elev_fn(Point::new(center.x, block.rect.max.y));
-        let contour_shift_y = ((h_s - h_n) / 100).clamp(-4, 4);
-
-        let pattern = if self.collector_junction(block.rect.min).is_some() {
-            StreetPattern::Roundabout
-        } else if contour_shift_y.abs() >= 2 {
-            StreetPattern::ContourAligned
+        let (pattern, contour_shift_y) = if self.collector_junction(block.rect.min).is_some() {
+            (StreetPattern::Roundabout, 0)
         } else {
-            match draw % 5 {
-                0 => StreetPattern::RearAlley,
-                1 => StreetPattern::CulDeSac,
-                2 => StreetPattern::TeeJunction,
-                3 => StreetPattern::Roundabout,
-                _ => StreetPattern::Grid,
-            }
+            let h_n = elev_fn(Point::new(center.x, block.rect.min.y));
+            let h_s = elev_fn(Point::new(center.x, block.rect.max.y));
+            let shift = ((h_s - h_n) / 100).clamp(-4, 4);
+            let pat = if shift.abs() >= 2 {
+                StreetPattern::ContourAligned
+            } else {
+                match draw % 5 {
+                    0 => StreetPattern::RearAlley,
+                    1 => StreetPattern::CulDeSac,
+                    2 => StreetPattern::TeeJunction,
+                    3 => StreetPattern::Roundabout,
+                    _ => StreetPattern::Grid,
+                }
+            };
+            (pat, shift)
         };
-
         let alley_y =
             matches!(pattern, StreetPattern::RearAlley | StreetPattern::Grid).then_some(center.y);
         let roundabout_center = (pattern == StreetPattern::Roundabout)
             .then_some(Point::new(block.rect.min.x, block.rect.min.y));
         let cul_de_sac_center = (pattern == StreetPattern::CulDeSac)
             .then_some(Point::new(center.x, block.rect.min.y + 24));
+        BlockV2GroundInfo {
+            pattern,
+            alley_y,
+            cul_de_sac_center,
+            roundabout_center,
+            contour_shift_y,
+        }
+    }
 
+    pub(crate) fn block_v2_features_from_info(
+        self,
+        block: Block,
+        info: BlockV2GroundInfo,
+    ) -> UrbanBlockV2Features {
+        let center = block.rect.center();
         let mut ew_lot_doors = Vec::new();
         if self.ew_lots {
             let clearance = self.half_street + 2;
@@ -474,16 +541,56 @@ impl District {
                 }
             }
         }
-
         UrbanBlockV2Features {
             block_key: block.key,
-            pattern,
+            pattern: info.pattern,
             ew_lot_doors,
-            alley_y,
-            cul_de_sac_center,
-            roundabout_center,
-            contour_shift_y,
+            alley_y: info.alley_y,
+            cul_de_sac_center: info.cul_de_sac_center,
+            roundabout_center: info.roundabout_center,
+            contour_shift_y: info.contour_shift_y,
         }
+    }
+
+    pub(crate) fn block_v2_features(
+        self,
+        block: Block,
+        elev_fn: impl Fn(Point) -> i32,
+    ) -> UrbanBlockV2Features {
+        let center = block.rect.center();
+        let h_n = elev_fn(Point::new(center.x, block.rect.min.y));
+        let h_s = elev_fn(Point::new(center.x, block.rect.max.y));
+        let contour_shift_y = ((h_s - h_n) / 100).clamp(-4, 4);
+        let draw = sample(self.seed, BLOCK ^ 0x44a1, block.key.x, block.key.y);
+        let pattern = if self.collector_junction(block.rect.min).is_some() {
+            StreetPattern::Roundabout
+        } else if contour_shift_y.abs() >= 2 {
+            StreetPattern::ContourAligned
+        } else {
+            match draw % 5 {
+                0 => StreetPattern::RearAlley,
+                1 => StreetPattern::CulDeSac,
+                2 => StreetPattern::TeeJunction,
+                3 => StreetPattern::Roundabout,
+                _ => StreetPattern::Grid,
+            }
+        };
+        let alley_y =
+            matches!(pattern, StreetPattern::RearAlley | StreetPattern::Grid).then_some(center.y);
+        let roundabout_center = (pattern == StreetPattern::Roundabout)
+            .then_some(Point::new(block.rect.min.x, block.rect.min.y));
+        let cul_de_sac_center = (pattern == StreetPattern::CulDeSac)
+            .then_some(Point::new(center.x, block.rect.min.y + 24));
+        self.block_v2_features_from_info(
+            block,
+            BlockV2GroundInfo {
+                pattern,
+                alley_y,
+                cul_de_sac_center,
+                roundabout_center,
+                contour_shift_y,
+            },
+        )
     }
 
     pub(crate) fn frontages(self, block: Block) -> impl ExactSizeIterator<Item = (i32, i32, i32)> {

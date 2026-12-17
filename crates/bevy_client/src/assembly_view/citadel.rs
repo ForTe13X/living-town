@@ -391,179 +391,179 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
                 false,
             );
         }
-            // 2. Battered lower stone drum plinth (0..2.8 m).
+        // 2. Battered lower stone drum plinth (0..2.8 m).
+        add_surface_frustum(
+            b,
+            p(center_xz.x, base_y, center_xz.y),
+            radius * 1.14,
+            radius * 1.03,
+            2.8,
+            12,
+            0.0,
+            stone_damp,
+            Surface::TowerDressedStone,
+            false,
+        );
+        // 3. Tapered 12-sided cylindrical main tower shaft.
+        add_surface_frustum(
+            b,
+            p(center_xz.x, base_y + 2.8, center_xz.y),
+            radius * 1.03,
+            radius * 0.94,
+            (height - 3.6).max(2.0),
+            12,
+            0.0,
+            stone_mid,
+            Surface::TowerDressedStone,
+            false,
+        );
+        // Molded mid-height & upper limestone stringcourse bands breaking vertical monotony.
+        for frac in [0.38_f32, 0.72] {
+            let ry = base_y + height * frac;
+            let r_band = radius * (1.06 - 0.08 * frac);
             add_surface_frustum(
                 b,
-                p(center_xz.x, base_y, center_xz.y),
-                radius * 1.14,
-                radius * 1.03,
-                2.8,
-                12,
-                0.0,
-                stone_damp,
-                Surface::TowerDressedStone,
-                false,
-            );
-            // 3. Tapered 12-sided cylindrical main tower shaft.
-            add_surface_frustum(
-                b,
-                p(center_xz.x, base_y + 2.8, center_xz.y),
-                radius * 1.03,
-                radius * 0.94,
-                (height - 3.6).max(2.0),
-                12,
-                0.0,
-                stone_mid,
-                Surface::TowerDressedStone,
-                false,
-            );
-            // Molded mid-height & upper limestone stringcourse bands breaking vertical monotony.
-            for frac in [0.38_f32, 0.72] {
-                let ry = base_y + height * frac;
-                let r_band = radius * (1.06 - 0.08 * frac);
-                add_surface_frustum(
-                    b,
-                    p(center_xz.x, ry, center_xz.y),
-                    r_band,
-                    r_band,
-                    0.34,
-                    12,
-                    0.0,
-                    stone_quoin,
-                    Surface::ResidentialLimestone,
-                    false,
-                );
-            }
-            // Recessed dark arrow-slit lancets on cardinal tower faces.
-            for k in 0..4 {
-                let ang = k as f32 * FRAC_PI_2;
-                let (s, c) = ang.sin_cos();
-                let sl_y = base_y + height * 0.56;
-                let r_sl = radius * 0.99;
-                b.surface_oriented_box(
-                    p(center_xz.x + r_sl * c, sl_y, center_xz.y + r_sl * s),
-                    Vec3::new(0.16, 1.9, 0.34),
-                    Quat::from_rotation_y(-ang),
-                    iron_black,
-                    Surface::Sheet,
-                );
-            }
-            // 4. Corbelled machicolation crown collar + individual stone corbel brackets!
-            let top_y = base_y + height - 0.8;
-            add_surface_frustum(
-                b,
-                p(center_xz.x, top_y, center_xz.y),
-                radius * 0.96,
-                radius * 1.12,
-                0.85,
+                p(center_xz.x, ry, center_xz.y),
+                r_band,
+                r_band,
+                0.34,
                 12,
                 0.0,
                 stone_quoin,
                 Surface::ResidentialLimestone,
                 false,
             );
-            add_surface_frustum(
-                b,
-                p(center_xz.x, top_y + 0.85, center_xz.y),
-                radius * 1.12,
-                radius * 1.12,
-                1.05,
-                12,
-                0.0,
-                stone_mid,
-                Surface::TowerDressedStone,
-                true,
+        }
+        // Recessed dark arrow-slit lancets on cardinal tower faces.
+        for k in 0..4 {
+            let ang = k as f32 * FRAC_PI_2;
+            let (s, c) = ang.sin_cos();
+            let sl_y = base_y + height * 0.56;
+            let r_sl = radius * 0.99;
+            b.surface_oriented_box(
+                p(center_xz.x + r_sl * c, sl_y, center_xz.y + r_sl * s),
+                Vec3::new(0.16, 1.9, 0.34),
+                Quat::from_rotation_y(-ang),
+                iron_black,
+                Surface::Sheet,
             );
-            for k in 0..12 {
-                let ang = k as f32 * (TAU / 12.0);
-                let (s, c) = ang.sin_cos();
+        }
+        // 4. Corbelled machicolation crown collar + individual stone corbel brackets!
+        let top_y = base_y + height - 0.8;
+        add_surface_frustum(
+            b,
+            p(center_xz.x, top_y, center_xz.y),
+            radius * 0.96,
+            radius * 1.12,
+            0.85,
+            12,
+            0.0,
+            stone_quoin,
+            Surface::ResidentialLimestone,
+            false,
+        );
+        add_surface_frustum(
+            b,
+            p(center_xz.x, top_y + 0.85, center_xz.y),
+            radius * 1.12,
+            radius * 1.12,
+            1.05,
+            12,
+            0.0,
+            stone_mid,
+            Surface::TowerDressedStone,
+            true,
+        );
+        for k in 0..12 {
+            let ang = k as f32 * (TAU / 12.0);
+            let (s, c) = ang.sin_cos();
+            b.surface_oriented_box(
+                p(
+                    center_xz.x + radius * 1.04 * c,
+                    top_y + 0.35,
+                    center_xz.y + radius * 1.04 * s,
+                ),
+                Vec3::new(0.32, 0.72, 0.24),
+                Quat::from_rotation_y(-ang),
+                stone_quoin,
+                Surface::ResidentialLimestone,
+            );
+        }
+        // 5. Smooth 12-segment bell-cast conical slate spire (flared eave skirt + steep upper cone)!
+        let eave_y = top_y + 1.85;
+        let eave_h = spire_h * 0.22;
+        let cone_h = spire_h * 0.78;
+        add_surface_frustum(
+            b,
+            p(center_xz.x, eave_y, center_xz.y),
+            radius * 1.24,
+            radius * 0.84,
+            eave_h,
+            12,
+            0.0,
+            slate_eave,
+            Surface::Slate,
+            false,
+        );
+        add_surface_frustum(
+            b,
+            p(center_xz.x, eave_y + eave_h, center_xz.y),
+            radius * 0.84,
+            0.06,
+            cone_h,
+            12,
+            0.0,
+            slate_roof,
+            Surface::Slate,
+            false,
+        );
+        // Twin gabled slate dormer lucarnes standing cleanly proud of the conical spire (zero Z-fighting!).
+        if radius >= 2.6 {
+            for &side in &[-1.0_f32, 1.0] {
+                let dz = side * radius * 0.94;
+                b.surface_box(
+                    p(center_xz.x, eave_y + eave_h + 0.56, center_xz.y + dz),
+                    Vec3::new(0.88, 1.24, 0.92),
+                    stone_warm,
+                    Surface::TowerDressedStone,
+                );
+                b.surface_box(
+                    p(
+                        center_xz.x,
+                        eave_y + eave_h + 0.56,
+                        center_xz.y + dz + side * 0.48,
+                    ),
+                    Vec3::new(0.46, 0.82, 0.10),
+                    stained_amber,
+                    Surface::FacadeGlass,
+                );
                 b.surface_oriented_box(
                     p(
-                        center_xz.x + radius * 1.04 * c,
-                        top_y + 0.35,
-                        center_xz.y + radius * 1.04 * s,
+                        center_xz.x,
+                        eave_y + eave_h + 1.44,
+                        center_xz.y + dz + side * 0.08,
                     ),
-                    Vec3::new(0.32, 0.72, 0.24),
-                    Quat::from_rotation_y(-ang),
-                    stone_quoin,
-                    Surface::ResidentialLimestone,
+                    Vec3::new(1.08, 0.22, 1.18),
+                    Quat::from_rotation_x(side * 0.42),
+                    slate_roof,
+                    Surface::Slate,
                 );
             }
-            // 5. Smooth 12-segment bell-cast conical slate spire (flared eave skirt + steep upper cone)!
-            let eave_y = top_y + 1.85;
-            let eave_h = spire_h * 0.22;
-            let cone_h = spire_h * 0.78;
-            add_surface_frustum(
-                b,
-                p(center_xz.x, eave_y, center_xz.y),
-                radius * 1.24,
-                radius * 0.84,
-                eave_h,
-                12,
-                0.0,
-                slate_eave,
-                Surface::Slate,
-                false,
-            );
-            add_surface_frustum(
-                b,
-                p(center_xz.x, eave_y + eave_h, center_xz.y),
-                radius * 0.84,
-                0.06,
-                cone_h,
-                12,
-                0.0,
-                slate_roof,
-                Surface::Slate,
-                false,
-            );
-            // Twin gabled slate dormer lucarnes standing cleanly proud of the conical spire (zero Z-fighting!).
-            if radius >= 2.6 {
-                for &side in &[-1.0_f32, 1.0] {
-                    let dz = side * radius * 0.94;
-                    b.surface_box(
-                        p(center_xz.x, eave_y + eave_h + 0.56, center_xz.y + dz),
-                        Vec3::new(0.88, 1.24, 0.92),
-                        stone_warm,
-                        Surface::TowerDressedStone,
-                    );
-                    b.surface_box(
-                        p(
-                            center_xz.x,
-                            eave_y + eave_h + 0.56,
-                            center_xz.y + dz + side * 0.48,
-                        ),
-                        Vec3::new(0.46, 0.82, 0.10),
-                        stained_amber,
-                        Surface::FacadeGlass,
-                    );
-                    b.surface_oriented_box(
-                        p(
-                            center_xz.x,
-                            eave_y + eave_h + 1.44,
-                            center_xz.y + dz + side * 0.08,
-                        ),
-                        Vec3::new(1.08, 0.22, 1.18),
-                        Quat::from_rotation_x(side * 0.42),
-                        slate_roof,
-                        Surface::Slate,
-                    );
-                }
-            }
-            // Aged verdigris-copper finial spire & orb.
-            add_surface_frustum(
-                b,
-                p(center_xz.x, eave_y + spire_h - 0.1, center_xz.y),
-                0.14,
-                0.04,
-                2.1,
-                6,
-                0.0,
-                copper_verdigris,
-                Surface::Sheet,
-                false,
-            );
-        };
+        }
+        // Aged verdigris-copper finial spire & orb.
+        add_surface_frustum(
+            b,
+            p(center_xz.x, eave_y + spire_h - 0.1, center_xz.y),
+            0.14,
+            0.04,
+            2.1,
+            6,
+            0.0,
+            copper_verdigris,
+            Surface::Sheet,
+            false,
+        );
+    };
 
     let cy = plan.base_elevation_m;
     let courtyard_dy = 2.0_f32;
@@ -924,8 +924,24 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
     // -------------------------------------------------------------------------
     // 3. TWIN-TOWER BARBICAN GATEHOUSE & POINTED GOTHIC PORTAL (z = +11..+20)
     // -------------------------------------------------------------------------
-    add_gothic_tower(batch, Vec2::new(-8.4, 16.0), courtyard_dy, 16.5, 3.7, 8.6, true);
-    add_gothic_tower(batch, Vec2::new(8.4, 16.0), courtyard_dy, 16.5, 3.7, 8.6, true);
+    add_gothic_tower(
+        batch,
+        Vec2::new(-8.4, 16.0),
+        courtyard_dy,
+        16.5,
+        3.7,
+        8.6,
+        true,
+    );
+    add_gothic_tower(
+        batch,
+        Vec2::new(8.4, 16.0),
+        courtyard_dy,
+        16.5,
+        3.7,
+        8.6,
+        true,
+    );
 
     // Gatehouse flanking piers & upper Portcullis Winch Chamber.
     batch.surface_box(
@@ -967,16 +983,14 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
         1.9,
     );
     // Barbican Gatehouse carved crest overlooking the viaduct bridge (+Z).
-    batch.add_sign(
-        DiegeticSign::new(
-            p(0.0, courtyard_dy + 9.85, 19.80),
-            Quat::IDENTITY,
-            4.8,
-            0.92,
-            SignStyle::CarvedStone,
-            ["CORDILLERA BARBICAN GATE", "ROYAL KEEP & THERMAL GROTTO"],
-        ),
-    );
+    batch.add_sign(DiegeticSign::new(
+        p(0.0, courtyard_dy + 9.85, 19.80),
+        Quat::IDENTITY,
+        4.8,
+        0.92,
+        SignStyle::CarvedStone,
+        ["CORDILLERA BARBICAN GATE", "ROYAL KEEP & THERMAL GROTTO"],
+    ));
     // Raised wrought-iron Portcullis lattice tucked cleanly inside upper arch (non-coplanar depths).
     for ix in -2..=2 {
         batch.surface_box(
@@ -1068,10 +1082,42 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
         }
     }
     // 4 Smooth Cylindrical Corner Watchtowers.
-    add_gothic_tower(batch, Vec2::new(-16.0, 12.5), courtyard_dy, 14.2, 3.0, 6.8, true);
-    add_gothic_tower(batch, Vec2::new(16.0, 12.5), courtyard_dy, 14.2, 3.0, 6.8, true);
-    add_gothic_tower(batch, Vec2::new(-16.0, -12.5), courtyard_dy, 16.0, 3.2, 7.4, true);
-    add_gothic_tower(batch, Vec2::new(16.0, -12.5), courtyard_dy, 16.0, 3.2, 7.4, true);
+    add_gothic_tower(
+        batch,
+        Vec2::new(-16.0, 12.5),
+        courtyard_dy,
+        14.2,
+        3.0,
+        6.8,
+        true,
+    );
+    add_gothic_tower(
+        batch,
+        Vec2::new(16.0, 12.5),
+        courtyard_dy,
+        14.2,
+        3.0,
+        6.8,
+        true,
+    );
+    add_gothic_tower(
+        batch,
+        Vec2::new(-16.0, -12.5),
+        courtyard_dy,
+        16.0,
+        3.2,
+        7.4,
+        true,
+    );
+    add_gothic_tower(
+        batch,
+        Vec2::new(16.0, -12.5),
+        courtyard_dy,
+        16.0,
+        3.2,
+        7.4,
+        true,
+    );
 
     // Carved 8-sided stone Courtyard Wellhouse with pitched slate roof + winter seating terrace!
     add_surface_frustum(
@@ -1128,19 +1174,17 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
         0.95,
     );
     // Exterior Heritage Bookshop & Souvenir Kiosk chalkboard facing courtyard (-X)!
-    batch.add_sign(
-        DiegeticSign::new(
-            p(9.12, courtyard_dy + 2.55, 3.0),
-            Quat::from_rotation_y(-FRAC_PI_2),
-            2.6,
-            0.78,
-            SignStyle::Chalkboard,
-            [
-                "HERITAGE BOOKSHOP & POSTCARDS",
-                "ALPINE MAPS | HOT CIDER $6 | HONEYCRISP $3",
-            ],
-        ),
-    );
+    batch.add_sign(DiegeticSign::new(
+        p(9.12, courtyard_dy + 2.55, 3.0),
+        Quat::from_rotation_y(-FRAC_PI_2),
+        2.6,
+        0.78,
+        SignStyle::Chalkboard,
+        [
+            "HERITAGE BOOKSHOP & POSTCARDS",
+            "ALPINE MAPS | HOT CIDER $6 | HONEYCRISP $3",
+        ],
+    ));
     add_fixture(
         batch,
         "kits/models/airport175-bench.glb",
@@ -1172,12 +1216,7 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
             0.95,
         );
     }
-    for &(px, pz) in &[
-        (-5.6_f32, -4.4_f32),
-        (5.6, -4.4),
-        (-9.6, 5.2),
-        (9.6, 6.6),
-    ] {
+    for &(px, pz) in &[(-5.6_f32, -4.4_f32), (5.6, -4.4), (-9.6, 5.2), (9.6, 6.6)] {
         add_fixture(
             batch,
             "kits/models/houseplant-evergreen.glb",
@@ -1767,35 +1806,31 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
         Surface::Oak,
     );
     // Brushed Brass Concierge & Reception Plaque above key rack facing Great Hall (+X)!
-    batch.add_sign(
-        DiegeticSign::new(
-            p(-11.0, hall_dy + 3.18, hall_z),
-            Quat::from_rotation_y(FRAC_PI_2),
-            2.5,
-            0.72,
-            SignStyle::BrushedBrass,
-            [
-                "CONCIERGE & RECEPTION",
-                "CHECK-IN 15:00 | GREAT HALL BANQUET 20:00",
-            ],
-        ),
-    );
+    batch.add_sign(DiegeticSign::new(
+        p(-11.0, hall_dy + 3.18, hall_z),
+        Quat::from_rotation_y(FRAC_PI_2),
+        2.5,
+        0.72,
+        SignStyle::BrushedBrass,
+        [
+            "CONCIERGE & RECEPTION",
+            "CHECK-IN 15:00 | GREAT HALL BANQUET 20:00",
+        ],
+    ));
     // Great Hall Tonight's Heritage Feast menu easel near Hearthside Lounge facing West (-X)!
-    batch.add_sign(
-        DiegeticSign::new(
-            p(hall_w * 0.5 - 1.90, hall_dy + 2.35, hall_z - 3.35),
-            Quat::from_rotation_y(-FRAC_PI_2),
-            1.65,
-            0.95,
-            SignStyle::Chalkboard,
-            [
-                "TONIGHT'S CASTLE FEAST",
-                "VENISON WELLINGTON $48",
-                "ALPINE RACLETTE BURGER $23",
-                "BAROLO RISERVA | AMARO",
-            ],
-        ),
-    );
+    batch.add_sign(DiegeticSign::new(
+        p(hall_w * 0.5 - 1.90, hall_dy + 2.35, hall_z - 3.35),
+        Quat::from_rotation_y(-FRAC_PI_2),
+        1.65,
+        0.95,
+        SignStyle::Chalkboard,
+        [
+            "TONIGHT'S CASTLE FEAST",
+            "VENISON WELLINGTON $48",
+            "ALPINE RACLETTE BURGER $23",
+            "BAROLO RISERVA | AMARO",
+        ],
+    ));
     for row in 0..3 {
         for col in -2..=2 {
             batch.surface_box(
@@ -2238,26 +2273,19 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
     // 4 Recessed Wall Candle Niches & Warm Indirect Amber Spa Lights!
     // Brushed Brass Alpine Thermal Spa placard positioned cleanly East of the stone spring pillar
     // and proud of North stone wall (`z = spa_z - 4.48`, ZERO occlusion or wall bleed!).
-    batch.add_sign(
-        DiegeticSign::new(
-            p(spa_x + 0.65, spa_dy + 2.30, spa_z - 4.48),
-            Quat::IDENTITY,
-            2.7,
-            0.84,
-            SignStyle::BrushedBrass,
-            [
-                "ALPINE THERMAL GROTTO SPA",
-                "MINERAL PLUNGE 38C | CEDAR SAUNA 85C",
-                "QUIET SANCTUARY - HERBAL TEA & CITRUS",
-            ],
-        ),
-    );
-    for &(sx, sz) in &[
-        (-5.4_f32, -1.6_f32),
-        (-5.4, 1.6),
-        (5.4, -1.6),
-        (5.4, 1.6),
-    ] {
+    batch.add_sign(DiegeticSign::new(
+        p(spa_x + 0.65, spa_dy + 2.30, spa_z - 4.48),
+        Quat::IDENTITY,
+        2.7,
+        0.84,
+        SignStyle::BrushedBrass,
+        [
+            "ALPINE THERMAL GROTTO SPA",
+            "MINERAL PLUNGE 38C | CEDAR SAUNA 85C",
+            "QUIET SANCTUARY - HERBAL TEA & CITRUS",
+        ],
+    ));
+    for &(sx, sz) in &[(-5.4_f32, -1.6_f32), (-5.4, 1.6), (5.4, -1.6), (5.4, 1.6)] {
         batch.surface_box(
             p(spa_x + sx, spa_dy + 1.85, spa_z + sz),
             Vec3::new(0.28, 0.72, 0.52),
@@ -2375,19 +2403,17 @@ fn build_peak_castle(geom: &mut ChunkGeometry, plan: &CitadelPlan, anchor: Vec3)
     );
     // Carved limestone suite fireplace mantlepiece, brass clock, candlesticks & alpine painting!
     // Brushed Brass Royal Tower Suite 401 heritage crest + woven alpine tapestries on North wall!
-    batch.add_sign(
-        DiegeticSign::new(
-            p(0.8, suite_dy + 2.65, keep_z - sd * 0.5 + 0.52),
-            Quat::IDENTITY,
-            2.6,
-            0.82,
-            SignStyle::BrushedBrass,
-            [
-                "ROYAL TOWER SUITE 401",
-                "FOUR-POSTER HERITAGE CHAMBER - 2140M",
-            ],
-        ),
-    );
+    batch.add_sign(DiegeticSign::new(
+        p(0.8, suite_dy + 2.65, keep_z - sd * 0.5 + 0.52),
+        Quat::IDENTITY,
+        2.6,
+        0.82,
+        SignStyle::BrushedBrass,
+        [
+            "ROYAL TOWER SUITE 401",
+            "FOUR-POSTER HERITAGE CHAMBER - 2140M",
+        ],
+    ));
     // Rich woven wall tapestries dressing the cream plaster Tower Suite walls!
     batch.surface_box(
         p(-5.6, suite_dy + 2.45, keep_z - sd * 0.5 + 0.50),

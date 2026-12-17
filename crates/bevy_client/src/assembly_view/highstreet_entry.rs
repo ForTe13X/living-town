@@ -31,7 +31,13 @@ pub(super) fn receiving(
     let head = metres(entry.frame.head_mm).min(facade.storey_height - 0.08);
     let reveal = color(lining, 0.79);
     let frame = |batch: &mut Batch, at: Vec3, size: Vec3, tint| {
-        batch.surface_oriented_box(face.base + face.rotation * at, size, face.rotation, tint, Surface::Concrete);
+        batch.surface_oriented_box(
+            face.base + face.rotation * at,
+            size,
+            face.rotation,
+            tint,
+            Surface::Concrete,
+        );
     };
     for sign in [-1.0, 1.0] {
         let x = sign * (width * 0.5 - jamb * 0.5);

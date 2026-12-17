@@ -952,6 +952,7 @@ mod tests {
                 temperament: sandbox_world::inhabitants::Temperament::Steady,
                 appearance,
                 age_years: 30,
+                dna: None,
                 social: None,
                 at: worldgen::storeys::StoreyPosition {
                     point: worldgen::Point::new(0, 0),

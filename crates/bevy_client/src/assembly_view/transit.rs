@@ -426,7 +426,8 @@ fn boarding_marker() -> Mesh {
                     at + Vec3::new(x, 0.007, sign * z),
                     Vec3::new(0.038, 0.014, 0.038),
                     color([0.85, 0.61, 0.25], 1.),
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
             }
         }
     }

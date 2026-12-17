@@ -246,13 +246,19 @@ impl GlacialLakeLimnologySpec {
 
     pub fn verify_limnology_and_watershed(&self) -> Result<(), &'static str> {
         if !(2..=5).contains(&self.forel_ule_index) || self.rock_flour_mg_l < 5.0 {
-            return Err("Glacial tarn optical index inconsistent with suspended rock-flour scattering");
+            return Err(
+                "Glacial tarn optical index inconsistent with suspended rock-flour scattering",
+            );
         }
-        if (self.hypolimnion_temp_c - 4.0).abs() > 0.8 || self.epilimnion_temp_c < self.hypolimnion_temp_c {
+        if (self.hypolimnion_temp_c - 4.0).abs() > 0.8
+            || self.epilimnion_temp_c < self.hypolimnion_temp_c
+        {
             return Err("Alpine dimictic lake violates 4.0 C hypolimnion density stratification");
         }
         if !(2_050.0..=2_550.0).contains(&self.shoreline_timberline_m) {
-            return Err("Subalpine larch/spruce timberline elevation out of temperate alpine bounds");
+            return Err(
+                "Subalpine larch/spruce timberline elevation out of temperate alpine bounds",
+            );
         }
         if self.compound_riparian_setback_m < 12.0 {
             return Err("Watershed setback < 12 m violates pristine glacial lake stewardship");
@@ -393,9 +399,11 @@ pub fn simulate_alpine_pilgrimage(
         } else {
             0.0
         };
-        let sublimity = (stage.vista_grandeur_01() * (0.86 + 0.14 * hardship_factor) + shelter_grace)
+        let sublimity = (stage.vista_grandeur_01() * (0.86 + 0.14 * hardship_factor)
+            + shelter_grace)
             .clamp(0.0, 1.0);
-        conatus_01 = (conatus_01 + sublimity * 0.11 - ams * 0.025 + shelter_grace).clamp(0.15, 0.99);
+        conatus_01 =
+            (conatus_01 + sublimity * 0.11 - ams * 0.025 + shelter_grace).clamp(0.15, 0.99);
 
         peak_ams = peak_ams.max(ams);
         min_spo2 = min_spo2.min(spo2);
@@ -452,7 +460,11 @@ mod tests {
             AlpineWeather::GoldenAlpenglow,
             true,
         );
-        assert!(rep.completed, "expected safe completion: {:?}", rep.rejected_reason);
+        assert!(
+            rep.completed,
+            "expected safe completion: {:?}",
+            rep.rejected_reason
+        );
         assert!(rep.refuge_sia261_ok);
         assert!(rep.lake_limnology_ok);
         assert_eq!(rep.stages.len(), 5);

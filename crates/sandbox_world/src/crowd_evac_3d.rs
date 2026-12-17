@@ -288,7 +288,10 @@ mod tests {
 
         assert_eq!(fast_path, vec![0, 1, 2, 3, 4]);
         assert_eq!(ada_path, vec![0, 1, 2, 3, 4]);
-        assert!(fast_s < ada_s, "Escalator+stair path ({fast_s}s) should beat ADA lift path ({ada_s}s)");
+        assert!(
+            fast_s < ada_s,
+            "Escalator+stair path ({fast_s}s) should beat ADA lift path ({ada_s}s)"
+        );
         assert!(fast_s < 110.0);
     }
 
@@ -355,10 +358,22 @@ mod tests {
             SiteContextIngredient::river_valley_coastal_reference(),
             MaterialContextIngredient::realistic_weathered_industrial(),
             &[
-                GridGeneratorUnit { label: "Hydro Canyon A", capacity_mw: 480.0 },
-                GridGeneratorUnit { label: "Hydro Canyon B", capacity_mw: 480.0 },
-                GridGeneratorUnit { label: "CCGT Baseload C", capacity_mw: 900.0 },
-                GridGeneratorUnit { label: "Pumped-Storage D", capacity_mw: 650.0 },
+                GridGeneratorUnit {
+                    label: "Hydro Canyon A",
+                    capacity_mw: 480.0,
+                },
+                GridGeneratorUnit {
+                    label: "Hydro Canyon B",
+                    capacity_mw: 480.0,
+                },
+                GridGeneratorUnit {
+                    label: "CCGT Baseload C",
+                    capacity_mw: 900.0,
+                },
+                GridGeneratorUnit {
+                    label: "Pumped-Storage D",
+                    capacity_mw: 650.0,
+                },
             ],
             2_345.5,
         );

@@ -2,7 +2,7 @@ use sandbox_world::{ActionResult, Sandbox};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use worldgen::{
     Point,
-    storeys::{FloorCellKind, FloorPlan},
+    storeys::{FloorCellKind, FloorEdgeKind, FloorPlan, StoreyPosition},
 };
 
 pub fn adjacent(p: Point) -> [Point; 4] {
@@ -39,10 +39,27 @@ pub fn route(world: &Sandbox, floor: &FloorPlan, goal: Point) -> Option<Vec<Poin
         for next in adjacent(p) {
             if !previous.contains_key(&next)
                 && !occupied.contains(&next)
+                && !world.stair_side_blocks(p, next)
                 && floor.cell(next).is_some_and(FloorCellKind::walkable)
             {
-                previous.insert(next, p);
-                queue.push_back(next);
+                let openable = match floor.edge_between(p, next).map(|e| e.kind) {
+                    Some(FloorEdgeKind::Wall | FloorEdgeKind::Window) => false,
+                    Some(FloorEdgeKind::Door { anchor }) => !world.door_locked_at(StoreyPosition {
+                        point: anchor,
+                        level: floor.level,
+                    }),
+                    None => {
+                        floor.cell(next) == Some(FloorCellKind::Door)
+                            && !world.door_locked_at(StoreyPosition {
+                                point: next,
+                                level: floor.level,
+                            })
+                    }
+                };
+                if openable || world.can_step_between(p, next) {
+                    previous.insert(next, p);
+                    queue.push_back(next);
+                }
             }
         }
     }

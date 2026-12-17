@@ -1,8 +1,11 @@
-//! P4.2 3-Tier Crowd Renderer:
-//! - LOD 0 (`0..=35 m`, hard cap `MAX_LOD0_HERO_ENTITIES = 120`): shared pooled hero `SkinnedMesh`.
-//! - LOD 1 (`35..=120 m`, plus LOD0 overflow): GPU-instanced `crowd_vat.wesl` over `64 B` `CrowdInstance` `ShaderBuffer`.
-//! - LOD 2 (`> 120 m`): GPU-instanced 8-angle `billboard_impostor.ktx2` quads.
-//! - Hard visible cap `MAX_VISIBLE_CROWD_INSTANCES = 4_096`.
+//! `CharGen-ECS v2.0` Unified 5-Tier Crowd Pyramid (`v48`–`v52`):
+//! - `Lod0Hero` (`0..=18 m`, cap `32`): `72`-joint CC0 rig + 42 morphs + WGPU OGC cloth/hair.
+//! - `Lod1Mid` (`18..=65 m`, cap `512`): `38`-joint CC0 rig + 6 soma morphs.
+//! - `Lod2Vat` (`65..=250 m`, plus LOD0/LOD1 overflow, up to `8,000`): GPU-instanced `crowd_vat.wesl`
+//!   over `64 B` `CrowdInstance` `ShaderBuffer` (`18`-joint `humanoid_lod1.glb` + `16` stride-locked clips).
+//! - `Lod3Impostor` (`250..=1,000 m`): GPU-instanced 8-angle `billboard_impostor.ktx2` quads.
+//! - `Lod4Macro` (`1..=240 km`): zero-render SoA ECS in `sandbox_world::tiers` with seamless promotion/demotion.
+//! - Hard visible cap `MAX_VISIBLE_CROWD_INSTANCES = 8_192`, `CROWD_VAT_BATCH_CAPACITY = 4_096`.
 #![warn(clippy::unwrap_used)]
 
 use std::mem::size_of;
@@ -55,22 +58,26 @@ use bevy::{
     shader::ShaderRef,
 };
 use rustc_hash::FxHashMap;
-use sandbox_world::{Sandbox, WorldSource, inhabitants::Activity};
+use sandbox_world::{
+    Sandbox, WorldSource,
+    inhabitants::Activity,
+    resident_dna::ResidentDNA,
+    site_cast_sim::{ActorHeldProp, ActorPosture},
+};
 use serde::Deserialize;
 use worldgen::{Point, Terrain, furnishing::InteriorUse};
 
-use super::{
-    FLOOR, PAVEMENT_HEIGHT,
-    compound_grocery::grocery_clerk::{Clerk, ClerkLoad, ClerkMotion},
-    ground, inhabited, terrain_y,
-};
+use super::{FLOOR, PAVEMENT_HEIGHT, ground, inhabited, terrain_y};
 use crate::Expedition;
 
-pub const MAX_LOD0_HERO_ENTITIES: usize = 120;
-pub const MAX_VISIBLE_CROWD_INSTANCES: usize = 4_096;
-pub const LOD0_MAX_DISTANCE_M: f32 = 35.0;
-pub const LOD1_MAX_DISTANCE_M: f32 = 120.0;
-pub const CROWD_VAT_BATCH_CAPACITY: usize = 512;
+pub const MAX_LOD0_HERO_ENTITIES: usize = 32;
+pub const MAX_LOD1_MID_ENTITIES: usize = 512;
+pub const MAX_VISIBLE_CROWD_INSTANCES: usize = 8_192;
+pub const LOD0_MAX_DISTANCE_M: f32 = 18.0;
+pub const LOD1_MAX_DISTANCE_M: f32 = 65.0;
+pub const LOD2_MAX_DISTANCE_M: f32 = 250.0;
+pub const LOD3_MAX_DISTANCE_M: f32 = 1_000.0;
+pub const CROWD_VAT_BATCH_CAPACITY: usize = 4_096;
 pub const CROWD_IMPOSTOR_BATCH_CAPACITY: usize = 4_096;
 pub const EXPECTED_JOINT_COUNT: usize = 18;
 pub const EXPECTED_CLIP_COUNT: usize = 16;
@@ -379,11 +386,36 @@ pub fn palette_from_appearance(appearance: u64, interior_use: InteriorUse) -> [u
     ]
 }
 
+pub fn palette_from_dna(dna: ResidentDNA) -> [u32; 4] {
+    let melanin = f32::from(dna.skin_melanin_red[0]) / 255.0;
+    let redness = f32::from(dna.skin_melanin_red[1]) / 255.0;
+    let skin = [
+        (236.0 - melanin * 145.0 + redness * 12.0).clamp(48.0, 240.0) as u8,
+        (194.0 - melanin * 128.0).clamp(36.0, 212.0) as u8,
+        (164.0 - melanin * 116.0).clamp(28.0, 188.0) as u8,
+    ];
+    let pal_rgb = |slot_idx: usize| -> [u8; 3] {
+        let idx = dna.fabric_palettes[slot_idx];
+        let r = 52 + ((idx.wrapping_mul(53) + 17) % 150);
+        let g = 54 + ((idx.wrapping_mul(97) + 29) % 146);
+        let b = 58 + ((idx.wrapping_mul(131) + 41) % 146);
+        [r, g, b]
+    };
+    [
+        pack_rgba8(skin, 255),
+        pack_rgba8(pal_rgb(0), 255),
+        pack_rgba8(pal_rgb(1), 255),
+        pack_rgba8(pal_rgb(3), 255),
+    ]
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CrowdTier {
     Lod0Hero,
-    Lod1Vat,
-    Lod2Impostor,
+    Lod1Mid,
+    Lod2Vat,
+    Lod3Impostor,
+    Lod4Macro,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -425,11 +457,15 @@ impl Default for CrowdAgentInput {
 #[derive(Clone, Debug, Default)]
 pub struct CrowdBatchPlan {
     pub lod0_ids: Vec<u64>,
+    pub lod1_mid_ids: Vec<u64>,
     pub lod1_batches: Vec<Vec<CrowdInstance>>,
     pub lod2_batches: Vec<Vec<CrowdInstance>>,
+    pub lod4_macro_ids: Vec<u64>,
     pub total_visible: usize,
+    pub lod1_mid_count: usize,
     pub lod1_count: usize,
     pub lod2_count: usize,
+    pub lod4_macro_count: usize,
 }
 
 impl CrowdBatchPlan {
@@ -438,48 +474,64 @@ impl CrowdBatchPlan {
     }
 }
 
-/// Deterministically classifies up to `MAX_VISIBLE_CROWD_INSTANCES` (`4_096`) visible agents into:
-/// - LOD 0 (`0..=35 m`, capped at `MAX_LOD0_HERO_ENTITIES = 120`)
-/// - LOD 1 (`35..=120 m` + any LOD0 overflow beyond `120`)
-/// - LOD 2 (`> 120 m`)
+/// Deterministically classifies agents across the unified 5-tier `CharGen-ECS v2.0` crowd pyramid:
+/// - `Lod0Hero`: `0..=18 m`, cap `MAX_LOD0_HERO_ENTITIES = 32` (`72`-joint CC0 + morphs + WGPU OGC)
+/// - `Lod1Mid`: `18..=65 m` (+ LOD0 overflow), cap `MAX_LOD1_MID_ENTITIES = 512` (`38`-joint CC0 + soma)
+/// - `Lod2Vat`: `65..=250 m` (+ LOD1 overflow), up to `8,000` GPU VAT instances (`crowd_vat.wesl`)
+/// - `Lod3Impostor`: `250..=1,000 m`, octahedral animated impostor atlas (`crowd_impostor.wesl`)
+/// - `Lod4Macro`: `> 1,000 m` (`1..=240 km`), zero-render SoA ECS in `sandbox_world::tiers`
 pub fn plan_crowd_batches(
     focus: Vec3,
     agents: &[CrowdAgentInput],
     manifest: &VatManifest,
 ) -> CrowdBatchPlan {
-    let mut ordered: Vec<(f32, usize)> = agents
-        .iter()
-        .enumerate()
-        .filter(|(_, a)| a.world_pos.is_finite())
-        .map(|(idx, a)| (a.world_pos.distance_squared(focus), idx))
-        .collect();
-    ordered.sort_by(|(da, ia), (db, ib)| {
+    let lod0_sq = LOD0_MAX_DISTANCE_M * LOD0_MAX_DISTANCE_M;
+    let lod1_sq = LOD1_MAX_DISTANCE_M * LOD1_MAX_DISTANCE_M;
+    let lod2_sq = LOD2_MAX_DISTANCE_M * LOD2_MAX_DISTANCE_M;
+    let lod3_sq = LOD3_MAX_DISTANCE_M * LOD3_MAX_DISTANCE_M;
+
+    let mut ordered_visible: Vec<(f32, usize)> = Vec::with_capacity(agents.len());
+    let mut lod4_macro_ids = Vec::new();
+    for (idx, a) in agents.iter().enumerate() {
+        if !a.world_pos.is_finite() {
+            continue;
+        }
+        let d2 = a.world_pos.distance_squared(focus);
+        if d2 > lod3_sq {
+            lod4_macro_ids.push(a.id);
+        } else {
+            ordered_visible.push((d2, idx));
+        }
+    }
+    ordered_visible.sort_by(|(da, ia), (db, ib)| {
         da.total_cmp(db)
             .then_with(|| agents[*ia].id.cmp(&agents[*ib].id))
     });
-    ordered.truncate(MAX_VISIBLE_CROWD_INSTANCES);
-
-    let lod0_sq = LOD0_MAX_DISTANCE_M * LOD0_MAX_DISTANCE_M;
-    let lod1_sq = LOD1_MAX_DISTANCE_M * LOD1_MAX_DISTANCE_M;
+    ordered_visible.truncate(MAX_VISIBLE_CROWD_INSTANCES);
 
     let mut plan = CrowdBatchPlan {
-        total_visible: ordered.len(),
+        total_visible: ordered_visible.len(),
+        lod4_macro_count: lod4_macro_ids.len(),
+        lod4_macro_ids,
         ..Default::default()
     };
-    let mut lod1_instances = Vec::new();
-    let mut lod2_instances = Vec::new();
+    let mut lod2_vat_instances = Vec::new();
+    let mut lod3_impostor_instances = Vec::new();
 
-    for (dist_sq, idx) in ordered {
+    for (dist_sq, idx) in ordered_visible {
         let agent = &agents[idx];
-        let is_lod0_candidate = dist_sq <= lod0_sq && plan.lod0_ids.len() < MAX_LOD0_HERO_ENTITIES;
-        if is_lod0_candidate {
+        if dist_sq <= lod0_sq && plan.lod0_ids.len() < MAX_LOD0_HERO_ENTITIES {
             plan.lod0_ids.push(agent.id);
             continue;
         }
-        let tier = if dist_sq <= lod1_sq {
-            CrowdTier::Lod1Vat
+        if dist_sq <= lod1_sq && plan.lod1_mid_ids.len() < MAX_LOD1_MID_ENTITIES {
+            plan.lod1_mid_ids.push(agent.id);
+            continue;
+        }
+        let tier = if dist_sq <= lod2_sq && lod2_vat_instances.len() < 8_000 {
+            CrowdTier::Lod2Vat
         } else {
-            CrowdTier::Lod2Impostor
+            CrowdTier::Lod3Impostor
         };
         let (frame_a, frame_b, blend) = if let Some((prev_clip, prev_t)) = agent.prev_clip {
             (
@@ -492,8 +544,10 @@ pub fn plan_crowd_batches(
         };
         let lod_u32 = match tier {
             CrowdTier::Lod0Hero => 0u32,
-            CrowdTier::Lod1Vat => 1u32,
-            CrowdTier::Lod2Impostor => 2u32,
+            CrowdTier::Lod1Mid => 1u32,
+            CrowdTier::Lod2Vat => 2u32,
+            CrowdTier::Lod3Impostor => 3u32,
+            CrowdTier::Lod4Macro => 4u32,
         };
         let inst = CrowdInstance {
             world_pos: agent.world_pos.to_array(),
@@ -510,19 +564,20 @@ pub fn plan_crowd_batches(
             flags_lod: [agent.flags, lod_u32, (agent.id & 0xffff_ffff) as u32, 0],
         };
         match tier {
-            CrowdTier::Lod0Hero => {}
-            CrowdTier::Lod1Vat => lod1_instances.push(inst),
-            CrowdTier::Lod2Impostor => lod2_instances.push(inst),
+            CrowdTier::Lod2Vat => lod2_vat_instances.push(inst),
+            CrowdTier::Lod3Impostor => lod3_impostor_instances.push(inst),
+            CrowdTier::Lod0Hero | CrowdTier::Lod1Mid | CrowdTier::Lod4Macro => {}
         }
     }
 
-    plan.lod1_count = lod1_instances.len();
-    plan.lod2_count = lod2_instances.len();
+    plan.lod1_mid_count = plan.lod1_mid_ids.len();
+    plan.lod1_count = lod2_vat_instances.len();
+    plan.lod2_count = lod3_impostor_instances.len();
 
-    for chunk in lod1_instances.chunks(CROWD_VAT_BATCH_CAPACITY) {
+    for chunk in lod2_vat_instances.chunks(CROWD_VAT_BATCH_CAPACITY) {
         plan.lod1_batches.push(chunk.to_vec());
     }
-    for chunk in lod2_instances.chunks(CROWD_IMPOSTOR_BATCH_CAPACITY) {
+    for chunk in lod3_impostor_instances.chunks(CROWD_IMPOSTOR_BATCH_CAPACITY) {
         plan.lod2_batches.push(chunk.to_vec());
     }
     plan
@@ -934,8 +989,10 @@ fn queue_crowd_batches_shadows(
 pub struct CrowdTelemetry {
     pub total_visible: usize,
     pub lod0_hero_count: usize,
+    pub lod1_mid_count: usize,
     pub lod1_vat_count: usize,
     pub lod2_impostor_count: usize,
+    pub lod4_macro_count: usize,
     pub lod1_draw_batches: usize,
     pub lod2_draw_batches: usize,
 }
@@ -986,7 +1043,8 @@ pub struct CrowdState {
     pub manifest: VatManifest,
     pub telemetry: CrowdTelemetry,
     assets: Option<CrowdAssets>,
-    lod0_heroes: Vec<(u64, Entity, Clerk)>,
+    lod0_heroes: Vec<(u64, Entity)>,
+    lod1_mid_rigs: Vec<(u64, Entity)>,
     lod1_batches: Vec<VatBatchSlot>,
     lod2_batches: Vec<ImpostorBatchSlot>,
     clip_clock: f32,
@@ -1005,6 +1063,7 @@ impl Default for CrowdState {
             telemetry: CrowdTelemetry::default(),
             assets: None,
             lod0_heroes: Vec::new(),
+            lod1_mid_rigs: Vec::new(),
             lod1_batches: Vec::new(),
             lod2_batches: Vec::new(),
             clip_clock: 0.0,
@@ -1201,7 +1260,7 @@ fn gather_outdoor_agents(
     };
     let origin_v = ground(origin);
     let focus_v = ground(world.player()) - origin_v;
-    let max_crowd_dist_sq = 1_600.0_f32 * 1_600.0_f32;
+    let max_crowd_dist_sq = LOD3_MAX_DISTANCE_M * LOD3_MAX_DISTANCE_M;
     let active_building = world.active_building_plan().map(|p| p.id);
 
     // Distant outdoor bus commuters within regional draw horizon (> 35 m..1,600 m).
@@ -1321,15 +1380,17 @@ fn gather_outdoor_agents(
         }
     }
 
-    // Zero-alloc SoA AgentStore bridge for distant outdoor/tier-1/tier-2 agents (> 35 m).
+    // Zero-alloc SoA AgentStore bridge for distant outdoor/tier-1/tier-2 agents (`LOD1..LOD4`).
     if !world.agents.is_empty() {
         let player = world.player();
         let lod0_dist_sq = i64::from(LOD0_MAX_DISTANCE_M as i32).pow(2);
-        for (k, w) in world
+        for (slot_idx, (k, w)) in world
             .agents
             .kinematics()
             .iter()
             .zip(world.agents.warm().iter())
+            .enumerate()
+            .skip(1)
         {
             if (k.flags & sandbox_world::agents::FLAG_ALIVE) == 0 || k.level != 0 {
                 continue;
@@ -1339,7 +1400,7 @@ fn gather_outdoor_agents(
             }
             let dx = i64::from(k.pos_x) - i64::from(player.x);
             let dy = i64::from(k.pos_y) - i64::from(player.y);
-            if dx * dx + dy * dy <= lod0_dist_sq {
+            if dx * dx + dy * dy <= lod0_dist_sq && active_building.is_some() {
                 continue;
             }
             let pt = Point::new(k.pos_x, k.pos_y);
@@ -1362,6 +1423,16 @@ fn gather_outdoor_agents(
                 _ => Activity::Browsing,
             };
             let clip = CrowdClip::from_activity(activity, carrying, seated);
+            let dna = world
+                .agents
+                .dna_or_derive(sandbox_world::agents::AgentId(slot_idx as u32))
+                .unwrap_or_else(|| {
+                    ResidentDNA::from_stable_id(
+                        w.stable_id,
+                        w.age_years,
+                        sandbox_world::inhabitants::Temperament::Steady,
+                    )
+                });
             out.push(CrowdAgentInput {
                 id: w.stable_id,
                 world_pos: pos,
@@ -1370,8 +1441,8 @@ fn gather_outdoor_agents(
                 clip_time: clip_clock + (w.stable_id & 31) as f32 * 0.11,
                 prev_clip: None,
                 clip_blend: 0.0,
-                height_scale: 0.94 + ((w.stable_id >> 20) & 15) as f32 * 0.006,
-                palette_packed: palette_from_appearance(w.stable_id, InteriorUse::Domestic),
+                height_scale: (dna.height_meters() / 1.718).clamp(0.75, 1.15),
+                palette_packed: palette_from_dna(dna),
                 flags: 0,
             });
         }
@@ -1478,8 +1549,11 @@ fn populate_synthetic_crowd_bounded(
     let origin_v = ground(origin);
     let seed = world.seed();
     let golden_angle = 2.399_963_2_f32;
-    let lod0_cap = (needed / 12).clamp(16, 48).min(needed);
-    let lod1_cap = ((needed - lod0_cap) * 3 / 4).min(needed - lod0_cap);
+    let lod0_cap = (needed / 20).clamp(8, MAX_LOD0_HERO_ENTITIES).min(needed);
+    let lod1_cap = ((needed - lod0_cap) / 3)
+        .min(MAX_LOD1_MID_ENTITIES / 2)
+        .min(needed - lod0_cap);
+    let lod2_cap = ((needed - lod0_cap - lod1_cap) * 3 / 4).min(needed - lod0_cap - lod1_cap);
     let clips = [
         CrowdClip::Walk,
         CrowdClip::Walk,
@@ -1492,7 +1566,7 @@ fn populate_synthetic_crowd_bounded(
     ];
 
     let max_attempts = if bounds_xz.is_some() {
-        (needed * 4).min(960)
+        (needed * 6).clamp(1_024, 48_000)
     } else {
         needed
     };
@@ -1532,7 +1606,7 @@ fn populate_synthetic_crowd_bounded(
             let uz = (((mix >> 16) & 0xFFFF) as f32) / 65_535.0;
             let base_ang = (((mix >> 32) & 0xFFFF) as f32) / 65_535.0 * std::f32::consts::TAU;
             let (cand_x, cand_z) = if placed < lod0_cap {
-                let r = 6.0 + (placed as f32 / lod0_cap.max(1) as f32) * 26.0;
+                let r = 4.0 + (placed as f32 / lod0_cap.max(1) as f32) * 13.5;
                 (
                     (player.x as f32 + r * base_ang.cos()).clamp(min_x, max_x),
                     (player.y as f32 + r * base_ang.sin()).clamp(min_z, max_z),
@@ -1544,7 +1618,7 @@ fn populate_synthetic_crowd_bounded(
             let wx = (cand_x + drift * base_ang.cos()).clamp(min_x, max_x);
             let wz = (cand_z + drift * base_ang.sin()).clamp(min_z, max_z);
             let pt = Point::new(wx.round() as i32, wz.round() as i32);
-            let allow_road = attempt >= needed * 2;
+            let allow_road = attempt >= needed;
             if !in_loaded.is_none_or(|f| f(pt)) || !is_valid(pt, allow_road) {
                 continue;
             }
@@ -1570,14 +1644,17 @@ fn populate_synthetic_crowd_bounded(
             )
         } else {
             let radius = if i < lod0_cap {
-                6.0 + (i as f32 / lod0_cap.max(1) as f32) * 26.0
+                4.0 + (i as f32 / lod0_cap.max(1) as f32) * 13.5
             } else if i < lod0_cap + lod1_cap {
                 let u = (i - lod0_cap) as f32 / lod1_cap.max(1) as f32;
-                36.0 + u * 80.0
+                19.0 + u * 44.0
+            } else if i < lod0_cap + lod1_cap + lod2_cap {
+                let u = (i - lod0_cap - lod1_cap) as f32 / lod2_cap.max(1) as f32;
+                67.0 + u * 175.0
             } else {
-                let far_total = (needed - lod0_cap - lod1_cap).max(1) as f32;
-                let u = (i - lod0_cap - lod1_cap) as f32 / far_total;
-                122.0 + u * 90.0
+                let far_total = (needed - lod0_cap - lod1_cap - lod2_cap).max(1) as f32;
+                let u = (i - lod0_cap - lod1_cap - lod2_cap) as f32 / far_total;
+                255.0 + u * 350.0
             };
             let base_ang = (i as f32) * golden_angle + ((h & 255) as f32 / 255.0) * 0.25;
             let patrol_ang = base_ang + (clip_clock * speed / radius.max(6.0)) * 0.35;
@@ -1619,20 +1696,21 @@ fn populate_synthetic_crowd_bounded(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync(
     mut commands: Commands,
     expedition: Res<Expedition>,
     time: Res<Time>,
     server: Res<AssetServer>,
-    assets_view: Option<Res<super::ViewAssets>>,
-    mut pool: Option<ResMut<inhabited::CharacterAssetPool>>,
+    cast_assets: Option<Res<crate::character_cast::CharacterCastAssets>>,
     (mut meshes, mut buffers, mut vat_materials, mut impostor_materials): (
         ResMut<Assets<Mesh>>,
         ResMut<Assets<ShaderBuffer>>,
         ResMut<Assets<CrowdVatMaterial>>,
         ResMut<Assets<CrowdImpostorMaterial>>,
     ),
-    mut transforms: Query<&mut Transform>,
+    mut sim_actors: Query<(&mut crate::character_cast::SimCastActor, &mut Transform)>,
+    mut transforms: Query<&mut Transform, Without<crate::character_cast::SimCastActor>>,
     feed: Res<CrowdFeed>,
     target_count: Option<Res<CrowdTargetCount>>,
     mut state: ResMut<CrowdState>,
@@ -1646,6 +1724,7 @@ pub(crate) fn sync(
     let mut agents =
         Vec::with_capacity(feed.agents.len() + target_count.as_deref().map_or(64, |t| t.0));
     agents.extend_from_slice(&feed.agents);
+    let feed_len = agents.len();
     let clip_clock = state.clip_clock;
     let target_n = target_count.as_deref().map_or(0, |t| t.0);
     {
@@ -1714,9 +1793,15 @@ pub(crate) fn sync(
             populate_synthetic_crowd(world, origin, clip_clock, target_n, &mut agents);
         }
     }
-    if has_loaded_views {
+    if has_loaded_views && agents.len() > feed_len {
         let origin_v = ground(origin);
+        let mut idx = 0usize;
         agents.retain(|a| {
+            let is_explicit_feed = idx < feed_len;
+            idx += 1;
+            if is_explicit_feed {
+                return true;
+            }
             let wx = (origin_v.x + a.world_pos.x).round() as i32;
             let wz = (origin_v.z + a.world_pos.z).round() as i32;
             in_loaded_chunk(Point::new(wx, wz))
@@ -1728,83 +1813,134 @@ pub(crate) fn sync(
     state.telemetry = CrowdTelemetry {
         total_visible: plan.total_visible,
         lod0_hero_count: plan.lod0_ids.len(),
+        lod1_mid_count: plan.lod1_mid_count,
         lod1_vat_count: plan.lod1_count,
         lod2_impostor_count: plan.lod2_count,
+        lod4_macro_count: plan.lod4_macro_count,
         lod1_draw_batches: plan.lod1_batches.len(),
         lod2_draw_batches: plan.lod2_batches.len(),
     };
 
-    // Render synthetic LOD0 hero walkers in 0..=35 m using pooled Clerks when `--crowd` is active.
-    if let (Some(va), Some(char_pool)) = (assets_view.as_deref(), pool.as_deref_mut()) {
-        let synthetic_lod0: Vec<&CrowdAgentInput> = agents
+    // Render LOD0 (`0..=18 m`, cap 32, 72-joint CC0) and LOD1Mid (`18..=65 m`, cap 512, 38-joint CC0)
+    // using `ResidentDNA` + `CharacterCastAssets` — ZERO `LegacyClerkBody` capsule meshes!
+    let clip_to_posture = |clip: CrowdClip| -> ActorPosture {
+        match clip {
+            CrowdClip::Walk => ActorPosture::WalkNatural,
+            CrowdClip::Run | CrowdClip::Sport => ActorPosture::StrutBrisk,
+            CrowdClip::Sit => ActorPosture::SitTable,
+            CrowdClip::Work => ActorPosture::WorkTending,
+            CrowdClip::Carry => ActorPosture::CarryBag,
+            CrowdClip::Talk | CrowdClip::Sing => ActorPosture::ConverseNatural,
+            CrowdClip::Wave => ActorPosture::WarmWave,
+            CrowdClip::Read => ActorPosture::SitReading,
+            CrowdClip::Sleep => ActorPosture::RestStretch,
+            CrowdClip::Idle
+            | CrowdClip::Eat
+            | CrowdClip::Limp
+            | CrowdClip::Handheld
+            | CrowdClip::Dance => ActorPosture::IdleRelaxed,
+        }
+    };
+    let mut agent_by_id: FxHashMap<u64, &CrowdAgentInput> = FxHashMap::default();
+    for a in &agents {
+        agent_by_id.insert(a.id, a);
+    }
+
+    let sync_rig_tier = |commands: &mut Commands,
+                         ids: &[u64],
+                         slots: &mut Vec<(u64, Entity)>,
+                         is_lod0: bool,
+                         sim_actors: &mut Query<(
+        &mut crate::character_cast::SimCastActor,
+        &mut Transform,
+    )>,
+                         transforms: &mut Query<
+        &mut Transform,
+        Without<crate::character_cast::SimCastActor>,
+    >| {
+        let desired: Vec<&CrowdAgentInput> = ids
             .iter()
-            .filter(|a| a.id >= 0xC000_0000_0000_0000 && plan.lod0_ids.contains(&a.id))
-            .take(48)
+            .filter_map(|id| agent_by_id.get(id).copied())
+            .filter(|a| a.id >= 0xC000_0000_0000_0000 || a.id < 0x8000_0000_0000_0000)
             .collect();
-        while state.lod0_heroes.len() > synthetic_lod0.len() {
-            if let Some((_, entity, _)) = state.lod0_heroes.pop() {
-                commands.entity(entity).despawn();
+        while slots.len() > desired.len() {
+            if let Some((_, entity)) = slots.pop() {
+                commands.entity(entity).try_despawn();
             }
         }
-        for (idx, agent) in synthetic_lod0.iter().enumerate() {
-            let tf = Transform::from_translation(agent.world_pos)
-                .with_rotation(Quat::from_rotation_y(agent.yaw));
-            if idx >= state.lod0_heroes.len() {
-                // Weight civilian crowds toward everyday hatless roles and mix appearance bits with
-                // SplitMix64 so all 16 appearance buckets (all 6 shirt palettes) populate evenly.
-                let civilian_uses = [
-                    InteriorUse::Domestic,
-                    InteriorUse::Reading,
-                    InteriorUse::Meeting,
-                    InteriorUse::Domestic,
-                    InteriorUse::Reading,
-                    InteriorUse::Meeting,
-                    InteriorUse::Service,
-                    InteriorUse::Workshop,
-                    InteriorUse::Catering,
-                ];
-                let mixed_appearance = splitmix64(
+        for (idx, agent) in desired.iter().enumerate() {
+            let posture = clip_to_posture(agent.clip);
+            let speed_mps = if posture.is_locomotion() { 1.18 } else { 0.0 };
+            if idx >= slots.len() {
+                let mixed_seed = splitmix64(
                     agent
                         .id
                         .wrapping_add(u64::from(idx as u32).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
                 );
-                let civilian_use =
-                    civilian_uses[(mixed_appearance >> 8) as usize % civilian_uses.len()];
-                let root = commands.spawn((tf, Visibility::Inherited)).id();
-                let clerk = Clerk::attach_for_pooled(
-                    &mut commands,
-                    &mut meshes,
-                    va,
-                    char_pool,
-                    root,
-                    mixed_appearance,
-                    civilian_use,
+                let dna = ResidentDNA::from_stable_id(
+                    mixed_seed,
+                    (20 + (mixed_seed % 52)) as u8,
+                    sandbox_world::inhabitants::Temperament::Steady,
                 );
-                state.lod0_heroes.push((agent.id, root, clerk));
-            } else {
-                let (_, root, clerk) = &state.lod0_heroes[idx];
-                if let Ok(mut t) = transforms.get_mut(*root) {
-                    *t = tf;
+                let ent = if let Some(ref ca) = cast_assets {
+                    crate::character_cast::spawn_crowd_cc0_actor(
+                        commands,
+                        ca,
+                        agent.id,
+                        dna,
+                        is_lod0,
+                        agent.world_pos,
+                        agent.yaw,
+                        posture,
+                        agent.clip_time,
+                    )
                 } else {
-                    commands.entity(*root).insert(tf);
-                }
-                let motion = ClerkMotion {
-                    walk_metres: if agent.clip == CrowdClip::Walk {
-                        agent.clip_time * 1.15
-                    } else {
-                        0.0
-                    },
-                    stride: if agent.clip == CrowdClip::Walk {
-                        1.0
-                    } else {
-                        0.0
-                    },
-                    load: ClerkLoad::Empty,
+                    commands
+                        .spawn((
+                            Transform::from_translation(agent.world_pos)
+                                .with_rotation(Quat::from_rotation_y(agent.yaw)),
+                            Visibility::Inherited,
+                        ))
+                        .id()
                 };
-                clerk.apply_poses(motion, &mut commands, &mut transforms);
+                slots.push((agent.id, ent));
+            } else {
+                let (slot_id, ent) = &mut slots[idx];
+                *slot_id = agent.id;
+                if let Ok((mut actor, mut tf)) = sim_actors.get_mut(*ent) {
+                    crate::character_cast::update_crowd_cc0_actor(
+                        &mut actor,
+                        &mut tf,
+                        agent.world_pos,
+                        agent.yaw,
+                        posture,
+                        speed_mps,
+                        ActorHeldProp::from_posture(posture),
+                    );
+                } else if let Ok(mut tf) = transforms.get_mut(*ent) {
+                    tf.translation = agent.world_pos;
+                    tf.rotation = Quat::from_rotation_y(agent.yaw);
+                }
             }
         }
-    }
+    };
+
+    sync_rig_tier(
+        &mut commands,
+        &plan.lod0_ids,
+        &mut state.lod0_heroes,
+        true,
+        &mut sim_actors,
+        &mut transforms,
+    );
+    sync_rig_tier(
+        &mut commands,
+        &plan.lod1_mid_ids,
+        &mut state.lod1_mid_rigs,
+        false,
+        &mut sim_actors,
+        &mut transforms,
+    );
 
     if plan.lod1_batches.is_empty()
         && state.lod1_batches.is_empty()
@@ -2078,12 +2214,13 @@ mod tests {
     }
 
     #[test]
-    fn three_tier_crowd_enforces_r3_caps_and_draw_batch_budget_for_1000_npcs() {
+    fn five_tier_crowd_enforces_caps_and_draw_batch_budget_for_1000_and_8192_npcs() {
         let manifest = VatManifest::load_embedded().expect("vat_manifest.json must parse");
-        let mut agents = Vec::with_capacity(5_000);
-        // 150 near (0..35m -> 120 LOD0 + 30 spill to LOD1), 850 mid (35..120m -> LOD1), 4000 far (>120m -> LOD2)
-        for i in 0..150u64 {
-            let r = 2.0 + (i as f32 / 150.0) * 30.0;
+        let mut agents = Vec::with_capacity(9_000);
+        // 48 near (0..18m -> 32 LOD0 + 16 spill), 540 mid (18..65m -> 512 LOD1Mid + 44 spill),
+        // 412 VAT (65..250m -> LOD2Vat) => 1,000 total
+        for i in 0..48u64 {
+            let r = 2.0 + (i as f32 / 48.0) * 14.0;
             let ang = (i as f32) * 0.7;
             agents.push(CrowdAgentInput {
                 id: i,
@@ -2094,8 +2231,8 @@ mod tests {
                 ..default()
             });
         }
-        for i in 150..1_000u64 {
-            let r = 36.0 + ((i - 150) as f32 / 850.0) * 82.0;
+        for i in 48..588u64 {
+            let r = 19.0 + ((i - 48) as f32 / 540.0) * 44.0;
             let ang = (i as f32) * 0.41;
             agents.push(CrowdAgentInput {
                 id: i,
@@ -2106,11 +2243,26 @@ mod tests {
                 ..default()
             });
         }
-        // Verify 1,000-NPC crowd stays within <= 12 draw batches.
+        for i in 588..1_000u64 {
+            let r = 70.0 + ((i - 588) as f32 / 412.0) * 170.0;
+            let ang = (i as f32) * 0.31;
+            agents.push(CrowdAgentInput {
+                id: i,
+                world_pos: Vec3::new(r * ang.cos(), 0.0, r * ang.sin()),
+                yaw: ang,
+                clip: CrowdClip::Walk,
+                clip_time: (i as f32) * 0.02,
+                ..default()
+            });
+        }
         let plan_1k = plan_crowd_batches(Vec3::ZERO, &agents, &manifest);
         assert_eq!(plan_1k.total_visible, 1_000);
         assert_eq!(plan_1k.lod0_ids.len(), MAX_LOD0_HERO_ENTITIES);
-        assert_eq!(plan_1k.lod1_count, 880);
+        assert_eq!(plan_1k.lod1_mid_count, MAX_LOD1_MID_ENTITIES);
+        assert_eq!(
+            plan_1k.lod1_count,
+            1_000 - MAX_LOD0_HERO_ENTITIES - MAX_LOD1_MID_ENTITIES
+        );
         assert_eq!(plan_1k.lod2_count, 0);
         assert!(
             plan_1k.total_gpu_batches() <= 12,
@@ -2118,9 +2270,9 @@ mod tests {
             plan_1k.total_gpu_batches()
         );
 
-        // Add 4,000 far agents (> 120 m) -> total 5,000 input -> clamped to MAX_VISIBLE_CROWD_INSTANCES (4,096).
-        for i in 1_000..5_000u64 {
-            let r = 125.0 + ((i - 1_000) as f32) * 0.1;
+        // Add 7,500 far agents across 65..250m (VAT) + 250..1,000m (Impostor) + 500 macro (>1km).
+        for i in 1_000..4_500u64 {
+            let r = 80.0 + ((i - 1_000) as f32) * 0.045;
             let ang = (i as f32) * 0.23;
             agents.push(CrowdAgentInput {
                 id: i,
@@ -2131,15 +2283,38 @@ mod tests {
                 ..default()
             });
         }
-        let plan_5k = plan_crowd_batches(Vec3::ZERO, &agents, &manifest);
-        assert_eq!(plan_5k.total_visible, MAX_VISIBLE_CROWD_INSTANCES);
-        assert_eq!(plan_5k.lod0_ids.len(), MAX_LOD0_HERO_ENTITIES);
-        assert_eq!(plan_5k.lod1_count, 880);
-        assert_eq!(
-            plan_5k.lod2_count,
-            MAX_VISIBLE_CROWD_INSTANCES - MAX_LOD0_HERO_ENTITIES - 880
-        );
-        assert!(plan_5k.total_gpu_batches() <= 12);
+        for i in 4_500..8_500u64 {
+            let r = 260.0 + ((i - 4_500) as f32) * 0.16;
+            let ang = (i as f32) * 0.19;
+            agents.push(CrowdAgentInput {
+                id: i,
+                world_pos: Vec3::new(r * ang.cos(), 0.0, r * ang.sin()),
+                yaw: ang,
+                clip: CrowdClip::Walk,
+                clip_time: 0.4,
+                ..default()
+            });
+        }
+        for i in 8_500..9_000u64 {
+            let r = 1_100.0 + ((i - 8_500) as f32) * 10.0;
+            let ang = (i as f32) * 0.17;
+            agents.push(CrowdAgentInput {
+                id: i,
+                world_pos: Vec3::new(r * ang.cos(), 0.0, r * ang.sin()),
+                yaw: ang,
+                clip: CrowdClip::Idle,
+                clip_time: 0.0,
+                ..default()
+            });
+        }
+        let plan_9k = plan_crowd_batches(Vec3::ZERO, &agents, &manifest);
+        assert_eq!(plan_9k.total_visible, MAX_VISIBLE_CROWD_INSTANCES);
+        assert_eq!(plan_9k.lod4_macro_count, 500);
+        assert_eq!(plan_9k.lod0_ids.len(), MAX_LOD0_HERO_ENTITIES);
+        assert_eq!(plan_9k.lod1_mid_count, MAX_LOD1_MID_ENTITIES);
+        assert!(plan_9k.lod1_count >= 3_900);
+        assert!(plan_9k.lod2_count >= 3_600);
+        assert!(plan_9k.total_gpu_batches() <= 12);
     }
 
     #[test]

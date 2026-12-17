@@ -188,7 +188,8 @@ fn skin_tile(
             base + normal * 0.465 + Vec3::Y * 0.239,
             (Vec3::ONE - normal.abs()) * Vec3::new(1., 0.48, 1.) + normal.abs() * 0.083,
             plinth,
-         Surface::TowerDressedStone,);
+            Surface::TowerDressedStone,
+        );
         let local = p.x.abs_diff(farm.id.x) + p.y.abs_diff(farm.id.y);
         if normal.dot(depth(farm)).abs() < 0.5 && local % 7 == 3 {
             let at = base + normal * 0.51 + Vec3::Y * (f32::from(farm.volume.height) - 0.78);
@@ -198,14 +199,16 @@ fn skin_tile(
                 Vec3::new(0.76, 0.61, 0.09),
                 turn,
                 color([0.345, 0.335, 0.30], 1.),
-             Surface::Siding,);
+                Surface::Siding,
+            );
             for slot in -2..=2 {
                 trim.surface_oriented_box(
                     at + normal * 0.065 + Vec3::Y * slot as f32 * 0.091,
                     Vec3::new(0.62, 0.027, 0.08),
                     turn,
                     color([0.52, 0.51, 0.46], 1.),
-                 Surface::Siding,);
+                    Surface::Siding,
+                );
             }
         }
     }
@@ -219,14 +222,20 @@ fn rail(batch: &mut Batch, center: Vec3, tangent: Vec3, length: f32, gate: bool)
     };
     let span = Vec3::splat(0.036) + tangent.abs() * (length - 0.036);
     for y in [0.24, 0.48, 0.72, 0.91] {
-        batch.surface_box(center + Vec3::Y * y, span, color(color_value, 1.), Surface::Siding);
+        batch.surface_box(
+            center + Vec3::Y * y,
+            span,
+            color(color_value, 1.),
+            Surface::Siding,
+        );
     }
     for reach in [-0.43, 0.43] {
         batch.surface_box(
             center + tangent * reach * length + Vec3::Y * 0.46,
             Vec3::new(0.062, 0.92, 0.062),
             color(color_value, 0.86),
-         Surface::Siding,);
+            Surface::Siding,
+        );
     }
 }
 
@@ -245,7 +254,8 @@ fn gate(batch: &mut Batch, farm: &LivestockFarm, p: Point, at: Vec3, open: bool)
         hinge + Vec3::Y * 0.51,
         Vec3::new(0.083, 1.02, 0.083),
         color([0.41, 0.45, 0.42], 1.),
-     Surface::Siding,);
+        Surface::Siding,
+    );
     if open {
         rail(batch, hinge + inner * 0.38, inner, 0.79, true);
     } else {
@@ -276,21 +286,24 @@ fn door(batch: &mut Batch, farm: &LivestockFarm, p: Point, base: Vec3, open: boo
             Vec3::new(0.067, 2.28, 0.105),
             turn,
             frame,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
     }
     batch.surface_oriented_box(
         edge + Vec3::Y * 2.27,
         Vec3::new(1., 0.065, 0.101),
         turn,
         frame,
-     Surface::Sheet,);
+        Surface::Sheet,
+    );
     if !open {
         batch.surface_oriented_box(
             edge + Vec3::Y * 1.12,
             Vec3::new(0.87, 2.24, 0.052),
             turn,
             color(tint, 1.),
-         Surface::Siding,);
+            Surface::Siding,
+        );
     }
 }
 
@@ -338,7 +351,8 @@ pub(super) fn attach(
                     base + Vec3::Y * 0.17,
                     Vec3::new(1., 0.34, 1.),
                     color([0.52, 0.49, 0.42], 1.),
-                 Surface::Siding,);
+                    Surface::Siding,
+                );
             }
             Some(LivestockTile::Door) => {
                 skin_tile(&mut siding, &mut outside, farm, p, base, true);
@@ -383,7 +397,8 @@ pub(super) fn attach(
             leading - Vec3::Y * 0.86,
             Vec3::new(0.13, 1.72, 0.13),
             color([0.41, 0.45, 0.42], 1.),
-         Surface::Siding,);
+            Surface::Siding,
+        );
     }
     for pen in &farm.pens {
         for (station, path) in [(pen.feeder, FEEDER), (pen.drinker, DRINKER)] {
@@ -402,7 +417,12 @@ pub(super) fn attach(
         }
         let center = ground(p) - origin + Vec3::Y * (FLOOR + 3.29);
         let beam = Vec3::new(0.118, 0.18, 0.118) + cross * width;
-        low.surface_box(center, beam, color([0.49, 0.495, 0.45], 1.), Surface::Siding);
+        low.surface_box(
+            center,
+            beam,
+            color([0.49, 0.495, 0.45], 1.),
+            Surface::Siding,
+        );
         for distance in [-width * 0.31, 0., width * 0.31] {
             let mount = center + cross * distance;
             let fixture = mount - Vec3::Y * 0.125;
@@ -410,12 +430,14 @@ pub(super) fn attach(
                 fixture,
                 Vec3::new(0.34, 0.10, 0.34) + cross * 0.93,
                 color([0.68, 0.69, 0.60], 1.),
-             Surface::Siding,);
+                Surface::Siding,
+            );
             low.surface_box(
                 fixture - Vec3::Y * 0.047,
                 Vec3::new(0.24, 0.018, 0.24) + cross * 0.91,
                 color([0.88, 0.83, 0.66], 1.),
-             Surface::Siding,);
+                Surface::Siding,
+            );
             commands.spawn((
                 PointLight {
                     color: Color::srgb(0.96, 0.92, 0.83),
@@ -670,24 +692,37 @@ fn build_fauna_mesh(kind: FaunaKind) -> Mesh {
     ];
     match kind {
         FaunaKind::PastureCattle => {
-            batch.surface_box(Vec3::new(0.0, 0.88, 0.0), Vec3::new(0.62, 0.68, 1.38), bcol, Surface::Siding);
+            batch.surface_box(
+                Vec3::new(0.0, 0.88, 0.0),
+                Vec3::new(0.62, 0.68, 1.38),
+                bcol,
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(0.0, 1.02, -0.82),
                 Vec3::new(0.36, 0.38, 0.42),
                 acol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(-0.24, 1.24, -0.82),
                 Vec3::new(0.18, 0.08, 0.08),
                 [0.85, 0.80, 0.68, 1.0],
-             Surface::Siding,);
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(0.24, 1.24, -0.82),
                 Vec3::new(0.18, 0.08, 0.08),
                 [0.85, 0.80, 0.68, 1.0],
-             Surface::Siding,);
+                Surface::Siding,
+            );
             for (lx, lz) in [(-0.22, -0.48), (0.22, -0.48), (-0.22, 0.48), (0.22, 0.48)] {
-                batch.surface_box(Vec3::new(lx, 0.28, lz), Vec3::new(0.12, 0.56, 0.12), acol, Surface::Siding);
+                batch.surface_box(
+                    Vec3::new(lx, 0.28, lz),
+                    Vec3::new(0.12, 0.56, 0.12),
+                    acol,
+                    Surface::Siding,
+                );
             }
         }
         FaunaKind::PastureChicken
@@ -706,65 +741,91 @@ fn build_fauna_mesh(kind: FaunaKind) -> Mesh {
                 Vec3::new(0.0, 0.22 * s, 0.0),
                 Vec3::new(0.22 * s, 0.20 * s, 0.34 * s),
                 bcol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(0.0, 0.36 * s, -0.15 * s),
                 Vec3::new(0.12 * s, 0.14 * s, 0.14 * s),
                 acol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(0.0, 0.34 * s, -0.25 * s),
                 Vec3::new(0.05 * s, 0.05 * s, 0.10 * s),
                 [0.88, 0.66, 0.24, 1.0],
-             Surface::Siding,);
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(0.0, 0.28 * s, 0.20 * s),
                 Vec3::new(0.18 * s, 0.16 * s, 0.10 * s),
                 acol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
         }
         FaunaKind::Wildlife(AnimalSpecies::Heron) => {
-            batch.surface_box(Vec3::new(0.0, 0.62, 0.0), Vec3::new(0.20, 0.22, 0.42), bcol, Surface::Siding);
+            batch.surface_box(
+                Vec3::new(0.0, 0.62, 0.0),
+                Vec3::new(0.20, 0.22, 0.42),
+                bcol,
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(0.0, 0.96, -0.18),
                 Vec3::new(0.08, 0.44, 0.08),
                 bcol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(0.0, 1.16, -0.32),
                 Vec3::new(0.05, 0.05, 0.24),
                 acol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(-0.06, 0.28, 0.0),
                 Vec3::new(0.04, 0.56, 0.04),
                 acol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(0.06, 0.28, 0.0),
                 Vec3::new(0.04, 0.56, 0.04),
                 acol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
         }
         FaunaKind::Wildlife(AnimalSpecies::Deer) => {
-            batch.surface_box(Vec3::new(0.0, 0.82, 0.0), Vec3::new(0.42, 0.44, 1.05), bcol, Surface::Siding);
+            batch.surface_box(
+                Vec3::new(0.0, 0.82, 0.0),
+                Vec3::new(0.42, 0.44, 1.05),
+                bcol,
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(0.0, 1.18, -0.46),
                 Vec3::new(0.20, 0.42, 0.22),
                 bcol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(0.0, 1.42, -0.54),
                 Vec3::new(0.22, 0.20, 0.30),
                 bcol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(0.0, 0.92, 0.54),
                 Vec3::new(0.14, 0.14, 0.12),
                 acol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
             for (lx, lz) in [(-0.14, -0.36), (0.14, -0.36), (-0.14, 0.36), (0.14, 0.36)] {
-                batch.surface_box(Vec3::new(lx, 0.32, lz), Vec3::new(0.08, 0.64, 0.08), bcol, Surface::Siding);
+                batch.surface_box(
+                    Vec3::new(lx, 0.32, lz),
+                    Vec3::new(0.08, 0.64, 0.08),
+                    bcol,
+                    Surface::Siding,
+                );
             }
         }
         FaunaKind::Wildlife(AnimalSpecies::Hare | AnimalSpecies::Rodent) => {
@@ -777,29 +838,34 @@ fn build_fauna_mesh(kind: FaunaKind) -> Mesh {
                 Vec3::new(0.0, 0.14 * s, 0.0),
                 Vec3::new(0.18 * s, 0.18 * s, 0.32 * s),
                 bcol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(0.0, 0.22 * s, -0.16 * s),
                 Vec3::new(0.12 * s, 0.12 * s, 0.14 * s),
                 bcol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
             if matches!(kind, FaunaKind::Wildlife(AnimalSpecies::Hare)) {
                 batch.surface_box(
                     Vec3::new(-0.04, 0.36, -0.14),
                     Vec3::new(0.04, 0.18, 0.04),
                     acol,
-                 Surface::Siding,);
+                    Surface::Siding,
+                );
                 batch.surface_box(
                     Vec3::new(0.04, 0.36, -0.14),
                     Vec3::new(0.04, 0.18, 0.04),
                     acol,
-                 Surface::Siding,);
+                    Surface::Siding,
+                );
             } else {
                 batch.surface_box(
                     Vec3::new(0.0, 0.06, 0.20),
                     Vec3::new(0.03, 0.03, 0.22),
                     acol,
-                 Surface::Siding,);
+                    Surface::Siding,
+                );
             }
         }
         FaunaKind::Wildlife(
@@ -814,17 +880,20 @@ fn build_fauna_mesh(kind: FaunaKind) -> Mesh {
                 Vec3::new(0.0, 0.36 * s, 0.0),
                 Vec3::new(0.28 * s, 0.26 * s, 0.62 * s),
                 bcol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(0.0, 0.46 * s, -0.34 * s),
                 Vec3::new(0.20 * s, 0.20 * s, 0.22 * s),
                 bcol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
             batch.surface_box(
                 Vec3::new(0.0, 0.38 * s, 0.42 * s),
                 Vec3::new(0.10 * s, 0.10 * s, 0.34 * s),
                 acol,
-             Surface::Siding,);
+                Surface::Siding,
+            );
             for (lx, lz) in [
                 (-0.10 * s, -0.22 * s),
                 (0.10 * s, -0.22 * s),
@@ -835,7 +904,8 @@ fn build_fauna_mesh(kind: FaunaKind) -> Mesh {
                     Vec3::new(lx, 0.13 * s, lz),
                     Vec3::new(0.07 * s, 0.26 * s, 0.07 * s),
                     acol,
-                 Surface::Siding,);
+                    Surface::Siding,
+                );
             }
         }
     }

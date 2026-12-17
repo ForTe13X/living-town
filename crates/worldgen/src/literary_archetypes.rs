@@ -271,7 +271,10 @@ pub struct SynthesizedLiteraryArc {
 
 /// Deterministically weave a 3-act cultural biopic arc combining one anchor unit from
 /// `primary_domain`, one cross-domain catalyst unit, and one domestic/memory resolution unit.
-pub fn synthesize_literary_arc(seed: u64, primary_domain: LiteraryDomain) -> SynthesizedLiteraryArc {
+pub fn synthesize_literary_arc(
+    seed: u64,
+    primary_domain: LiteraryDomain,
+) -> SynthesizedLiteraryArc {
     let primary_pool: Vec<&'static LiteraryAtomicUnit> = LITERARY_ATOMIC_CATALOG
         .iter()
         .filter(|u| u.domain == primary_domain)

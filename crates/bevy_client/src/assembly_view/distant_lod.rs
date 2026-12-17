@@ -396,7 +396,8 @@ pub fn build_distant_cell_cpu(
             if nrm_y < 0.72 {
                 return match g.biome {
                     WhittakerBiome::RedrockBadlands | WhittakerBiome::SandDesert => {
-                        let s2 = 0.84 + 0.24 * ((h_m * 0.19 + g.strata_band * 3.1).sin() * 0.5 + 0.5);
+                        let s2 =
+                            0.84 + 0.24 * ((h_m * 0.19 + g.strata_band * 3.1).sin() * 0.5 + 0.5);
                         color([0.66 * s2, 0.49 * s2, 0.35 * s2], 1.0)
                     }
                     _ => color([0.44 * strata, 0.43 * strata, 0.41 * strata], 1.0),

@@ -323,10 +323,14 @@ pub fn synthesize_transcendent_dish(
     let memory_depth_bonus = (memory_cone.len().min(12) as i32) * 2;
     let dominant = memory_cone
         .iter()
-        .max_by(|a, b| a.emotional_intensity_01.total_cmp(&b.emotional_intensity_01))
+        .max_by(|a, b| {
+            a.emotional_intensity_01
+                .total_cmp(&b.emotional_intensity_01)
+        })
         .map_or("Unspoken Village Hearth", |m| m.memory_motif);
 
-    let umami = (base.umami as i32 + relic.maillard_umami_boost as i32 + joy_count).clamp(0, 100) as u8;
+    let umami =
+        (base.umami as i32 + relic.maillard_umami_boost as i32 + joy_count).clamp(0, 100) as u8;
     let acid = (base.acid as i32 + relic.precision_acid_balance as i32).clamp(0, 100) as u8;
     let sweet = (base.sweet as i32 + (relic.aroma_subtlety_boost as i32 / 2)).clamp(0, 100) as u8;
     let salt = (base.salt as i32 + 6).clamp(0, 100) as u8;
@@ -377,7 +381,11 @@ mod tests {
         assert_eq!(RARE_TERROIR_CATALOG.len(), 9);
         assert_eq!(LEGENDARY_RELICS.len(), 8);
         let biomes: BTreeSet<ExtremeBiome> = RARE_TERROIR_CATALOG.iter().map(|i| i.biome).collect();
-        assert_eq!(biomes.len(), 9, "Every extreme biome must yield a unique rare specimen");
+        assert_eq!(
+            biomes.len(),
+            9,
+            "Every extreme biome must yield a unique rare specimen"
+        );
         let relic_ids: BTreeSet<&str> = LEGENDARY_RELICS.iter().map(|r| r.id).collect();
         assert_eq!(relic_ids.len(), 8);
     }
@@ -422,6 +430,9 @@ mod tests {
             novice.sublime_score
         );
         assert!(sage.sublime_score >= 92);
-        assert_eq!(sage.dominant_memory_motif, "Sorrowful Rice After Pride's Fall");
+        assert_eq!(
+            sage.dominant_memory_motif,
+            "Sorrowful Rice After Pride's Fall"
+        );
     }
 }

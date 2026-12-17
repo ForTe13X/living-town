@@ -29,9 +29,9 @@ use super::surfaces::{
     ParallaxCityFacadeParams, PatchyWetnessMaterial,
 };
 use super::{Batch, ImportedFixture, Surface, color};
-use sandbox_world::site_cast_sim::SiteCastSite;
 use crate::character_cast::{KonbiniPosApron, SiteCastRoot};
 use crate::scene_kit::fixture_catalog::grounded_prop_y;
+use sandbox_world::site_cast_sim::SiteCastSite;
 
 fn add_glb(batch: &mut Batch, path: &'static str, pos: Vec3, yaw: f32, scale: f32) {
     let y = pos.y + grounded_prop_y(0.0, path) * scale;
@@ -124,7 +124,9 @@ pub(super) fn build_rue_de_seine_scene(
     );
 
     // Cast-iron brass-capped curb bollards extending cleanly along the entire wet Parisian boulevard!
-    for bx in [-10.4_f32, -7.6, -4.8, -2.0, 0.8, 3.6, 6.2, 11.4, 14.2, 17.0, 19.8] {
+    for bx in [
+        -10.4_f32, -7.6, -4.8, -2.0, 0.8, 3.6, 6.2, 11.4, 14.2, 17.0, 19.8,
+    ] {
         batch.surface_box(
             Vec3::new(bx, 0.50, 3.62),
             Vec3::new(0.11, 0.78, 0.11),
@@ -160,7 +162,11 @@ pub(super) fn build_rue_de_seine_scene(
         };
         batch.surface_oriented_box(
             Vec3::new(lx, 0.062, lz),
-            Vec3::new(0.11 + (seed.sin().abs()) * 0.05, 0.008, 0.085 + (seed.cos().abs()) * 0.04),
+            Vec3::new(
+                0.11 + (seed.sin().abs()) * 0.05,
+                0.008,
+                0.085 + (seed.cos().abs()) * 0.04,
+            ),
             Quat::from_rotation_y(seed * 2.7),
             leaf_col,
             Surface::LeafLitter,
@@ -195,7 +201,11 @@ pub(super) fn build_rue_de_seine_scene(
             Surface::Sheet,
         );
         for gx in [lx - 0.36, lx + 0.36] {
-            bulbs.box_at(Vec3::new(gx, 4.38, 3.46), Vec3::new(0.28, 0.30, 0.28), warm_globe);
+            bulbs.box_at(
+                Vec3::new(gx, 4.38, 3.46),
+                Vec3::new(0.28, 0.30, 0.28),
+                warm_globe,
+            );
         }
         lights.push((Vec3::new(lx, 4.25, 3.65), 1_350_000.0, [1.0, 0.78, 0.44]));
     }
@@ -236,7 +246,11 @@ pub(super) fn build_rue_de_seine_scene(
             brass_warm,
             Surface::Sheet,
         );
-        bulbs.box_at(Vec3::new(tx + 0.04, 0.92, 1.86), Vec3::new(0.052, 0.085, 0.052), warm_globe);
+        bulbs.box_at(
+            Vec3::new(tx + 0.04, 0.92, 1.86),
+            Vec3::new(0.052, 0.085, 0.052),
+            warm_globe,
+        );
         // Table 0 (`-5.60`) hosts seated diners Elena & Julien (`yaw = ±FRAC_PI_2`); Table 1 (`-3.70`)
         // features naturally angled chairs (`±0.16 rad`) for lived-in Parisian sidewalk ergonomics!
         let (yaw_w, yaw_e) = if ti == 0 {
@@ -379,8 +393,16 @@ pub(super) fn build_rue_de_seine_scene(
     // 34 Individual Glowing 2400 K Edison Marquee Bulbs lining the Salle Lumiere 35mm canopy soffit!
     for i in 0..17usize {
         let bx = -7.08 + i as f32 * 0.265;
-        bulbs.box_at(Vec3::new(bx, 3.04, 1.06), Vec3::new(0.055, 0.065, 0.055), warm_globe);
-        bulbs.box_at(Vec3::new(bx, 3.12, 0.38), Vec3::new(0.055, 0.065, 0.055), warm_globe);
+        bulbs.box_at(
+            Vec3::new(bx, 3.04, 1.06),
+            Vec3::new(0.055, 0.065, 0.055),
+            warm_globe,
+        );
+        bulbs.box_at(
+            Vec3::new(bx, 3.12, 0.38),
+            Vec3::new(0.055, 0.065, 0.055),
+            warm_globe,
+        );
     }
     lights.push((Vec3::new(-4.95, 2.85, 0.88), 920_000.0, [1.0, 0.70, 0.34]));
 
@@ -547,7 +569,11 @@ pub(super) fn build_rue_de_seine_scene(
         );
         for &lx in &[-0.65_f32, 1.50, 3.65] {
             for &lz in &[-1.35_f32, -3.25] {
-                bulbs.box_at(Vec3::new(lx, 3.80, lz), Vec3::new(1.35, 0.04, 0.26), led_clean);
+                bulbs.box_at(
+                    Vec3::new(lx, 3.80, lz),
+                    Vec3::new(1.35, 0.04, 0.26),
+                    led_clean,
+                );
             }
         }
         // Brushed steel HVAC supply diffusers in ceiling
@@ -834,12 +860,8 @@ pub(super) fn build_rue_de_seine_scene(
                 mass_kg: 0.42,
             })
             .collect();
-        let (settled_goods, _) = settle_crate_goods(
-            [-0.19, 0.09, -0.14],
-            [0.19, 0.34, 0.14],
-            &crate_items,
-            55,
-        );
+        let (settled_goods, _) =
+            settle_crate_goods([-0.19, 0.09, -0.14], [0.19, 0.34, 0.14], &crate_items, 55);
         for (k, (inp, pose)) in crate_items.iter().zip(settled_goods.iter()).enumerate() {
             let (item_col, item_surf) = match gi {
                 0 => (
@@ -913,12 +935,33 @@ pub(super) fn build_rue_de_seine_scene(
         );
         if !port_shock {
             let (imp_a, imp_b) = match gi {
-                0 => ("kits/models/sku_archetypes/coffee_tin.glb", "kits/models/sku_archetypes/spice_jar.glb"),
-                1 => ("kits/models/sku_archetypes/coffee_tin.glb", "kits/models/sku_archetypes/whisky_decanter.glb"),
-                _ => ("kits/models/sku_archetypes/wine_bottle.glb", "kits/models/sku_archetypes/whisky_decanter.glb"),
+                0 => (
+                    "kits/models/sku_archetypes/coffee_tin.glb",
+                    "kits/models/sku_archetypes/spice_jar.glb",
+                ),
+                1 => (
+                    "kits/models/sku_archetypes/coffee_tin.glb",
+                    "kits/models/sku_archetypes/whisky_decanter.glb",
+                ),
+                _ => (
+                    "kits/models/sku_archetypes/wine_bottle.glb",
+                    "kits/models/sku_archetypes/whisky_decanter.glb",
+                ),
             };
-            add_sku_glb(&mut batch, imp_a, Vec3::new(gx + 0.14, 1.96, -3.00), 0.30, 0.94);
-            add_sku_glb(&mut batch, imp_b, Vec3::new(gx + 0.02, 1.96, -3.26), -0.22, 0.94);
+            add_sku_glb(
+                &mut batch,
+                imp_a,
+                Vec3::new(gx + 0.14, 1.96, -3.00),
+                0.30,
+                0.94,
+            );
+            add_sku_glb(
+                &mut batch,
+                imp_b,
+                Vec3::new(gx + 0.02, 1.96, -3.26),
+                -0.22,
+                0.94,
+            );
         }
     }
 
@@ -1004,9 +1047,9 @@ pub(super) fn build_rue_de_seine_scene(
 
         // Window limestone surrounds & louvered Parisian sage-green shutters around all 15 upper bays!
         let floor_specs = [
-            (y_ent + 1.30, 1.65_f32, false),   // Entresol (compact 2.5m story)
-            (y_noble + 1.82, 2.58_f32, true),  // Etage Noble (tall French doors + sage shutters!)
-            (y_3rd + 1.56, 2.05_f32, true),    // 3rd floor (tapering height + shutters)
+            (y_ent + 1.30, 1.65_f32, false),  // Entresol (compact 2.5m story)
+            (y_noble + 1.82, 2.58_f32, true), // Etage Noble (tall French doors + sage shutters!)
+            (y_3rd + 1.56, 2.05_f32, true),   // 3rd floor (tapering height + shutters)
         ];
         for (wy, wh, has_shutters) in floor_specs {
             for &bx in &bay_xs {
@@ -1190,7 +1233,11 @@ pub(super) fn build_rue_de_seine_scene(
     ));
 
     // Warm interior + storefront illumination calibrated for rich AgX nocturnal chiaroscuro!
-    lights.push((Vec3::new(1.50, 3.25, -1.65), 1_150_000.0, [0.98, 0.94, 0.88]));
+    lights.push((
+        Vec3::new(1.50, 3.25, -1.65),
+        1_150_000.0,
+        [0.98, 0.94, 0.88],
+    ));
     lights.push((Vec3::new(1.65, 2.95, -3.95), 1_250_000.0, [0.86, 0.94, 1.0]));
     lights.push((Vec3::new(-1.05, 2.85, -2.20), 850_000.0, [1.0, 0.84, 0.62]));
     lights.push((Vec3::new(-5.10, 2.95, -2.05), 820_000.0, [1.0, 0.74, 0.50]));
@@ -1253,21 +1300,36 @@ pub(super) fn spawn_rue_de_seine_extras(
             // & twin North/South granite sidewalks — eliminates `x = -11 m` small map-box drop-off!)
             commands.spawn((
                 Name::new("ParisianWetCobblestoneStreet2K"),
-                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(5.0, 0.052, 9.60), 192.0, 11.6, 2.6))),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(
+                    Vec3::new(5.0, 0.052, 9.60),
+                    192.0,
+                    11.6,
+                    2.6,
+                ))),
                 MeshMaterial3d(cobble_wet_mat),
                 Transform::IDENTITY,
                 ChildOf(root),
             ));
             commands.spawn((
                 Name::new("ParisianWetFlagstoneSidewalk2K"),
-                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(5.0, 0.128, 1.90), 192.0, 4.05, 2.4))),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(
+                    Vec3::new(5.0, 0.128, 1.90),
+                    192.0,
+                    4.05,
+                    2.4,
+                ))),
                 MeshMaterial3d(flagstone_wet_mat.clone()),
                 Transform::IDENTITY,
                 ChildOf(root),
             ));
             commands.spawn((
                 Name::new("ParisianSouthBoulevardSidewalk2K"),
-                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(5.0, 0.128, 16.95), 192.0, 3.60, 2.4))),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(
+                    Vec3::new(5.0, 0.128, 16.95),
+                    192.0,
+                    3.60,
+                    2.4,
+                ))),
                 MeshMaterial3d(flagstone_wet_mat),
                 Transform::IDENTITY,
                 ChildOf(root),
@@ -1277,7 +1339,10 @@ pub(super) fn spawn_rue_de_seine_extras(
         // Backlit 1959 *Les Quatre Cents Coups* & 1962 *Cléo de 5 à 7* 35mm Cinema Lithograph Vitrines!
         let poster_mesh = meshes.add(Rectangle::new(0.94, 1.32));
         for &(px, asset_rel) in &[
-            (-7.42_f32, "kits/cinema_posters/poster-quatre-cents-coups.ktx2"),
+            (
+                -7.42_f32,
+                "kits/cinema_posters/poster-quatre-cents-coups.ktx2",
+            ),
             (-2.52_f32, "kits/cinema_posters/poster-cleo-5-a-7.ktx2"),
         ] {
             let tex: Handle<Image> = asset_server.load(asset_rel);
@@ -1303,11 +1368,14 @@ pub(super) fn spawn_rue_de_seine_extras(
         // `v34` Anti-Immaculate Weathered 2K Megascans Lutetian Ashlar Limestone Facade,
         // Street-Level Splashback Masonry Piers, TVS-N Monolith & East Horizon Closure Blocks!
         if archviz {
-            let main_facade_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(13.38, 9.35, 6.24), 3.4));
+            let main_facade_mesh =
+                meshes.add(build_tiled_box_mesh(Vec3::new(13.38, 9.35, 6.24), 3.4));
             let east_block_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(12.2, 13.8, 6.4), 3.4));
-            let return_block_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(4.2, 14.2, 18.6), 3.4));
+            let return_block_mesh =
+                meshes.add(build_tiled_box_mesh(Vec3::new(4.2, 14.2, 18.6), 3.4));
             let pier_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(0.42, 4.08, 0.48), 2.4));
-            let tvs_monolith_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(2.24, 4.82, 2.44), 2.6));
+            let tvs_monolith_mesh =
+                meshes.add(build_tiled_box_mesh(Vec3::new(2.24, 4.82, 2.44), 2.6));
 
             if let Some(f_mats) = weath_mats {
                 let limestone_weath = load_weathered_facade_pbr_material(
@@ -1373,10 +1441,14 @@ pub(super) fn spawn_rue_de_seine_extras(
                 // `v39` Seamless West Haussmann Continuation (`x = -12..-86 m`), Opposite South
                 // Boulevard Blocks (`z = +21.8 m`, cleanly behind `PARIS_RAIL`), & Distant Parisian
                 // Mansard Skyline (`±170 m`) — completely eliminates small-box city drop-off!
-                let west_cont_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(68.0, 14.2, 8.6), 3.4));
-                let east_cont_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(64.0, 13.8, 8.6), 3.4));
-                let south_opp_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(152.0, 13.6, 8.8), 3.4));
-                let far_skyline_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(260.0, 18.5, 16.0), 4.2));
+                let west_cont_mesh =
+                    meshes.add(build_tiled_box_mesh(Vec3::new(68.0, 14.2, 8.6), 3.4));
+                let east_cont_mesh =
+                    meshes.add(build_tiled_box_mesh(Vec3::new(64.0, 13.8, 8.6), 3.4));
+                let south_opp_mesh =
+                    meshes.add(build_tiled_box_mesh(Vec3::new(152.0, 13.6, 8.8), 3.4));
+                let far_skyline_mesh =
+                    meshes.add(build_tiled_box_mesh(Vec3::new(260.0, 18.5, 16.0), 4.2));
                 commands.spawn((
                     Name::new("HaussmannWestBoulevardContinuation2K"),
                     Mesh3d(west_cont_mesh),
@@ -1445,8 +1517,10 @@ pub(super) fn spawn_rue_de_seine_extras(
                     Transform::from_xyz(25.2, 7.10, 3.20),
                     ChildOf(root),
                 ));
-                let west_cont_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(68.0, 14.2, 8.6), 3.4));
-                let south_opp_mesh = meshes.add(build_tiled_box_mesh(Vec3::new(152.0, 13.6, 8.8), 3.4));
+                let west_cont_mesh =
+                    meshes.add(build_tiled_box_mesh(Vec3::new(68.0, 14.2, 8.6), 3.4));
+                let south_opp_mesh =
+                    meshes.add(build_tiled_box_mesh(Vec3::new(152.0, 13.6, 8.8), 3.4));
                 commands.spawn((
                     Name::new("HaussmannWestBoulevardContinuation2K"),
                     Mesh3d(west_cont_mesh),
@@ -1466,7 +1540,12 @@ pub(super) fn spawn_rue_de_seine_extras(
             // Warm receding parallax apartment windows along the NEW West boulevard continuation (`x = -13..-48 m`)!
             let west_pane = meshes.add(Rectangle::new(1.26, 2.25));
             let west_block = RealCityBlockSlice::canonical_rue_de_seine();
-            for (wi, &wx) in [-13.4_f32, -16.2, -19.0, -22.2, -25.4, -29.0, -33.0, -37.5, -42.5].iter().enumerate() {
+            for (wi, &wx) in [
+                -13.4_f32, -16.2, -19.0, -22.2, -25.4, -29.0, -33.0, -37.5, -42.5,
+            ]
+            .iter()
+            .enumerate()
+            {
                 for (fi, &wy) in [2.6_f32, 5.6, 8.8, 11.8].iter().enumerate() {
                     let sig = west_block.haussmann_res.matched_interior_signature()
                         ^ ((wi as u32 + 29) * 2654435761)
@@ -1581,7 +1660,8 @@ pub(super) fn spawn_rue_de_seine_extras(
                     let rx_base = gx + side * (0.24 - depth_row as f32 * 0.11);
                     for col in 0..14usize {
                         seq += 1;
-                        let h = (seq.wrapping_mul(2_654_435_761) ^ (gi * 97 + tier * 31 + col * 13)) as u32;
+                        let h = (seq.wrapping_mul(2_654_435_761) ^ (gi * 97 + tier * 31 + col * 13))
+                            as u32;
                         // Realistic ~7% customer-shopped front-row gaps (keeps back stock visible!)
                         if depth_row == 0 && h.is_multiple_of(14) {
                             continue;
@@ -1603,10 +1683,22 @@ pub(super) fn spawn_rue_de_seine_extras(
                         };
                         let shape = match (gi, tier) {
                             (0, 0 | 1) => SkuShape::BoxCarton,
-                            (0, 2) => if col < 7 { SkuShape::BoxCarton } else { SkuShape::CylinderCanTin },
+                            (0, 2) => {
+                                if col < 7 {
+                                    SkuShape::BoxCarton
+                                } else {
+                                    SkuShape::CylinderCanTin
+                                }
+                            }
                             (0, _) => SkuShape::TallBottle,
                             (1, 0..=2) => SkuShape::CylinderCanTin,
-                            (1, _) => if col < 7 { SkuShape::BoxCarton } else { SkuShape::CylinderCanTin },
+                            (1, _) => {
+                                if col < 7 {
+                                    SkuShape::BoxCarton
+                                } else {
+                                    SkuShape::CylinderCanTin
+                                }
+                            }
                             (_, 0) => SkuShape::CylinderCanTin,
                             _ => SkuShape::TallBottle,
                         };
@@ -1733,17 +1825,9 @@ pub(super) fn spawn_rue_de_seine_extras(
         }
 
         // Japanese *Shasen Seigen* Machiya Shoji Parallax Windows (`mullion_style = 2.0`)
-        let machiya_genome = BuildingGenomeId::try_pack(
-            1,
-            3,
-            CulturalStyle::EastAsianMachiya as u8,
-            5,
-            2,
-            1,
-            5,
-            4,
-        )
-        .unwrap_or(block.haussmann_res);
+        let machiya_genome =
+            BuildingGenomeId::try_pack(1, 3, CulturalStyle::EastAsianMachiya as u8, 5, 2, 1, 5, 4)
+                .unwrap_or(block.haussmann_res);
         let m_pal = matched_parallax_room_palette(machiya_genome.matched_interior_signature());
         let machiya_pane = meshes.add(Rectangle::new(2.35, 1.85));
         for (mi, &(my, mz)) in [(5.25_f32, -0.14_f32), (8.85, -1.34)].iter().enumerate() {

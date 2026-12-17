@@ -98,12 +98,83 @@ impl RuralParcelsPass {
     }
 
     pub fn apply_to_natural_tile(&self, atlas: &RegionAtlas, point: Point, base: Tile) -> Tile {
-        if base.feature.is_some() || !matches!(base.terrain, Terrain::Field | Terrain::Grass) {
+        if !self.enabled
+            || base.feature.is_some()
+            || !matches!(base.terrain, Terrain::Field | Terrain::Grass)
+        {
             return base;
         }
         let Some(role) = self.role_at(atlas, point) else {
             return base;
         };
+        Self::apply_role(role, base)
+    }
+
+    /// Bit-exact fast path reusing an already-fetched `RegionSample`, avoiding redundant
+    /// `atlas.sample(point)` and `is_unsettled_dry_ground` calls on every tile.
+    pub(crate) fn apply_to_natural_tile_with_sample(
+        &self,
+        atlas: &RegionAtlas,
+        point: Point,
+        sample_at: crate::region::RegionSample,
+        base: Tile,
+    ) -> Tile {
+        if !self.enabled
+            || base.feature.is_some()
+            || !matches!(base.terrain, Terrain::Field | Terrain::Grass)
+            || sample_at.settlement.is_some()
+            || sample_at.road.is_some()
+            || sample_at.water
+            || !matches!(sample_at.land_use, LandUse::Cropland | LandUse::Pasture)
+        {
+            return base;
+        }
+        let cx = point.x.div_euclid(PARCEL_CELL_M);
+        let cy = point.y.div_euclid(PARCEL_CELL_M);
+        let lx = point.x.rem_euclid(PARCEL_CELL_M);
+        let ly = point.y.rem_euclid(PARCEL_CELL_M);
+        let draw = sample(self.seed, PARCEL_SALT, cx, cy);
+        if draw % 4 == 3 {
+            return base;
+        }
+        let qx = lx % 128;
+        let qy = ly % 128;
+        let irrigated = (draw & 1) == 0 && sample_at.land_use == LandUse::Cropland;
+        let is_boundary = qx == 0 || qy == 0;
+        let is_irrig = irrigated && (qy == 32 || qy == 96) && (8..120).contains(&qx);
+        if !is_boundary && !is_irrig {
+            if sample_at.land_use == LandUse::Cropland && base.terrain == Terrain::Field {
+                return base;
+            }
+            if sample_at.land_use != LandUse::Cropland {
+                return base;
+            }
+        }
+        if !atlas.is_dry_ground(point) || atlas.county_road(point) {
+            return base;
+        }
+        let role = if is_boundary {
+            if (draw >> 4) & 3 == 0 && (qx == 0 && (16..112).contains(&qy)) {
+                RuralFeatureKind::Windbreak
+            } else if qy == 0 && (32..96).contains(&qx) {
+                RuralFeatureKind::Hedgerow
+            } else if qx == 64 || qy == 64 {
+                RuralFeatureKind::FenceGate
+            } else if (qx == 1 && (4..124).contains(&qy)) || (qy == 1 && (4..124).contains(&qx)) {
+                RuralFeatureKind::Ditch
+            } else {
+                RuralFeatureKind::Fence
+            }
+        } else if is_irrig {
+            RuralFeatureKind::IrrigationChannel
+        } else {
+            RuralFeatureKind::Cropland
+        };
+        Self::apply_role(role, base)
+    }
+
+    #[inline]
+    fn apply_role(role: RuralFeatureKind, base: Tile) -> Tile {
         match role {
             RuralFeatureKind::Hedgerow | RuralFeatureKind::Windbreak => Tile {
                 terrain: Terrain::Forest,

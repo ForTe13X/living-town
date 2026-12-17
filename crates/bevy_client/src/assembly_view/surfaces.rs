@@ -132,8 +132,7 @@ impl MaterialExtension for FacadeWeatheringExt {
     }
 }
 
-pub(crate) type FacadeWeatheringMaterial =
-    ExtendedMaterial<StandardMaterial, FacadeWeatheringExt>;
+pub(crate) type FacadeWeatheringMaterial = ExtendedMaterial<StandardMaterial, FacadeWeatheringExt>;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum Surface {

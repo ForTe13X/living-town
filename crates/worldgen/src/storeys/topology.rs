@@ -28,7 +28,9 @@ pub enum RoomConnectionKind {
 
 /// Phase 5 (`v20`) Stormveil-grade compound 3D spatial traversal edge kinds supporting
 /// multi-level verticality, interlocking shortcuts, gated loops, and asymmetrical drop-downs.
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub enum SpatialEdgeKind {
     OpenArchway,
     Door,
@@ -53,7 +55,10 @@ pub enum SpatialEdgeKind {
 impl SpatialEdgeKind {
     /// True when the edge can be traversed without climbing steps or ladders (mobility-accessible).
     pub const fn is_step_free(self) -> bool {
-        matches!(self, Self::OpenArchway | Self::Door | Self::CounterweightLift)
+        matches!(
+            self,
+            Self::OpenArchway | Self::Door | Self::CounterweightLift
+        )
     }
 }
 

@@ -26,8 +26,8 @@ use crate::region::LithologyKind;
 use crate::regional::EconomicBase;
 use crate::storeys::{
     FloorCell, FloorCellKind, FloorEdge, FloorEdgeKind, FloorPlan, MIN_LOFT_SLEEP_HEADROOM_M,
-    MIN_STANDING_HEADROOM_M, MIN_UNDERPLINTH_STORAGE_M, SpatialEdge, SpatialEdgeKind,
-    SpatialGraph, SpatialZone, StoreyPosition, SubDeckLayer, VerticalPortal, VerticalPortalKind,
+    MIN_STANDING_HEADROOM_M, MIN_UNDERPLINTH_STORAGE_M, SpatialEdge, SpatialEdgeKind, SpatialGraph,
+    SpatialZone, StoreyPosition, SubDeckLayer, VerticalPortal, VerticalPortalKind,
 };
 use crate::{Point, PropRole, PropSlot, RoomKind};
 
@@ -134,9 +134,7 @@ impl PhysicalShell {
             .iter()
             .map(|&(side, idx)| match side {
                 CardinalSide::South => Point::new(idx.clamp(0, self.inner_w - 1), 0),
-                CardinalSide::North => {
-                    Point::new(idx.clamp(0, self.inner_w - 1), self.inner_d - 1)
-                }
+                CardinalSide::North => Point::new(idx.clamp(0, self.inner_w - 1), self.inner_d - 1),
                 CardinalSide::West => Point::new(0, idx.clamp(0, self.inner_d - 1)),
                 CardinalSide::East => Point::new(self.inner_w - 1, idx.clamp(0, self.inner_d - 1)),
             })
@@ -585,7 +583,9 @@ pub fn compile_functional_program(
     };
     let required_dining_seats = n.saturating_add(hosp_margin);
     let supply_days = if ctx.sustainability_01 >= 0.45 {
-        (3.0 + 27.0 * ctx.sustainability_01).round().clamp(3.0, 30.0) as u8
+        (3.0 + 27.0 * ctx.sustainability_01)
+            .round()
+            .clamp(3.0, 30.0) as u8
     } else if ctx.transect_zone <= 3 {
         7
     } else {
@@ -974,8 +974,8 @@ fn derive_utility_flags(
 ) -> (u64, Vec<String>, bool, bool) {
     let mut stock = Vec::new();
     let has_water_catchment = prog.needs_offgrid_water;
-    let has_power_bridge =
-        cfg.local_offgrid_power_bridge && (prog.needs_offgrid_thermal || ctx.sustainability_01 >= 0.55);
+    let has_power_bridge = cfg.local_offgrid_power_bridge
+        && (prog.needs_offgrid_thermal || ctx.sustainability_01 >= 0.55);
 
     if !ctx.grid_outage_mode {
         if has_water_catchment {
@@ -1139,15 +1139,8 @@ pub fn synthesize_procedural_interior(
     } else {
         2
     };
-    let mut entry_cells = claim_connected_patch(
-        &mut free,
-        shell.street_door,
-        entry_n,
-        w,
-        d,
-        false,
-        true,
-    );
+    let mut entry_cells =
+        claim_connected_patch(&mut free, shell.street_door, entry_n, w, d, false, true);
     if entry_cells.is_empty() {
         entry_cells.push(shell.street_door);
     }
@@ -1184,7 +1177,11 @@ pub fn synthesize_procedural_interior(
         false,
         false,
         0.0,
-        if prog.needs_mudroom_vestibule { 3.5 } else { 0.0 },
+        if prog.needs_mudroom_vestibule {
+            3.5
+        } else {
+            0.0
+        },
         Vec::new(),
     );
 
@@ -1271,7 +1268,8 @@ pub fn synthesize_procedural_interior(
         } else {
             3
         };
-        let hearth_cells = claim_connected_patch(&mut free, center_pt, hearth_n, w, d, false, false);
+        let hearth_cells =
+            claim_connected_patch(&mut free, center_pt, hearth_n, w, d, false, false);
         if !hearth_cells.is_empty() {
             let mut h_traits = indoor_base
                 | space_traits::COOKING_HEAT
@@ -1514,7 +1512,11 @@ pub fn synthesize_procedural_interior(
                             seats: 0,
                         },
                     ],
-                    vec!["soap".to_owned(), "towel".to_owned(), "toothbrush".to_owned()],
+                    vec![
+                        "soap".to_owned(),
+                        "towel".to_owned(),
+                        "toothbrush".to_owned(),
+                    ],
                     None,
                     false,
                     false,
@@ -1564,7 +1566,11 @@ pub fn synthesize_procedural_interior(
                         tile: p0,
                         seats: 0,
                     }],
-                    vec!["soap".to_owned(), "toothbrush".to_owned(), "mirror".to_owned()],
+                    vec![
+                        "soap".to_owned(),
+                        "toothbrush".to_owned(),
+                        "mirror".to_owned(),
+                    ],
                     None,
                     false,
                     false,
@@ -1692,7 +1698,11 @@ pub fn synthesize_procedural_interior(
                             seats: 0,
                         },
                     ],
-                    vec!["soap".to_owned(), "towel".to_owned(), "toothbrush".to_owned()],
+                    vec![
+                        "soap".to_owned(),
+                        "towel".to_owned(),
+                        "toothbrush".to_owned(),
+                    ],
                     None,
                     false,
                     false,
@@ -2016,7 +2026,10 @@ pub fn synthesize_procedural_interior(
         }
         let (b_anchor, pref_max_y, pref_min_y) = if single_aspect_south {
             (
-                Point::new(if bi % 2 == 0 { w - 1 } else { 0 }, (2 + i32::from(bi)).min(4)),
+                Point::new(
+                    if bi % 2 == 0 { w - 1 } else { 0 },
+                    (2 + i32::from(bi)).min(4),
+                ),
                 false,
                 true,
             )
@@ -2327,8 +2340,8 @@ pub fn synthesize_procedural_interior(
 
             let is_acoustic = za.role == InteriorZoneRole::VocationBooth
                 || zb.role == InteriorZoneRole::VocationBooth;
-            let is_flue = za.role == InteriorZoneRole::HearthCore
-                || zb.role == InteriorZoneRole::HearthCore;
+            let is_flue =
+                za.role == InteriorZoneRole::HearthCore || zb.role == InteriorZoneRole::HearthCore;
             let needs_door = space_traits::has(za.traits, space_traits::PRIVATE_ENCLOSURE)
                 || space_traits::has(zb.traits, space_traits::PRIVATE_ENCLOSURE)
                 || is_acoustic
@@ -2405,9 +2418,8 @@ pub fn synthesize_procedural_interior(
                     .copied()
                     .min_by_key(|&p| manhattan(p, t_mezz))
                     .unwrap_or(t_mezz);
-                let use_stair = zones[z_hall_id].cells.len() >= 18
-                    && !has_booth
-                    && ctx.wealth_01 > 0.65;
+                let use_stair =
+                    zones[z_hall_id].cells.len() >= 18 && !has_booth && ctx.wealth_01 > 0.65;
                 edges_3d.push(SynthesizedSpatialEdge {
                     from_zone: z_hall_id,
                     to_zone: z.zone_id,
@@ -2561,7 +2573,12 @@ pub fn synthesize_procedural_interior(
     // Unified Cross-Domain Assemblage (Report 31 §5)
     let kitchen_area: usize = zones
         .iter()
-        .filter(|z| matches!(z.role, InteriorZoneRole::Kitchen | InteriorZoneRole::HearthCore))
+        .filter(|z| {
+            matches!(
+                z.role,
+                InteriorZoneRole::Kitchen | InteriorZoneRole::HearthCore
+            )
+        })
         .map(|z| z.cells.len())
         .sum();
     let has_private_outdoor = zones.iter().any(|z| z.is_open_sky);
@@ -2644,10 +2661,12 @@ pub fn verify_synthesized_interior(interior: &SynthesizedInterior) -> ProofRepor
     }
 
     let rz: Vec<&InteriorZone> = dist_all.iter().map(|&id| &interior.zones[id]).collect();
-    if !rz
-        .iter()
-        .any(|z| space_traits::has(z.traits, space_traits::SEAT_SUPPORT | space_traits::TABLE_SUPPORT))
-    {
+    if !rz.iter().any(|z| {
+        space_traits::has(
+            z.traits,
+            space_traits::SEAT_SUPPORT | space_traits::TABLE_SUPPORT,
+        )
+    }) {
         hard_violations.push("H02_NO_DINING_TABLE_SEAT".to_owned());
     }
     if !rz
@@ -2753,7 +2772,10 @@ pub fn verify_synthesized_interior(interior: &SynthesizedInterior) -> ProofRepor
             hard_violations.push(format!("COLUMN_COLLISION({})", z.name));
         }
         if z.layer == SubDeckLayer::Mezzanine && z.ceiling_h_m < MIN_LOFT_SLEEP_HEADROOM_M - 1e-3 {
-            hard_violations.push(format!("HEADROOM_LOFT_LOW({}:{:.2}m)", z.name, z.ceiling_h_m));
+            hard_violations.push(format!(
+                "HEADROOM_LOFT_LOW({}:{:.2}m)",
+                z.name, z.ceiling_h_m
+            ));
         }
         if z.layer == SubDeckLayer::Ground
             && z.role != InteriorZoneRole::StoragePlinth
@@ -3017,7 +3039,12 @@ pub fn preset_micro_cellist_sound_cube() -> SynthesizedInterior {
         is_adaptive_reuse: false,
         legacy_archetype: "greenfield".to_owned(),
     };
-    synthesize_procedural_interior("micro_cellist_sound_cube", ctx, shell, SolverConfig::default())
+    synthesize_procedural_interior(
+        "micro_cellist_sound_cube",
+        ctx,
+        shell,
+        SolverConfig::default(),
+    )
 }
 
 pub fn preset_tinkerer_workshop_loft() -> SynthesizedInterior {
@@ -3064,7 +3091,12 @@ pub fn preset_tinkerer_workshop_loft() -> SynthesizedInterior {
         is_adaptive_reuse: false,
         legacy_archetype: "greenfield".to_owned(),
     };
-    synthesize_procedural_interior("tinkerer_workshop_loft", ctx, shell, SolverConfig::default())
+    synthesize_procedural_interior(
+        "tinkerer_workshop_loft",
+        ctx,
+        shell,
+        SolverConfig::default(),
+    )
 }
 
 pub fn adaptive_reuse_shells() -> [PhysicalShell; 3] {
@@ -3195,7 +3227,8 @@ mod tests {
             assert!(
                 sol.proof.nonsense_operators.is_empty(),
                 "{} emitted nonsense operators: {:?}",
-                sol.case_id, sol.proof.nonsense_operators
+                sol.case_id,
+                sol.proof.nonsense_operators
             );
             assert_eq!(sol.proof.reachable_zone_count, sol.proof.total_zone_count);
             // Verify thin-edge FloorPlan conversion emits zero Wall cells!
@@ -3205,24 +3238,36 @@ mod tests {
         }
 
         // Verify signature emergent operators per archetype
-        assert!(presets[0]
-            .applied_operators
-            .contains(&MorphologyOperator::ThermalCoreWrap));
-        assert!(presets[0]
-            .applied_operators
-            .contains(&MorphologyOperator::LivingGreenhouseWall));
-        assert!(presets[1]
-            .applied_operators
-            .contains(&MorphologyOperator::IntrovertedCisternCourt));
-        assert!(presets[2]
-            .applied_operators
-            .contains(&MorphologyOperator::AcousticBoxInBox));
-        assert!(presets[2]
-            .applied_operators
-            .contains(&MorphologyOperator::ConvertibleTimeShare));
-        assert!(presets[3]
-            .applied_operators
-            .contains(&MorphologyOperator::VerticalSplitPlinth));
+        assert!(
+            presets[0]
+                .applied_operators
+                .contains(&MorphologyOperator::ThermalCoreWrap)
+        );
+        assert!(
+            presets[0]
+                .applied_operators
+                .contains(&MorphologyOperator::LivingGreenhouseWall)
+        );
+        assert!(
+            presets[1]
+                .applied_operators
+                .contains(&MorphologyOperator::IntrovertedCisternCourt)
+        );
+        assert!(
+            presets[2]
+                .applied_operators
+                .contains(&MorphologyOperator::AcousticBoxInBox)
+        );
+        assert!(
+            presets[2]
+                .applied_operators
+                .contains(&MorphologyOperator::ConvertibleTimeShare)
+        );
+        assert!(
+            presets[3]
+                .applied_operators
+                .contains(&MorphologyOperator::VerticalSplitPlinth)
+        );
         // Adaptive reuse Railway Arch invariants
         assert!(presets[4].proof.max_riser_dist_m <= 4);
         assert!(presets[4].proof.daylight_max_depth_m <= 6);
@@ -3294,11 +3339,36 @@ mod tests {
     #[test]
     fn monte_carlo_1000_seeds_100_percent_pass_and_zero_nonsense() {
         let biomes = [
-            (BiomeClimateKind::Alpine, -11.0_f32, 0.20_f32, LithologyKind::Granite),
-            (BiomeClimateKind::Desert, 36.0, 0.86, LithologyKind::Sandstone),
-            (BiomeClimateKind::TemperateWet, 12.0, 0.18, LithologyKind::Limestone),
-            (BiomeClimateKind::MetroUrban, 16.0, 0.38, LithologyKind::Basalt),
-            (BiomeClimateKind::Suburban, 15.0, 0.30, LithologyKind::Alluvium),
+            (
+                BiomeClimateKind::Alpine,
+                -11.0_f32,
+                0.20_f32,
+                LithologyKind::Granite,
+            ),
+            (
+                BiomeClimateKind::Desert,
+                36.0,
+                0.86,
+                LithologyKind::Sandstone,
+            ),
+            (
+                BiomeClimateKind::TemperateWet,
+                12.0,
+                0.18,
+                LithologyKind::Limestone,
+            ),
+            (
+                BiomeClimateKind::MetroUrban,
+                16.0,
+                0.38,
+                LithologyKind::Basalt,
+            ),
+            (
+                BiomeClimateKind::Suburban,
+                15.0,
+                0.30,
+                LithologyKind::Alluvium,
+            ),
             (BiomeClimateKind::Coastal, 14.0, 0.15, LithologyKind::Shale),
         ];
         let lots = [
@@ -3516,7 +3586,8 @@ mod tests {
                 assert!(
                     sol.proof.max_riser_dist_m <= 4,
                     "Riser tether violated on {} x regime {ri}: {}m",
-                    shell.shell_id, sol.proof.max_riser_dist_m
+                    shell.shell_id,
+                    sol.proof.max_riser_dist_m
                 );
                 if shell.shell_id.contains("railway_arch") {
                     assert!(

@@ -108,37 +108,47 @@ impl HighStreetAtlas {
                     )
                 });
                 let fit = |narrow, separated: Option<(Point, Point)>| {
-                    blocks
+                    let eligible: Vec<Block> = blocks
                         .iter()
                         .copied()
                         .filter(|block| {
                             separated
                                 .is_none_or(|(primary, _)| block.key.x.abs_diff(primary.x) >= 2)
                         })
-                        .find_map(|block| {
-                            let site = fit_block(
-                                world,
-                                town,
-                                district,
-                                block,
-                                narrow,
-                                separated.map(|(_, street)| street.y),
-                            )?;
-                            if let Some((_, primary)) = separated {
-                                let crossing = site.0.compound.highstreet_frontage?.street;
-                                if !(primary.x.min(crossing.x)..=primary.x.max(crossing.x)).all(
-                                    |x| {
-                                        matches!(
-                                            world.tile(Point::new(x, primary.y)).terrain,
-                                            Terrain::Road | Terrain::Bridge
-                                        )
-                                    },
-                                ) {
-                                    return None;
-                                }
+                        .collect();
+                    let eval_block = |block: Block| {
+                        let site = fit_block(
+                            world,
+                            town,
+                            district,
+                            block,
+                            narrow,
+                            separated.map(|(_, street)| street.y),
+                        )?;
+                        if let Some((_, primary)) = separated {
+                            let crossing = site.0.compound.highstreet_frontage?.street;
+                            if !(primary.x.min(crossing.x)..=primary.x.max(crossing.x)).all(|x| {
+                                matches!(
+                                    world.tile(Point::new(x, primary.y)).terrain,
+                                    Terrain::Road | Terrain::Bridge
+                                )
+                            }) {
+                                return None;
                             }
-                            Some(site)
-                        })
+                        }
+                        Some(site)
+                    };
+                    if eligible.len() > 24 {
+                        for chunk in eligible.chunks(32) {
+                            if let Some(hit) = chunk.par_iter().copied().find_map_first(eval_block)
+                            {
+                                return Some(hit);
+                            }
+                        }
+                        None
+                    } else {
+                        eligible.into_iter().find_map(eval_block)
+                    }
                 };
                 let compact = world.version >= COMPACT_TRADE_REGION_GENERATOR_VERSION;
                 let mut fitted = Vec::new();

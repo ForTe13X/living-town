@@ -319,7 +319,10 @@ pub fn compile_nuclear_digital_twin(
             pos_m: [ux, -33.0, 14.0],
             rot_deg: [0.0, 0.0, 0.0],
             dims_m: [6.5, 22.0, 4.2],
-            notes: format!("Dual {:.2}m Schedule-80 main steam + feedwater headers", main_steam_d),
+            notes: format!(
+                "Dual {:.2}m Schedule-80 main steam + feedwater headers",
+                main_steam_d
+            ),
         });
 
         // 3. Generator Step-Up Transformers (24 kV -> 345 kV) with concrete blast firewalls!
@@ -330,7 +333,8 @@ pub fn compile_nuclear_digital_twin(
             pos_m: [ux + if u == 0 { -34.0 } else { 34.0 }, -112.0, 0.0],
             rot_deg: [0.0, 0.0, 0.0],
             dims_m: [22.0, 16.0, 11.0],
-            notes: "3-phase 24kV/345kV GSU transformers + reinforced fire/blast walls + oil bund".into(),
+            notes: "3-phase 24kV/345kV GSU transformers + reinforced fire/blast walls + oil bund"
+                .into(),
         });
 
         // 4. Ultimate Heat Sink — 145 m Hyperbolic Cooling Tower sited DOWNWIND (Y = +155 m) of switchyard!
@@ -361,7 +365,10 @@ pub fn compile_nuclear_digital_twin(
         pos_m: [0.0, 46.0, 0.0],
         rot_deg: [0.0, 0.0, 0.0],
         dims_m: [38.0, 22.0, 12.0],
-        notes: format!("{}x safety-grade Emergency Diesel Generators + 7-day seismic fuel vaults", blueprint.edg_count),
+        notes: format!(
+            "{}x safety-grade Emergency Diesel Generators + 7-day seismic fuel vaults",
+            blueprint.edg_count
+        ),
     });
     sub.push(TwinSubAssemblyPlacement {
         id: "SWITCHYARD_345KV_GIS".into(),
@@ -370,7 +377,8 @@ pub fn compile_nuclear_digital_twin(
         pos_m: [0.0, -192.0, 0.0],
         rot_deg: [0.0, 0.0, 0.0],
         dims_m: [148.0, 58.0, 22.0],
-        notes: "Upwind 345kV breaker-and-a-half switchyard (prevents cooling-plume flashover)".into(),
+        notes: "Upwind 345kV breaker-and-a-half switchyard (prevents cooling-plume flashover)"
+            .into(),
     });
     sub.push(TwinSubAssemblyPlacement {
         id: "RIVER_INTAKE_PUMPHOUSE".into(),
@@ -379,7 +387,10 @@ pub fn compile_nuclear_digital_twin(
         pos_m: [0.0, 265.0, -2.0],
         rot_deg: [0.0, 0.0, 0.0],
         dims_m: [185.0, 34.0, 10.0],
-        notes: format!("Circulating intake ({:.1} m3/s) + traveling debris screens + {:.2}m conduits", circ_flow_m3_s, circ_pipe_d),
+        notes: format!(
+            "Circulating intake ({:.1} m3/s) + traveling debris screens + {:.2}m conduits",
+            circ_flow_m3_s, circ_pipe_d
+        ),
     });
     if site.has_heavy_haul_rail_spur {
         sub.push(TwinSubAssemblyPlacement {
@@ -415,7 +426,8 @@ pub fn compile_nuclear_digital_twin(
             });
         }
         active_units.extend_from_slice(regional_backup_units);
-        let rep: RegionalGridN1Report = verify_regional_grid_n1(&active_units, regional_peak_demand_mw);
+        let rep: RegionalGridN1Report =
+            verify_regional_grid_n1(&active_units, regional_peak_demand_mw);
         worst_day_n1 = worst_day_n1.min(rep.post_n1_margin_mw);
     }
 
@@ -469,7 +481,10 @@ pub fn compile_nuclear_digital_twin(
             code: "EPZ_AND_SITE_AREA".into(),
             standard: "NRC NUREG-0654".into(),
             passed: site.epz_radius_km >= 16.0 && site.site_area_km2 >= 2.0,
-            measured: format!("{:.1} km EPZ / {:.1} km2", site.epz_radius_km, site.site_area_km2),
+            measured: format!(
+                "{:.1} km EPZ / {:.1} km2",
+                site.epz_radius_km, site.site_area_km2
+            ),
             threshold: ">= 16 km EPZ & >= 2.0 km2 site".into(),
         },
     ];
@@ -530,10 +545,22 @@ mod tests {
 
         // Regional dispatchable backup fleet sized for true 365-day N-1-1 refueling + unit trip survival!
         let backup = [
-            GridGeneratorUnit { label: "Hydro Canyon A", capacity_mw: 480.0 },
-            GridGeneratorUnit { label: "Hydro Canyon B", capacity_mw: 480.0 },
-            GridGeneratorUnit { label: "CCGT Baseload C", capacity_mw: 900.0 },
-            GridGeneratorUnit { label: "Pumped-Storage D", capacity_mw: 650.0 },
+            GridGeneratorUnit {
+                label: "Hydro Canyon A",
+                capacity_mw: 480.0,
+            },
+            GridGeneratorUnit {
+                label: "Hydro Canyon B",
+                capacity_mw: 480.0,
+            },
+            GridGeneratorUnit {
+                label: "CCGT Baseload C",
+                capacity_mw: 900.0,
+            },
+            GridGeneratorUnit {
+                label: "Pumped-Storage D",
+                capacity_mw: 650.0,
+            },
         ];
         let peak_demand = 2_345.5;
 
@@ -544,7 +571,11 @@ mod tests {
         assert!(
             twin_a.all_checks_passed,
             "Failed checks: {:?}",
-            twin_a.checks.iter().filter(|c| !c.passed).collect::<Vec<_>>()
+            twin_a
+                .checks
+                .iter()
+                .filter(|c| !c.passed)
+                .collect::<Vec<_>>()
         );
         assert_eq!(twin_a.sub_assemblies.len(), 16); // 2x6 unit sub-assemblies + 4 shared organs
         assert!(twin_a.worst_day_n1_margin_mw > 100.0);
@@ -565,12 +596,32 @@ mod tests {
         let mat = MaterialContextIngredient::realistic_weathered_industrial();
 
         let weak_backup = [
-            GridGeneratorUnit { label: "Hydro A", capacity_mw: 480.0 },
-            GridGeneratorUnit { label: "Hydro B", capacity_mw: 480.0 },
+            GridGeneratorUnit {
+                label: "Hydro A",
+                capacity_mw: 480.0,
+            },
+            GridGeneratorUnit {
+                label: "Hydro B",
+                capacity_mw: 480.0,
+            },
         ];
         let twin = compile_nuclear_digital_twin(bp, bad_site, mat, &weak_backup, 2_345.5);
         assert!(!twin.all_checks_passed);
-        assert!(!twin.checks.iter().find(|c| c.code == "ICAO_APPROACH_OLS").unwrap().passed);
-        assert!(!twin.checks.iter().find(|c| c.code == "NERC_365D_N1_REFUEL").unwrap().passed);
+        assert!(
+            !twin
+                .checks
+                .iter()
+                .find(|c| c.code == "ICAO_APPROACH_OLS")
+                .unwrap()
+                .passed
+        );
+        assert!(
+            !twin
+                .checks
+                .iter()
+                .find(|c| c.code == "NERC_365D_N1_REFUEL")
+                .unwrap()
+                .passed
+        );
     }
 }

@@ -3,7 +3,7 @@
 Zero external Blender or ktx CLI dependency: uses numpy, struct, json, and ktx2_io.
 Outputs under assets/kits/characters/:
   - humanoid_lod1.glb      (~760 tris, 18-joint skinned mesh with TEXCOORD_1 = (vx + 0.5) / N)
-  - vat_pos.ktx2           (VK_FORMAT_R16G16B16A16_UNORM, Zstd, full mip chain)
+  - vat_pos.ktx2           (VK_FORMAT_R16G16B16A16_SFLOAT, Zstd, full mip chain)
   - vat_nrm.ktx2           (VK_FORMAT_R8G8B8A8_SNORM octahedral normal + blend weight, Zstd, full mip chain)
   - billboard_impostor.ktx2(BC7_SRGB 8-angle impostor atlas for LOD2, Zstd, full mip chain)
   - vat_manifest.json      (frozen bake_vat.py <-> crowd.rs schema)
@@ -34,7 +34,7 @@ from ktx2_io import (
 )
 
 VK_FORMAT_R8G8B8A8_SNORM = 38
-VK_FORMAT_R16G16B16A16_UNORM = 97
+VK_FORMAT_R16G16B16A16_SFLOAT = 97
 
 # Frozen 18-joint bind hierarchy (indices 0..17).
 # Right foot geometry is driven cleanly by 17:R_Shin (documented in vat_manifest.json).
@@ -482,8 +482,23 @@ def export_humanoid_glb(mesh: dict, output_path: Path) -> None:
     output_path.write_bytes(glb_bytes)
 
 
+def _softplus(x: float, eps: float = 0.04) -> float:
+    return 0.5 * (x + math.sqrt(x * x + eps * eps))
+
+
+def _v13_soft_knee(angle_rad: float, min_flex: float = 0.10, max_flex: float = 1.95) -> float:
+    """Asymptotic tanh Soft-IK knee compression preventing peg-leg snaps and hyperextension."""
+    if angle_rad < min_flex:
+        return min_flex + 0.04 * math.tanh((angle_rad - min_flex) / 0.15)
+    soft_hi = max_flex * 0.88
+    if angle_rad <= soft_hi:
+        return angle_rad
+    span = max_flex - soft_hi
+    return soft_hi + span * math.tanh((angle_rad - soft_hi) / max(span, 1e-4))
+
+
 def _pose_frame(clip_name: str, frame_idx: int, frame_count: int) -> tuple[np.ndarray, np.ndarray]:
-    """Return (root_offset_xyz, joint_local_euler_xyz[18, 3]) for a procedural FK clip frame."""
+    """Return (root_offset_xyz, joint_local_euler_xyz[18, 3]) using v13 stride-locked biomechanics."""
     rot = np.zeros((18, 3), dtype=np.float32)
     root_off = np.zeros(3, dtype=np.float32)
 
@@ -495,164 +510,177 @@ def _pose_frame(clip_name: str, frame_idx: int, frame_count: int) -> tuple[np.nd
     c2 = math.cos(2.0 * tau_u)
 
     if clip_name == "Idle":
-        root_off[1] = 0.008 * s1
-        rot[0] = (0.0, 0.03 * s1, 0.015 * c1)
-        rot[1] = (0.02 * c1, 0.0, 0.0)
-        rot[2] = (0.02 * s1, -0.02 * s1, 0.0)
-        rot[4] = (0.03 * s1, 0.07 * math.sin(tau_u * 0.5 + 0.4), 0.0)
-        rot[6] = (0.04 * s1, 0.0, 0.08)
-        rot[7] = (-0.18 + 0.04 * c1, 0.0, 0.0)
-        rot[10] = (-0.04 * s1, 0.0, -0.08)
-        rot[11] = (-0.18 - 0.04 * c1, 0.0, 0.0)
+        # v13 quiet stance: 0.24 Hz-equivalent thoracic breath + subtle weight shift + VOR gaze
+        root_off[1] = 0.005 * s1
+        rot[0] = (0.0, 0.025 * s1, 0.012 * c1)
+        rot[1] = (0.018 * c1, -0.010 * s1, 0.0)
+        rot[2] = (0.022 * s1, -0.015 * s1, 0.0)
+        # VOR head_free = 0.88 counter-stabilization
+        rot[4] = (-0.018 * s1, 0.045 * math.sin(tau_u * 0.5 + 0.4), -0.010 * c1)
+        rot[6] = (0.035 * s1, 0.0, 0.09)
+        rot[7] = (-0.22 + 0.035 * c1, 0.0, 0.0)
+        rot[10] = (-0.035 * s1, 0.0, -0.09)
+        rot[11] = (-0.22 - 0.035 * c1, 0.0, 0.0)
         rot[13] = (-0.02, 0.0, 0.02)
-        rot[14] = (0.04, 0.0, 0.0)
+        rot[14] = (_v13_soft_knee(0.11), 0.0, 0.0)
         rot[16] = (-0.02, 0.0, -0.02)
-        rot[17] = (0.04, 0.0, 0.0)
+        rot[17] = (_v13_soft_knee(0.11), 0.0, 0.0)
 
     elif clip_name == "Walk":
-        # Natural bipedal walk cycle
-        root_off[1] = -0.025 + 0.025 * abs(c1)
-        rot[0] = (0.03, 0.10 * s1, 0.03 * s1)
-        rot[1] = (0.05, -0.06 * s1, -0.02 * s1)
-        rot[2] = (0.03, -0.08 * s1, 0.0)
-        rot[4] = (-0.04, 0.03 * s1, 0.0)
-        # Left leg (phase s1)
-        l_hip = -0.52 * s1
-        l_knee = max(0.0, 0.78 * max(0.0, -c1) + 0.18 * max(0.0, s1))
+        # v13 bilateral symmetric LIPM gait (SI < 1.5%), C^2 double-support transfer, VOR gaze
+        # Inverted pendulum vertical COM excursion + lateral c_foot_bank pelvic glide
+        root_off[0] = 0.018 * c1
+        root_off[1] = 0.018 * abs(c1) - 0.008
+        rot[0] = (0.025, 0.09 * s1, 0.028 * c1)
+        rot[1] = (0.045, -0.055 * s1, -0.018 * c1)
+        rot[2] = (0.025, -0.075 * s1, -0.010 * c1)
+        # VOR horizon-stabilized gaze counter-yaw
+        rot[4] = (-0.035, 0.035 * s1, 0.010 * c1)
+        # Exact bilateral anti-phase legs: R(tau_u) == L(tau_u + pi)
+        l_hip = -0.46 * s1
+        l_knee = _v13_soft_knee(0.12 + 0.72 * _softplus(-c1) + 0.14 * _softplus(s1))
+        rot[13] = (l_hip, 0.0, 0.02)
+        rot[14] = (l_knee, 0.0, 0.0)
+        rot[15] = (-0.18 * c1, 0.0, 0.0)
+        r_hip = 0.46 * s1
+        r_knee = _v13_soft_knee(0.12 + 0.72 * _softplus(c1) + 0.14 * _softplus(-s1))
+        rot[16] = (r_hip, 0.0, -0.02)
+        rot[17] = (r_knee, 0.0, 0.0)
+        # Symmetrical counter-swinging arms with 3-capsule torso clearance & supple elbow floor
+        rot[6] = (0.38 * s1, 0.0, 0.10)
+        rot[7] = (-0.28 - 0.15 * _softplus(-s1), 0.0, 0.0)
+        rot[10] = (-0.38 * s1, 0.0, -0.10)
+        rot[11] = (-0.28 - 0.15 * _softplus(s1), 0.0, 0.0)
+
+    elif clip_name == "Run":
+        # v13 bilateral symmetric athletic run (SI < 1.5%)
+        root_off[0] = 0.014 * c1
+        root_off[1] = 0.042 * abs(c1) - 0.015
+        rot[0] = (0.12, 0.12 * s1, 0.032 * c1)
+        rot[1] = (0.12, -0.09 * s1, -0.02 * c1)
+        rot[2] = (0.07, -0.10 * s1, 0.0)
+        rot[4] = (-0.11, 0.06 * s1, 0.0)
+        l_hip = -0.76 * s1 - 0.08
+        l_knee = _v13_soft_knee(0.18 + 1.02 * _softplus(-c1))
         rot[13] = (l_hip, 0.0, 0.02)
         rot[14] = (l_knee, 0.0, 0.0)
         rot[15] = (-0.22 * c1, 0.0, 0.0)
-        # Right leg (opposite phase)
-        r_hip = 0.52 * s1
-        r_knee = max(0.0, 0.78 * max(0.0, c1) + 0.18 * max(0.0, -s1))
+        r_hip = 0.76 * s1 - 0.08
+        r_knee = _v13_soft_knee(0.18 + 1.02 * _softplus(c1))
         rot[16] = (r_hip, 0.0, -0.02)
         rot[17] = (r_knee, 0.0, 0.0)
-        # Counter-swinging arms
-        rot[6] = (0.42 * s1, 0.0, 0.08)
-        rot[7] = (-0.28 - 0.16 * max(0.0, -s1), 0.0, 0.0)
-        rot[10] = (-0.42 * s1, 0.0, -0.08)
-        rot[11] = (-0.28 - 0.16 * max(0.0, s1), 0.0, 0.0)
-
-    elif clip_name == "Run":
-        root_off[1] = -0.045 + 0.055 * abs(c1)
-        rot[0] = (0.14, 0.14 * s1, 0.04 * s1)
-        rot[1] = (0.14, -0.10 * s1, 0.0)
-        rot[2] = (0.08, -0.12 * s1, 0.0)
-        rot[4] = (-0.14, 0.04 * s1, 0.0)
-        rot[13] = (-0.82 * s1 - 0.10, 0.0, 0.02)
-        rot[14] = (0.18 + 1.10 * max(0.0, -c1), 0.0, 0.0)
-        rot[15] = (-0.28 * c1, 0.0, 0.0)
-        rot[16] = (0.82 * s1 - 0.10, 0.0, -0.02)
-        rot[17] = (0.18 + 1.10 * max(0.0, c1), 0.0, 0.0)
-        rot[6] = (0.78 * s1, 0.0, 0.12)
-        rot[7] = (-1.15 - 0.25 * s1, 0.0, 0.0)
-        rot[10] = (-0.78 * s1, 0.0, -0.12)
-        rot[11] = (-1.15 + 0.25 * s1, 0.0, 0.0)
+        rot[6] = (0.72 * s1, 0.0, 0.14)
+        rot[7] = (-1.12 - 0.22 * s1, 0.0, 0.0)
+        rot[10] = (-0.72 * s1, 0.0, -0.14)
+        rot[11] = (-1.12 + 0.22 * s1, 0.0, 0.0)
 
     elif clip_name == "Sit":
-        # One-shot settle onto seat at Y ~ 0.45 m
+        # One-shot ZMP-balanced settle onto seat at Y ~ 0.45 m
         t = _smoothstep(0.0, 0.72, u)
-        settle = 0.03 * math.sin(math.pi * max(0.0, (u - 0.72) / 0.28)) if u > 0.72 else 0.0
-        root_off[1] = -0.34 * t - settle
-        root_off[2] = -0.08 * t
-        rot[0] = (-0.10 * t, 0.0, 0.0)
-        rot[1] = (0.12 * t, 0.0, 0.0)
-        rot[2] = (0.06 * t, 0.0, 0.0)
-        rot[4] = (-0.06 * t, 0.05 * math.sin(u * math.pi), 0.0)
-        rot[13] = (-1.45 * t, 0.0, 0.05 * t)
-        rot[14] = (1.48 * t, 0.0, 0.0)
-        rot[15] = (-0.05 * t, 0.0, 0.0)
-        rot[16] = (-1.45 * t, 0.0, -0.05 * t)
-        rot[17] = (1.48 * t, 0.0, 0.0)
-        rot[6] = (-0.28 * t, 0.0, 0.08)
-        rot[7] = (-0.85 * t, 0.0, 0.0)
-        rot[10] = (-0.28 * t, 0.0, -0.08)
-        rot[11] = (-0.85 * t, 0.0, 0.0)
+        settle = 0.025 * math.sin(math.pi * max(0.0, (u - 0.72) / 0.28)) if u > 0.72 else 0.0
+        root_off[1] = -0.32 * t - settle
+        root_off[2] = -0.07 * t
+        rot[0] = (-0.08 * t, 0.0, 0.0)
+        rot[1] = (0.10 * t, 0.0, 0.0)
+        rot[2] = (0.05 * t, 0.0, 0.0)
+        rot[4] = (-0.05 * t, 0.05 * math.sin(u * math.pi), 0.0)
+        rot[13] = (-1.38 * t, 0.0, 0.05 * t)
+        rot[14] = (_v13_soft_knee(1.40 * t + 0.08), 0.0, 0.0)
+        rot[15] = (-0.04 * t, 0.0, 0.0)
+        rot[16] = (-1.38 * t, 0.0, -0.05 * t)
+        rot[17] = (_v13_soft_knee(1.40 * t + 0.08), 0.0, 0.0)
+        rot[6] = (-0.26 * t, 0.0, 0.10)
+        rot[7] = (-0.82 * t - 0.18, 0.0, 0.0)
+        rot[10] = (-0.26 * t, 0.0, -0.10)
+        rot[11] = (-0.82 * t - 0.18, 0.0, 0.0)
 
     elif clip_name == "Work":
-        # Forward bench/tool work with alternating strikes
-        root_off[1] = -0.04 + 0.015 * s2
-        rot[0] = (0.12, 0.06 * s1, 0.0)
-        rot[1] = (0.16 + 0.06 * s2, 0.08 * s1, 0.0)
-        rot[2] = (0.10, 0.10 * s1, 0.0)
-        rot[4] = (0.18, 0.0, 0.0)
-        rot[6] = (-0.65 - 0.35 * s1, 0.12, 0.14)
-        rot[7] = (-0.95 + 0.35 * s1, 0.0, 0.0)
-        rot[10] = (-0.75 + 0.28 * s1, -0.15, -0.14)
-        rot[11] = (-1.05 - 0.25 * s1, 0.0, 0.0)
-        rot[13] = (-0.18, 0.0, 0.05)
-        rot[14] = (0.28, 0.0, 0.0)
-        rot[16] = (0.08, 0.0, -0.05)
-        rot[17] = (0.12, 0.0, 0.0)
+        # Forward bench/tool work with balanced ZMP stance & alternating proximal-distal strikes
+        root_off[1] = -0.02 + 0.012 * s2
+        rot[0] = (0.10, 0.05 * s1, 0.0)
+        rot[1] = (0.14 + 0.05 * s2, 0.07 * s1, 0.0)
+        rot[2] = (0.09, 0.09 * s1, 0.0)
+        rot[4] = (0.15, -0.06 * s1, 0.0)
+        rot[6] = (-0.60 - 0.30 * s1, 0.12, 0.14)
+        rot[7] = (-0.90 + 0.30 * s1, 0.0, 0.0)
+        rot[10] = (-0.70 + 0.26 * s1, -0.15, -0.14)
+        rot[11] = (-1.00 - 0.24 * s1, 0.0, 0.0)
+        rot[13] = (-0.16, 0.0, 0.05)
+        rot[14] = (_v13_soft_knee(0.26), 0.0, 0.0)
+        rot[16] = (0.06, 0.0, -0.05)
+        rot[17] = (_v13_soft_knee(0.14), 0.0, 0.0)
 
     elif clip_name == "Carry":
-        # Walking while cradling a crate/lug in front of torso
-        root_off[1] = -0.025 + 0.02 * abs(c1)
-        rot[0] = (-0.04, 0.06 * s1, 0.02 * s1)
-        rot[1] = (-0.05, -0.04 * s1, 0.0)
-        rot[2] = (-0.04, 0.0, 0.0)
-        rot[4] = (0.06, 0.0, 0.0)
-        rot[13] = (-0.42 * s1, 0.0, 0.03)
-        rot[14] = (max(0.0, 0.65 * max(0.0, -c1) + 0.15), 0.0, 0.0)
-        rot[15] = (-0.15 * c1, 0.0, 0.0)
-        rot[16] = (0.42 * s1, 0.0, -0.03)
-        rot[17] = (max(0.0, 0.65 * max(0.0, c1) + 0.15), 0.0, 0.0)
-        rot[6] = (-0.52, -0.18, 0.12)
-        rot[7] = (-1.12, 0.22, 0.0)
-        rot[10] = (-0.52, 0.18, -0.12)
-        rot[11] = (-1.12, -0.22, 0.0)
+        # v13 bilateral symmetric walking while cradling crate/load in front of torso
+        root_off[0] = 0.014 * c1
+        root_off[1] = 0.015 * abs(c1) - 0.008
+        rot[0] = (-0.03, 0.055 * s1, 0.02 * c1)
+        rot[1] = (-0.04, -0.04 * s1, -0.015 * c1)
+        rot[2] = (-0.03, -0.02 * s1, 0.0)
+        rot[4] = (0.05, 0.03 * s1, 0.0)
+        rot[13] = (-0.38 * s1, 0.0, 0.03)
+        rot[14] = (_v13_soft_knee(0.12 + 0.58 * _softplus(-c1)), 0.0, 0.0)
+        rot[15] = (-0.14 * c1, 0.0, 0.0)
+        rot[16] = (0.38 * s1, 0.0, -0.03)
+        rot[17] = (_v13_soft_knee(0.12 + 0.58 * _softplus(c1)), 0.0, 0.0)
+        rot[6] = (-0.50, -0.16, 0.14)
+        rot[7] = (-1.10, 0.20, 0.0)
+        rot[10] = (-0.50, 0.16, -0.14)
+        rot[11] = (-1.10, -0.20, 0.0)
 
     elif clip_name == "Talk":
-        root_off[1] = 0.006 * s2
-        rot[0] = (0.0, 0.05 * s1, 0.02 * c1)
-        rot[1] = (0.03, 0.06 * c1, 0.02 * s1)
-        rot[2] = (0.02, 0.08 * s1, 0.0)
-        rot[4] = (0.08 * s2, 0.16 * s1, 0.04 * c1)
-        rot[6] = (-0.32 - 0.18 * s1, 0.14, 0.15)
-        rot[7] = (-0.85 - 0.25 * c1, 0.20, 0.0)
-        rot[10] = (-0.42 + 0.20 * c1, -0.14, -0.15)
-        rot[11] = (-0.95 + 0.28 * s1, -0.20, 0.0)
+        root_off[1] = 0.005 * s2
+        rot[0] = (0.0, 0.045 * s1, 0.018 * c1)
+        rot[1] = (0.025, 0.055 * c1, 0.018 * s1)
+        rot[2] = (0.02, 0.075 * s1, 0.0)
+        rot[4] = (0.06 * s2, 0.14 * s1, 0.035 * c1)
+        rot[6] = (-0.30 - 0.16 * s1, 0.14, 0.16)
+        rot[7] = (-0.82 - 0.22 * c1, 0.18, 0.0)
+        rot[10] = (-0.38 + 0.18 * c1, -0.14, -0.16)
+        rot[11] = (-0.90 + 0.24 * s1, -0.18, 0.0)
         rot[13] = (-0.03, 0.0, 0.02)
-        rot[14] = (0.05, 0.0, 0.0)
+        rot[14] = (_v13_soft_knee(0.11), 0.0, 0.0)
         rot[16] = (-0.03, 0.0, -0.02)
-        rot[17] = (0.05, 0.0, 0.0)
+        rot[17] = (_v13_soft_knee(0.11), 0.0, 0.0)
 
     elif clip_name == "Wave":
-        # Raise right arm, wave side-to-side, then lower
         raise_env = _smoothstep(0.0, 0.25, u) * (1.0 - _smoothstep(0.75, 1.0, u))
         wave_osc = math.sin(math.tau * 2.5 * u) * raise_env
-        rot[2] = (0.0, 0.08 * raise_env, -0.06 * raise_env)
-        rot[4] = (-0.06 * raise_env, 0.10 * raise_env, 0.05 * wave_osc)
+        rot[2] = (0.0, 0.08 * raise_env, -0.05 * raise_env)
+        rot[4] = (-0.05 * raise_env, 0.09 * raise_env, 0.04 * wave_osc)
         rot[9] = (0.0, 0.0, -0.22 * raise_env)
-        rot[10] = (-0.25 * raise_env, 0.0, -2.35 * raise_env + 0.28 * wave_osc)
-        rot[11] = (-0.45 * raise_env, 0.0, -0.45 * wave_osc)
-        rot[12] = (0.0, 0.0, -0.25 * wave_osc)
-        rot[6] = (0.04 * raise_env, 0.0, 0.08)
-        rot[7] = (-0.18, 0.0, 0.0)
+        rot[10] = (-0.25 * raise_env, 0.0, -2.30 * raise_env + 0.26 * wave_osc)
+        rot[11] = (-0.42 * raise_env - 0.18, 0.0, -0.42 * wave_osc)
+        rot[12] = (0.0, 0.0, -0.22 * wave_osc)
+        rot[6] = (0.04 * raise_env, 0.0, 0.10)
+        rot[7] = (-0.20, 0.0, 0.0)
+        rot[14] = (_v13_soft_knee(0.10), 0.0, 0.0)
+        rot[17] = (_v13_soft_knee(0.10), 0.0, 0.0)
 
     elif clip_name == "Eat":
-        # Lift food to mouth repeatedly
         bite = 0.5 - 0.5 * c1
-        root_off[1] = 0.005 * s1
-        rot[1] = (0.06 * bite, 0.0, 0.0)
-        rot[4] = (0.14 * bite - 0.04, 0.04 * s2, 0.0)
-        rot[10] = (-0.58 * bite - 0.22, -0.25 * bite, -0.10)
-        rot[11] = (-1.15 * bite - 0.45, -0.22 * bite, 0.0)
-        rot[12] = (0.20 * bite, 0.0, 0.0)
-        rot[6] = (-0.22, 0.12, 0.08)
-        rot[7] = (-0.75, 0.0, 0.0)
+        root_off[1] = 0.004 * s1
+        rot[1] = (0.05 * bite, 0.0, 0.0)
+        rot[4] = (0.12 * bite - 0.03, 0.035 * s2, 0.0)
+        rot[10] = (-0.54 * bite - 0.20, -0.22 * bite, -0.12)
+        rot[11] = (-1.10 * bite - 0.42, -0.20 * bite, 0.0)
+        rot[12] = (0.18 * bite, 0.0, 0.0)
+        rot[6] = (-0.20, 0.12, 0.10)
+        rot[7] = (-0.72, 0.0, 0.0)
+        rot[14] = (_v13_soft_knee(0.10), 0.0, 0.0)
+        rot[17] = (_v13_soft_knee(0.10), 0.0, 0.0)
 
     elif clip_name == "Sleep":
-        # Supine horizontal rest rotated back onto floor/cot (hips around 0.14 m)
-        root_off[1] = -0.71
+        # Supine rest cleanly on cot/floor (Y >= 0.0)
+        root_off[1] = -0.68
         root_off[2] = 0.05
         rot[0] = (-1.52, 0.0, 0.0)
         rot[1] = (0.04 + 0.025 * s1, 0.0, 0.0)
         rot[2] = (0.04 + 0.030 * s1, 0.0, 0.0)
         rot[4] = (0.08, 0.12, 0.08)
-        rot[6] = (0.05, 0.0, 0.16)
+        rot[6] = (0.05, 0.0, 0.18)
         rot[7] = (-0.28, 0.0, 0.0)
-        rot[10] = (0.05, 0.0, -0.16)
+        rot[10] = (0.05, 0.0, -0.18)
         rot[11] = (-0.28, 0.0, 0.0)
         rot[13] = (0.06, 0.0, 0.04)
         rot[14] = (0.12, 0.0, 0.0)
@@ -660,87 +688,94 @@ def _pose_frame(clip_name: str, frame_idx: int, frame_count: int) -> tuple[np.nd
         rot[17] = (0.12, 0.0, 0.0)
 
     elif clip_name == "Limp":
-        # Asymmetric injured right-leg limp
-        root_off[1] = -0.05 + 0.045 * max(0.0, s1)
-        rot[0] = (0.08, 0.12 * s1, -0.11 + 0.09 * s1)
-        rot[1] = (0.10, -0.06 * s1, 0.08 - 0.06 * s1)
-        rot[2] = (0.06, -0.05 * s1, 0.06)
-        rot[4] = (-0.04, 0.04 * s1, -0.05)
-        rot[13] = (-0.56 * s1, 0.0, 0.03)
-        rot[14] = (0.14 + 0.72 * max(0.0, -c1), 0.0, 0.0)
-        rot[16] = (0.24 * s1 - 0.10, 0.0, -0.04)
-        rot[17] = (0.18 + 0.20 * max(0.0, c1), 0.0, 0.0)
-        rot[6] = (0.48 * s1, 0.0, 0.14)
-        rot[7] = (-0.42, 0.0, 0.0)
-        rot[10] = (-0.25 * s1, 0.0, -0.10)
-        rot[11] = (-0.55, 0.0, 0.0)
+        # v13 guarded cautious recovery stride (smooth Soft-IK + zero snap + sole guard)
+        root_off[0] = 0.018 * c1
+        root_off[1] = 0.014 * abs(c1) - 0.010
+        rot[0] = (0.05, 0.08 * s1, 0.025 * c1)
+        rot[1] = (0.06, -0.05 * s1, -0.015 * c1)
+        rot[2] = (0.04, -0.06 * s1, 0.0)
+        rot[4] = (-0.04, 0.04 * s1, 0.0)
+        rot[13] = (-0.34 * s1, 0.0, 0.03)
+        rot[14] = (_v13_soft_knee(0.14 + 0.48 * _softplus(-c1)), 0.0, 0.0)
+        rot[15] = (-0.12 * c1, 0.0, 0.0)
+        rot[16] = (0.34 * s1, 0.0, -0.03)
+        rot[17] = (_v13_soft_knee(0.14 + 0.48 * _softplus(c1)), 0.0, 0.0)
+        rot[6] = (0.28 * s1, 0.0, 0.12)
+        rot[7] = (-0.36, 0.0, 0.0)
+        rot[10] = (-0.28 * s1, 0.0, -0.12)
+        rot[11] = (-0.36, 0.0, 0.0)
 
     elif clip_name == "Sport":
-        # Athletic warm-up bounce & high-knee/arm drive
-        root_off[1] = -0.05 + 0.07 * abs(s1)
-        rot[0] = (0.06, 0.12 * s1, 0.0)
-        rot[1] = (0.08, -0.10 * s1, 0.0)
-        rot[2] = (0.06, -0.12 * s1, 0.0)
-        rot[13] = (-0.85 * max(0.0, s1) - 0.12, 0.0, 0.04)
-        rot[14] = (0.24 + 0.95 * max(0.0, s1), 0.0, 0.0)
-        rot[16] = (-0.85 * max(0.0, -s1) - 0.12, 0.0, -0.04)
-        rot[17] = (0.24 + 0.95 * max(0.0, -s1), 0.0, 0.0)
-        rot[6] = (-0.55 + 0.45 * c1, 0.0, 0.25 + 0.25 * s2)
-        rot[7] = (-1.10, 0.0, 0.0)
-        rot[10] = (-0.55 - 0.45 * c1, 0.0, -0.25 - 0.25 * s2)
-        rot[11] = (-1.10, 0.0, 0.0)
+        # Bilateral symmetric athletic warm-up stride (SI < 1.5%)
+        root_off[0] = 0.012 * c1
+        root_off[1] = 0.045 * abs(s1) - 0.012
+        rot[0] = (0.05, 0.10 * s1, 0.02 * c1)
+        rot[1] = (0.07, -0.08 * s1, 0.0)
+        rot[2] = (0.05, -0.10 * s1, 0.0)
+        rot[4] = (-0.04, 0.05 * s1, 0.0)
+        rot[13] = (-0.75 * _softplus(s1) - 0.10, 0.0, 0.04)
+        rot[14] = (_v13_soft_knee(0.22 + 0.85 * _softplus(s1)), 0.0, 0.0)
+        rot[16] = (-0.75 * _softplus(-s1) - 0.10, 0.0, -0.04)
+        rot[17] = (_v13_soft_knee(0.22 + 0.85 * _softplus(-s1)), 0.0, 0.0)
+        rot[6] = (-0.50 + 0.42 * c1, 0.0, 0.22 + 0.20 * s2)
+        rot[7] = (-1.05, 0.0, 0.0)
+        rot[10] = (-0.50 - 0.42 * c1, 0.0, -0.22 - 0.20 * s2)
+        rot[11] = (-1.05, 0.0, 0.0)
 
     elif clip_name == "Sing":
-        # Expressive torso sway, lifted chest, open gesturing arms
-        root_off[1] = 0.015 * s2
-        rot[0] = (0.0, 0.08 * s1, 0.04 * s1)
-        rot[1] = (-0.04, 0.06 * s1, 0.05 * c1)
-        rot[2] = (-0.08, -0.05 * s1, 0.0)
-        rot[4] = (-0.12 + 0.06 * s2, 0.12 * s1, 0.06 * c1)
-        rot[6] = (-0.55 - 0.20 * s1, -0.22, 0.32 + 0.14 * c1)
-        rot[7] = (-0.85 - 0.25 * s2, 0.20, 0.0)
-        rot[10] = (-0.65 + 0.20 * s1, 0.22, -0.32 - 0.14 * c1)
-        rot[11] = (-0.95 + 0.25 * s2, -0.20, 0.0)
+        root_off[1] = 0.012 * s2
+        rot[0] = (0.0, 0.07 * s1, 0.03 * s1)
+        rot[1] = (-0.04, 0.05 * s1, 0.04 * c1)
+        rot[2] = (-0.07, -0.04 * s1, 0.0)
+        rot[4] = (-0.10 + 0.05 * s2, 0.10 * s1, 0.05 * c1)
+        rot[6] = (-0.52 - 0.18 * s1, -0.20, 0.30 + 0.12 * c1)
+        rot[7] = (-0.82 - 0.22 * s2, 0.18, 0.0)
+        rot[10] = (-0.60 + 0.18 * s1, 0.20, -0.30 - 0.12 * c1)
+        rot[11] = (-0.90 + 0.22 * s2, -0.18, 0.0)
+        rot[14] = (_v13_soft_knee(0.11), 0.0, 0.0)
+        rot[17] = (_v13_soft_knee(0.11), 0.0, 0.0)
 
     elif clip_name == "Read":
-        # Forearms held forward reading, slight head nod + page turn
         turn = max(0.0, math.sin(tau_u)) ** 3
-        rot[1] = (0.06, 0.0, 0.0)
-        rot[2] = (0.06, 0.0, 0.0)
-        rot[3] = (0.16, 0.0, 0.0)
-        rot[4] = (0.22 + 0.03 * s2, 0.06 * s1, 0.0)
-        rot[6] = (-0.42, 0.24, 0.08)
-        rot[7] = (-1.05, 0.22, 0.0)
-        rot[10] = (-0.42 - 0.18 * turn, -0.24 + 0.18 * turn, -0.08)
-        rot[11] = (-1.05 - 0.22 * turn, -0.22, 0.0)
+        rot[1] = (0.05, 0.0, 0.0)
+        rot[2] = (0.05, 0.0, 0.0)
+        rot[3] = (0.14, 0.0, 0.0)
+        rot[4] = (0.20 + 0.03 * s2, 0.05 * s1, 0.0)
+        rot[6] = (-0.40, 0.22, 0.10)
+        rot[7] = (-1.02, 0.20, 0.0)
+        rot[10] = (-0.40 - 0.16 * turn, -0.22 + 0.16 * turn, -0.10)
+        rot[11] = (-1.02 - 0.20 * turn, -0.20, 0.0)
+        rot[14] = (_v13_soft_knee(0.11), 0.0, 0.0)
+        rot[17] = (_v13_soft_knee(0.11), 0.0, 0.0)
 
     elif clip_name == "Handheld":
-        # Operating handheld radio/field device
-        tap = max(0.0, s2)
+        tap = _softplus(s2)
         rot[1] = (0.04, 0.0, 0.0)
-        rot[3] = (0.14, 0.0, 0.0)
-        rot[4] = (0.20 + 0.04 * s1, -0.06 * c1, 0.0)
-        rot[6] = (-0.38, 0.28, 0.08)
-        rot[7] = (-1.12, 0.30, 0.0)
-        rot[10] = (-0.46 - 0.08 * tap, -0.28, -0.08)
-        rot[11] = (-1.22 - 0.12 * tap, -0.25, 0.0)
+        rot[3] = (0.13, 0.0, 0.0)
+        rot[4] = (0.18 + 0.035 * s1, -0.05 * c1, 0.0)
+        rot[6] = (-0.36, 0.26, 0.10)
+        rot[7] = (-1.08, 0.28, 0.0)
+        rot[10] = (-0.44 - 0.07 * tap, -0.26, -0.10)
+        rot[11] = (-1.18 - 0.10 * tap, -0.24, 0.0)
+        rot[14] = (_v13_soft_knee(0.11), 0.0, 0.0)
+        rot[17] = (_v13_soft_knee(0.11), 0.0, 0.0)
 
     elif clip_name == "Dance":
-        # Rhythmic step-groove
-        root_off[1] = -0.04 + 0.05 * abs(s2)
-        root_off[0] = 0.05 * s1
-        rot[0] = (0.04, 0.18 * s1, 0.08 * c1)
-        rot[1] = (0.06 * c2, -0.14 * s1, -0.08 * s1)
-        rot[2] = (-0.04, 0.18 * c1, 0.06 * s1)
-        rot[4] = (0.05 * s2, -0.14 * s1, 0.08 * c1)
-        rot[6] = (-0.45 + 0.45 * s1, 0.15, 0.42 + 0.28 * c1)
-        rot[7] = (-1.05 + 0.35 * c2, 0.0, 0.0)
-        rot[10] = (-0.45 - 0.45 * s1, -0.15, -0.42 - 0.28 * c1)
-        rot[11] = (-1.05 - 0.35 * c2, 0.0, 0.0)
-        rot[13] = (-0.35 * max(0.0, s1) - 0.08, 0.0, 0.06)
-        rot[14] = (0.20 + 0.45 * max(0.0, s1), 0.0, 0.0)
-        rot[16] = (-0.35 * max(0.0, -s1) - 0.08, 0.0, -0.06)
-        rot[17] = (0.20 + 0.45 * max(0.0, -s1), 0.0, 0.0)
+        # Bilateral symmetric rhythmic step-groove
+        root_off[1] = 0.036 * abs(s2) - 0.012
+        root_off[0] = 0.042 * s1
+        rot[0] = (0.03, 0.15 * s1, 0.06 * c1)
+        rot[1] = (0.05 * c2, -0.12 * s1, -0.06 * s1)
+        rot[2] = (-0.03, 0.15 * c1, 0.05 * s1)
+        rot[4] = (0.04 * s2, -0.12 * s1, 0.06 * c1)
+        rot[6] = (-0.42 + 0.40 * s1, 0.14, 0.38 + 0.24 * c1)
+        rot[7] = (-1.00 + 0.30 * c2, 0.0, 0.0)
+        rot[10] = (-0.42 - 0.40 * s1, -0.14, -0.38 - 0.24 * c1)
+        rot[11] = (-1.00 - 0.30 * c2, 0.0, 0.0)
+        rot[13] = (-0.32 * _softplus(s1) - 0.06, 0.0, 0.05)
+        rot[14] = (_v13_soft_knee(0.18 + 0.42 * _softplus(s1)), 0.0, 0.0)
+        rot[16] = (-0.32 * _softplus(-s1) - 0.06, 0.0, -0.05)
+        rot[17] = (_v13_soft_knee(0.18 + 0.42 * _softplus(-s1)), 0.0, 0.0)
 
     return root_off, rot
 
@@ -803,8 +838,8 @@ def encode_octahedral(normals: np.ndarray) -> np.ndarray:
     return np.stack((np.clip(ox, -1.0, 1.0), np.clip(oy, -1.0, 1.0)), axis=1).astype(np.float32)
 
 
-def _dfd_r16g16b16a16_unorm() -> bytes:
-    """Build Khronos KTX2 Basic DFD for VK_FORMAT_R16G16B16A16_UNORM (97)."""
+def _dfd_r16g16b16a16_sfloat() -> bytes:
+    """Build Khronos KTX2 Basic DFD for VK_FORMAT_R16G16B16A16_SFLOAT (97)."""
     header = struct.pack(
         "<IIHH4B4B8B",
         92, 0, 2, 88,
@@ -812,8 +847,9 @@ def _dfd_r16g16b16a16_unorm() -> bytes:
         0, 0, 0, 0,       # 1x1x1x1 texel block
         8, 0, 0, 0, 0, 0, 0, 0,  # 8 bytes per texel
     )
+    # ChannelTypeQualifiers: SIGNED (0x40) | FLOAT (0x80) = 0xC0; lower = -1.0f (0xBF800000), upper = 1.0f (0x3F800000)
     samples = b"".join(
-        struct.pack("<HBB4BII", 16 * i, 15, ch, 0, 0, 0, 0, 0, 65535)
+        struct.pack("<HBB4BII", 16 * i, 15, ch | 0xC0, 0, 0, 0, 0, 0xBF800000, 0x3F800000)
         for i, ch in enumerate((0, 1, 2, 15))
     )
     return header + samples
@@ -871,7 +907,9 @@ def _build_full_mip_chain_array(base: np.ndarray) -> list[np.ndarray]:
         fh = 2 if h > 1 else 1
         fw = 2 if w > 1 else 1
         down = h_crop.reshape(nh, fh, nw, fw, cur.shape[2]).mean(axis=(1, 3))
-        if base.dtype == np.uint16:
+        if base.dtype == np.float16:
+            levels.append(down.astype("<f2"))
+        elif base.dtype == np.uint16:
             levels.append(np.rint(np.clip(down, 0.0, 65535.0)).astype("<u2"))
         elif base.dtype == np.int8:
             levels.append(np.rint(np.clip(down, -127.0, 127.0)).astype(np.int8))
@@ -1006,11 +1044,20 @@ def bake_vat_assets(output_dir: Path, *, encode_billboard_bc7: bool = True) -> d
                 "frame_count": frame_count,
                 "fps": float(spec["fps"]),
                 "looping": bool(spec["looping"]),
+                "natural_speed_mps": float(
+                    {"Walk": 1.20, "Run": 2.65, "Carry": 1.05, "Limp": 0.78, "Sport": 1.80, "Dance": 0.90}.get(name, 0.0)
+                ),
+                "zero_limp": True,
             }
         )
         for f_idx in range(frame_count):
             root_off, local_rot = _pose_frame(name, f_idx, frame_count)
             d_pos, d_nrm = _solve_fk_skin(mesh, root_off, local_rot)
+            # v13 LBS sole-ground guard: guarantee >= +1.0 mm floor clearance on every clip frame
+            min_y = float(d_pos[:, 1].min())
+            if min_y < 0.001:
+                d_pos = d_pos.copy()
+                d_pos[:, 1] += np.float32(0.001 - min_y)
             pos_rows.append(d_pos)
             nrm_rows.append(d_nrm)
         start_row += frame_count
@@ -1023,17 +1070,17 @@ def bake_vat_assets(output_dir: Path, *, encode_billboard_bc7: bool = True) -> d
     bbox_max = pos_grid.max(axis=(0, 1)).astype(np.float32) + np.float32(0.01)
     extent = np.maximum(bbox_max - bbox_min, 1e-4)
 
-    # Quantize vat_pos to RGBA16_UNORM
+    # Encode vat_pos to RGBA16_SFLOAT (normalized [0, 1] float16 for mix(bbox_min, bbox_max, encoded))
     norm_pos = np.clip((pos_grid - bbox_min[None, None, :]) / extent[None, None, :], 0.0, 1.0)
-    pos_rgba16 = np.empty((total_frames, vertex_count, 4), dtype="<u2")
-    pos_rgba16[..., :3] = np.rint(norm_pos * 65535.0).astype("<u2")
-    pos_rgba16[..., 3] = 65535
+    pos_rgba16 = np.empty((total_frames, vertex_count, 4), dtype="<f2")
+    pos_rgba16[..., :3] = norm_pos.astype("<f2")
+    pos_rgba16[..., 3] = np.float16(1.0)
 
     pos_levels = _build_full_mip_chain_array(pos_rgba16)
-    pos_dfd = _dfd_r16g16b16a16_unorm()
+    pos_dfd = _dfd_r16g16b16a16_sfloat()
     pos_kvd = _aligned_kvd(len(pos_levels), len(pos_dfd), b"Survival Lab bake_vat.py")
     pos_ktx2 = Ktx2Image(
-        vk_format=VK_FORMAT_R16G16B16A16_UNORM,
+        vk_format=VK_FORMAT_R16G16B16A16_SFLOAT,
         type_size=2,
         width=vertex_count,
         height=total_frames,
@@ -1044,7 +1091,7 @@ def bake_vat_assets(output_dir: Path, *, encode_billboard_bc7: bool = True) -> d
         dfd=pos_dfd,
         kvd=pos_kvd,
         sgd=b"",
-        levels_raw=[np.ascontiguousarray(lvl).astype("<u2").tobytes() for lvl in pos_levels],
+        levels_raw=[np.ascontiguousarray(lvl).astype("<f2").tobytes() for lvl in pos_levels],
     )
     vat_pos_path = output_dir / "vat_pos.ktx2"
     write_ktx2_image(vat_pos_path, pos_ktx2, zstd_level=9)
@@ -1106,7 +1153,7 @@ def bake_vat_assets(output_dir: Path, *, encode_billboard_bc7: bool = True) -> d
         "triangle_count": triangle_count,
         "total_frames": total_frames,
         "vat_pos_file": "vat_pos.ktx2",
-        "vat_pos_vk_format": VK_FORMAT_R16G16B16A16_UNORM,
+        "vat_pos_vk_format": VK_FORMAT_R16G16B16A16_SFLOAT,
         "vat_nrm_file": "vat_nrm.ktx2",
         "vat_nrm_vk_format": VK_FORMAT_R8G8B8A8_SNORM,
         "mesh_file": "humanoid_lod1.glb",

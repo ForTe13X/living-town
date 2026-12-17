@@ -117,7 +117,8 @@ pub(super) fn collection_paving(
             Vec3::new(0.018, 0.004, 0.82),
             pose.rotation,
             paint,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
     for x in [-half_width, half_width] {
         geom.decor.surface_oriented_box(
@@ -125,7 +126,8 @@ pub(super) fn collection_paving(
             Vec3::new(0.092, 0.046, 0.051),
             pose.rotation,
             color([0.20, 0.21, 0.18], 1.),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
     geom.outdoor_imports.push(ImportedFixture { path, pose });
 }

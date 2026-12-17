@@ -208,7 +208,8 @@ fn sync_proc_interior_showcase(
     let retail_changed = matches!(
         cfg.preset,
         ProcInteriorPreset::RueDeSeineBlock | ProcInteriorPreset::KonbiniInterior
-    ) && (state.last_port_shock != port_shock || state.last_stocked_slots != stocked_slots);
+    ) && (state.last_port_shock != port_shock
+        || state.last_stocked_slots != stocked_slots);
     if state.spawned && state.last_archviz == archviz && !retail_changed {
         return;
     }
@@ -331,9 +332,11 @@ fn sync_proc_interior_showcase(
                 1.25,
                 0.14,
             );
-            commands.entity(root).insert(crate::character_cast::SiteCastRoot {
-                site: sandbox_world::site_cast_sim::SiteCastSite::BasaltHearth,
-            });
+            commands
+                .entity(root)
+                .insert(crate::character_cast::SiteCastRoot {
+                    site: sandbox_world::site_cast_sim::SiteCastSite::BasaltHearth,
+                });
             spawn_v43_2k_interior_surfaces(
                 &mut commands,
                 &asset_server,
@@ -368,9 +371,11 @@ fn sync_proc_interior_showcase(
                 1.20,
                 0.022,
             );
-            commands.entity(root).insert(crate::character_cast::SiteCastRoot {
-                site: sandbox_world::site_cast_sim::SiteCastSite::LegendSanctuary,
-            });
+            commands
+                .entity(root)
+                .insert(crate::character_cast::SiteCastRoot {
+                    site: sandbox_world::site_cast_sim::SiteCastSite::LegendSanctuary,
+                });
             spawn_v43_2k_interior_surfaces(
                 &mut commands,
                 &asset_server,
@@ -394,9 +399,11 @@ fn sync_proc_interior_showcase(
                 1.30,
                 0.020,
             );
-            commands.entity(root).insert(crate::character_cast::SiteCastRoot {
-                site: sandbox_world::site_cast_sim::SiteCastSite::GlacierCellar,
-            });
+            commands
+                .entity(root)
+                .insert(crate::character_cast::SiteCastRoot {
+                    site: sandbox_world::site_cast_sim::SiteCastSite::GlacierCellar,
+                });
             spawn_v43_2k_interior_surfaces(
                 &mut commands,
                 &asset_server,
@@ -420,9 +427,11 @@ fn sync_proc_interior_showcase(
                 1.30,
                 0.022,
             );
-            commands.entity(root).insert(crate::character_cast::SiteCastRoot {
-                site: sandbox_world::site_cast_sim::SiteCastSite::ViceroyVault,
-            });
+            commands
+                .entity(root)
+                .insert(crate::character_cast::SiteCastRoot {
+                    site: sandbox_world::site_cast_sim::SiteCastSite::ViceroyVault,
+                });
             spawn_v43_2k_interior_surfaces(
                 &mut commands,
                 &asset_server,
@@ -457,9 +466,11 @@ fn sync_proc_interior_showcase(
                 1.30,
                 0.022,
             );
-            commands.entity(root).insert(crate::character_cast::SiteCastRoot {
-                site: sandbox_world::site_cast_sim::SiteCastSite::AtelierEmporium,
-            });
+            commands
+                .entity(root)
+                .insert(crate::character_cast::SiteCastRoot {
+                    site: sandbox_world::site_cast_sim::SiteCastSite::AtelierEmporium,
+                });
             spawn_v43_2k_interior_surfaces(
                 &mut commands,
                 &asset_server,
@@ -483,9 +494,11 @@ fn sync_proc_interior_showcase(
                 0.95,
                 0.09,
             );
-            commands.entity(root).insert(crate::character_cast::SiteCastRoot {
-                site: sandbox_world::site_cast_sim::SiteCastSite::BearKitchen,
-            });
+            commands
+                .entity(root)
+                .insert(crate::character_cast::SiteCastRoot {
+                    site: sandbox_world::site_cast_sim::SiteCastSite::BearKitchen,
+                });
             spawn_v43_2k_interior_surfaces(
                 &mut commands,
                 &asset_server,
@@ -509,9 +522,11 @@ fn sync_proc_interior_showcase(
                 0.52,
                 0.045,
             );
-            commands.entity(root).insert(crate::character_cast::SiteCastRoot {
-                site: sandbox_world::site_cast_sim::SiteCastSite::BurgerFrontier,
-            });
+            commands
+                .entity(root)
+                .insert(crate::character_cast::SiteCastRoot {
+                    site: sandbox_world::site_cast_sim::SiteCastSite::BurgerFrontier,
+                });
             spawn_v43_2k_interior_surfaces(
                 &mut commands,
                 &asset_server,
@@ -681,14 +696,12 @@ pub fn proc_interior_archviz_pose(
             | ProcInteriorPreset::CharacterCast
     ) {
         let (local_eye, target_local) = match cfg.preset {
-            ProcInteriorPreset::BearKitchen => (
-                Vec3::new(3.15, eye_h, 2.85),
-                Vec3::new(-0.90, 1.28, -1.65),
-            ),
-            ProcInteriorPreset::BurgerFrontier => (
-                Vec3::new(-3.45, eye_h, 2.75),
-                Vec3::new(1.25, 1.42, -2.35),
-            ),
+            ProcInteriorPreset::BearKitchen => {
+                (Vec3::new(3.15, eye_h, 2.85), Vec3::new(-0.90, 1.28, -1.65))
+            }
+            ProcInteriorPreset::BurgerFrontier => {
+                (Vec3::new(-3.45, eye_h, 2.75), Vec3::new(1.25, 1.42, -2.35))
+            }
             ProcInteriorPreset::LegendSanctuary => (
                 Vec3::new(3.45, eye_h + 0.08, 3.15),
                 Vec3::new(-0.65, 1.38, -2.10),
@@ -751,13 +764,14 @@ pub fn proc_interior_archviz_pose(
         let target = base + target_local;
         let delta = target - eye;
         let auto_yaw = (-delta.x).atan2(-delta.z);
-        let yaw = expedition
-            .archviz_yaw_deg
-            .map_or(auto_yaw, f32::to_radians)
-            + orbit_rad;
+        let yaw = expedition.archviz_yaw_deg.map_or(auto_yaw, f32::to_radians) + orbit_rad;
         let pitch = expedition.archviz_pitch_deg.clamp(-25.0, 25.0).to_radians();
-        return Transform::from_translation(eye)
-            .with_rotation(Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0));
+        return Transform::from_translation(eye).with_rotation(Quat::from_euler(
+            EulerRot::YXZ,
+            yaw,
+            pitch,
+            0.0,
+        ));
     }
 
     // Identify hero target zone per archetype
@@ -767,10 +781,19 @@ pub fn proc_interior_archviz_pose(
         .find(|z| {
             matches!(
                 (cfg.preset, z.role),
-                (ProcInteriorPreset::AlpineRefuge, InteriorZoneRole::HearthCore)
-                    | (ProcInteriorPreset::DesertRiad, InteriorZoneRole::CisternCourt)
-                    | (ProcInteriorPreset::CellistCube, InteriorZoneRole::VocationBooth)
-                    | (ProcInteriorPreset::TinkererLoft, InteriorZoneRole::VocationBooth)
+                (
+                    ProcInteriorPreset::AlpineRefuge,
+                    InteriorZoneRole::HearthCore
+                ) | (
+                    ProcInteriorPreset::DesertRiad,
+                    InteriorZoneRole::CisternCourt
+                ) | (
+                    ProcInteriorPreset::CellistCube,
+                    InteriorZoneRole::VocationBooth
+                ) | (
+                    ProcInteriorPreset::TinkererLoft,
+                    InteriorZoneRole::VocationBooth
+                )
             )
         })
         .or_else(|| {
@@ -861,10 +884,7 @@ pub fn proc_interior_archviz_pose(
     let target = base + target_local;
     let delta = target - eye;
     let auto_yaw = (-delta.x).atan2(-delta.z);
-    let yaw = expedition
-        .archviz_yaw_deg
-        .map_or(auto_yaw, f32::to_radians)
-        + orbit_rad;
+    let yaw = expedition.archviz_yaw_deg.map_or(auto_yaw, f32::to_radians) + orbit_rad;
     let pitch = expedition.archviz_pitch_deg.clamp(-25.0, 25.0).to_radians();
     Transform::from_translation(eye).with_rotation(Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0))
 }
@@ -981,11 +1001,9 @@ fn build_proc_interior_meshes(
             | InteriorZoneRole::BathShower
             | InteriorZoneRole::BathShower2
             | InteriorZoneRole::Vanity => (Surface::Terrazzo, tile_wet, 0.14),
-            InteriorZoneRole::Kitchen | InteriorZoneRole::HearthCore => (
-                Surface::KitchenQuarry,
-                color([0.62, 0.54, 0.46], 1.0),
-                0.14,
-            ),
+            InteriorZoneRole::Kitchen | InteriorZoneRole::HearthCore => {
+                (Surface::KitchenQuarry, color([0.62, 0.54, 0.46], 1.0), 0.14)
+            }
             InteriorZoneRole::CellarLarder => (
                 Surface::TowerDressedStone,
                 color([0.40, 0.40, 0.42], 1.0),
@@ -1292,7 +1310,12 @@ fn build_proc_interior_meshes(
                     continue;
                 }
                 let cp = tile_center(w, d, pt, ceil_h + 0.12);
-                batch.surface_box(cp, Vec3::new(1.02, 0.24, 1.02), int_tint, Surface::UpperLimewash);
+                batch.surface_box(
+                    cp,
+                    Vec3::new(1.02, 0.24, 1.02),
+                    int_tint,
+                    Surface::UpperLimewash,
+                );
             }
         }
         // Exposed architectural timber ceiling joists.
@@ -1319,8 +1342,18 @@ fn build_proc_interior_meshes(
         let (h, thick, tint, surf) = match fe.kind {
             InteriorEdgeKind::AcousticWall => (2.15, 0.14, wood_tint, Surface::Oak),
             InteriorEdgeKind::ThermalFlue => (2.50, 0.16, hearth_brick, Surface::MillBrick),
-            InteriorEdgeKind::Door => (if archviz { 2.40 } else { 1.45 }, 0.09, wood_tint, Surface::DoorTimber),
-            _ => (if archviz { 2.55 } else { 1.85 }, 0.10, int_tint, int_surface),
+            InteriorEdgeKind::Door => (
+                if archviz { 2.40 } else { 1.45 },
+                0.09,
+                wood_tint,
+                Surface::DoorTimber,
+            ),
+            _ => (
+                if archviz { 2.55 } else { 1.85 },
+                0.10,
+                int_tint,
+                int_surface,
+            ),
         };
         if fe.kind == InteriorEdgeKind::Door {
             // Draw framed open doorway header + jamb posts so circulation reads cleanly!
@@ -1329,7 +1362,12 @@ fn build_proc_interior_meshes(
             } else {
                 Vec3::new(0.96, 0.34, thick)
             };
-            batch.surface_box(Vec3::new(mid.x, h - 0.17, mid.z), sz, wood_tint, Surface::Oak);
+            batch.surface_box(
+                Vec3::new(mid.x, h - 0.17, mid.z),
+                sz,
+                wood_tint,
+                Surface::Oak,
+            );
         } else {
             let base_thick = if fe.kind == InteriorEdgeKind::AcousticWall {
                 0.09
@@ -1522,67 +1560,196 @@ fn build_proc_interior_meshes(
                             grow_glow,
                         );
                     }
-                    add_glb(&mut batch, "kits/models/houseplant-ficus.glb", pos + Vec3::X * 0.35, 0.0, 0.72);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/houseplant-ficus.glb",
+                        pos + Vec3::X * 0.35,
+                        0.0,
+                        0.72,
+                    );
                 }
                 InteriorPropKind::SeedBench => {
-                    add_glb(&mut batch, "kits/models/houseplant-bonsai.glb", pos, 0.2, 0.85);
-                    add_glb(&mut batch, "kits/models/houseplant-evergreen.glb", pos + Vec3::X * -0.25, 0.8, 0.75);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/houseplant-bonsai.glb",
+                        pos,
+                        0.2,
+                        0.85,
+                    );
+                    add_glb(
+                        &mut batch,
+                        "kits/models/houseplant-evergreen.glb",
+                        pos + Vec3::X * -0.25,
+                        0.8,
+                        0.75,
+                    );
                 }
                 InteriorPropKind::StoneCisternBasin => {
-                    add_glb(&mut batch, "kits/models/houseplant-orange.glb", pos + Vec3::new(0.45, 0.55, 0.45), 0.3, 0.80);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/houseplant-orange.glb",
+                        pos + Vec3::new(0.45, 0.55, 0.45),
+                        0.3,
+                        0.80,
+                    );
                 }
                 InteriorPropKind::CourtyardBench => {
-                    add_glb(&mut batch, "kits/models/home-activity-rug-madder-kilim.glb", pos + Vec3::new(0.0, 0.55, 0.9), 0.0, 0.90);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/home-activity-rug-madder-kilim.glb",
+                        pos + Vec3::new(0.0, 0.55, 0.9),
+                        0.0,
+                        0.90,
+                    );
                 }
                 InteriorPropKind::AcousticBaffleDesk => {
-                    add_glb(&mut batch, "kits/models/guest-writing-desk.glb", pos, 0.0, 0.85);
-                    add_glb(&mut batch, "kits/models/home-activity-desk-lamp.glb", pos + Vec3::Y * 0.76, 0.0, 0.85);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/guest-writing-desk.glb",
+                        pos,
+                        0.0,
+                        0.85,
+                    );
+                    add_glb(
+                        &mut batch,
+                        "kits/models/home-activity-desk-lamp.glb",
+                        pos + Vec3::Y * 0.76,
+                        0.0,
+                        0.85,
+                    );
                 }
                 InteriorPropKind::PracticeChair => {
-                    add_glb(&mut batch, "kits/models/home-activity-dining-chair.glb", pos, PI, 0.92);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/home-activity-dining-chair.glb",
+                        pos,
+                        PI,
+                        0.92,
+                    );
                 }
                 InteriorPropKind::Toilet => {
                     add_glb(&mut batch, "kits/models/guest-toilet.glb", pos, 0.0, 0.92);
                 }
                 InteriorPropKind::Shower => {
-                    add_glb(&mut batch, "kits/models/domestic76-bath-shower.glb", pos, 0.0, 0.88);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/domestic76-bath-shower.glb",
+                        pos,
+                        0.0,
+                        0.88,
+                    );
                 }
-                InteriorPropKind::Basin | InteriorPropKind::BasinVanity | InteriorPropKind::DoubleBasinVanity => {
-                    add_glb(&mut batch, "kits/models/domestic76-bath-vanity.glb", pos, 0.0, 0.90);
+                InteriorPropKind::Basin
+                | InteriorPropKind::BasinVanity
+                | InteriorPropKind::DoubleBasinVanity => {
+                    add_glb(
+                        &mut batch,
+                        "kits/models/domestic76-bath-vanity.glb",
+                        pos,
+                        0.0,
+                        0.90,
+                    );
                 }
                 InteriorPropKind::Stove | InteriorPropKind::PrepCounter => {
-                    add_glb(&mut batch, "kits/models/kitchen72-pantry-counter.glb", pos, 0.0, 0.90);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/kitchen72-pantry-counter.glb",
+                        pos,
+                        0.0,
+                        0.90,
+                    );
                 }
                 InteriorPropKind::FridgeLarder => {
-                    add_glb(&mut batch, "kits/models/home-activity-kitchen-pantry.glb", pos, 0.0, 0.90);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/home-activity-kitchen-pantry.glb",
+                        pos,
+                        0.0,
+                        0.90,
+                    );
                 }
                 InteriorPropKind::LoftFutonBed
                 | InteriorPropKind::TimberLoftBed
                 | InteriorPropKind::MezzanineCot => {
-                    add_glb(&mut batch, "kits/models/domestic76-bedroom-cot.glb", pos, FRAC_PI_2, 0.88);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/domestic76-bedroom-cot.glb",
+                        pos,
+                        FRAC_PI_2,
+                        0.88,
+                    );
                 }
                 InteriorPropKind::Bed | InteriorPropKind::StepFreeMurphyBed => {
-                    add_glb(&mut batch, "kits/models/guest-hotel-bed.glb", pos, 0.0, 0.88);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/guest-hotel-bed.glb",
+                        pos,
+                        0.0,
+                        0.88,
+                    );
                 }
                 InteriorPropKind::Wardrobe | InteriorPropKind::CompactWardrobe => {
-                    add_glb(&mut batch, "kits/models/bedroom132-wardrobe.glb", pos, 0.0, 0.85);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/bedroom132-wardrobe.glb",
+                        pos,
+                        0.0,
+                        0.85,
+                    );
                 }
                 InteriorPropKind::ReadingLamp => {
                     bulbs.box_at(pos + Vec3::Y * 0.42, Vec3::new(0.18, 0.22, 0.18), lamp_warm);
                 }
-                InteriorPropKind::CommunalDiningTable | InteriorPropKind::ConvertibleDropLeafTable => {
-                    add_glb(&mut batch, "kits/models/home-activity-trestle-table.glb", pos, 0.0, 0.92);
-                    add_glb(&mut batch, "kits/models/home-activity-dining-chair.glb", pos + Vec3::Z * 0.68, PI, 0.92);
-                    add_glb(&mut batch, "kits/models/home-activity-dining-chair.glb", pos - Vec3::Z * 0.68, 0.0, 0.92);
+                InteriorPropKind::CommunalDiningTable
+                | InteriorPropKind::ConvertibleDropLeafTable => {
+                    add_glb(
+                        &mut batch,
+                        "kits/models/home-activity-trestle-table.glb",
+                        pos,
+                        0.0,
+                        0.92,
+                    );
+                    add_glb(
+                        &mut batch,
+                        "kits/models/home-activity-dining-chair.glb",
+                        pos + Vec3::Z * 0.68,
+                        PI,
+                        0.92,
+                    );
+                    add_glb(
+                        &mut batch,
+                        "kits/models/home-activity-dining-chair.glb",
+                        pos - Vec3::Z * 0.68,
+                        0.0,
+                        0.92,
+                    );
                 }
                 InteriorPropKind::VocationBench => {
-                    add_glb(&mut batch, "kits/models/frontage139-workbench.glb", pos, 0.0, 0.88);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/frontage139-workbench.glb",
+                        pos,
+                        0.0,
+                        0.88,
+                    );
                 }
                 InteriorPropKind::OverheadGantryRack => {
-                    add_glb(&mut batch, "kits/models/industrial123-rack-timber.glb", pos, 0.0, 0.80);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/industrial123-rack-timber.glb",
+                        pos,
+                        0.0,
+                        0.80,
+                    );
                 }
                 InteriorPropKind::CoatRack => {
-                    add_glb(&mut batch, "kits/models/bath124-towel-rack.glb", pos, 0.0, 0.90);
+                    add_glb(
+                        &mut batch,
+                        "kits/models/bath124-towel-rack.glb",
+                        pos,
+                        0.0,
+                        0.90,
+                    );
                 }
                 _ => {}
             }
@@ -1594,7 +1761,8 @@ fn build_proc_interior_meshes(
         match portal.kind {
             worldgen::storeys::VerticalPortalKind::Ladder => {
                 let p_bot = tile_center(w, d, portal.from.point, 0.0);
-                let p_top = tile_center(w, d, portal.to.point, SubDeckLayer::Mezzanine.elevation_m());
+                let p_top =
+                    tile_center(w, d, portal.to.point, SubDeckLayer::Mezzanine.elevation_m());
                 let mid = p_bot.lerp(p_top, 0.5);
                 let h = SubDeckLayer::Mezzanine.elevation_m();
                 for sx in [-0.20_f32, 0.20] {
@@ -1837,7 +2005,11 @@ fn build_bear_kitchen_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32, [f3
     );
     for (bi, &bx) in [-0.45_f32, 0.35, 1.15].iter().enumerate() {
         for bz in [-3.76_f32, -3.32] {
-            bulbs.box_at(Vec3::new(bx, 0.95, bz), Vec3::new(0.24, 0.04, 0.24), gas_flame);
+            bulbs.box_at(
+                Vec3::new(bx, 0.95, bz),
+                Vec3::new(0.24, 0.04, 0.24),
+                gas_flame,
+            );
             if (bi + if bz < -3.5 { 0 } else { 1 }) % 2 == 0 {
                 // Simmering copper stockpot / saute pan over flame!
                 batch.surface_box(
@@ -1857,60 +2029,72 @@ fn build_bear_kitchen_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32, [f3
         Surface::Sheet,
     );
     // Diegetic Brigade Pass Menu & Callout Chalkboard mounted cleanly across the Extraction Hood (+Z)!
-    batch.add_sign(
-        DiegeticSign::new(
-            Vec3::new(-0.8, 2.75, -2.84),
-            Quat::IDENTITY,
-            3.8,
-            0.66,
-            SignStyle::Chalkboard,
-            [
-                "THE BEAR - BRIGADE PASS | YES, CHEF!",
-                "SHORT-RIB RISOTTO $38 | SCALLOP BEURRE BLANC $42 | DUCK CONFIT $36",
-            ],
-        ),
-    );
+    batch.add_sign(DiegeticSign::new(
+        Vec3::new(-0.8, 2.75, -2.84),
+        Quat::IDENTITY,
+        3.8,
+        0.66,
+        SignStyle::Chalkboard,
+        [
+            "THE BEAR - BRIGADE PASS | YES, CHEF!",
+            "SHORT-RIB RISOTTO $38 | SCALLOP BEURRE BLANC $42 | DUCK CONFIT $36",
+        ],
+    ));
     // Marcus's Patisserie Lab Printed Linen Board mounted above the marble lamination counter (-X)!
-    batch.add_sign(
-        DiegeticSign::new(
-            Vec3::new(5.38, 2.38, -1.35),
-            Quat::from_rotation_y(-FRAC_PI_2),
-            2.4,
-            0.88,
-            SignStyle::PrintedCard,
-            [
-                "MARCUS PATISSERIE LAB",
-                "COPENHAGEN CHOCOLATE CAKE $16",
-                "HONEY BRIOCHE DONUT $9 | BASQUE CHEESECAKE $14",
-                "YUZU BASIL SORBET $11 | KOUIGN-AMANN $7",
-            ],
-        ),
-    );
+    batch.add_sign(DiegeticSign::new(
+        Vec3::new(5.38, 2.38, -1.35),
+        Quat::from_rotation_y(-FRAC_PI_2),
+        2.4,
+        0.88,
+        SignStyle::PrintedCard,
+        [
+            "MARCUS PATISSERIE LAB",
+            "COPENHAGEN CHOCOLATE CAKE $16",
+            "HONEY BRIOCHE DONUT $9 | BASQUE CHEESECAKE $14",
+            "YUZU BASIL SORBET $11 | KOUIGN-AMANN $7",
+        ],
+    ));
     // West Cold-Chain Receiving & Daily Brigade Prep Schedule mounted on brick pantry wall (+X)!
-    batch.add_sign(
-        DiegeticSign::new(
-            Vec3::new(-5.40, 2.35, -0.20),
-            Quat::from_rotation_y(FRAC_PI_2),
-            2.2,
-            0.96,
-            SignStyle::PrintedCard,
-            [
-                "DAILY BRIGADE SCHEDULE",
-                "06:00 COLD-CHAIN PURVEYOR CHECK",
-                "16:00 FAMILY MEAL BUCATINI",
-                "17:30 DINNER SERVICE - HANDS!",
-            ],
-        ),
-    );
+    batch.add_sign(DiegeticSign::new(
+        Vec3::new(-5.40, 2.35, -0.20),
+        Quat::from_rotation_y(FRAC_PI_2),
+        2.2,
+        0.96,
+        SignStyle::PrintedCard,
+        [
+            "DAILY BRIGADE SCHEDULE",
+            "06:00 COLD-CHAIN PURVEYOR CHECK",
+            "16:00 FAMILY MEAL BUCATINI",
+            "17:30 DINNER SERVICE - HANDS!",
+        ],
+    ));
     bulbs.box_at(
         Vec3::new(-0.8, 2.36, -3.50),
         Vec3::new(4.8, 0.06, 0.14),
         lamp_crisp,
     );
     // Wall herb shelf & copper utensil rail along the North line.
-    add_glb(&mut batch, "kits/models/kitchen129-wall-utensil-rail.glb", Vec3::new(-1.8, 1.65, -4.05), 0.0, 1.1);
-    add_glb(&mut batch, "kits/models/kitchen129-wall-herb-ledge.glb", Vec3::new(0.6, 1.65, -4.05), 0.0, 1.1);
-    add_glb(&mut batch, "kits/models/kitchen72-service-sink.glb", Vec3::new(-4.35, 0.02, -3.50), 0.0, 1.0);
+    add_glb(
+        &mut batch,
+        "kits/models/kitchen129-wall-utensil-rail.glb",
+        Vec3::new(-1.8, 1.65, -4.05),
+        0.0,
+        1.1,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/kitchen129-wall-herb-ledge.glb",
+        Vec3::new(0.6, 1.65, -4.05),
+        0.0,
+        1.1,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/kitchen72-service-sink.glb",
+        Vec3::new(-4.35, 0.02, -3.50),
+        0.0,
+        1.0,
+    );
 
     // 4. CENTRAL BRIGADE PREP ISLAND & GLOWING COPPER EXPO PASS ("Hands! Yes, Chef!")
     batch.surface_box(
@@ -2017,7 +2201,11 @@ fn build_bear_kitchen_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32, [f3
     );
     for di in 0..4 {
         batch.surface_box(
-            Vec3::new(4.05 + (di % 2) as f32 * 0.24, 1.03, -0.95 + (di / 2) as f32 * 0.24),
+            Vec3::new(
+                4.05 + (di % 2) as f32 * 0.24,
+                1.03,
+                -0.95 + (di / 2) as f32 * 0.24,
+            ),
             Vec3::new(0.16, 0.10, 0.16),
             honey_glaze,
             Surface::UpperLimewash,
@@ -2030,13 +2218,43 @@ fn build_bear_kitchen_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32, [f3
         color([0.62, 0.36, 0.16], 1.0),
         Surface::RoofTile,
     );
-    add_glb(&mut batch, "kits/models/service-carafe.glb", Vec3::new(4.15, 0.97, 0.55), 0.3, 1.0);
-    add_glb(&mut batch, "kits/models/kitchen129-wall-ceramics.glb", Vec3::new(5.28, 1.72, -1.3), -FRAC_PI_2, 1.05);
+    add_glb(
+        &mut batch,
+        "kits/models/service-carafe.glb",
+        Vec3::new(4.15, 0.97, 0.55),
+        0.3,
+        1.0,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/kitchen129-wall-ceramics.glb",
+        Vec3::new(5.28, 1.72, -1.3),
+        -FRAC_PI_2,
+        1.05,
+    );
 
     // 6. WALK-IN COLD PANTRY & FARM-TO-PASS RECEIVING SHELVES (West Bay!)
-    add_glb(&mut batch, "kits/models/market162-cold-shelf.glb", Vec3::new(-4.85, 0.02, -1.35), FRAC_PI_2, 0.95);
-    add_glb(&mut batch, "kits/models/industrial123-rack-food.glb", Vec3::new(-4.85, 0.02, 1.05), FRAC_PI_2, 0.92);
-    add_glb(&mut batch, "kits/models/home-activity-kitchen-pantry.glb", Vec3::new(-4.75, 0.02, 2.75), FRAC_PI_2, 0.95);
+    add_glb(
+        &mut batch,
+        "kits/models/market162-cold-shelf.glb",
+        Vec3::new(-4.85, 0.02, -1.35),
+        FRAC_PI_2,
+        0.95,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/industrial123-rack-food.glb",
+        Vec3::new(-4.85, 0.02, 1.05),
+        FRAC_PI_2,
+        0.92,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/home-activity-kitchen-pantry.glb",
+        Vec3::new(-4.75, 0.02, 2.75),
+        FRAC_PI_2,
+        0.95,
+    );
 
     // 7. CHEF'S LIVE-EDGE WALNUT TASTING COUNTER (South Bay, looking right over the Expo Pass!)
     batch.surface_box(
@@ -2061,7 +2279,13 @@ fn build_bear_kitchen_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32, [f3
         );
     }
     add_plated_craft_burger(&mut batch, Vec3::new(-1.1, 1.10, 2.32));
-    add_glb(&mut batch, "kits/models/houseplant-ficus.glb", Vec3::new(4.2, 0.02, 2.95), 0.2, 1.05);
+    add_glb(
+        &mut batch,
+        "kits/models/houseplant-ficus.glb",
+        Vec3::new(4.2, 0.02, 2.95),
+        0.2,
+        1.05,
+    );
 
     // Rich cinematic *The Bear* brigade lighting (`v42`: zero chalky plaster/sign blowout!).
     lights.push((Vec3::new(-0.8, 2.95, -2.5), 540_000.0, [1.0, 0.94, 0.85]));
@@ -2226,50 +2450,44 @@ fn build_burger_frontier_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32, 
         Surface::Slate,
     );
     // Crisp high-contrast Burger Frontier Menu Chalkboard mounted cleanly proud of slate backing (+Z)!
-    batch.add_sign(
-        DiegeticSign::new(
-            Vec3::new(-2.55, 1.78, -4.04),
-            Quat::IDENTITY,
-            3.12,
-            0.82,
-            SignStyle::Chalkboard,
-            [
-                "BURGER FRONTIER - CRAFT GRILL",
-                "CHICAGO SMASH $15 | OKLAHOMA ONION $14 | BUTTER $16",
-                "45D DRY-AGED AU POIVRE $26 | WAGYU BLACK GARLIC $29",
-                "HATCH CHILE $18 | KIMCHI GOCHUJANG $18 | RACLETTE $23",
-            ],
-        ),
-    );
+    batch.add_sign(DiegeticSign::new(
+        Vec3::new(-2.55, 1.78, -4.04),
+        Quat::IDENTITY,
+        3.12,
+        0.82,
+        SignStyle::Chalkboard,
+        [
+            "BURGER FRONTIER - CRAFT GRILL",
+            "CHICAGO SMASH $15 | OKLAHOMA ONION $14 | BUTTER $16",
+            "45D DRY-AGED AU POIVRE $26 | WAGYU BLACK GARLIC $29",
+            "HATCH CHILE $18 | KIMCHI GOCHUJANG $18 | RACLETTE $23",
+        ],
+    ));
     // Glowing Backlit Cellar Wine, Craft Beer & Spirits Header crowning the 36-bottle wall (+Z)!
-    batch.add_sign(
-        DiegeticSign::new(
-            Vec3::new(2.75, 3.06, -3.74),
-            Quat::IDENTITY,
-            4.10,
-            0.54,
-            SignStyle::IlluminatedCellar,
-            [
-                "CELLAR WINES, CRAFT STOUT & SPIRITS",
-                "ISLAY 16Y | KY BOURBON | ALPINE AMARO | BAROLO | CHAMPAGNE",
-            ],
-        ),
-    );
+    batch.add_sign(DiegeticSign::new(
+        Vec3::new(2.75, 3.06, -3.74),
+        Quat::IDENTITY,
+        4.10,
+        0.54,
+        SignStyle::IlluminatedCellar,
+        [
+            "CELLAR WINES, CRAFT STOUT & SPIRITS",
+            "ISLAY 16Y | KY BOURBON | ALPINE AMARO | BAROLO | CHAMPAGNE",
+        ],
+    ));
     // East Orchard Fruit & Patisserie Vitrine Menu Chalkboard facing dining room (-X)!
-    batch.add_sign(
-        DiegeticSign::new(
-            Vec3::new(5.40, 2.28, 0.85),
-            Quat::from_rotation_y(-FRAC_PI_2),
-            2.5,
-            0.80,
-            SignStyle::Chalkboard,
-            [
-                "ORCHARD FRUIT & PATISSERIE",
-                "HONEYCRISP | BLOOD ORANGE | BLACK FIG | WHITE PEACH",
-                "TARTE TATIN $14 | CORTADO $5 | GINGER SHRUB $8",
-            ],
-        ),
-    );
+    batch.add_sign(DiegeticSign::new(
+        Vec3::new(5.40, 2.28, 0.85),
+        Quat::from_rotation_y(-FRAC_PI_2),
+        2.5,
+        0.80,
+        SignStyle::Chalkboard,
+        [
+            "ORCHARD FRUIT & PATISSERIE",
+            "HONEYCRISP | BLOOD ORANGE | BLACK FIG | WHITE PEACH",
+            "TARTE TATIN $14 | CORTADO $5 | GINGER SHRUB $8",
+        ],
+    ));
     add_plated_craft_burger(&mut batch, Vec3::new(-3.2, 1.04, -2.55));
     add_plated_craft_burger(&mut batch, Vec3::new(-1.6, 1.04, -2.55));
 
@@ -2371,14 +2589,38 @@ fn build_burger_frontier_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32, 
             Surface::RoofTile,
         );
     }
-    add_glb(&mut batch, "kits/models/service-carafe.glb", Vec3::new(4.45, 0.94, 2.75), 0.2, 1.0);
+    add_glb(
+        &mut batch,
+        "kits/models/service-carafe.glb",
+        Vec3::new(4.45, 0.94, 2.75),
+        0.2,
+        1.0,
+    );
 
     // 6. WARM BISTRO DINING FLOOR WITH PLATED SMASHBURGERS, KILIM RUGS & COZY LOUNGE!
-    add_glb(&mut batch, "kits/models/home-activity-rug-madder-kilim.glb", Vec3::new(-1.8, 0.03, 1.25), 0.0, 1.35);
-    add_glb(&mut batch, "kits/models/home-activity-rug-tobacco-medallion.glb", Vec3::new(1.8, 0.03, 1.65), 0.0, 1.25);
+    add_glb(
+        &mut batch,
+        "kits/models/home-activity-rug-madder-kilim.glb",
+        Vec3::new(-1.8, 0.03, 1.25),
+        0.0,
+        1.35,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/home-activity-rug-tobacco-medallion.glb",
+        Vec3::new(1.8, 0.03, 1.65),
+        0.0,
+        1.25,
+    );
 
     // Hero foreground craft burger trestle table (`(-1.6, 1.15)`), round bistro table (`(1.75, 1.45)`), & lounge!
-    add_glb(&mut batch, "kits/models/home-activity-trestle-table.glb", Vec3::new(-1.6, 0.02, 1.15), 0.0, 1.0);
+    add_glb(
+        &mut batch,
+        "kits/models/home-activity-trestle-table.glb",
+        Vec3::new(-1.6, 0.02, 1.15),
+        0.0,
+        1.0,
+    );
     add_plated_craft_burger(&mut batch, Vec3::new(-1.95, 0.78, 1.15));
     add_plated_craft_burger(&mut batch, Vec3::new(-1.20, 0.78, 1.15));
     for &(cx, cz, yaw) in &[
@@ -2387,21 +2629,67 @@ fn build_burger_frontier_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32, 
         (-1.95, 1.98, PI),
         (-1.20, 1.98, PI),
     ] {
-        add_glb(&mut batch, "kits/models/home-activity-dining-chair.glb", Vec3::new(cx, 0.02, cz), yaw, 0.96);
+        add_glb(
+            &mut batch,
+            "kits/models/home-activity-dining-chair.glb",
+            Vec3::new(cx, 0.02, cz),
+            yaw,
+            0.96,
+        );
     }
 
-    add_glb(&mut batch, "kits/models/home-activity-round-table.glb", Vec3::new(1.65, 0.02, 1.55), 0.0, 1.0);
+    add_glb(
+        &mut batch,
+        "kits/models/home-activity-round-table.glb",
+        Vec3::new(1.65, 0.02, 1.55),
+        0.0,
+        1.0,
+    );
     add_plated_craft_burger(&mut batch, Vec3::new(1.65, 0.77, 1.55));
-    add_glb(&mut batch, "kits/models/living-armchair.glb", Vec3::new(0.65, 0.02, 1.55), FRAC_PI_2, 0.96);
-    add_glb(&mut batch, "kits/models/living-armchair.glb", Vec3::new(2.65, 0.02, 1.55), -FRAC_PI_2, 0.96);
+    add_glb(
+        &mut batch,
+        "kits/models/living-armchair.glb",
+        Vec3::new(0.65, 0.02, 1.55),
+        FRAC_PI_2,
+        0.96,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/living-armchair.glb",
+        Vec3::new(2.65, 0.02, 1.55),
+        -FRAC_PI_2,
+        0.96,
+    );
 
-    add_glb(&mut batch, "kits/models/houseplant-ficus.glb", Vec3::new(-4.5, 0.02, -0.4), 0.2, 1.1);
-    add_glb(&mut batch, "kits/models/houseplant-orange.glb", Vec3::new(4.1, 0.02, 3.2), 0.4, 1.05);
-    add_glb(&mut batch, "kits/models/bedroom136-floor-lamps.glb", Vec3::new(-4.4, 0.02, 2.2), 0.0, 1.05);
+    add_glb(
+        &mut batch,
+        "kits/models/houseplant-ficus.glb",
+        Vec3::new(-4.5, 0.02, -0.4),
+        0.2,
+        1.1,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/houseplant-orange.glb",
+        Vec3::new(4.1, 0.02, 3.2),
+        0.4,
+        1.05,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/bedroom136-floor-lamps.glb",
+        Vec3::new(-4.4, 0.02, 2.2),
+        0.0,
+        1.05,
+    );
 
     // Warm golden bistro pendant globes + cellar backlight illumination (`v43` calibrated chiaroscuro!).
     for &(px, pz) in &[(-2.2_f32, -2.2_f32), (2.5, -2.4), (-1.6, 1.2), (1.8, 1.5)] {
-        bulbs.box_at(Vec3::new(px, 2.75, pz), Vec3::new(0.24, 0.22, 0.24), backlight_gold);
+        bulbs.box_at(
+            Vec3::new(px, 2.75, pz),
+            Vec3::new(0.24, 0.22, 0.24),
+            backlight_gold,
+        );
     }
     lights.push((Vec3::new(-2.4, 2.75, -2.5), 520_000.0, [1.0, 0.86, 0.64]));
     lights.push((Vec3::new(2.7, 2.55, -2.8), 590_000.0, [1.0, 0.82, 0.52]));
@@ -2718,19 +3006,49 @@ fn build_legend_sanctuary_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32,
             Surface::Sheet,
         );
     }
-    add_glb(&mut batch, "kits/models/houseplant-bonsai.glb", Vec3::new(-4.85, 0.04, 3.25), 0.3, 1.1);
-    add_glb(&mut batch, "kits/models/houseplant-evergreen.glb", Vec3::new(-4.95, 0.04, -0.35), 0.1, 1.15);
+    add_glb(
+        &mut batch,
+        "kits/models/houseplant-bonsai.glb",
+        Vec3::new(-4.85, 0.04, 3.25),
+        0.3,
+        1.1,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/houseplant-evergreen.glb",
+        Vec3::new(-4.95, 0.04, -0.35),
+        0.1,
+        1.15,
+    );
 
     // 7. SOUTH-EAST BELOVED HEARTH TASTING TABLE (The Taste of Things & Discipleship Legacy!)
-    add_glb(&mut batch, "kits/models/home-activity-rug-madder-kilim.glb", Vec3::new(2.45, 0.03, 1.95), 0.0, 1.45);
-    add_glb(&mut batch, "kits/models/home-activity-trestle-table.glb", Vec3::new(2.45, 0.02, 1.95), 0.0, 1.0);
+    add_glb(
+        &mut batch,
+        "kits/models/home-activity-rug-madder-kilim.glb",
+        Vec3::new(2.45, 0.03, 1.95),
+        0.0,
+        1.45,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/home-activity-trestle-table.glb",
+        Vec3::new(2.45, 0.02, 1.95),
+        0.0,
+        1.0,
+    );
     for &(cx, cz, yaw) in &[
         (2.05_f32, 1.15_f32, 0.0_f32),
         (2.85, 1.15, 0.0),
         (2.05, 2.75, PI),
         (2.85, 2.75, PI),
     ] {
-        add_glb(&mut batch, "kits/models/home-activity-dining-chair.glb", Vec3::new(cx, 0.02, cz), yaw, 0.96);
+        add_glb(
+            &mut batch,
+            "kits/models/home-activity-dining-chair.glb",
+            Vec3::new(cx, 0.02, cz),
+            yaw,
+            0.96,
+        );
     }
     // Radiant golden bowls of "Sorrowful Rice & 300-Year Saffron Consomme" + carafe on feast table!
     for bx in [2.10_f32, 2.80] {
@@ -2746,8 +3064,20 @@ fn build_legend_sanctuary_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32,
             vault_gold,
         );
     }
-    add_glb(&mut batch, "kits/models/service-carafe.glb", Vec3::new(2.45, 0.78, 1.95), 0.2, 1.0);
-    add_glb(&mut batch, "kits/models/home-activity-bookcase.glb", Vec3::new(5.15, 0.02, -0.65), -FRAC_PI_2, 1.08);
+    add_glb(
+        &mut batch,
+        "kits/models/service-carafe.glb",
+        Vec3::new(2.45, 0.78, 1.95),
+        0.2,
+        1.0,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/home-activity-bookcase.glb",
+        Vec3::new(5.15, 0.02, -0.65),
+        -FRAC_PI_2,
+        1.08,
+    );
     // West-wall Bergson & Spinoza philosophical culinary archive chalkboard (+X)!
     batch.add_sign(DiegeticSign::new(
         Vec3::new(-5.60, 2.25, 1.25),
@@ -2775,9 +3105,7 @@ fn build_legend_sanctuary_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32,
 /// Frames all 4 distinct 23–27-joint HM08 archetypes side-by-side (`1.64 m`–`1.86 m`) in front of
 /// a weathered `2K` Parisian limestone colonnade wall & wet `2K` flagstone courtyard with 3-point
 /// cinema portrait lighting (warm key + soft neutral fill + cool rim catchlight).
-fn build_character_cast_scene(
-    archviz: bool,
-) -> (Batch, Batch, Vec<(Vec3, f32, [f32; 3])>) {
+fn build_character_cast_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32, [f32; 3])>) {
     let mut batch = Batch::default();
     let mut bulbs = Batch::default();
     let mut lights = Vec::new();
@@ -2816,7 +3144,11 @@ fn build_character_cast_scene(
             brass_warm,
             Surface::Sheet,
         );
-        bulbs.box_at(Vec3::new(lx, 3.06, -1.16), Vec3::new(0.24, 0.28, 0.24), warm_globe);
+        bulbs.box_at(
+            Vec3::new(lx, 3.06, -1.16),
+            Vec3::new(0.24, 0.28, 0.24),
+            warm_globe,
+        );
     }
     // Engraved gallery brass header plaque (`z = -1.45`: 6 cm proud of the pilasters at `z = -1.51` -> ZERO letter clipping!)
     if archviz {
@@ -2944,9 +3276,11 @@ fn spawn_character_cast_extras(
 
     // 3. `v35` Sim-Engine-Driven 4-Archetype Cycles-Baked Character Lineup (`SiteCastSim`, `0.000 m` boot grounding!)
     let _ = anim_graphs;
-    commands.entity(root).insert(crate::character_cast::SiteCastRoot {
-        site: sandbox_world::site_cast_sim::SiteCastSite::CharacterCast,
-    });
+    commands
+        .entity(root)
+        .insert(crate::character_cast::SiteCastRoot {
+            site: sandbox_world::site_cast_sim::SiteCastSite::CharacterCast,
+        });
 }
 
 /// `v43` Epic Fab Benchmark `2K` BC7/BC5 PBR Surface & Architectural Weathering Sweep across
@@ -2979,7 +3313,12 @@ fn spawn_v43_2k_interior_surfaces(
             );
             commands.spawn((
                 Name::new("BearKitchenQuarryFloor2K"),
-                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(0.0, 0.014, 0.0), 10.9, 8.3, 1.35))),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(
+                    Vec3::new(0.0, 0.014, 0.0),
+                    10.9,
+                    8.3,
+                    1.35,
+                ))),
                 MeshMaterial3d(quarry),
                 Transform::IDENTITY,
                 ChildOf(root),
@@ -2994,10 +3333,30 @@ fn spawn_v43_2k_interior_surfaces(
                 false,
             );
             for (lbl, pos, sz, tile) in [
-                ("BearHoodSteel2K", Vec3::new(-0.8, 2.75, -2.865), Vec3::new(5.76, 0.70, 0.03), 1.4),
-                ("BearIslandSouth2K", Vec3::new(-0.6, 0.46, 0.305), Vec3::new(5.58, 0.90, 0.03), 1.3),
-                ("BearIslandNorth2K", Vec3::new(-0.6, 0.46, -1.205), Vec3::new(5.58, 0.90, 0.03), 1.3),
-                ("BearRangeFront2K", Vec3::new(-0.8, 0.45, -3.015), Vec3::new(5.58, 0.88, 0.03), 1.3),
+                (
+                    "BearHoodSteel2K",
+                    Vec3::new(-0.8, 2.75, -2.865),
+                    Vec3::new(5.76, 0.70, 0.03),
+                    1.4,
+                ),
+                (
+                    "BearIslandSouth2K",
+                    Vec3::new(-0.6, 0.46, 0.305),
+                    Vec3::new(5.58, 0.90, 0.03),
+                    1.3,
+                ),
+                (
+                    "BearIslandNorth2K",
+                    Vec3::new(-0.6, 0.46, -1.205),
+                    Vec3::new(5.58, 0.90, 0.03),
+                    1.3,
+                ),
+                (
+                    "BearRangeFront2K",
+                    Vec3::new(-0.8, 0.45, -3.015),
+                    Vec3::new(5.58, 0.88, 0.03),
+                    1.3,
+                ),
             ] {
                 commands.spawn((
                     Name::new(lbl),
@@ -3085,14 +3444,24 @@ fn spawn_v43_2k_interior_surfaces(
             );
             commands.spawn((
                 Name::new("LegendSanctuaryFlagstone2K"),
-                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(-2.85, 0.014, 0.0), 5.65, 8.65, 1.65))),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(
+                    Vec3::new(-2.85, 0.014, 0.0),
+                    5.65,
+                    8.65,
+                    1.65,
+                ))),
                 MeshMaterial3d(stone_fl),
                 Transform::IDENTITY,
                 ChildOf(root),
             ));
             commands.spawn((
                 Name::new("LegendSanctuaryWoodFloor2K"),
-                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(2.85, 0.014, 0.0), 5.65, 8.65, 1.45))),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(
+                    Vec3::new(2.85, 0.014, 0.0),
+                    5.65,
+                    8.65,
+                    1.45,
+                ))),
                 MeshMaterial3d(wood_fl),
                 Transform::IDENTITY,
                 ChildOf(root),
@@ -3107,8 +3476,16 @@ fn spawn_v43_2k_interior_surfaces(
                 false,
             );
             for (lbl, pos, sz) in [
-                ("LegendHearthSouth2K", Vec3::new(-0.35, 0.46, 0.24), Vec3::new(3.78, 0.90, 0.03)),
-                ("LegendHearthNorth2K", Vec3::new(-0.35, 0.46, -1.34), Vec3::new(3.78, 0.90, 0.03)),
+                (
+                    "LegendHearthSouth2K",
+                    Vec3::new(-0.35, 0.46, 0.24),
+                    Vec3::new(3.78, 0.90, 0.03),
+                ),
+                (
+                    "LegendHearthNorth2K",
+                    Vec3::new(-0.35, 0.46, -1.34),
+                    Vec3::new(3.78, 0.90, 0.03),
+                ),
             ] {
                 commands.spawn((
                     Name::new(lbl),
@@ -3167,14 +3544,24 @@ fn spawn_v43_2k_interior_surfaces(
             );
             commands.spawn((
                 Name::new("BurgerFrontierWoodFloor2K"),
-                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(0.0, 0.014, 0.90), 10.9, 6.55, 1.45))),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(
+                    Vec3::new(0.0, 0.014, 0.90),
+                    10.9,
+                    6.55,
+                    1.45,
+                ))),
                 MeshMaterial3d(wood_fl),
                 Transform::IDENTITY,
                 ChildOf(root),
             ));
             commands.spawn((
                 Name::new("BurgerFrontierQuarry2K"),
-                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(0.0, 0.014, -3.35), 10.9, 1.75, 1.25))),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(
+                    Vec3::new(0.0, 0.014, -3.35),
+                    10.9,
+                    1.75,
+                    1.25,
+                ))),
                 MeshMaterial3d(quarry),
                 Transform::IDENTITY,
                 ChildOf(root),
@@ -3266,7 +3653,12 @@ fn spawn_v43_2k_interior_surfaces(
             );
             commands.spawn((
                 Name::new("GlacierCellarFlagstone2K"),
-                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(0.0, 0.014, 0.0), 11.4, 8.5, 1.75))),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(
+                    Vec3::new(0.0, 0.014, 0.0),
+                    11.4,
+                    8.5,
+                    1.75,
+                ))),
                 MeshMaterial3d(frost_fl),
                 Transform::IDENTITY,
                 ChildOf(root),
@@ -3317,7 +3709,12 @@ fn spawn_v43_2k_interior_surfaces(
             );
             commands.spawn((
                 Name::new("BasaltHearthFlagstone2K"),
-                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(0.0, 0.014, 0.0), 11.4, 8.5, 1.65))),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(
+                    Vec3::new(0.0, 0.014, 0.0),
+                    11.4,
+                    8.5,
+                    1.65,
+                ))),
                 MeshMaterial3d(basalt_fl),
                 Transform::IDENTITY,
                 ChildOf(root),
@@ -3382,7 +3779,12 @@ fn spawn_v43_2k_interior_surfaces(
             );
             commands.spawn((
                 Name::new("AtelierWoodFloor2K"),
-                Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(0.0, 0.014, 0.0), 11.4, 8.5, 1.45))),
+                Mesh3d(meshes.add(build_tiled_ground_mesh(
+                    Vec3::new(0.0, 0.014, 0.0),
+                    11.4,
+                    8.5,
+                    1.45,
+                ))),
                 MeshMaterial3d(oak_fl),
                 Transform::IDENTITY,
                 ChildOf(root),

@@ -112,6 +112,38 @@ impl SeatingGroup {
             sample(u64::from(self.variant), SALT ^ 0xa551, t.x, t.y).is_multiple_of(6)
         })
     }
+
+    /// Analytic zero-clip affordance SDFs for all seats, side table, and coffee table in this group.
+    pub fn affordance_sdf(&self) -> Vec<super::affordance::FurnAffordanceSDF> {
+        use super::affordance::{FurnAffordanceSDF, FurnKind};
+        let seat_kind = match self.form {
+            SeatForm::Sofa => FurnKind::Bench,
+            SeatForm::PairedChairs | SeatForm::Armchair => FurnKind::Chair,
+        };
+        let mut out = Vec::with_capacity(self.seats.len() + 2);
+        for &seat in &self.seats {
+            out.push(FurnAffordanceSDF::for_kind(
+                seat_kind,
+                [seat.x as f32, 0.0, seat.y as f32],
+                self.facing,
+            ));
+        }
+        if let Some(side) = self.side_table {
+            out.push(FurnAffordanceSDF::for_kind(
+                FurnKind::CafeTable,
+                [side.x as f32, 0.0, side.y as f32],
+                self.facing,
+            ));
+        }
+        if let Some(coffee) = self.coffee_table {
+            out.push(FurnAffordanceSDF::for_kind(
+                FurnKind::CafeTable,
+                [coffee.point.x as f32, 0.0, coffee.point.y as f32],
+                coffee.facing,
+            ));
+        }
+        out
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -767,5 +799,47 @@ pub(crate) fn furnish(seed: u64, version: u32, b: &mut BuildingPlan) {
     super::upper_home::finish_shop(seed, version, b);
     if version >= crate::regional::HOUSEHOLD_ACTIVITY_REGION_GENERATOR_VERSION {
         super::activity::furnish(seed, version, b);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::furnishing::affordance::{FurnKind, MAX_FURN_OBSTACLES};
+
+    #[test]
+    fn seating_group_affordance_sdf_covers_seats_and_tables() {
+        let group = SeatingGroup {
+            seats: vec![Point::new(2, 3), Point::new(3, 3)],
+            facing: 0,
+            form: SeatForm::Sofa,
+            side_table: Some(Point::new(1, 3)),
+            rug: None,
+            television: None,
+            coffee_table: Some(PropSlot {
+                point: Point::new(2, 2),
+                role: PropRole::Table,
+                facing: 2,
+            }),
+            variant: 0,
+        };
+        let sdfs = group.affordance_sdf();
+        assert_eq!(sdfs.len(), 4);
+        assert_eq!(sdfs[0].kind, FurnKind::Bench);
+        assert_eq!(sdfs[1].kind, FurnKind::Bench);
+        assert_eq!(sdfs[2].kind, FurnKind::CafeTable);
+        assert_eq!(sdfs[3].kind, FurnKind::CafeTable);
+        assert!(
+            sdfs.iter()
+                .all(|s| s.is_valid() && s.obstacles.len() <= MAX_FURN_OBSTACLES)
+        );
+
+        let chairs = SeatingGroup {
+            form: SeatForm::PairedChairs,
+            ..group
+        };
+        let chair_sdfs = chairs.affordance_sdf();
+        assert_eq!(chair_sdfs[0].kind, FurnKind::Chair);
+        assert!(chair_sdfs[0].slide_rail.is_some());
     }
 }

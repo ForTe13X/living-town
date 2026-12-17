@@ -23,9 +23,17 @@
 //!     concrete Shield Domes & 145 m Hyperboloid Cooling Towers at golden dawn!
 #![warn(clippy::unwrap_used)]
 
+use std::{
+    path::{Path, PathBuf},
+    time::SystemTime,
+};
+
 use bevy::{
     camera::Exposure,
-    post_process::bloom::Bloom,
+    post_process::{
+        bloom::Bloom,
+        dof::{DepthOfField, DepthOfFieldMode},
+    },
     prelude::*,
     render::view::ColorGrading,
 };
@@ -34,10 +42,12 @@ use crate::assembly_view::proc_interior::ProcInteriorPreset;
 use crate::lighting_cycle::CircadianLightingState;
 use crate::{Expedition, SimSet, ground};
 
-#[derive(Resource, Default, Clone, Copy, Debug)]
+#[derive(Resource, Default, Clone, Debug)]
 pub struct CinemaScopeLaunch {
     pub enabled: bool,
     pub rail_duration_s: Option<f32>,
+    pub cinema_35mm: bool,
+    pub film_spec: Option<PathBuf>,
 }
 
 #[derive(Resource, Clone, Debug)]
@@ -47,6 +57,13 @@ pub struct CinemaScopeState {
     pub rail_duration_s: f32,
     pub rail_elapsed_s: f32,
     pub dirty: bool,
+    pub cinema_35mm: bool,
+    pub focus_locked: bool,
+    pub locked_focus_distance_m: f32,
+    pub film_spec_path: Option<PathBuf>,
+    pub film_spec_mtime: Option<SystemTime>,
+    pub film_spec: Option<crate::lisp_film::FilmSpec>,
+    pub film_elapsed_s: f32,
 }
 
 impl Default for CinemaScopeState {
@@ -57,6 +74,13 @@ impl Default for CinemaScopeState {
             rail_duration_s: 12.0,
             rail_elapsed_s: 0.0,
             dirty: true,
+            cinema_35mm: false,
+            focus_locked: false,
+            locked_focus_distance_m: 6.5,
+            film_spec_path: None,
+            film_spec_mtime: None,
+            film_spec: None,
+            film_elapsed_s: 0.0,
         }
     }
 }
@@ -683,17 +707,81 @@ impl Plugin for CinemaScopePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<CinemaScopeState>()
             .add_systems(Startup, setup_cinema_scope_overlay)
-            .add_systems(Update, handle_cinema_scope_keys.in_set(SimSet::Hud))
+            .add_systems(
+                Update,
+                (handle_cinema_scope_keys, hot_reload_film_spec_system)
+                    .chain()
+                    .in_set(SimSet::Hud)
+                    .before(crate::hud::interact::InteractHudSet),
+            )
             .add_systems(
                 PostUpdate,
-                (
-                    sync_cinema_scope_overlay,
-                    apply_cinema_scope_grade_and_rail,
-                )
+                (sync_cinema_scope_overlay, apply_cinema_scope_grade_and_rail)
                     .chain()
                     .in_set(CinemaScopePostSet),
             );
     }
+}
+
+/// Poll `film_spec_path` modification timestamp (`< 0.5 ms`) and hot-reload without restarting.
+pub fn poll_reload_film_spec(state: &mut CinemaScopeState) -> bool {
+    let Some(path) = state.film_spec_path.as_deref() else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    if state.film_spec_mtime == Some(mtime) {
+        return false;
+    }
+    match reload_film_spec_from_disk(path) {
+        Ok(spec) => {
+            info!(
+                target: "cinema_scope",
+                "Loaded Lisp film spec {} ({} shots, {}fps)",
+                path.display(),
+                spec.shots.len(),
+                spec.fps
+            );
+            state.film_spec = Some(spec);
+            state.film_spec_mtime = Some(mtime);
+            true
+        }
+        Err(err) => {
+            warn!(
+                target: "cinema_scope",
+                "Keeping previous film spec; failed reloading {}: {err}",
+                path.display()
+            );
+            state.film_spec_mtime = Some(mtime);
+            false
+        }
+    }
+}
+
+fn reload_film_spec_from_disk(path: &Path) -> Result<crate::lisp_film::FilmSpec, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    crate::lisp_film::load_film_spec(&text)
+}
+
+fn eval_active_film_spec(
+    spec: &crate::lisp_film::FilmSpec,
+    elapsed_s: f32,
+) -> (f32, crate::lisp_film::CameraEval) {
+    let fps = spec.fps.max(1);
+    let total = spec.total_frames.max(1);
+    let frame = ((elapsed_s.max(0.0) * fps as f32).floor() as u32) % total;
+    (
+        spec.exposure,
+        crate::lisp_film::eval_shot_camera(spec, frame),
+    )
+}
+
+fn hot_reload_film_spec_system(mut state: ResMut<CinemaScopeState>) {
+    poll_reload_film_spec(&mut state);
 }
 
 fn setup_cinema_scope_overlay(
@@ -703,10 +791,13 @@ fn setup_cinema_scope_overlay(
 ) {
     if let Some(cfg) = launch {
         state.enabled = cfg.enabled || cfg.rail_duration_s.is_some();
+        state.cinema_35mm = cfg.cinema_35mm;
+        state.film_spec_path = cfg.film_spec.clone();
         if let Some(dur) = cfg.rail_duration_s {
             state.rail_active = true;
             state.rail_duration_s = dur.clamp(3.0, 60.0);
         }
+        poll_reload_film_spec(&mut state);
         state.dirty = true;
     }
     let vis = if state.enabled {
@@ -738,6 +829,8 @@ fn setup_cinema_scope_overlay(
 fn handle_cinema_scope_keys(
     keys: Option<Res<ButtonInput<KeyCode>>>,
     mut state: ResMut<CinemaScopeState>,
+    expedition: Option<Res<Expedition>>,
+    cameras: Query<&Transform, With<Camera3d>>,
 ) {
     let Some(keys) = keys else {
         return;
@@ -745,6 +838,22 @@ fn handle_cinema_scope_keys(
     if keys.just_pressed(KeyCode::F4) {
         state.enabled = !state.enabled;
         state.dirty = true;
+    }
+    if keys.just_pressed(KeyCode::F8)
+        && (state.cinema_35mm || state.enabled || state.film_spec.is_some())
+    {
+        state.focus_locked = !state.focus_locked;
+        if state.focus_locked
+            && let Some(cam_tf) = cameras.iter().next()
+        {
+            let subject = expedition.as_deref().map_or(Vec3::ZERO, |exp| {
+                ground(exp.world.player()) - ground(exp.render_origin)
+            });
+            state.locked_focus_distance_m = (cam_tf.translation
+                - (subject + Vec3::new(0.0, 1.35, 0.0)))
+            .length()
+            .clamp(1.2, 60.0);
+        }
     }
 }
 
@@ -766,28 +875,37 @@ fn sync_cinema_scope_overlay(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn apply_cinema_scope_grade_and_rail(
+    mut commands: Commands,
     time: Res<Time>,
     mut state: ResMut<CinemaScopeState>,
     expedition: Option<Res<Expedition>>,
     circadian: Option<Res<CircadianLightingState>>,
+    quality: Option<Res<crate::QualityTier>>,
     mut cameras: Query<
         (
+            Entity,
             &mut Transform,
             &mut Projection,
             Option<&mut Exposure>,
             Option<&mut Bloom>,
             Option<&mut ColorGrading>,
+            Option<&mut DepthOfField>,
         ),
         With<Camera3d>,
     >,
 ) {
-    if !state.enabled && !state.rail_active {
+    if !state.enabled && !state.rail_active && !state.cinema_35mm && state.film_spec.is_none() {
         return;
     }
 
+    let dt = time.delta_secs();
     if state.rail_active {
-        state.rail_elapsed_s += time.delta_secs();
+        state.rail_elapsed_s += dt;
+    }
+    if state.film_spec.is_some() {
+        state.film_elapsed_s += dt;
     }
 
     let Some(exp) = expedition.as_deref() else {
@@ -860,11 +978,14 @@ fn apply_cinema_scope_grade_and_rail(
         .map_or(20.2, |c| f32::from(c.minute_of_day) / 60.0);
     let is_daytime = (7.5..=17.5).contains(&hour);
 
-    for (mut tf, mut proj, exposure, bloom, grading) in &mut cameras {
-        // 1. Report 48/49 Optical Halation + Circadian-Aware AgX Filmic Grade (`v42`):
-        //    - Castle Great Hall (`is_castle_hall`): preserve warm candlelit stone visibility (`ev100 <= 7.25`)!
-        //    - Daytime (`07:30..17:30`): lifted shaded brick/foliage readability & clean natural contrast
-        //    - Nocturnal Paris marquee: deep chiaroscuro (`EV100 >= 10.65`) so 2400K Edison bulbs glow crisply!
+    let active_lisp_eval = state
+        .film_spec
+        .as_ref()
+        .filter(|spec| !spec.shots.is_empty())
+        .map(|spec| eval_active_film_spec(spec, state.film_elapsed_s));
+
+    for (cam_entity, mut tf, mut proj, exposure, bloom, grading, dof) in &mut cameras {
+        // 1. Report 48/49 Optical Halation + Circadian-Aware AgX Filmic Grade (`v42`) + `--cinema-35mm` halation:
         if state.enabled {
             if let Some(mut exp_c) = exposure {
                 if is_castle_hall {
@@ -877,6 +998,9 @@ fn apply_cinema_scope_grade_and_rail(
                     }
                 } else if is_paris_nocturne && exp_c.ev100 < 10.65 {
                     exp_c.ev100 = 10.65;
+                }
+                if let Some((exp_bias, _)) = active_lisp_eval {
+                    exp_c.ev100 = (exp_c.ev100 + exp_bias).clamp(5.0, 15.0);
                 }
             }
             if let Some(mut b) = bloom {
@@ -892,10 +1016,43 @@ fn apply_cinema_scope_grade_and_rail(
                 g.shadows.gain = if is_daytime { 1.08 } else { 0.94 };
                 g.highlights.gain = if is_daytime { 1.02 } else { 1.04 };
             }
+        } else if state.cinema_35mm
+            && let Some(mut b) = bloom
+        {
+            b.intensity = if is_daytime { 0.09 } else { 0.14 };
+            b.low_frequency_boost = 0.65;
+            b.low_frequency_boost_curvature = 0.85;
+            b.high_pass_frequency = 0.92;
         }
 
-        // 2. Continuous Unbroken Catmull-Rom `Plan-Séquence` Camera Rail (OR static oblique CinemaScope hero pose!)
-        if state.rail_active && exp.is_archviz() {
+        // 2. Hot-reloaded Lisp Director (`--film-spec`), Catmull-Rom `Plan-Séquence` Rail, OR static CinemaScope pose
+        let mut focus_distance_m = if state.focus_locked {
+            state.locked_focus_distance_m
+        } else {
+            (tf.translation - (base + Vec3::new(0.0, 1.35, 0.0)))
+                .length()
+                .clamp(1.2, 60.0)
+        };
+        let mut f_stop = 2.2_f32;
+
+        if let Some((_, ref eval)) = active_lisp_eval {
+            let eye_w = base + Vec3::from_array(eval.pos);
+            let tgt_w = base + Vec3::from_array(eval.look);
+            let mut cam_tf = Transform::from_translation(eye_w).looking_at(tgt_w, Vec3::Y);
+            if eval.roll_rad.abs() > 1e-5 {
+                cam_tf.rotate_local_z(eval.roll_rad);
+            }
+            *tf = cam_tf;
+            if let Projection::Perspective(ref mut p) = *proj {
+                p.fov = eval.fov_y_rad;
+            }
+            if !state.focus_locked {
+                focus_distance_m = (tgt_w - eye_w).length().clamp(1.2, 60.0);
+            }
+            if eval.aperture > 1e-4 {
+                f_stop = (0.035 / eval.aperture).clamp(1.4, 16.0);
+            }
+        } else if state.rail_active && exp.is_archviz() {
             let keys = active_keys;
             let eyes: Vec<Vec3> = keys.iter().map(|k| k.eye).collect();
             let targets: Vec<Vec3> = keys.iter().map(|k| k.target).collect();
@@ -906,6 +1063,9 @@ fn apply_cinema_scope_grade_and_rail(
             let eye_w = base + eval_catmull_rom_vec3(&eyes, u);
             let tgt_w = base + eval_catmull_rom_vec3(&targets, u);
             *tf = Transform::from_translation(eye_w).looking_at(tgt_w, Vec3::Y);
+            if !state.focus_locked {
+                focus_distance_m = (tgt_w - eye_w).length().clamp(1.2, 60.0);
+            }
 
             let fov_idx = (u * (keys.len() - 1) as f32).clamp(0.0, (keys.len() - 1) as f32);
             let i0 = (fov_idx.floor() as usize).min(keys.len() - 1);
@@ -934,8 +1094,41 @@ fn apply_cinema_scope_grade_and_rail(
                 pose.rotate_y(orbit_rad);
             }
             *tf = pose;
+            if !state.focus_locked {
+                focus_distance_m = (tgt_w - eye_w).length().clamp(1.2, 60.0);
+            }
             if let Projection::Perspective(ref mut p) = *proj {
                 p.fov = fov_deg.to_radians();
+            }
+        }
+
+        // 3. `--cinema-35mm` Cooke `f/2.2` Depth of Field + `F8` Focus Lock
+        // On `QualityTier::High` (where VolumetricFog + SSR + SSAO High are active), use separable
+        // Gaussian DoF (`max_coc = 14.0`) to keep high-crowd routes responsive while preserving
+        // bokeh disc highlights on Balanced cinema portraits.
+        let use_gaussian = matches!(quality.as_deref().copied(), Some(crate::QualityTier::High));
+        let dof_mode = if use_gaussian {
+            DepthOfFieldMode::Gaussian
+        } else {
+            DepthOfFieldMode::Bokeh
+        };
+        let max_coc = if use_gaussian { 14.0 } else { 22.0 };
+        if state.cinema_35mm && matches!(*proj, Projection::Perspective(_)) {
+            if let Some(mut d) = dof {
+                d.mode = dof_mode;
+                d.focal_distance = focus_distance_m;
+                d.sensor_height = 0.024;
+                d.aperture_f_stops = f_stop;
+                d.max_circle_of_confusion_diameter = max_coc;
+            } else {
+                commands.entity(cam_entity).insert(DepthOfField {
+                    mode: dof_mode,
+                    focal_distance: focus_distance_m,
+                    sensor_height: 0.024,
+                    aperture_f_stops: f_stop,
+                    max_circle_of_confusion_diameter: max_coc,
+                    ..default()
+                });
             }
         }
     }
@@ -1000,5 +1193,43 @@ mod tests {
                 prev = cur;
             }
         }
+    }
+
+    #[test]
+    fn film_spec_hot_reload_mtime_poll_under_500us() {
+        let dir = std::env::temp_dir().join(format!(
+            "survival_lab_film_hot_reload_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let path = dir.join("test_film.lisp");
+        let spec_v1 = r#"
+(deffilm hot "hot_v1")
+(defrender (fps 24) (total-frames 48))
+(defshots (shot 1 "s1" 0 48 35.0 50.0 0.0 0.0 2.0 8.0 0.0 2.0 8.0 0.0 1.2 0.0 0.0 1.2 0.0 0.0 0.0 0.016))
+"#;
+        std::fs::write(&path, spec_v1).expect("write v1");
+
+        let mut state = CinemaScopeState {
+            film_spec_path: Some(path.clone()),
+            ..default()
+        };
+        assert!(poll_reload_film_spec(&mut state));
+        assert_eq!(
+            state.film_spec.as_ref().map(|s| s.title.as_str()),
+            Some("hot_v1")
+        );
+
+        // Steady-state unchanged mtime poll must be < 0.5 ms
+        let t0 = std::time::Instant::now();
+        assert!(!poll_reload_film_spec(&mut state));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_micros(500),
+            "mtime poll took {:?}",
+            t0.elapsed()
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
     }
 }

@@ -3,8 +3,199 @@
 
 use bevy::prelude::*;
 use bevy::render::renderer::{RenderAdapterInfo, RenderInstance};
-use bevy::render::settings::Backends;
+use bevy::render::settings::{Backends, Dx12Compiler, WgpuFeatures, WgpuSettings};
 use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+/// Returns `true` when `name` refers to an AMD Radeon / Radeon 8060S GPU adapter.
+pub fn is_amd_radeon_name(name: &str) -> bool {
+    let low = name.to_ascii_lowercase();
+    (low.contains("amd") && low.contains("radeon")) || low.contains("8060s")
+}
+
+/// Determines whether `wgpu` should be locked to `Backends::DX12` on Windows.
+/// Enforces DX12 when `--dx12` is passed, `WGPU_BACKEND=dx12` is set, or an AMD Radeon
+/// adapter (`AMD Radeon(TM) 8060S Graphics`) is requested to prevent Windows Vulkan `26.11.2 LLPC` crashes.
+pub fn should_prefer_dx12(requested_adapter: Option<&str>, dx12_flag: bool) -> bool {
+    if dx12_flag {
+        return true;
+    }
+    if std::env::var("WGPU_BACKEND")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("dx12"))
+    {
+        return true;
+    }
+    cfg!(target_os = "windows")
+        && requested_adapter
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .is_some_and(is_amd_radeon_name)
+}
+
+/// Searches candidate directories for a Windows `dxcompiler.dll` paired with `dxil.dll`
+/// (required for signed DXIL SM 6.x shader compilation without Developer Mode).
+pub(crate) fn find_signed_dxc_in_dirs<'a>(
+    dirs: impl IntoIterator<Item = &'a Path>,
+) -> Option<PathBuf> {
+    for dir in dirs {
+        let dxc = dir.join("dxcompiler.dll");
+        let dxil = dir.join("dxil.dll");
+        if dxc.is_file() && dxil.is_file() {
+            return Some(dxc);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn probe_windows_dxc_path() -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(parent) = exe.parent()
+    {
+        candidates.push(parent.to_path_buf());
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        candidates.extend(std::env::split_paths(&path_var));
+    }
+    for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
+        let Some(root) = std::env::var_os(env_key) else {
+            continue;
+        };
+        let kits = PathBuf::from(root).join("Windows Kits").join("10");
+        let bin_dir = kits.join("bin");
+        if let Ok(entries) = std::fs::read_dir(&bin_dir) {
+            let mut versions: Vec<PathBuf> = entries
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            // Prefer the newest installed Windows SDK version first.
+            versions.sort();
+            versions.reverse();
+            for ver in versions {
+                candidates.push(ver.join("x64"));
+            }
+        }
+        candidates.push(kits.join("Redist").join("D3D").join("x64"));
+    }
+    find_signed_dxc_in_dirs(candidates.iter().map(PathBuf::as_path))
+}
+
+#[cfg(target_os = "windows")]
+fn discover_windows_dxc_path() -> Option<&'static Path> {
+    static CACHED_WINDOWS_DXC_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    CACHED_WINDOWS_DXC_PATH
+        .get_or_init(probe_windows_dxc_path)
+        .as_deref()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn discover_windows_dxc_path() -> Option<&'static Path> {
+    None
+}
+
+/// Resolves the DX12 HLSL compiler, preferring `WGPU_DX12_COMPILER`, then dynamically discovered
+/// SM 6.x `dxcompiler.dll` (+ `dxil.dll`), and falling back to `Dx12Compiler::Fxc` only if absent.
+///
+/// Legacy FXC (SM 5.1) miscompiles Bevy 0.20's bindless `StandardMaterial` + `SKINNED` + multi-texture
+/// terrain shaders on AMD Radeon 8060S (RDNA 3.5 DX12), causing black explorer silhouettes and stalled
+/// black soil/shrub frames.
+pub fn resolve_dx12_compiler() -> Dx12Compiler {
+    if let Some(from_env) = Dx12Compiler::from_env() {
+        return from_env;
+    }
+    if let Some(dxc_path) = discover_windows_dxc_path() {
+        return Dx12Compiler::DynamicDxc {
+            dxc_path: dxc_path.to_string_lossy().into_owned(),
+        };
+    }
+    Dx12Compiler::Fxc
+}
+
+/// Returns `true` when the active DX12 shader compiler is legacy FXC (SM 5.1) rather than DXC (SM 6.x).
+pub fn active_dx12_compiler_is_fxc() -> bool {
+    if let Some(from_env) = Dx12Compiler::from_env() {
+        return matches!(from_env, Dx12Compiler::Fxc);
+    }
+    discover_windows_dxc_path().is_none()
+}
+
+#[cfg(target_os = "windows")]
+fn register_dxc_dll_directory(dxc_path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn SetDllDirectoryW(lp_path_name: *const u16) -> i32;
+        fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut core::ffi::c_void;
+    }
+    let Some(dir) = dxc_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return;
+    };
+    let dxil = dir.join("dxil.dll");
+    if !dxil.is_file() {
+        return;
+    }
+    let dir_wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dxil_wide: Vec<u16> = dxil
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: Both slices are valid NUL-terminated UTF-16 strings for the duration of the calls.
+    // Preloading the sibling `dxil.dll` and registering its directory ensures `dxcompiler.dll`'s
+    // internal `LoadLibraryW("dxil.dll")` resolves the matching DXIL signer without requiring
+    // the Windows SDK directory on `PATH`.
+    unsafe {
+        let _ = SetDllDirectoryW(dir_wide.as_ptr());
+        let _ = LoadLibraryW(dxil_wide.as_ptr());
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn register_dxc_dll_directory(_dxc_path: &Path) {}
+
+/// Builds `WgpuSettings` supporting clean switching between `NVIDIA GeForce RTX 4090` and
+/// `AMD Radeon(TM) 8060S Graphics` (forcing `Backends::DX12` + SM 6.x DXC on AMD 8060S / `--dx12`).
+pub fn configure_wgpu_settings(requested_adapter: Option<&str>, dx12_flag: bool) -> WgpuSettings {
+    let mut settings = WgpuSettings::default();
+    if let Some(name) = requested_adapter.map(str::trim).filter(|s| !s.is_empty()) {
+        settings.adapter_name = Some(name.to_owned());
+    }
+    if should_prefer_dx12(requested_adapter, dx12_flag) {
+        settings.backends = Some(Backends::DX12);
+        let compiler = resolve_dx12_compiler();
+        match &compiler {
+            Dx12Compiler::DynamicDxc { dxc_path } => {
+                register_dxc_dll_directory(Path::new(dxc_path));
+            }
+            Dx12Compiler::Fxc => {
+                // When DXC is unavailable and legacy FXC (SM 5.1) must be used, disable bindless
+                // texture arrays so RDNA 3.5 DX12 does not miscompile non-uniform texture indexing
+                // into black skinned characters / materials.
+                let fxc_unsafe = WgpuFeatures::TEXTURE_BINDING_ARRAY
+                    | WgpuFeatures::SAMPLED_TEXTURE_AND_STORAGE_BUFFER_ARRAY_NON_UNIFORM_INDEXING;
+                settings.disabled_features = Some(
+                    settings
+                        .disabled_features
+                        .map_or(fxc_unsafe, |existing| existing | fxc_unsafe),
+                );
+            }
+            _ => {}
+        }
+        settings.dx12_shader_compiler = compiler;
+    }
+    settings
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdapterSummary {
@@ -149,11 +340,37 @@ fn verify_startup_adapter(
     active: Option<Res<RenderAdapterInfo>>,
     mut exit: MessageWriter<AppExit>,
 ) {
+    let active_info = active.as_deref();
+    if cfg!(target_os = "windows")
+        && let Some(info) = active_info
+        && is_amd_radeon_name(&info.name)
+        && format!("{:?}", info.backend).eq_ignore_ascii_case("Vulkan")
+    {
+        eprintln!(
+            "Warning: {} initialized on Vulkan; pass --dx12 or WGPU_BACKEND=dx12 to prevent Windows 26.11.2 LLPC compute crashes.",
+            info.name
+        );
+    }
+    if requested
+        .0
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty)
+    {
+        let selected = active_info
+            .map(|a| a.name.clone())
+            .or_else(|| catalog.and_then(|c| c.available.first().map(|a| a.name.clone())));
+        commands.insert_resource(AdapterDiagnostic {
+            error: None,
+            selected,
+        });
+        return;
+    }
     let available = if let Some(instance) = instance {
         enumerate_from_instance(&instance)
     } else if let Some(catalog) = catalog {
         catalog.available.clone()
-    } else if let Some(active) = active {
+    } else if let Some(active) = active_info {
         vec![AdapterSummary {
             name: active.name.clone(),
             backend: format!("{:?}", active.backend),
@@ -180,7 +397,9 @@ fn verify_startup_adapter(
         Ok(None) => {
             commands.insert_resource(AdapterDiagnostic {
                 error: None,
-                selected: available.first().map(|a| a.name.clone()),
+                selected: active_info
+                    .map(|a| a.name.clone())
+                    .or_else(|| available.first().map(|a| a.name.clone())),
             });
         }
         Err(err) => {
@@ -201,9 +420,14 @@ mod tests {
     fn sample_adapters() -> Vec<AdapterSummary> {
         vec![
             AdapterSummary {
-                name: "NVIDIA GeForce RTX 4070".to_owned(),
+                name: "NVIDIA GeForce RTX 4090".to_owned(),
                 backend: "Vulkan".to_owned(),
                 device_type: "DiscreteGpu".to_owned(),
+            },
+            AdapterSummary {
+                name: "AMD Radeon(TM) 8060S Graphics".to_owned(),
+                backend: "Dx12".to_owned(),
+                device_type: "IntegratedGpu".to_owned(),
             },
             AdapterSummary {
                 name: "Microsoft Basic Render Driver".to_owned(),
@@ -218,7 +442,8 @@ mod tests {
         let err = validate_requested_adapter(Some("MissingAdapter9000"), &sample_adapters(), false)
             .expect_err("missing adapter should fail without fallback");
         assert!(err.contains("MissingAdapter9000"));
-        assert!(err.contains("NVIDIA GeForce RTX 4070"));
+        assert!(err.contains("NVIDIA GeForce RTX 4090"));
+        assert!(err.contains("AMD Radeon(TM) 8060S Graphics"));
         assert!(err.contains("Microsoft Basic Render Driver"));
         assert!(err.contains("--allow-adapter-fallback"));
     }
@@ -229,13 +454,86 @@ mod tests {
             .expect("fallback should succeed")
             .expect("fallback warning should be returned");
         assert!(msg.contains("--allow-adapter-fallback"));
-        assert!(msg.contains("NVIDIA GeForce RTX 4070"));
+        assert!(msg.contains("NVIDIA GeForce RTX 4090"));
     }
 
     #[test]
     fn matching_adapter_succeeds_case_insensitively() {
-        let matched = validate_requested_adapter(Some("rtx 4070"), &sample_adapters(), false)
+        let matched = validate_requested_adapter(Some("rtx 4090"), &sample_adapters(), false)
             .expect("matching adapter should succeed");
-        assert_eq!(matched.as_deref(), Some("NVIDIA GeForce RTX 4070"));
+        assert_eq!(matched.as_deref(), Some("NVIDIA GeForce RTX 4090"));
+        let amd = validate_requested_adapter(Some("8060S"), &sample_adapters(), false)
+            .expect("8060S should match");
+        assert_eq!(amd.as_deref(), Some("AMD Radeon(TM) 8060S Graphics"));
+    }
+
+    #[test]
+    fn dual_gpu_dx12_routing_switches_cleanly_between_4090_and_8060s() {
+        assert!(is_amd_radeon_name("AMD Radeon(TM) 8060S Graphics"));
+        assert!(is_amd_radeon_name("8060s"));
+        assert!(!is_amd_radeon_name("NVIDIA GeForce RTX 4090"));
+
+        let s_dx12_flag = configure_wgpu_settings(Some("NVIDIA GeForce RTX 4090"), true);
+        assert_eq!(s_dx12_flag.backends, Some(Backends::DX12));
+        assert_eq!(
+            s_dx12_flag.adapter_name.as_deref(),
+            Some("NVIDIA GeForce RTX 4090")
+        );
+
+        let s_4090 = configure_wgpu_settings(Some("NVIDIA GeForce RTX 4090"), false);
+        assert_eq!(
+            s_4090.adapter_name.as_deref(),
+            Some("NVIDIA GeForce RTX 4090")
+        );
+
+        let s_8060s = configure_wgpu_settings(Some("AMD Radeon(TM) 8060S Graphics"), false);
+        assert_eq!(
+            s_8060s.adapter_name.as_deref(),
+            Some("AMD Radeon(TM) 8060S Graphics")
+        );
+        if cfg!(target_os = "windows") {
+            assert_eq!(s_8060s.backends, Some(Backends::DX12));
+            if matches!(s_8060s.dx12_shader_compiler, Dx12Compiler::Fxc) {
+                let disabled = s_8060s.disabled_features.unwrap_or_default();
+                assert!(disabled.contains(WgpuFeatures::TEXTURE_BINDING_ARRAY));
+            }
+        }
+    }
+
+    #[test]
+    fn signed_dxc_discovery_requires_both_dxcompiler_and_dxil() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = std::env::temp_dir().join(format!("sl_dxc_test_{}_{stamp}", std::process::id()));
+        let unsigned_dir = root.join("unsigned");
+        let signed_dir = root.join("signed");
+        std::fs::create_dir_all(&unsigned_dir).expect("create unsigned test dir");
+        std::fs::create_dir_all(&signed_dir).expect("create signed test dir");
+        std::fs::write(unsigned_dir.join("dxcompiler.dll"), b"stub")
+            .expect("write unsigned dxcompiler.dll");
+        std::fs::write(signed_dir.join("dxcompiler.dll"), b"stub")
+            .expect("write signed dxcompiler.dll");
+        std::fs::write(signed_dir.join("dxil.dll"), b"stub").expect("write signed dxil.dll");
+
+        let found = find_signed_dxc_in_dirs([unsigned_dir.as_path(), signed_dir.as_path()]);
+        assert_eq!(found, Some(signed_dir.join("dxcompiler.dll")));
+        assert_eq!(find_signed_dxc_in_dirs([unsigned_dir.as_path()]), None);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_dxc_discovery_is_cached_in_oncelock_and_matches_fxc_predicate() {
+        let first = discover_windows_dxc_path();
+        let second = discover_windows_dxc_path();
+        assert_eq!(first, second);
+        if let (Some(a), Some(b)) = (first, second) {
+            assert!(std::ptr::eq(a, b), "expected stable OnceLock-cached Path");
+        }
+        assert_eq!(
+            active_dx12_compiler_is_fxc(),
+            matches!(resolve_dx12_compiler(), Dx12Compiler::Fxc)
+        );
     }
 }

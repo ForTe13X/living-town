@@ -278,7 +278,8 @@ impl AvbdCableChain {
                 let dist = (dx * dx + dy * dy + dz * dz).sqrt();
                 let c_val = dist - self.rest_lengths[link];
                 if c_val > 0.0 {
-                    self.lambdas[link] = (self.lambdas[link] + self.penalties[link] * c_val).max(0.0);
+                    self.lambdas[link] =
+                        (self.lambdas[link] + self.penalties[link] * c_val).max(0.0);
                     self.penalties[link] = (self.penalties[link] + 85_000.0 * c_val).min(4.0e7);
                 } else {
                     self.lambdas[link] = 0.0;
@@ -366,7 +367,10 @@ pub fn evaluate_kcc_stair_traversal(samples: usize) -> KccTraversalReport {
         prev_pelvis = pelvis;
 
         // Dual-foot IK raycasts lock both soles directly onto `surface_y(lf_s)` & `surface_y(rf_s)`!
-        let err_mm = ((lf_y - surface_y(lf_s)).abs().max((rf_y - surface_y(rf_s)).abs())) * 1_000.0;
+        let err_mm = ((lf_y - surface_y(lf_s))
+            .abs()
+            .max((rf_y - surface_y(rf_s)).abs()))
+            * 1_000.0;
         err_sum += err_mm;
         err_max = err_max.max(err_mm);
     }
@@ -454,7 +458,8 @@ mod tests {
 
     #[test]
     fn avbd_cable_holds_400_to_1_heavy_payload_without_runaway_stretch() {
-        let mut chain = AvbdCableChain::new_between([0.0, 5.0, 0.0], [0.0, 0.0, 0.0], 10, 1.0, 0.5, false);
+        let mut chain =
+            AvbdCableChain::new_between([0.0, 5.0, 0.0], [0.0, 0.0, 0.0], 10, 1.0, 0.5, false);
         *chain.masses.last_mut().expect("payload node") = 200.0; // 400:1 mass ratio!
         for _ in 0..120 {
             chain.step_avbd(1.0 / 60.0, 8, None);
@@ -470,14 +475,18 @@ mod tests {
     fn avbd_mooring_rope_tracks_live_boat_bow_smoothly() {
         let cleat = [0.95, 0.85, 1.20];
         let mut boat = ArchimedeanBoatBody::glacial_tarn_rowboat([2.15, 0.15], 0.22);
-        let mut rope = AvbdCableChain::new_between(cleat, boat.bow_mooring_world_pos(), 8, 1.08, 0.35, true);
+        let mut rope =
+            AvbdCableChain::new_between(cleat, boat.bow_mooring_world_pos(), 8, 1.08, 0.35, true);
         for step in 0..120 {
             let t = step as f32 / 60.0;
             boat.step(1.0 / 60.0, t);
             rope.step_avbd(1.0 / 60.0, 6, Some(boat.bow_mooring_world_pos()));
         }
         assert_eq!(rope.positions[0], cleat);
-        assert_eq!(rope.positions[rope.positions.len() - 1], boat.bow_mooring_world_pos());
+        assert_eq!(
+            rope.positions[rope.positions.len() - 1],
+            boat.bow_mooring_world_pos()
+        );
         assert!(rope.max_stretch_pct() < 2.0);
     }
 

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use worldgen::ecology::{EcologyChunk, HabitatCover, HabitatGround};
 use worldgen::regional::{
     HABITAT_COVER_REGION_GENERATOR_VERSION, HIGHSTREET_COVER_REGION_GENERATOR_VERSION,
-    HighStreetCover, RegionalWorld, TerrainSurface,
+    HighStreetCover, RegionalWorld, TerrainSurface, WorldFeatures,
 };
 use worldgen::{CHUNK_SIZE, Chunk, ChunkCoord, Point, Terrain, Tile};
 
@@ -174,10 +174,11 @@ pub struct StreamingState {
     inflight_chunks: FxHashMap<ChunkTaskKey, Task<Option<AsyncChunkPayload>>>,
     inflight_meshes: FxHashMap<ChunkTaskKey, Task<Option<OutdoorPrebuiltChunk>>>,
     inflight_chunk_builds: FxHashMap<ChunkTaskKey, Task<BuiltChunk>>,
+    inflight_resident_chunks: FxHashMap<ChunkCoord, Task<Chunk>>,
     ready_chunks: VecDeque<AsyncChunkPayload>,
     ready_outdoors: FxHashMap<ChunkCoord, OutdoorPrebuiltChunk>,
     ready_chunk_builds: VecDeque<(ChunkTaskKey, BuiltChunk)>,
-    async_world_key: Option<(u64, u32)>,
+    async_world_key: Option<(u64, u32, WorldFeatures)>,
     async_world_task: Option<Task<Option<Arc<Sandbox>>>>,
     async_world: Option<Arc<Sandbox>>,
     edited_chunks: FxHashSet<ChunkCoord>,
@@ -197,6 +198,7 @@ impl StreamingState {
         self.inflight_chunks.clear();
         self.inflight_meshes.clear();
         self.inflight_chunk_builds.clear();
+        self.inflight_resident_chunks.clear();
         self.ready_chunks.clear();
         self.ready_outdoors.clear();
         self.ready_chunk_builds.clear();
@@ -454,17 +456,24 @@ impl StreamingState {
     }
 
     fn ensure_async_world(&mut self, world: &Sandbox) {
-        if !matches!(world.worldgen(), WorldSource::Region(_)) {
+        let WorldSource::Region(region) = world.worldgen() else {
             return;
-        }
-        let key = (world.seed(), world.generation_version());
+        };
+        let key = (world.seed(), world.generation_version(), region.features());
         if self.async_world_key != Some(key) {
             self.async_world_key = Some(key);
             self.async_world = None;
             let start = world.player();
             let pool = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
             self.async_world_task = Some(pool.spawn(async move {
-                Sandbox::new_region_at_version(key.0, key.1, start).map(Arc::new)
+                RegionalWorld::load_or_build_cached_with_features(
+                    key.0,
+                    key.1,
+                    key.2,
+                    "local/cache",
+                )
+                .and_then(|r| Sandbox::from_region_at(r, start))
+                .map(Arc::new)
             }));
         }
         if self.async_world.is_none()
@@ -508,6 +517,46 @@ impl StreamingState {
         true
     }
 
+    fn poll_resident_chunks(&mut self, world: &mut Sandbox) -> usize {
+        let mut ready = Vec::new();
+        for (&coord, task) in &mut self.inflight_resident_chunks {
+            if let Some(chunk) = block_on(future::poll_once(task)) {
+                ready.push((coord, chunk));
+            }
+        }
+        let committed = ready.len();
+        for (coord, chunk) in ready {
+            self.inflight_resident_chunks.remove(&coord);
+            world.insert_resident_chunk(coord, chunk);
+        }
+        committed
+    }
+
+    fn spawn_missing_resident_chunks(&mut self, world: &Sandbox, radius: i32) {
+        const MAX_INFLIGHT_RESIDENT_CHUNKS: usize = 8;
+        if self.inflight_resident_chunks.len() >= MAX_INFLIGHT_RESIDENT_CHUNKS {
+            return;
+        }
+        let center = world.player().chunk();
+        let missing = world.missing_resident_chunks_around(center, radius);
+        if missing.is_empty() {
+            return;
+        }
+        let pool = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let worldgen = world.shared_worldgen();
+        for coord in missing {
+            if self.inflight_resident_chunks.len() >= MAX_INFLIGHT_RESIDENT_CHUNKS {
+                break;
+            }
+            if self.inflight_resident_chunks.contains_key(&coord) {
+                continue;
+            }
+            let worker_gen = Arc::clone(&worldgen);
+            let task = pool.spawn(async move { worker_gen.chunk(coord) });
+            self.inflight_resident_chunks.insert(coord, task);
+        }
+    }
+
     fn collect_ready_chunk_builds(&mut self) {
         let mut completed = Vec::new();
         let mut stale = Vec::new();
@@ -531,9 +580,17 @@ impl StreamingState {
     }
 
     fn pop_next_ready_chunk_build(&mut self) -> Option<(ChunkTaskKey, BuiltChunk)> {
+        let initial_len = self.ready_chunk_builds.len();
+        let mut deferred = 0usize;
         while let Some((key, built)) = self.ready_chunk_builds.pop_front() {
             if key.request_epoch != self.request_epoch || !self.desired.contains(&key.coord) {
                 self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(1);
+                continue;
+            }
+            let outdoor_pending = self.inflight_meshes.keys().any(|mk| mk.coord == key.coord);
+            if outdoor_pending && deferred < initial_len && self.ready_chunk_builds.len() < 8 {
+                self.ready_chunk_builds.push_back((key, built));
+                deferred += 1;
                 continue;
             }
             self.total_committed_chunks = self.total_committed_chunks.saturating_add(1);
@@ -748,8 +805,9 @@ pub(crate) fn stream_view(
     streaming.ensure_async_world(&expedition.world);
     let is_tour = telemetry.as_ref().is_some_and(|t| t.tour_active);
     let profiling_active = observer.as_ref().is_some_and(|o| o.render_ready());
+    let resident_committed = streaming.poll_resident_chunks(&mut expedition.world);
     let stream_budget = if profiling_active { 1 } else { LOAD_BUDGET };
-    let stream_limit = if profiling_active {
+    let stream_limit = if profiling_active || !expedition.views.is_empty() {
         Some(started + Duration::from_micros(250))
     } else {
         Some(stream_deadline(started, is_tour))
@@ -770,6 +828,8 @@ pub(crate) fn stream_view(
     let delta = expedition
         .world
         .update_stream_ahead(stream_budget, ahead, stream_limit);
+    let resident_radius = sandbox_world::STREAM_RADIUS;
+    streaming.spawn_missing_resident_chunks(&expedition.world, resident_radius);
     let loaded = !delta.loaded.is_empty();
     for coord in delta.removals {
         expedition.dirty.remove(&coord);
@@ -798,7 +858,12 @@ pub(crate) fn stream_view(
 
     let mut committed_async_count = 0usize;
     while committed_async_count < MAX_MAIN_COMMITS_PER_FRAME {
-        if (committed_async_count > 0 || loaded) && started.elapsed() >= MAIN_COMMIT_BUDGET {
+        if (committed_async_count > 0
+            && (profiling_active || started.elapsed() >= MAIN_COMMIT_BUDGET))
+            || (loaded
+                && !expedition.views.is_empty()
+                && (profiling_active || started.elapsed() >= MAIN_COMMIT_BUDGET))
+        {
             break;
         }
         let Some((key, built)) = streaming.pop_next_ready_chunk_build() else {
@@ -907,6 +972,12 @@ pub(crate) fn stream_view(
         if committed_async && coord != player_chunk && !is_dirty {
             continue;
         }
+        if !expedition.views.is_empty()
+            && !is_dirty
+            && (committed_async || started.elapsed() >= MAIN_COMMIT_BUDGET)
+        {
+            continue;
+        }
         if sync_count >= MAX_MAIN_COMMITS_PER_FRAME.max(LOAD_BUDGET)
             || ((sync_count > 0 || committed_async)
                 && deadline.is_some_and(|limit| Instant::now() >= limit))
@@ -939,7 +1010,7 @@ pub(crate) fn stream_view(
         sync_rebuilt = true;
     }
     let rebuilt = committed_async || sync_rebuilt;
-    if loaded || rebuilt {
+    if loaded || rebuilt || resident_committed > 0 {
         let elapsed = started.elapsed();
         if let Some(telemetry) = telemetry.as_deref_mut() {
             telemetry.last_work_elapsed = Some(elapsed);

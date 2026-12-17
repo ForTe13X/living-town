@@ -7,6 +7,7 @@
 pub mod affordances;
 pub mod blackboard;
 pub mod htn;
+pub mod social_acting;
 pub mod traits;
 pub mod utility;
 

@@ -15,6 +15,7 @@
 //! walking an obstacle-free corridor, tending a real counter/valve/hearth, or climbing exact stone
 //! steps with `0.000 m` vertical error).
 #![warn(clippy::unwrap_used)]
+#![allow(deprecated)]
 
 use std::f32::consts::{FRAC_PI_2, PI};
 
@@ -22,8 +23,9 @@ use serde::Serialize;
 
 use crate::alpine_pilgrimage::AlpinePilgrimageReport;
 use crate::city_block_slice::KonbiniLiveShelfState;
-use crate::inhabitants::Activity;
+use crate::inhabitants::{Activity, Temperament};
 use crate::physics_kinetics::sample_switchback_kcc_pose;
+use crate::resident_dna::{DNA_REFERENCE_YEAR, ResidentDNA};
 
 /// Which flagship showcase site is active.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
@@ -81,6 +83,9 @@ impl ActorHeldProp {
 }
 
 /// Which `v35` Cycles-baked 27-joint CC0 HM08 character model represents an actor/resident.
+#[deprecated(
+    note = "Replaced at runtime by ResidentDNA + ResidentMeshAssembler; kept for telemetry/critic compat"
+)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
 pub enum ActorArchetype {
     /// `1.67 m` female — Parisian Konbini Artisan / Bistro Guest / Lakeside Pilgrim (`char_claire_parisian.glb`).
@@ -321,13 +326,12 @@ impl SiteSimInputs {
         port_shock_active: bool,
         alpine: Option<&AlpinePilgrimageReport>,
     ) -> Self {
-        let imported_fill = shelves.map_or(
-            if port_shock_active { 0.12 } else { 1.0 },
-            |s| s.imported_fill_ratio_01,
-        );
-        let (spo2, ams) = alpine
-            .and_then(|r| r.stages.last())
-            .map_or((88.5, 2), |s| (s.spo2_pct, s.lake_louise_ams_score.round() as u8));
+        let imported_fill = shelves.map_or(if port_shock_active { 0.12 } else { 1.0 }, |s| {
+            s.imported_fill_ratio_01
+        });
+        let (spo2, ams) = alpine.and_then(|r| r.stages.last()).map_or((88.5, 2), |s| {
+            (s.spo2_pct, s.lake_louise_ams_score.round() as u8)
+        });
         Self {
             hour_of_day: hour_of_day.rem_euclid(24.0),
             sim_time_s: sim_time_s.max(0.0),
@@ -346,6 +350,7 @@ pub struct SimulatedSiteActor {
     pub display_name: &'static str,
     pub vocation: &'static str,
     pub archetype: ActorArchetype,
+    pub dna: ResidentDNA,
     pub local_pos: [f32; 3],
     pub yaw_rad: f32,
     /// Instantaneous horizontal locomotion speed (`m/s`) used by Bevy to lock stride cadence.
@@ -354,6 +359,37 @@ pub struct SimulatedSiteActor {
     pub held_prop: ActorHeldProp,
     pub affordance: ActorAffordance,
     pub anim_phase_s: f32,
+}
+
+fn site_actor_id_hash(actor_id: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in actor_id.as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// Deterministic `ResidentDNA` constructor for named showcase & site-cast actors.
+pub fn site_actor_dna(actor_id: &str, vocation: &str, archetype: ActorArchetype) -> ResidentDNA {
+    let id = site_actor_id_hash(actor_id);
+    let (sex_bit, age, culture) = match archetype {
+        ActorArchetype::ClaireParisian => (0u8, 29u16, 0u8),
+        ActorArchetype::JulienParisian => (1u8, 36u16, 1u8),
+        ActorArchetype::ElenaAlpine => (0u8, 33u16, 2u8),
+        ActorArchetype::MarcusEngineer => (1u8, 44u16, 3u8),
+    };
+    let mut dna = ResidentDNA::from_resident(
+        id,
+        DNA_REFERENCE_YEAR.saturating_sub(age),
+        culture,
+        vocation,
+        worldgen::furnishing::InteriorUse::Domestic,
+        Temperament::Steady,
+        id ^ 0x517c_c1b7_2722_0a95,
+    );
+    dna.sex_chrom = (dna.sex_chrom & !1) | sex_bit;
+    dna
 }
 
 /// Shortest-arc smoothstep interpolation between two heading angles (eliminates `180°` snaps).
@@ -465,7 +501,8 @@ fn patrol_segment_smooth(
         };
         (b, yaw, 0.0, false, false)
     } else {
-        let (f, v_rel) = smooth_travel_profile((u - (dwell_a_s + walk_s + dwell_b_s)) / walk_s, ramp_frac);
+        let (f, v_rel) =
+            smooth_travel_profile((u - (dwell_a_s + walk_s + dwell_b_s)) / walk_s, ramp_frac);
         let speed = avg_speed * v_rel;
         (
             [b[0] - dx * f, b[1] - dy * f, b[2] - dz * f],
@@ -496,7 +533,9 @@ fn evaluate_switchback_climber(
     let yaw_dn_hi = yaw_up_hi + PI;
     let yaw_dn_lo = yaw_up_lo + PI;
     // Approximate arc length along switchback `f_low..f_high` (`~10.5 m` full stair length)
-    let span_m = ((p_hi[0] - p_lo[0]).powi(2) + (p_hi[2] - p_lo[2]).powi(2)).sqrt().max(0.5);
+    let span_m = ((p_hi[0] - p_lo[0]).powi(2) + (p_hi[2] - p_lo[2]).powi(2))
+        .sqrt()
+        .max(0.5);
 
     if u < up_dur_s {
         let (s, v_rel) = smooth_travel_profile(u / up_dur_s, 0.12);
@@ -550,19 +589,35 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
             //    When maritime imports are depleted (`port_shock_active` or `imported_fill < 0.45`),
             //    she steps out to audit the depleted import gondola (`x = +1.45, z = -2.20`);
             //    otherwise she tends the Checkout POS counter cleanly behind the XPBD chef apron!
-            let import_depletion = inputs.port_shock_active || inputs.konbini_imported_fill_01 < 0.45;
+            let import_depletion =
+                inputs.port_shock_active || inputs.konbini_imported_fill_01 < 0.45;
             let (clerk_pos, clerk_yaw, clerk_posture, clerk_aff) = if import_depletion {
                 // Auditing depleted import gondola aisle (`x = 1.45` is exact center aisle between gondolas 0.65 & 2.25!)
-                ([1.45, 0.15, -2.15], -1.52, ActorPosture::WorkTending, ActorAffordance::AuditingImportShelf)
+                (
+                    [1.45, 0.15, -2.15],
+                    -1.52,
+                    ActorPosture::WorkTending,
+                    ActorAffordance::AuditingImportShelf,
+                )
             } else {
                 // Tending Checkout POS & heated brioche bar cleanly behind the live XPBD linen apron (`(-0.72, 0.15, -2.52)`)
-                ([-0.72, 0.15, -2.52], 0.14, ActorPosture::WorkTending, ActorAffordance::TendingPosCounter)
+                (
+                    [-0.72, 0.15, -2.52],
+                    0.14,
+                    ActorPosture::WorkTending,
+                    ActorAffordance::TendingPosCounter,
+                )
             };
             out.push(SimulatedSiteActor {
                 actor_id: "paris_konbini_clerk",
                 display_name: "Claire Moreau",
                 vocation: "KonbiniProprietor",
                 archetype: ActorArchetype::ClaireParisian,
+                dna: site_actor_dna(
+                    "paris_konbini_clerk",
+                    "KonbiniProprietor",
+                    ActorArchetype::ClaireParisian,
+                ),
                 local_pos: clerk_pos,
                 yaw_rad: clerk_yaw,
                 move_speed_mps: 0.0,
@@ -580,6 +635,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                         display_name: "Elena Laurent",
                         vocation: "FilmCritic",
                         archetype: ActorArchetype::ElenaAlpine,
+                        dna: site_actor_dna(
+                            "paris_cafe_diner_west",
+                            "FilmCritic",
+                            ActorArchetype::ElenaAlpine,
+                        ),
                         local_pos: [-6.12, 0.128, 1.85],
                         yaw_rad: FRAC_PI_2,
                         move_speed_mps: 0.0,
@@ -593,6 +653,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                         display_name: "Julien Delacroix",
                         vocation: "UrbanArchitect",
                         archetype: ActorArchetype::JulienParisian,
+                        dna: site_actor_dna(
+                            "paris_cafe_diner_east",
+                            "UrbanArchitect",
+                            ActorArchetype::JulienParisian,
+                        ),
                         local_pos: [-5.08, 0.128, 1.85],
                         yaw_rad: -FRAC_PI_2,
                         move_speed_mps: 0.0,
@@ -607,6 +672,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                         display_name: "Elena Laurent",
                         vocation: "FilmCritic",
                         archetype: ActorArchetype::ElenaAlpine,
+                        dna: site_actor_dna(
+                            "paris_cafe_diner_west",
+                            "FilmCritic",
+                            ActorArchetype::ElenaAlpine,
+                        ),
                         local_pos: [-6.25, 0.128, 2.55],
                         yaw_rad: 0.72,
                         move_speed_mps: 0.0,
@@ -620,6 +690,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                         display_name: "Julien Delacroix",
                         vocation: "UrbanArchitect",
                         archetype: ActorArchetype::JulienParisian,
+                        dna: site_actor_dna(
+                            "paris_cafe_diner_east",
+                            "UrbanArchitect",
+                            ActorArchetype::JulienParisian,
+                        ),
                         local_pos: [-4.65, 0.128, 2.48],
                         yaw_rad: -0.78,
                         move_speed_mps: 0.0,
@@ -647,6 +722,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Marcus Vance",
                     vocation: "TransitEngineer",
                     archetype: ActorArchetype::MarcusEngineer,
+                    dna: site_actor_dna(
+                        "paris_boulevard_commuter",
+                        "TransitEngineer",
+                        ActorArchetype::MarcusEngineer,
+                    ),
                     local_pos: pos,
                     yaw_rad: yaw,
                     move_speed_mps: speed,
@@ -690,6 +770,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Marcus Vance",
                     vocation: "SeniorReactorOperator",
                     archetype: ActorArchetype::MarcusEngineer,
+                    dna: site_actor_dna(
+                        "nuclear_lead_engineer",
+                        "SeniorReactorOperator",
+                        ActorArchetype::MarcusEngineer,
+                    ),
                     local_pos: m_pos,
                     yaw_rad: m_yaw,
                     move_speed_mps: m_spd,
@@ -707,6 +792,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Julien Delacroix",
                     vocation: "GridProtectionLead",
                     archetype: ActorArchetype::JulienParisian,
+                    dna: site_actor_dna(
+                        "nuclear_shift_supervisor",
+                        "GridProtectionLead",
+                        ActorArchetype::JulienParisian,
+                    ),
                     local_pos: j_pos,
                     yaw_rad: j_yaw,
                     move_speed_mps: j_spd,
@@ -725,7 +815,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
         SiteCastSite::AlpinePilgrim => {
             // Driven by real `AlpinePilgrimageReport` (`SpO2` & AMS) + live `physics_kinetics`
             // `sample_switchback_kcc_pose` continuous non-teleporting switchback climbers!
-            let hypoxic_slowdown = if inputs.alpine_spo2_pct < 87.5 { 0.65 } else { 1.0 };
+            let hypoxic_slowdown = if inputs.alpine_spo2_pct < 87.5 {
+                0.65
+            } else {
+                1.0
+            };
             let (p1, yaw1, spd1, post1, up1) = evaluate_switchback_climber(
                 0.56,
                 0.90,
@@ -757,6 +851,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Marcus Vance",
                     vocation: "AlpineGuide",
                     archetype: ActorArchetype::MarcusEngineer,
+                    dna: site_actor_dna(
+                        "alpine_lead_mountaineer",
+                        "AlpineGuide",
+                        ActorArchetype::MarcusEngineer,
+                    ),
                     local_pos: p1,
                     yaw_rad: yaw1,
                     move_speed_mps: spd1,
@@ -774,6 +873,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Elena Laurent",
                     vocation: "AlpinePilgrim",
                     archetype: ActorArchetype::ElenaAlpine,
+                    dna: site_actor_dna(
+                        "alpine_second_pilgrim",
+                        "AlpinePilgrim",
+                        ActorArchetype::ElenaAlpine,
+                    ),
                     local_pos: p2,
                     yaw_rad: yaw2,
                     move_speed_mps: spd2,
@@ -787,6 +891,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Claire Moreau",
                     vocation: "RefugeSteward",
                     archetype: ActorArchetype::ClaireParisian,
+                    dna: site_actor_dna(
+                        "alpine_sanctuary_keeper",
+                        "RefugeSteward",
+                        ActorArchetype::ClaireParisian,
+                    ),
                     local_pos: [0.55, 2.10, -4.18],
                     yaw_rad: -0.42,
                     move_speed_mps: 0.0,
@@ -815,6 +924,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Claire Moreau",
                     vocation: "LakePilgrim",
                     archetype: ActorArchetype::ClaireParisian,
+                    dna: site_actor_dna(
+                        "glacial_pier_pilgrim",
+                        "LakePilgrim",
+                        ActorArchetype::ClaireParisian,
+                    ),
                     local_pos: p_pos,
                     yaw_rad: p_yaw,
                     move_speed_mps: p_spd,
@@ -832,6 +946,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Elena Laurent",
                     vocation: "BotanicalTraveler",
                     archetype: ActorArchetype::ElenaAlpine,
+                    dna: site_actor_dna(
+                        "glacial_pavilion_guest",
+                        "BotanicalTraveler",
+                        ActorArchetype::ElenaAlpine,
+                    ),
                     local_pos: [-4.92, 0.93, 4.58],
                     yaw_rad: -FRAC_PI_2,
                     move_speed_mps: 0.0,
@@ -873,6 +992,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Claire Moreau",
                     vocation: "KonbiniProprietor",
                     archetype: ActorArchetype::ClaireParisian,
+                    dna: site_actor_dna(
+                        "cast_claire",
+                        "KonbiniProprietor",
+                        ActorArchetype::ClaireParisian,
+                    ),
                     local_pos: c_pos,
                     yaw_rad: c_yaw,
                     move_speed_mps: c_spd,
@@ -892,6 +1016,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Julien Delacroix",
                     vocation: "UrbanArchitect",
                     archetype: ActorArchetype::JulienParisian,
+                    dna: site_actor_dna(
+                        "cast_julien",
+                        "UrbanArchitect",
+                        ActorArchetype::JulienParisian,
+                    ),
                     local_pos: [-0.58, 0.128, -0.14],
                     yaw_rad: 0.24,
                     move_speed_mps: 0.0,
@@ -909,6 +1038,7 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Elena Laurent",
                     vocation: "AlpinePilgrim",
                     archetype: ActorArchetype::ElenaAlpine,
+                    dna: site_actor_dna("cast_elena", "AlpinePilgrim", ActorArchetype::ElenaAlpine),
                     local_pos: [0.62, 0.128, -0.10],
                     yaw_rad: -0.22,
                     move_speed_mps: 0.0,
@@ -926,6 +1056,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Marcus Vance",
                     vocation: "SeniorReactorOperator",
                     archetype: ActorArchetype::MarcusEngineer,
+                    dna: site_actor_dna(
+                        "cast_marcus",
+                        "SeniorReactorOperator",
+                        ActorArchetype::MarcusEngineer,
+                    ),
                     local_pos: m_pos,
                     yaw_rad: m_yaw,
                     move_speed_mps: m_spd,
@@ -945,7 +1080,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
         SiteCastSite::BearKitchen => {
             // `v42` Live Gastronomy Brigade (`The Bear`) driven by `gastronomy::simulate_morning_purveyor_delivery`!
             let receiving = crate::gastronomy::simulate_morning_purveyor_delivery(42, 180, true);
-            let service_tempo = if receiving.kitchen_ready_for_service { 0.92 } else { 0.72 };
+            let service_tempo = if receiving.kitchen_ready_for_service {
+                0.92
+            } else {
+                0.72
+            };
             let (c_pos, c_yaw, c_spd, c_walk, _) = patrol_segment_smooth(
                 [-1.65, 0.01, -2.28],
                 [0.65, 0.01, -2.28],
@@ -982,6 +1121,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Carmy Berzatto",
                     vocation: "ExecutiveChef",
                     archetype: ActorArchetype::JulienParisian,
+                    dna: site_actor_dna(
+                        "bear_chef_carmy",
+                        "ExecutiveChef",
+                        ActorArchetype::JulienParisian,
+                    ),
                     local_pos: c_pos,
                     yaw_rad: c_yaw,
                     move_speed_mps: c_spd,
@@ -999,6 +1143,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Sydney Adamu",
                     vocation: "ChefDeCuisine",
                     archetype: ActorArchetype::ClaireParisian,
+                    dna: site_actor_dna(
+                        "bear_sous_sydney",
+                        "ChefDeCuisine",
+                        ActorArchetype::ClaireParisian,
+                    ),
                     local_pos: s_pos,
                     yaw_rad: s_yaw,
                     move_speed_mps: s_spd,
@@ -1016,6 +1165,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Marcus Brooks",
                     vocation: "HeadPatissier",
                     archetype: ActorArchetype::MarcusEngineer,
+                    dna: site_actor_dna(
+                        "bear_patissier_marcus",
+                        "HeadPatissier",
+                        ActorArchetype::MarcusEngineer,
+                    ),
                     local_pos: m_pos,
                     yaw_rad: m_yaw,
                     move_speed_mps: m_spd,
@@ -1037,6 +1191,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Elena Laurent",
                     vocation: "CulinaryCritic",
                     archetype: ActorArchetype::ElenaAlpine,
+                    dna: site_actor_dna(
+                        "bear_tasting_guest",
+                        "CulinaryCritic",
+                        ActorArchetype::ElenaAlpine,
+                    ),
                     local_pos: [-1.10, 0.01, 3.05],
                     yaw_rad: PI,
                     move_speed_mps: 0.0,
@@ -1079,6 +1238,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Lin-Dodin",
                     vocation: "MasterOfEighthHearth",
                     archetype: ActorArchetype::JulienParisian,
+                    dna: site_actor_dna(
+                        "biopic_lin_dodin",
+                        "MasterOfEighthHearth",
+                        ActorArchetype::JulienParisian,
+                    ),
                     local_pos: l_pos,
                     yaw_rad: l_yaw,
                     move_speed_mps: l_spd,
@@ -1096,6 +1260,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Eugenie",
                     vocation: "CoMasterGastronome",
                     archetype: ActorArchetype::ClaireParisian,
+                    dna: site_actor_dna(
+                        "biopic_eugenie_muse",
+                        "CoMasterGastronome",
+                        ActorArchetype::ClaireParisian,
+                    ),
                     local_pos: [2.85, 0.01, 1.15],
                     yaw_rad: 0.0,
                     move_speed_mps: 0.0,
@@ -1109,6 +1278,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Marcus Disciple",
                     vocation: "SpiceVaultHeir",
                     archetype: ActorArchetype::MarcusEngineer,
+                    dna: site_actor_dna(
+                        "biopic_disciple_marcus",
+                        "SpiceVaultHeir",
+                        ActorArchetype::MarcusEngineer,
+                    ),
                     local_pos: d_pos,
                     yaw_rad: d_yaw,
                     move_speed_mps: d_spd,
@@ -1154,6 +1328,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Marcus Vance",
                     vocation: "WeekendCastleGuest",
                     archetype: ActorArchetype::MarcusEngineer,
+                    dna: site_actor_dna(
+                        "castle_holiday_guest",
+                        "WeekendCastleGuest",
+                        ActorArchetype::MarcusEngineer,
+                    ),
                     local_pos: arr_pos,
                     yaw_rad: arr_yaw,
                     move_speed_mps: arr_spd,
@@ -1171,6 +1350,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Julien Delacroix",
                     vocation: "CastleValetHost",
                     archetype: ActorArchetype::JulienParisian,
+                    dna: site_actor_dna(
+                        "castle_valet_greeter",
+                        "CastleValetHost",
+                        ActorArchetype::JulienParisian,
+                    ),
                     local_pos: [-2.45, 2.04, 42.4],
                     yaw_rad: 0.62,
                     move_speed_mps: 0.0,
@@ -1188,6 +1372,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Claire Moreau",
                     vocation: "ChiefConcierge",
                     archetype: ActorArchetype::ClaireParisian,
+                    dna: site_actor_dna(
+                        "castle_concierge",
+                        "ChiefConcierge",
+                        ActorArchetype::ClaireParisian,
+                    ),
                     local_pos: [-7.55, 5.24, -18.0],
                     yaw_rad: FRAC_PI_2,
                     move_speed_mps: 0.0,
@@ -1201,6 +1390,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Elena Laurent",
                     vocation: "HeritageFeastGuest",
                     archetype: ActorArchetype::ElenaAlpine,
+                    dna: site_actor_dna(
+                        "castle_banquet_guest_elena",
+                        "HeritageFeastGuest",
+                        ActorArchetype::ElenaAlpine,
+                    ),
                     local_pos: [-1.60, 5.24, -18.98],
                     yaw_rad: PI,
                     move_speed_mps: 0.0,
@@ -1214,6 +1408,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Julien Delacroix",
                     vocation: "FiresideReaderGuest",
                     archetype: ActorArchetype::JulienParisian,
+                    dna: site_actor_dna(
+                        "castle_banquet_guest_julien",
+                        "FiresideReaderGuest",
+                        ActorArchetype::JulienParisian,
+                    ),
                     local_pos: [1.20, 5.24, -16.92],
                     yaw_rad: 0.0,
                     move_speed_mps: 0.0,
@@ -1227,6 +1426,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Marcus Sommelier",
                     vocation: "BanquetSteward",
                     archetype: ActorArchetype::MarcusEngineer,
+                    dna: site_actor_dna(
+                        "castle_banquet_sommelier",
+                        "BanquetSteward",
+                        ActorArchetype::MarcusEngineer,
+                    ),
                     local_pos: som_pos,
                     yaw_rad: som_yaw,
                     move_speed_mps: som_spd,
@@ -1270,6 +1474,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Marcus Vance",
                     vocation: "CraftGrillMaster",
                     archetype: ActorArchetype::MarcusEngineer,
+                    dna: site_actor_dna(
+                        "burger_grill_master",
+                        "CraftGrillMaster",
+                        ActorArchetype::MarcusEngineer,
+                    ),
                     local_pos: g_pos,
                     yaw_rad: g_yaw,
                     move_speed_mps: g_spd,
@@ -1287,6 +1496,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Julien Delacroix",
                     vocation: "CellarSommelier",
                     archetype: ActorArchetype::JulienParisian,
+                    dna: site_actor_dna(
+                        "burger_cellar_sommelier",
+                        "CellarSommelier",
+                        ActorArchetype::JulienParisian,
+                    ),
                     local_pos: s_pos,
                     yaw_rad: s_yaw,
                     move_speed_mps: s_spd,
@@ -1304,6 +1518,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Elena Laurent",
                     vocation: "GastronomePatron",
                     archetype: ActorArchetype::ElenaAlpine,
+                    dna: site_actor_dna(
+                        "burger_bistro_diner",
+                        "GastronomePatron",
+                        ActorArchetype::ElenaAlpine,
+                    ),
                     local_pos: [-1.95, 0.01, 1.98],
                     yaw_rad: PI,
                     move_speed_mps: 0.0,
@@ -1345,6 +1564,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Lin-Dodin",
                     vocation: "VaultInfiltrator",
                     archetype: ActorArchetype::JulienParisian,
+                    dna: site_actor_dna(
+                        "vault_heist_lin_dodin",
+                        "VaultInfiltrator",
+                        ActorArchetype::JulienParisian,
+                    ),
                     local_pos: l_pos,
                     yaw_rad: l_yaw,
                     move_speed_mps: l_spd,
@@ -1362,6 +1586,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Marcus Disciple",
                     vocation: "SpiceVaultAccomplice",
                     archetype: ActorArchetype::MarcusEngineer,
+                    dna: site_actor_dna(
+                        "vault_heist_marcus",
+                        "SpiceVaultAccomplice",
+                        ActorArchetype::MarcusEngineer,
+                    ),
                     local_pos: m_pos,
                     yaw_rad: m_yaw,
                     move_speed_mps: m_spd,
@@ -1379,6 +1608,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Claire Moreau",
                     vocation: "ImperialBanquetGuest",
                     archetype: ActorArchetype::ClaireParisian,
+                    dna: site_actor_dna(
+                        "vault_banquet_guest",
+                        "ImperialBanquetGuest",
+                        ActorArchetype::ClaireParisian,
+                    ),
                     local_pos: [0.75, 0.01, 2.35],
                     yaw_rad: PI,
                     move_speed_mps: 0.0,
@@ -1418,6 +1652,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Lin-Dodin",
                     vocation: "GlacierButcheryMaster",
                     archetype: ActorArchetype::JulienParisian,
+                    dna: site_actor_dna(
+                        "glacier_master_cleaver",
+                        "GlacierButcheryMaster",
+                        ActorArchetype::JulienParisian,
+                    ),
                     local_pos: m_pos,
                     yaw_rad: m_yaw,
                     move_speed_mps: m_spd,
@@ -1435,6 +1674,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Marcus Curer",
                     vocation: "AlpineCharcuterieSteward",
                     archetype: ActorArchetype::MarcusEngineer,
+                    dna: site_actor_dna(
+                        "glacier_brine_curer",
+                        "AlpineCharcuterieSteward",
+                        ActorArchetype::MarcusEngineer,
+                    ),
                     local_pos: c_pos,
                     yaw_rad: c_yaw,
                     move_speed_mps: c_spd,
@@ -1452,6 +1696,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Elena Laurent",
                     vocation: "AlpineTastingPatron",
                     archetype: ActorArchetype::ElenaAlpine,
+                    dna: site_actor_dna(
+                        "glacier_lantern_guest",
+                        "AlpineTastingPatron",
+                        ActorArchetype::ElenaAlpine,
+                    ),
                     local_pos: [2.35, 0.01, 2.75],
                     yaw_rad: PI,
                     move_speed_mps: 0.0,
@@ -1491,6 +1740,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Lin-Dodin",
                     vocation: "GeothermalBrothMaster",
                     archetype: ActorArchetype::JulienParisian,
+                    dna: site_actor_dna(
+                        "basalt_broth_master",
+                        "GeothermalBrothMaster",
+                        ActorArchetype::JulienParisian,
+                    ),
                     local_pos: b_pos,
                     yaw_rad: b_yaw,
                     move_speed_mps: b_spd,
@@ -1508,6 +1762,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Marcus Harvester",
                     vocation: "SaltTerraceAlchemist",
                     archetype: ActorArchetype::MarcusEngineer,
+                    dna: site_actor_dna(
+                        "basalt_saffron_harvester",
+                        "SaltTerraceAlchemist",
+                        ActorArchetype::MarcusEngineer,
+                    ),
                     local_pos: s_pos,
                     yaw_rad: s_yaw,
                     move_speed_mps: s_spd,
@@ -1525,6 +1784,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Claire Moreau",
                     vocation: "CalderaBrothCritic",
                     archetype: ActorArchetype::ClaireParisian,
+                    dna: site_actor_dna(
+                        "basalt_tasting_guest",
+                        "CalderaBrothCritic",
+                        ActorArchetype::ClaireParisian,
+                    ),
                     local_pos: [2.70, 0.01, 2.65],
                     yaw_rad: PI,
                     move_speed_mps: 0.0,
@@ -1564,6 +1828,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Julien Cremona",
                     vocation: "MasterViolinLuthier",
                     archetype: ActorArchetype::JulienParisian,
+                    dna: site_actor_dna(
+                        "atelier_cremona_luthier",
+                        "MasterViolinLuthier",
+                        ActorArchetype::JulienParisian,
+                    ),
                     local_pos: v_pos,
                     yaw_rad: v_yaw,
                     move_speed_mps: v_spd,
@@ -1581,6 +1850,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Marcus Curator",
                     vocation: "EmporiumCellarCurator",
                     archetype: ActorArchetype::MarcusEngineer,
+                    dna: site_actor_dna(
+                        "atelier_sku_curator",
+                        "EmporiumCellarCurator",
+                        ActorArchetype::MarcusEngineer,
+                    ),
                     local_pos: e_pos,
                     yaw_rad: e_yaw,
                     move_speed_mps: e_spd,
@@ -1598,6 +1872,11 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
                     display_name: "Claire Moreau",
                     vocation: "LiteraryTeaPatron",
                     archetype: ActorArchetype::ClaireParisian,
+                    dna: site_actor_dna(
+                        "atelier_proust_reader",
+                        "LiteraryTeaPatron",
+                        ActorArchetype::ClaireParisian,
+                    ),
                     local_pos: [0.45, 0.01, 2.22],
                     yaw_rad: PI,
                     move_speed_mps: 0.0,
@@ -1640,7 +1919,8 @@ mod tests {
             assert_eq!(d.posture, ActorPosture::SitTable);
             assert!((d.local_pos[1] - 0.128).abs() < 1e-4);
             // Both diners sit on exact west/east sides of marble bistro table (-5.60, 1.85)!
-            let dist_to_table = ((d.local_pos[0] + 5.60).powi(2) + (d.local_pos[2] - 1.85).powi(2)).sqrt();
+            let dist_to_table =
+                ((d.local_pos[0] + 5.60).powi(2) + (d.local_pos[2] - 1.85).powi(2)).sqrt();
             assert!((0.45..=0.60).contains(&dist_to_table));
         }
     }
@@ -1673,18 +1953,36 @@ mod tests {
 
     #[test]
     fn living_world_resident_activity_and_archetype_mapping_covers_all_states() {
-        assert_eq!(ActorPosture::from_resident_activity(Activity::Walking, false), ActorPosture::WalkNatural);
-        assert_eq!(ActorPosture::from_resident_activity(Activity::Working, false), ActorPosture::WorkTending);
+        assert_eq!(
+            ActorPosture::from_resident_activity(Activity::Walking, false),
+            ActorPosture::WalkNatural
+        );
+        assert_eq!(
+            ActorPosture::from_resident_activity(Activity::Working, false),
+            ActorPosture::WorkTending
+        );
         // Never air-squats into SitTable without a chair!
-        assert_eq!(ActorPosture::from_resident_activity(Activity::Eating, false), ActorPosture::ConverseNatural);
-        assert_eq!(ActorPosture::from_resident_activity(Activity::Eating, true), ActorPosture::SitTable);
-        assert_eq!(ActorPosture::from_resident_activity(Activity::Resting, true), ActorPosture::SitTable);
+        assert_eq!(
+            ActorPosture::from_resident_activity(Activity::Eating, false),
+            ActorPosture::ConverseNatural
+        );
+        assert_eq!(
+            ActorPosture::from_resident_activity(Activity::Eating, true),
+            ActorPosture::SitTable
+        );
+        assert_eq!(
+            ActorPosture::from_resident_activity(Activity::Resting, true),
+            ActorPosture::SitTable
+        );
         let arch = ActorArchetype::for_living_resident(
             7,
             "Mill Machinist",
             worldgen::furnishing::InteriorUse::Metalworking,
         );
-        assert!(matches!(arch, ActorArchetype::MarcusEngineer | ActorArchetype::JulienParisian));
+        assert!(matches!(
+            arch,
+            ActorArchetype::MarcusEngineer | ActorArchetype::JulienParisian
+        ));
     }
 
     #[test]
@@ -1726,7 +2024,8 @@ mod tests {
                         site,
                         b.actor_id
                     );
-                    let mut dyaw = (b.yaw_rad - a.yaw_rad + PI).rem_euclid(std::f32::consts::TAU) - PI;
+                    let mut dyaw =
+                        (b.yaw_rad - a.yaw_rad + PI).rem_euclid(std::f32::consts::TAU) - PI;
                     if (dyaw.abs() - PI).abs() < 1e-3 {
                         dyaw = PI;
                     }

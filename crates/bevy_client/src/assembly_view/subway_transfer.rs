@@ -205,14 +205,16 @@ fn draw_inlay(batch: &mut Batch, at: Vec3, heading: [i32; 2], point: Point, cont
             Vec3::new(0.035, 0.009, 0.29),
             rotation(heading),
             dark,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         for sign in [-1., 1.] {
             batch.surface_oriented_box(
                 at + forward * 0.065 + side * (sign * 0.072),
                 Vec3::new(0.036, 0.009, 0.225),
                 rotation(heading) * Quat::from_rotation_y(sign * 0.68),
                 dark,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
     }
 }

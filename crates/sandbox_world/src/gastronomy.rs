@@ -57,7 +57,11 @@ fn deterministic_unit(seed: u64, salt: u64) -> f32 {
 }
 
 /// Per-hour thermal spoilage rate (sensitive cold-chain goods spoil rapidly if unrefrigerated).
-fn hourly_decay_rate(producer: SupplyProducerKind, ambient_c_tenths: i16, refrigerated: bool) -> f32 {
+fn hourly_decay_rate(
+    producer: SupplyProducerKind,
+    ambient_c_tenths: i16,
+    refrigerated: bool,
+) -> f32 {
     let temp_factor = if refrigerated {
         1.0
     } else if ambient_c_tenths >= 240 {
@@ -230,10 +234,8 @@ pub fn simulate_brigade_service(
         .iter()
         .filter(|d| d.category == DishCategory::OrchardFruit)
         .collect();
-    let drinks: Vec<&'static DishSpec> = CANONICAL_CATALOG
-        .iter()
-        .filter(|d| d.is_drink())
-        .collect();
+    let drinks: Vec<&'static DishSpec> =
+        CANONICAL_CATALOG.iter().filter(|d| d.is_drink()).collect();
 
     // Pre-shift 16:00 Family Meal grounds the brigade with low baseline stress!
     let mut station_stress: BTreeMap<BrigadeStation, f32> = BTreeMap::new();
@@ -276,11 +278,12 @@ pub fn simulate_brigade_service(
             .iter()
             .copied()
             .max_by_key(|dr| {
-                let jitter = (deterministic_unit(
-                    seed,
-                    2000 + t as u64 * 31 + dr.prep_minutes as u64,
-                ) * 8.0) as u8;
-                score_flavor_pairing(main_dish, dr).synergy_score.saturating_add(jitter)
+                let jitter =
+                    (deterministic_unit(seed, 2000 + t as u64 * 31 + dr.prep_minutes as u64) * 8.0)
+                        as u8;
+                score_flavor_pairing(main_dish, dr)
+                    .synergy_score
+                    .saturating_add(jitter)
             })
             .unwrap_or(drinks[0]);
         let pairing = score_flavor_pairing(main_dish, drink_choice);
@@ -288,7 +291,11 @@ pub fn simulate_brigade_service(
 
         // Savories hit the Expo Pass simultaneously via Expediter fire offsets!
         let hot_courses = [fruit_starter, main_dish, dessert_dish];
-        let max_prep = hot_courses.iter().map(|c| c.prep_minutes).max().unwrap_or(8);
+        let max_prep = hot_courses
+            .iter()
+            .map(|c| c.prep_minutes)
+            .max()
+            .unwrap_or(8);
 
         let mut fired = Vec::with_capacity(3);
         let mut t_rev = drink_choice.menu_price_cents;
@@ -308,12 +315,11 @@ pub fn simulate_brigade_service(
             }
 
             let roll = deterministic_unit(seed, 3000 + t as u64 * 13 + ci as u64);
-            let q_score = (skill * 0.62
-                + receiving.mean_freshness_01 * 0.28
-                + (1.0 - stress_now) * 0.22
-                - tier_difficulty(dish.tier) * 0.26
-                + (roll - 0.5) * 0.14)
-                .clamp(0.0, 1.0);
+            let q_score =
+                (skill * 0.62 + receiving.mean_freshness_01 * 0.28 + (1.0 - stress_now) * 0.22
+                    - tier_difficulty(dish.tier) * 0.26
+                    + (roll - 0.5) * 0.14)
+                    .clamp(0.0, 1.0);
 
             let quality = if q_score >= 0.78 {
                 transcendent += 1;
@@ -332,7 +338,8 @@ pub fn simulate_brigade_service(
             };
 
             let fire_offset = max_prep.saturating_sub(dish.prep_minutes);
-            let land_delta = ((max_prep as i16) - (fire_offset as i16 + dish.prep_minutes as i16)).unsigned_abs() as u8;
+            let land_delta = ((max_prep as i16) - (fire_offset as i16 + dish.prep_minutes as i16))
+                .unsigned_abs() as u8;
             max_sync_delta = max_sync_delta.max(land_delta);
 
             t_rev += dish.menu_price_cents;
@@ -485,7 +492,15 @@ pub struct OrdinaryFoodWeekReport {
 /// Saturday *The Bear* tasting celebration + cellar pairing, and Sunday family supper.
 pub fn simulate_ordinary_food_week(weekly_budget_cents: u32) -> OrdinaryFoodWeekReport {
     let diagram = default_diagram();
-    let schedule: [(&'static str, &'static str, &'static str, &'static str, &'static str, bool, bool); 7] = [
+    let schedule: [(
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        &'static str,
+        bool,
+        bool,
+    ); 7] = [
         (
             "Monday",
             "honeycrisp_alpine_apple",
@@ -580,8 +595,10 @@ pub fn simulate_ordinary_food_week(weekly_budget_cents: u32) -> OrdinaryFoodWeek
                 item.menu_price_cents
             }
         };
-        let spend = meal_cost(b, !is_dining_out && b.category == DishCategory::OrchardFruit)
-            + meal_cost(l, l.category == DishCategory::OrchardFruit)
+        let spend = meal_cost(
+            b,
+            !is_dining_out && b.category == DishCategory::OrchardFruit,
+        ) + meal_cost(l, l.category == DishCategory::OrchardFruit)
             + meal_cost(d, d.category == DishCategory::OrdinaryHomeMeal)
             + meal_cost(bev, false)
             + if restock { 1800 } else { 0 };
@@ -716,7 +733,11 @@ mod tests {
         let week = simulate_ordinary_food_week(32_000);
         assert_eq!(week.days.len(), 7);
         assert!(week.all_commonsense_valid);
-        assert!(week.within_weekly_budget, "spend={}", week.total_spend_cents);
+        assert!(
+            week.within_weekly_budget,
+            "spend={}",
+            week.total_spend_cents
+        );
         // Weekday (Mon-Thu) ordinary home cooking + corner lunch stays economical (< $125 total).
         let weekday_spend: u32 = week.days[0..4].iter().map(|d| d.daily_spend_cents).sum();
         assert!(
@@ -730,7 +751,10 @@ mod tests {
             week.distinct_frontiers_experienced
         );
         // Friday (stout) & Saturday (Barolo) block immediate driving, while Monday (pour-over) is clear!
-        assert_eq!(week.days[0].post_dinner_driving, DrivingClearance::ClearToDrive);
+        assert_eq!(
+            week.days[0].post_dinner_driving,
+            DrivingClearance::ClearToDrive
+        );
         assert_eq!(
             week.days[4].post_dinner_driving,
             DrivingClearance::BlockedMustTransitOrRest

@@ -365,7 +365,8 @@ impl<'a> HallView<'a> {
                 Vec3::from_array(dimensions),
                 rotation,
                 tint,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         };
 
         let [width, length] = piece.cover();
@@ -466,7 +467,8 @@ impl<'a> HallView<'a> {
                 Vec3::new(w, h, d),
                 rotation,
                 tint,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         };
         let wood = color(self.timber, 1.19);
         let edge = color(self.timber, 0.72);
@@ -502,7 +504,13 @@ impl<'a> HallView<'a> {
     fn chair(&self, batch: &mut Batch, slot: &PropSlot, at: Vec3, waiting: bool) {
         let rotation = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(slot.facing));
         let mut piece = |at_local, size, tint| {
-            batch.surface_oriented_box(at + rotation * at_local, size, rotation, tint, Surface::Concrete);
+            batch.surface_oriented_box(
+                at + rotation * at_local,
+                size,
+                rotation,
+                tint,
+                Surface::Concrete,
+            );
         };
         let frame = color(self.timber, 0.79);
         let fabric = color(self.enamel, if waiting { 1.48 } else { 1.24 });

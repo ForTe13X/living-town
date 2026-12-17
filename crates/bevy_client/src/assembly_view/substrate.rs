@@ -17,6 +17,16 @@ const HALO_SIDE: usize = CHUNK_SIZE as usize + 2;
 const REPEAT_METRES: f32 = 5.0;
 const UV_PHASE_METRES: i32 = 40;
 
+fn terrain_tangent([nx, ny, _]: [f32; 3]) -> [f32; 4] {
+    let along = Vec2::new(ny, -nx);
+    if along.length_squared() > 1e-6 {
+        let a = along.normalize();
+        [a.x, a.y, 0.0, 1.0]
+    } else {
+        [1.0, 0.0, 0.0, 1.0]
+    }
+}
+
 #[derive(ShaderType, Clone, Debug)]
 struct ShorePalette {
     deep: Vec4,
@@ -280,14 +290,7 @@ impl Geometry {
             .iter()
             .map(|[x, _, z]| [(x + phase_x) / REPEAT_METRES, (z + phase_z) / REPEAT_METRES])
             .collect();
-        let tangent: Vec<_> = batch
-            .normals
-            .iter()
-            .map(|&[nx, ny, _]| {
-                let along = Vec2::new(ny, -nx).normalize_or_zero();
-                [along.x, along.y, 0.0, 1.0]
-            })
-            .collect();
+        let tangent: Vec<_> = batch.normals.iter().copied().map(terrain_tangent).collect();
         let mesh = batch
             .into_mesh()
             .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uv)
@@ -329,10 +332,8 @@ impl Geometry {
             .batch
             .normals
             .iter()
-            .map(|&[nx, ny, _]| {
-                let along = Vec2::new(ny, -nx).normalize_or_zero();
-                [along.x, along.y, 0.0, 1.0]
-            })
+            .copied()
+            .map(terrain_tangent)
             .collect();
         let mesh = self
             .batch

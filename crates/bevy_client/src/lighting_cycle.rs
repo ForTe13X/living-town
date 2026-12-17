@@ -371,6 +371,7 @@ pub(crate) fn sync(
         With<Camera3d>,
     >,
     mut ambient: Option<ResMut<GlobalAmbientLight>>,
+    dx12_compat: Option<Res<crate::assembly_view::quality::Dx12ForwardCompat>>,
     mut street_lamps: Query<(&StreetLamp, &mut PointLight), Without<NightWindowLamp>>,
     mut window_lamps: Query<(&NightWindowLamp, &mut PointLight), Without<StreetLamp>>,
     added_street_lamps: Query<(), Added<StreetLamp>>,
@@ -427,8 +428,14 @@ pub(crate) fn sync(
     if let Some(ref mut global_ambient) = ambient
         && !next.studio_override
     {
-        if (global_ambient.brightness - next.ambient_brightness).abs() > 0.5 {
-            global_ambient.brightness = next.ambient_brightness;
+        let dx12_boost = if dx12_compat.as_deref().is_some_and(|c| c.0) {
+            1.45
+        } else {
+            1.0
+        };
+        let target_brightness = next.ambient_brightness * dx12_boost;
+        if (global_ambient.brightness - target_brightness).abs() > 0.5 {
+            global_ambient.brightness = target_brightness;
         }
         if global_ambient.color != next.ambient_color {
             global_ambient.color = next.ambient_color;

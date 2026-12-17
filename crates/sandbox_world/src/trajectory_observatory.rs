@@ -145,21 +145,18 @@ fn pearson_r(xs: &[f32], ys: &[f32]) -> f32 {
     }
 }
 
-fn build_ontology_snapshot(day: u16, a: &CompactLifeAgent, price_idx: f32) -> OntologicalEventSnapshot {
+fn build_ontology_snapshot(
+    day: u16,
+    a: &CompactLifeAgent,
+    price_idx: f32,
+) -> OntologicalEventSnapshot {
     let kind_idx = usize::from(a.last_kind).min(6);
     let quad = assemblage_un_quad(kind_idx);
     let is_we = day.is_multiple_of(7) || (day + 1).is_multiple_of(7);
     let sleep = if is_we { a.we_sleep_h } else { a.wd_sleep_h };
     let work = if is_we { a.we_work_h } else { a.wd_work_h };
     let rem = (24.0 - sleep - work).max(0.5);
-    let hours = [
-        sleep,
-        work,
-        rem * 0.22,
-        rem * 0.24,
-        rem * 0.36,
-        rem * 0.18,
-    ];
+    let hours = [sleep, work, rem * 0.22, rem * 0.24, rem * 0.36, rem * 0.18];
     let (action_name, action_class, space_traits) = match kind_idx {
         5 | 6 => (
             "EatAtTable",
@@ -255,11 +252,10 @@ pub fn run_trajectory_observatory(
             if spotlight_ids.len() >= 12 {
                 break;
             }
-            if let Some((idx, _)) = engine
-                .agents
-                .iter()
-                .enumerate()
-                .find(|(idx, a)| a.inc_q == q && a.emp_idx == emp && !spotlight_ids.contains(idx))
+            if let Some((idx, _)) =
+                engine.agents.iter().enumerate().find(|(idx, a)| {
+                    a.inc_q == q && a.emp_idx == emp && !spotlight_ids.contains(idx)
+                })
             {
                 spotlight_ids.push(idx);
             }
@@ -273,8 +269,9 @@ pub fn run_trajectory_observatory(
         fallback += 1;
     }
 
-    let mut histories: Vec<Vec<SpotlightDayAnatomy>> =
-        (0..spotlight_ids.len()).map(|_| Vec::with_capacity(usize::from(days))).collect();
+    let mut histories: Vec<Vec<SpotlightDayAnatomy>> = (0..spotlight_ids.len())
+        .map(|_| Vec::with_capacity(usize::from(days)))
+        .collect();
     let mut hist_counts: Vec<[u16; 7]> = vec![[0; 7]; spotlight_ids.len()];
     let mut onto_violations: Vec<usize> = vec![0; spotlight_ids.len()];
     let mut total_onto_checks = 0usize;
@@ -344,7 +341,11 @@ pub fn run_trajectory_observatory(
         .collect();
     let camp_counts: Vec<f32> = engine.agents.iter().map(|a| a.camp_count as f32).collect();
     let camp_traits: Vec<f32> = engine.agents.iter().map(|a| a.o + a.camp_play_01).collect();
-    let res_counts: Vec<f32> = engine.agents.iter().map(|a| a.ressentiment_count as f32).collect();
+    let res_counts: Vec<f32> = engine
+        .agents
+        .iter()
+        .map(|a| a.ressentiment_count as f32)
+        .collect();
     let res_traits: Vec<f32> = engine.agents.iter().map(|a| a.ressentiment_01).collect();
 
     let r_care = pearson_r(&care_counts, &care_traits);
@@ -418,9 +419,7 @@ pub fn run_trajectory_observatory(
             gate_id: "R4",
             name: "Axiomatic Ontology Compliance (A01-A08)",
             passed: total_onto_violations == 0,
-            measured: format!(
-                "{total_onto_violations}/{total_onto_checks} violations"
-            ),
+            measured: format!("{total_onto_violations}/{total_onto_checks} violations"),
             threshold: "0 violations across 4,380 spotlight resident-days".to_string(),
         },
         RationalityGateResult {
@@ -518,8 +517,7 @@ mod tests {
 
         // Optional telemetry export when requested by QA pipeline (`V29_OBSERVATORY_OUT`).
         if let Ok(out_path) = std::env::var("V29_OBSERVATORY_OUT") {
-            write_observatory_json(&report, Path::new(&out_path))
-                .expect("write observatory JSON");
+            write_observatory_json(&report, Path::new(&out_path)).expect("write observatory JSON");
         }
     }
 }

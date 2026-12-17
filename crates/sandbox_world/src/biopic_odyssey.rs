@@ -361,7 +361,10 @@ pub fn simulate_culinary_master_biopic() -> CulinaryBiopicReport {
     let heist_score = skills[&MeansSkill::StealthInfiltration] * 0.45
         + skills[&MeansSkill::MartialBalance] * 0.30
         + skills[&MeansSkill::StrengthAgility] * 0.25;
-    assert!(heist_score >= 60.0, "Master must possess stealth+martial readiness for Viceroy vault");
+    assert!(
+        heist_score >= 60.0,
+        "Master must possess stealth+martial readiness for Viceroy vault"
+    );
     power_web[2].loyalty_or_rivalry = -100; // Viceroy humiliated!
     st.record_act(
         9,

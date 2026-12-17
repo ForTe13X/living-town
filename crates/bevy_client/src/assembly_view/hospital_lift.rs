@@ -182,19 +182,22 @@ impl LiftView {
                 Vec3::new(x, 0., z),
                 Vec3::new(width, WELL_SECTION_HEIGHT, depth),
                 color([0.25, 0.30, 0.31], 1.),
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             if inward.x != 0. {
                 let rail = x + inward.x * 0.06;
                 wall.surface_box(
                     Vec3::new(rail, 0., 1.61),
                     Vec3::new(0.055, WELL_SECTION_HEIGHT, 0.18),
                     color([0.32, 0.37, 0.40], 1.),
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
                 wall.surface_box(
                     Vec3::new(rail + inward.x * 0.038, 0., 1.61),
                     Vec3::new(0.036, WELL_SECTION_HEIGHT, 0.058),
                     color([0.52, 0.56, 0.58], 1.),
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
             }
             wall.spawn(commands, meshes, assets, side);
         }
@@ -203,7 +206,8 @@ impl LiftView {
             Vec3::new(0., -0.27, 1.5),
             Vec3::new(2., 0.12, 3.),
             color([0.17, 0.20, 0.21], 1.),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         pit.spawn(commands, meshes, assets, root);
 
         let car_open = if status.phase == LiftPhase::Open {

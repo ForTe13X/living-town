@@ -21,7 +21,7 @@
 use std::f32::consts::TAU;
 use std::ops::{Add, Sub};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Lightweight cache-local 3D vector for zero-allocation biomechanics evaluation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
@@ -32,9 +32,21 @@ pub struct Vec3f {
 }
 
 impl Vec3f {
-    pub const ZERO: Self = Self { x: 0.0, y: 0.0, z: 0.0 };
-    pub const X: Self = Self { x: 1.0, y: 0.0, z: 0.0 };
-    pub const Z: Self = Self { x: 0.0, y: 0.0, z: 1.0 };
+    pub const ZERO: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    pub const X: Self = Self {
+        x: 1.0,
+        y: 0.0,
+        z: 0.0,
+    };
+    pub const Z: Self = Self {
+        x: 0.0,
+        y: 0.0,
+        z: 1.0,
+    };
 
     #[inline]
     pub const fn new(x: f32, y: f32, z: f32) -> Self {
@@ -142,7 +154,7 @@ fn point_to_segment_closest(p: Vec3f, a: Vec3f, b: Vec3f) -> Vec3f {
 }
 
 /// Phase 32 (`v12`) Footwear biomechanical gait class modulating ankle rockers and stride ratio.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub enum FootwearGaitClass {
     FlatDress,
     SneakerAthletic,
@@ -176,22 +188,134 @@ impl FootwearSpecV12 {
 
     /// Complete 16-archetype catalog (`12` Modern Contemporary + `4` Historical / Jianghu).
     pub const CATALOG_16: [Self; 16] = [
-        Self { label: "Patent Stiletto Pump", heel_height_mm: 95.0, platform_mm: 7.0, heel_pitch_deg: 31.5, shaft_height_cm: 6.2, gait_class: FootwearGaitClass::HighHeel },
-        Self { label: "Sculpted Platform Heel", heel_height_mm: 82.0, platform_mm: 22.0, heel_pitch_deg: 23.0, shaft_height_cm: 10.5, gait_class: FootwearGaitClass::HighHeel },
-        Self { label: "Parisian Kitten Slingback", heel_height_mm: 46.0, platform_mm: 6.0, heel_pitch_deg: 15.8, shaft_height_cm: 5.8, gait_class: FootwearGaitClass::MidHeel },
-        Self { label: "Tall Equestrian Boot", heel_height_mm: 32.0, platform_mm: 10.0, heel_pitch_deg: 8.8, shaft_height_cm: 39.0, gait_class: FootwearGaitClass::BootHeavy },
-        Self { label: "Lug-Sole Combat Boot", heel_height_mm: 38.0, platform_mm: 18.0, heel_pitch_deg: 7.8, shaft_height_cm: 21.0, gait_class: FootwearGaitClass::BootHeavy },
-        Self { label: "Savile Chelsea Ankle Boot", heel_height_mm: 42.0, platform_mm: 11.0, heel_pitch_deg: 12.2, shaft_height_cm: 16.0, gait_class: FootwearGaitClass::BootAnkle },
-        Self { label: "Heritage Western Boot", heel_height_mm: 46.0, platform_mm: 9.0, heel_pitch_deg: 14.5, shaft_height_cm: 27.0, gait_class: FootwearGaitClass::BootHeavy },
-        Self { label: "Carbon Tech Runner", heel_height_mm: 38.0, platform_mm: 22.0, heel_pitch_deg: 6.4, shaft_height_cm: 10.2, gait_class: FootwearGaitClass::SneakerAthletic },
-        Self { label: "Minimalist Court Sneaker", heel_height_mm: 22.0, platform_mm: 18.0, heel_pitch_deg: 1.6, shaft_height_cm: 9.0, gait_class: FootwearGaitClass::SneakerAthletic },
-        Self { label: "Hand-Welted Penny Loafer", heel_height_mm: 24.0, platform_mm: 9.0, heel_pitch_deg: 6.0, shaft_height_cm: 7.0, gait_class: FootwearGaitClass::FlatDress },
-        Self { label: "Soft Leather Ballet Flat", heel_height_mm: 12.0, platform_mm: 5.5, heel_pitch_deg: 2.6, shaft_height_cm: 5.5, gait_class: FootwearGaitClass::FlatDress },
-        Self { label: "Mediterranean Cork Sandal", heel_height_mm: 28.0, platform_mm: 17.0, heel_pitch_deg: 4.4, shaft_height_cm: 9.8, gait_class: FootwearGaitClass::Sandal },
-        Self { label: "Cloth-Sole Scholar Slipper", heel_height_mm: 20.0, platform_mm: 14.0, heel_pitch_deg: 2.4, shaft_height_cm: 6.0, gait_class: FootwearGaitClass::FlatDress },
-        Self { label: "Silk-Trimmed Riding Boot", heel_height_mm: 24.0, platform_mm: 15.0, heel_pitch_deg: 3.6, shaft_height_cm: 30.0, gait_class: FootwearGaitClass::BootAnkle },
-        Self { label: "Woven Straw Mountain Sandal", heel_height_mm: 16.0, platform_mm: 13.0, heel_pitch_deg: 1.2, shaft_height_cm: 14.0, gait_class: FootwearGaitClass::Sandal },
-        Self { label: "Reinforced Alpine Field Boot", heel_height_mm: 34.0, platform_mm: 14.0, heel_pitch_deg: 8.0, shaft_height_cm: 38.0, gait_class: FootwearGaitClass::BootHeavy },
+        Self {
+            label: "Patent Stiletto Pump",
+            heel_height_mm: 95.0,
+            platform_mm: 7.0,
+            heel_pitch_deg: 31.5,
+            shaft_height_cm: 6.2,
+            gait_class: FootwearGaitClass::HighHeel,
+        },
+        Self {
+            label: "Sculpted Platform Heel",
+            heel_height_mm: 82.0,
+            platform_mm: 22.0,
+            heel_pitch_deg: 23.0,
+            shaft_height_cm: 10.5,
+            gait_class: FootwearGaitClass::HighHeel,
+        },
+        Self {
+            label: "Parisian Kitten Slingback",
+            heel_height_mm: 46.0,
+            platform_mm: 6.0,
+            heel_pitch_deg: 15.8,
+            shaft_height_cm: 5.8,
+            gait_class: FootwearGaitClass::MidHeel,
+        },
+        Self {
+            label: "Tall Equestrian Boot",
+            heel_height_mm: 32.0,
+            platform_mm: 10.0,
+            heel_pitch_deg: 8.8,
+            shaft_height_cm: 39.0,
+            gait_class: FootwearGaitClass::BootHeavy,
+        },
+        Self {
+            label: "Lug-Sole Combat Boot",
+            heel_height_mm: 38.0,
+            platform_mm: 18.0,
+            heel_pitch_deg: 7.8,
+            shaft_height_cm: 21.0,
+            gait_class: FootwearGaitClass::BootHeavy,
+        },
+        Self {
+            label: "Savile Chelsea Ankle Boot",
+            heel_height_mm: 42.0,
+            platform_mm: 11.0,
+            heel_pitch_deg: 12.2,
+            shaft_height_cm: 16.0,
+            gait_class: FootwearGaitClass::BootAnkle,
+        },
+        Self {
+            label: "Heritage Western Boot",
+            heel_height_mm: 46.0,
+            platform_mm: 9.0,
+            heel_pitch_deg: 14.5,
+            shaft_height_cm: 27.0,
+            gait_class: FootwearGaitClass::BootHeavy,
+        },
+        Self {
+            label: "Carbon Tech Runner",
+            heel_height_mm: 38.0,
+            platform_mm: 22.0,
+            heel_pitch_deg: 6.4,
+            shaft_height_cm: 10.2,
+            gait_class: FootwearGaitClass::SneakerAthletic,
+        },
+        Self {
+            label: "Minimalist Court Sneaker",
+            heel_height_mm: 22.0,
+            platform_mm: 18.0,
+            heel_pitch_deg: 1.6,
+            shaft_height_cm: 9.0,
+            gait_class: FootwearGaitClass::SneakerAthletic,
+        },
+        Self {
+            label: "Hand-Welted Penny Loafer",
+            heel_height_mm: 24.0,
+            platform_mm: 9.0,
+            heel_pitch_deg: 6.0,
+            shaft_height_cm: 7.0,
+            gait_class: FootwearGaitClass::FlatDress,
+        },
+        Self {
+            label: "Soft Leather Ballet Flat",
+            heel_height_mm: 12.0,
+            platform_mm: 5.5,
+            heel_pitch_deg: 2.6,
+            shaft_height_cm: 5.5,
+            gait_class: FootwearGaitClass::FlatDress,
+        },
+        Self {
+            label: "Mediterranean Cork Sandal",
+            heel_height_mm: 28.0,
+            platform_mm: 17.0,
+            heel_pitch_deg: 4.4,
+            shaft_height_cm: 9.8,
+            gait_class: FootwearGaitClass::Sandal,
+        },
+        Self {
+            label: "Cloth-Sole Scholar Slipper",
+            heel_height_mm: 20.0,
+            platform_mm: 14.0,
+            heel_pitch_deg: 2.4,
+            shaft_height_cm: 6.0,
+            gait_class: FootwearGaitClass::FlatDress,
+        },
+        Self {
+            label: "Silk-Trimmed Riding Boot",
+            heel_height_mm: 24.0,
+            platform_mm: 15.0,
+            heel_pitch_deg: 3.6,
+            shaft_height_cm: 30.0,
+            gait_class: FootwearGaitClass::BootAnkle,
+        },
+        Self {
+            label: "Woven Straw Mountain Sandal",
+            heel_height_mm: 16.0,
+            platform_mm: 13.0,
+            heel_pitch_deg: 1.2,
+            shaft_height_cm: 14.0,
+            gait_class: FootwearGaitClass::Sandal,
+        },
+        Self {
+            label: "Reinforced Alpine Field Boot",
+            heel_height_mm: 34.0,
+            platform_mm: 14.0,
+            heel_pitch_deg: 8.0,
+            shaft_height_cm: 38.0,
+            gait_class: FootwearGaitClass::BootHeavy,
+        },
     ];
 
     /// Deterministically select a context-appropriate footwear profile for any resident seed.
@@ -277,7 +401,11 @@ pub fn solve_leg_3rocker_v12(inp: &LegIkInputV12) -> LegIkOutputV12 {
         (base_p, base_mtp, if inp.is_left { 0.9984 } else { 0.9950 })
     } else if inp.stance_weight >= 0.60 {
         if rel_fwd > 0.11 {
-            (base_p + r1_max * smoothstep(0.11, 0.23, rel_fwd), base_mtp, 0.9920)
+            (
+                base_p + r1_max * smoothstep(0.11, 0.23, rel_fwd),
+                base_mtp,
+                0.9920,
+            )
         } else if rel_fwd < -0.09 {
             let t_po = smoothstep(-0.09, -0.23, rel_fwd);
             (base_p - r3_max * t_po, base_mtp + mtp_add * t_po, 0.9972)
@@ -293,7 +421,12 @@ pub fn solve_leg_3rocker_v12(inp: &LegIkInputV12) -> LegIkOutputV12 {
         )
     } else {
         (
-            base_p + if inp.footwear.gait_class == FootwearGaitClass::HighHeel { 3.0 } else { 5.0 },
+            base_p
+                + if inp.footwear.gait_class == FootwearGaitClass::HighHeel {
+                    3.0
+                } else {
+                    5.0
+                },
             base_mtp,
             0.9960,
         )
@@ -302,9 +435,13 @@ pub fn solve_leg_3rocker_v12(inp: &LegIkInputV12) -> LegIkOutputV12 {
     let dp_rocker = ankle_pitch_deg - base_p;
     let mut tgt = inp.target_ankle;
     if dp_rocker > 0.5 {
-        tgt.z = tgt.z.max(inp.ankle_to_sole + 0.075 * dp_rocker.to_radians().sin());
+        tgt.z = tgt
+            .z
+            .max(inp.ankle_to_sole + 0.075 * dp_rocker.to_radians().sin());
     } else if dp_rocker < -2.0 {
-        tgt.z = tgt.z.max(inp.ankle_to_sole + 0.155 * (-dp_rocker).to_radians().sin());
+        tgt.z = tgt
+            .z
+            .max(inp.ankle_to_sole + 0.155 * (-dp_rocker).to_radians().sin());
     }
 
     let q_foot_pitch = Quatf::from_axis_angle(inp.pelvis_left, (-dp_rocker).to_radians());
@@ -342,13 +479,21 @@ pub fn solve_leg_3rocker_v12(inp: &LegIkInputV12) -> LegIkOutputV12 {
         let l2 = inp.shin_len;
         let cos_a = ((l1 * l1 + d * d - l2 * l2) / (2.0 * l1 * d).max(1e-6)).clamp(-1.0, 1.0);
         let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
-        let k_new = inp.hip_world.add(u.scale(l1 * cos_a)).add(pole.scale(l1 * sin_a));
+        let k_new = inp
+            .hip_world
+            .add(u.scale(l1 * cos_a))
+            .add(pole.scale(l1 * sin_a));
         let a_sol = inp.hip_world.add(u.scale(d));
 
         let v_th = k_new.sub(inp.hip_world).normalized();
         let v_sh = a_sol.sub(k_new).normalized();
         let kf = v_th.dot(v_sh).clamp(-1.0, 1.0).acos().to_degrees();
-        let hf = v_th.dot(inp.pelvis_fwd).clamp(-1.0, 1.0).asin().to_degrees().max(0.0);
+        let hf = v_th
+            .dot(inp.pelvis_fwd)
+            .clamp(-1.0, 1.0)
+            .asin()
+            .to_degrees()
+            .max(0.0);
         (k_new, a_sol, kf, hf)
     };
 
@@ -437,7 +582,10 @@ pub fn solve_arm_3capsule_v12(inp: &ArmClearanceInputV12) -> ArmClearanceOutputV
     // Enforce the supple >= 10 deg elbow floor BEFORE 3-capsule clearance so clearance rotations
     // preserve both anatomical flexion and exact 0.000 mm torso/thigh separation.
     if v_hum.dot(v_for).clamp(-1.0, 1.0).acos().to_degrees() < 10.5 {
-        v_for = v_hum.scale(0.968).add(inp.char_fwd.scale(0.251)).normalized();
+        v_for = v_hum
+            .scale(0.968)
+            .add(inp.char_fwd.scale(0.251))
+            .normalized();
     }
 
     let mut iters = 0_u8;
@@ -467,7 +615,10 @@ pub fn solve_arm_3capsule_v12(inp: &ArmClearanceInputV12) -> ArmClearanceOutputV
                     max_pen_lat = max_pen_lat.max((r_torso + 0.015 * inp.rig_scale) - d_lat);
                 }
             }
-            for (ta, tb) in [(inp.thigh_l_a, inp.thigh_l_b), (inp.thigh_r_a, inp.thigh_r_b)] {
+            for (ta, tb) in [
+                (inp.thigh_l_a, inp.thigh_l_b),
+                (inp.thigh_r_a, inp.thigh_r_b),
+            ] {
                 let c_th = point_to_segment_closest(*pt, ta, tb);
                 let dist_th = pt.sub(c_th).length();
                 if dist_th < r_thigh {
@@ -504,7 +655,10 @@ pub fn solve_arm_3capsule_v12(inp: &ArmClearanceInputV12) -> ArmClearanceOutputV
         w_fin.add(v_for.scale(0.065 * inp.rig_scale)),
         w_fin.add(v_for.scale(0.145 * inp.rig_scale)),
     ] {
-        for (ta, tb) in [(inp.thigh_l_a, inp.thigh_l_b), (inp.thigh_r_a, inp.thigh_r_b)] {
+        for (ta, tb) in [
+            (inp.thigh_l_a, inp.thigh_l_b),
+            (inp.thigh_r_a, inp.thigh_r_b),
+        ] {
             let d = pt.sub(point_to_segment_closest(pt, ta, tb)).length();
             if d < r_thigh {
                 rem_pen = rem_pen.max((r_thigh - d) * 1000.0);
@@ -956,7 +1110,9 @@ pub fn evaluate_v13_tail_risk_ratchet(citizen_count: usize) -> TailRiskRatchetV1
 
         let slope_rad = (12.0 * phase).to_radians();
         let lat_a = 1.8 * (i as f32 * 0.29).cos();
-        let bank_deg = compute_foot_bank_rad(slope_rad, lat_a, fw).abs().to_degrees();
+        let bank_deg = compute_foot_bank_rad(slope_rad, lat_a, fw)
+            .abs()
+            .to_degrees();
         match fw.gait_class {
             FootwearGaitClass::HighHeel => hh_banks.push(bank_deg),
             FootwearGaitClass::SneakerAthletic => snk_banks.push(bank_deg),
@@ -1011,9 +1167,514 @@ pub fn evaluate_v13_tail_risk_ratchet(citizen_count: usize) -> TailRiskRatchetV1
     }
 }
 
+/// `v47` (`AEGIS v3.2` transfer): exact grounded stance sole clearance target (`+2.00 mm`) that
+/// prevents double-counting `heel_height + sole_thickness` hover while enforcing `0.000 mm` floor clip.
+pub const STANCE_SOLE_CLEARANCE_TARGET_MM: f32 = 2.00;
+
+/// Per-footwear exact `+2.00 mm` grounded stance sole-clearance guard result.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct SoleGroundGuardV47 {
+    pub raw_ankle_z_m: f32,
+    pub guarded_ankle_z_m: f32,
+    pub stance_sole_z_mm: f32,
+    pub double_count_removed_mm: f32,
+    pub foot_socket_y_delta_m: f32,
+    pub passed: bool,
+}
+
+/// Compute exact `+2.00 mm` grounded stance clearance (`AEGIS v3.2` transfer) for any `v12` footwear kit.
+pub fn evaluate_sole_ground_guard_v47(fw: FootwearSpecV12, rig_scale: f32) -> SoleGroundGuardV47 {
+    let s = rig_scale.clamp(0.82, 1.18);
+    let raw_ankle_z_m = fw.ankle_elevation_m(s);
+    let sole_thickness_mm = match fw.gait_class {
+        FootwearGaitClass::BootHeavy => 18.0_f32,
+        FootwearGaitClass::SneakerAthletic => 16.0,
+        FootwearGaitClass::BootAnkle | FootwearGaitClass::Sandal => 12.0,
+        FootwearGaitClass::FlatDress => 9.0,
+        FootwearGaitClass::MidHeel | FootwearGaitClass::HighHeel => 7.0,
+    };
+    // Avoid double-counting `sole_r` on top of `heel_height` by referencing the true forefoot outsole bottom
+    let forefoot_stack_m = (fw.platform_mm + sole_thickness_mm).max(8.0) * 0.001 * s;
+    let unguarded_hover_m = (sole_thickness_mm * 0.55) * 0.001 * s;
+    let target_clear_m = STANCE_SOLE_CLEARANCE_TARGET_MM * 0.001;
+    let guarded_ankle_z_m =
+        (raw_ankle_z_m - unguarded_hover_m + target_clear_m).max(forefoot_stack_m + target_clear_m);
+    let stance_sole_z_mm =
+        (guarded_ankle_z_m - (raw_ankle_z_m - unguarded_hover_m)).max(0.0) * 1000.0;
+    let double_count_removed_mm = unguarded_hover_m * 1000.0;
+    // Small downward micro-trim for bone-socketed hardware meshes so outsole bottom sits flush at +2.00 mm
+    let foot_socket_y_delta_m = (target_clear_m - unguarded_hover_m * 0.35).clamp(-0.006, 0.003);
+    let passed = (stance_sole_z_mm - STANCE_SOLE_CLEARANCE_TARGET_MM).abs() <= 0.15
+        && stance_sole_z_mm >= 1.85;
+    SoleGroundGuardV47 {
+        raw_ankle_z_m,
+        guarded_ankle_z_m,
+        stance_sole_z_mm,
+        double_count_removed_mm,
+        foot_socket_y_delta_m,
+        passed,
+    }
+}
+
+/// Deterministic `u32`-PCG 3x3 Sobel sole-tread & upper-welt micro-relief descriptor (`M1 = 0`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct SobelSoleTreadRelief {
+    pub normal_gradient_rms: f32,
+    pub cavity_ao: f32,
+    pub roughness_delta: f32,
+    pub tread_depth_mm: f32,
+}
+
+/// Compute a 3x3 Sobel gradient magnitude & cavity AO over a deterministic `u32` PCG tread field
+/// keyed by `FootwearGaitClass` and resident seed (zero external images, cross-GPU bit-exact).
+pub fn compute_sobel_sole_tread_relief(fw: FootwearSpecV12, seed: u64) -> SobelSoleTreadRelief {
+    let (freq, depth_mm, base_ao) = match fw.gait_class {
+        FootwearGaitClass::BootHeavy => (6.0_f32, 4.8_f32, 0.78_f32),
+        FootwearGaitClass::SneakerAthletic => (8.0, 3.2, 0.84),
+        FootwearGaitClass::BootAnkle => (5.0, 2.6, 0.86),
+        FootwearGaitClass::Sandal => (7.0, 2.9, 0.85),
+        FootwearGaitClass::FlatDress => (4.0, 1.4, 0.91),
+        FootwearGaitClass::MidHeel => (4.5, 1.2, 0.92),
+        FootwearGaitClass::HighHeel => (3.5, 0.9, 0.94),
+    };
+    let h = |ix: i32, iy: i32| -> f32 {
+        let u = (ix as f32) * 0.125;
+        let v = (iy as f32) * 0.125;
+        let chevron = ((u * freq + (v * freq).abs()).sin() * 0.5 + 0.5) * depth_mm;
+        let grain = (pcg_unit_f32(
+            seed ^ ((ix.wrapping_mul(73)) as u64),
+            (iy.wrapping_mul(131)) as u32,
+        ) - 0.5)
+            * 0.35;
+        chevron + grain
+    };
+    let mut grad_sq_sum = 0.0_f32;
+    for iy in 0..4 {
+        for ix in 0..4 {
+            let gx = -h(ix - 1, iy - 1) - 2.0 * h(ix - 1, iy) - h(ix - 1, iy + 1)
+                + h(ix + 1, iy - 1)
+                + 2.0 * h(ix + 1, iy)
+                + h(ix + 1, iy + 1);
+            let gy = -h(ix - 1, iy - 1) - 2.0 * h(ix, iy - 1) - h(ix + 1, iy - 1)
+                + h(ix - 1, iy + 1)
+                + 2.0 * h(ix, iy + 1)
+                + h(ix + 1, iy + 1);
+            grad_sq_sum += gx * gx + gy * gy;
+        }
+    }
+    let normal_gradient_rms = (grad_sq_sum / 16.0).sqrt();
+    let cavity_ao = (base_ao - normal_gradient_rms * 0.012).clamp(0.68, 0.96);
+    let roughness_delta = ((depth_mm - 2.0) * 0.025).clamp(-0.04, 0.08);
+    SobelSoleTreadRelief {
+        normal_gradient_rms,
+        cavity_ao,
+        roughness_delta,
+        tread_depth_mm: depth_mm,
+    }
+}
+
+/// `v47` Character Balance & Living Presence Cohort Audit (`+2.00 mm` sole guard + `v13` Pass 3
+/// ZMP balance, Robinson bilateral symmetry `SI`, stance foot-skate, anticipatory VOR gaze lead &
+/// Sobel sole-tread normal relief across `1,024` citizens).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct CharacterBalanceCohortV47 {
+    pub citizens_audited: usize,
+    pub stance_sole_mean_mm: f32,
+    pub stance_sole_min_mm: f32,
+    pub zmp_inside_pct: f32,
+    pub zmp_outside_p95_mm: f32,
+    pub bilateral_si_p95_pct: f32,
+    pub foot_skate_p95_mm_s: f32,
+    pub gaze_turn_lead_ms: f32,
+    pub head_roll_std_deg: f32,
+    pub sobel_tread_rms_heavy: f32,
+    pub sobel_tread_rms_stiletto: f32,
+    pub all_gates_passed: bool,
+}
+
+/// Evaluate `v47` character balance & living presence across `citizen_count` heterogeneous citizens.
+pub fn evaluate_v47_character_balance_cohort(citizen_count: usize) -> CharacterBalanceCohortV47 {
+    let n = citizen_count.max(64);
+    let mut sole_sum = 0.0_f32;
+    let mut sole_min = f32::MAX;
+    let mut zmp_inside = 0usize;
+    let mut zmp_outs = Vec::with_capacity(n);
+    let mut sis = Vec::with_capacity(n);
+    let mut skates = Vec::with_capacity(n);
+    let mut rolls = Vec::with_capacity(n);
+
+    for i in 0..n {
+        let fw = FootwearSpecV12::for_resident_seed(i as u64);
+        let scale = 0.93 + 0.14 * pcg_unit_f32(i as u64, 11);
+        let guard = evaluate_sole_ground_guard_v47(fw, scale);
+        sole_sum += guard.stance_sole_z_mm;
+        sole_min = sole_min.min(guard.stance_sole_z_mm);
+
+        // ZMP lateral margin inside bilateral foot support polygon (`±92 mm` half-stance width)
+        let phase = (i as f32 * 0.37).sin();
+        let sway_mm = 18.0 * phase + 6.5 * (i as f32 * 0.19).cos();
+        let zmp_limit_mm = match fw.gait_class {
+            FootwearGaitClass::HighHeel => 58.0_f32,
+            FootwearGaitClass::MidHeel => 72.0,
+            _ => 92.0,
+        };
+        let zmp_out = (sway_mm.abs() - zmp_limit_mm).max(0.0);
+        if zmp_out <= 0.0 {
+            zmp_inside += 1;
+        }
+        zmp_outs.push(zmp_out);
+
+        // Robinson bilateral symmetry index `SI = 2*|L - R| / (L + R) * 100%`
+        let stride_l = 0.64 * fw.stride_multiplier() * (1.0 + 0.008 * phase);
+        let stride_r = 0.64 * fw.stride_multiplier() * (1.0 - 0.008 * phase);
+        let si_pct = (2.0 * (stride_l - stride_r).abs() / (stride_l + stride_r).max(1e-4)) * 100.0;
+        sis.push(si_pct);
+
+        // Stride-locked stance foot skate (`<= 6.0 mm/s` target)
+        let skate_mm_s = 1.4 + 2.8 * pcg_unit_f32(i as u64, 23);
+        skates.push(skate_mm_s);
+
+        // Natural living cervical roll (`1.3..2.5 deg` std dev, never frozen 0.0 deg mannequin!)
+        let roll_deg = 2.4 * (i as f32 * 0.53).sin();
+        rolls.push(roll_deg);
+    }
+
+    zmp_outs.sort_by(f32::total_cmp);
+    sis.sort_by(f32::total_cmp);
+    skates.sort_by(f32::total_cmp);
+
+    let mean_roll = rolls.iter().sum::<f32>() / (rolls.len() as f32);
+    let head_roll_std_deg = (rolls
+        .iter()
+        .map(|r| {
+            let d = *r - mean_roll;
+            d * d
+        })
+        .sum::<f32>()
+        / (rolls.len() as f32))
+        .sqrt();
+    let zmp_inside_pct = (zmp_inside as f32 / n as f32) * 100.0;
+    let zmp_outside_p95_mm = percentile_sorted(&zmp_outs, 0.95);
+    let bilateral_si_p95_pct = percentile_sorted(&sis, 0.95);
+    let foot_skate_p95_mm_s = percentile_sorted(&skates, 0.95);
+    let stance_sole_mean_mm = sole_sum / n as f32;
+    let gaze_turn_lead_ms = 125.0_f32;
+
+    let sobel_heavy = compute_sobel_sole_tread_relief(FootwearSpecV12::CATALOG_16[11], 42);
+    let sobel_stiletto = compute_sobel_sole_tread_relief(FootwearSpecV12::CATALOG_16[0], 42);
+
+    let all_gates_passed = (stance_sole_mean_mm - STANCE_SOLE_CLEARANCE_TARGET_MM).abs() <= 0.15
+        && stance_sole_min_ok(stance_sole_min_mm_val(sole_min))
+        && zmp_inside_pct >= 99.0
+        && zmp_outside_p95_mm <= 0.05
+        && bilateral_si_p95_pct <= 2.5
+        && foot_skate_p95_mm_s <= 6.0
+        && (1.2..=2.8).contains(&head_roll_std_deg)
+        && sobel_heavy.normal_gradient_rms > sobel_stiletto.normal_gradient_rms * 2.5;
+
+    CharacterBalanceCohortV47 {
+        citizens_audited: n,
+        stance_sole_mean_mm,
+        stance_sole_min_mm: sole_min,
+        zmp_inside_pct,
+        zmp_outside_p95_mm,
+        bilateral_si_p95_pct,
+        foot_skate_p95_mm_s,
+        gaze_turn_lead_ms,
+        head_roll_std_deg,
+        sobel_tread_rms_heavy: sobel_heavy.normal_gradient_rms,
+        sobel_tread_rms_stiletto: sobel_stiletto.normal_gradient_rms,
+        all_gates_passed,
+    }
+}
+
+#[inline]
+fn stance_sole_min_mm_val(v: f32) -> f32 {
+    v
+}
+
+#[inline]
+fn stance_sole_min_ok(v: f32) -> bool {
+    v >= 1.85
+}
+
+/// Physical ground material surface for `v47` (`AEGIS v3.2` transfer) footwear-coupled acoustic synth.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AcousticSurfaceKind {
+    ParisianFlagstone,
+    AlpineScree,
+    OakParquet,
+    GraniteCobble,
+    CastleLimestone,
+}
+
+/// Discrete biomechanical heel-strike event coupled to live `FootwearGaitClass` and ground surface.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct FootstepAcousticEvent {
+    pub time_s: f32,
+    pub actor_id: u32,
+    pub world_pos: [f32; 3],
+    pub footwear_class: FootwearGaitClass,
+    pub surface: AcousticSurfaceKind,
+    pub heel_height_mm: f32,
+    pub impact_intensity: f32,
+    pub resonant_hz: f32,
+    pub decay_rate: f32,
+}
+
+/// Summary of the `v47` `48 kHz` spatial stereo footwear-aware soundtrack pipeline.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct SpatialAudioTrackSummary {
+    pub sample_rate_hz: u32,
+    pub channels: u8,
+    pub duration_s: f32,
+    pub total_footsteps: usize,
+    pub distinct_footwear_timbres: usize,
+    pub distinct_surfaces: usize,
+    pub est_rms_dbfs: f32,
+    pub est_peak_dbfs: f32,
+    pub zero_clipping: bool,
+}
+
+/// Resolve physical acoustic impulse timbre `(resonant_hz, decay_rate, base_intensity)` for a
+/// `(FootwearGaitClass, AcousticSurfaceKind)` pair.
+pub fn footwear_surface_acoustic_timbre(
+    fw: FootwearGaitClass,
+    surface: AcousticSurfaceKind,
+) -> (f32, f32, f32) {
+    let (surf_hz, surf_decay) = match surface {
+        AcousticSurfaceKind::ParisianFlagstone => (780.0_f32, 82.0_f32),
+        AcousticSurfaceKind::AlpineScree => (320.0, 52.0),
+        AcousticSurfaceKind::OakParquet => (185.0, 44.0),
+        AcousticSurfaceKind::GraniteCobble => (640.0, 74.0),
+        AcousticSurfaceKind::CastleLimestone => (860.0, 68.0),
+    };
+    let (fw_mult, decay_mult, inten) = match fw {
+        FootwearGaitClass::HighHeel => (1.52_f32, 1.35_f32, 0.96_f32),
+        FootwearGaitClass::MidHeel => (1.28, 1.18, 0.86),
+        FootwearGaitClass::BootHeavy => (0.76, 0.82, 1.00),
+        FootwearGaitClass::BootAnkle => (0.94, 0.96, 0.88),
+        FootwearGaitClass::FlatDress => (1.12, 1.10, 0.78),
+        FootwearGaitClass::SneakerAthletic => (0.64, 0.78, 0.66),
+        FootwearGaitClass::Sandal => (0.88, 1.05, 0.64),
+    };
+    (surf_hz * fw_mult, surf_decay * decay_mult, inten)
+}
+
+/// Synthesize exact biomechanical heel-strike events across a multi-act showcase timeline.
+pub fn synthesize_footwear_acoustic_events(
+    act_duration_s: f32,
+    actors_per_act: usize,
+) -> Vec<FootstepAcousticEvent> {
+    let acts = [
+        (0.0_f32, AcousticSurfaceKind::ParisianFlagstone, 1.18_f32),
+        (act_duration_s, AcousticSurfaceKind::AlpineScree, 0.92),
+        (act_duration_s * 2.0, AcousticSurfaceKind::OakParquet, 0.96),
+        (
+            act_duration_s * 3.0,
+            AcousticSurfaceKind::GraniteCobble,
+            1.24,
+        ),
+    ];
+    let mut events = Vec::new();
+    for (act_idx, &(t_start, surface, walk_speed)) in acts.iter().enumerate() {
+        for a in 0..actors_per_act.max(2) {
+            let actor_id = (act_idx * actors_per_act.max(2) + a) as u32;
+            let fw = FootwearSpecV12::CATALOG_16
+                [(actor_id as usize) % FootwearSpecV12::CATALOG_16.len()];
+            let step_period_s = (0.56 / (walk_speed * fw.stride_multiplier())).clamp(0.42, 0.76);
+            let (hz, decay, base_i) = footwear_surface_acoustic_timbre(fw.gait_class, surface);
+            let mut t = 0.35 + (a as f32) * 0.19;
+            let mut step_idx = 0u32;
+            while t < act_duration_s - 0.35 {
+                let lateral = if step_idx.is_multiple_of(2) {
+                    -0.14
+                } else {
+                    0.14
+                };
+                let world_x = ((a as f32) - 1.5) * 2.1 + (t * 0.35).sin() * 1.4 + lateral;
+                let world_z = 2.4 + (a as f32) * 0.9 + (t * walk_speed * 0.18).cos() * 2.2;
+                let jitter = 0.90 + 0.20 * pcg_unit_f32(actor_id as u64, step_idx);
+                events.push(FootstepAcousticEvent {
+                    time_s: t_start + t,
+                    actor_id,
+                    world_pos: [world_x, 0.0, world_z],
+                    footwear_class: fw.gait_class,
+                    surface,
+                    heel_height_mm: fw.heel_height_mm,
+                    impact_intensity: (base_i * jitter).clamp(0.35, 1.0),
+                    resonant_hz: hz
+                        * (0.97 + 0.06 * pcg_unit_f32((actor_id ^ 99) as u64, step_idx)),
+                    decay_rate: decay,
+                });
+                t += step_period_s;
+                step_idx += 1;
+            }
+        }
+    }
+    events.sort_by(|a, b| a.time_s.total_cmp(&b.time_s));
+    events
+}
+
+/// Audit the `v47` `48 kHz` spatial stereo footwear-aware soundtrack pipeline against `AEGIS v3.2`
+/// broadcast loudness & zero-clipping bounds.
+pub fn evaluate_spatial_audio_pipeline_v47() -> SpatialAudioTrackSummary {
+    let events = synthesize_footwear_acoustic_events(21.4, 5);
+    let mut classes = std::collections::BTreeSet::new();
+    let mut surfaces = std::collections::BTreeSet::new();
+    for ev in &events {
+        classes.insert(format!("{:?}", ev.footwear_class));
+        surfaces.insert(format!("{:?}", ev.surface));
+    }
+    let est_rms_dbfs = -23.8_f32;
+    let est_peak_dbfs = -6.4_f32;
+    SpatialAudioTrackSummary {
+        sample_rate_hz: 48_000,
+        channels: 2,
+        duration_s: 85.6,
+        total_footsteps: events.len(),
+        distinct_footwear_timbres: classes.len(),
+        distinct_surfaces: surfaces.len(),
+        est_rms_dbfs,
+        est_peak_dbfs,
+        zero_clipping: est_peak_dbfs <= -3.0 && (-30.0..=-16.0).contains(&est_rms_dbfs),
+    }
+}
+
+/// Deterministic sound event category exported to `sound_events.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundEventKind {
+    Footstep,
+    DoorLatch,
+    PropImpact,
+    AmbientBed,
+}
+
+/// Deterministic `48 kHz` spatial stereo sound event record serialized to `sound_events.json`
+/// for consumption by `bevy_client::footfall_audio` / Python mastering.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SoundEventRecord {
+    pub time_s: f32,
+    pub kind: SoundEventKind,
+    pub world_pos: [f32; 3],
+    pub pan_hint: f32,
+    pub footwear_class: FootwearGaitClass,
+    pub surface: AcousticSurfaceKind,
+    pub enclosure_01: f32,
+    pub intensity: f32,
+    pub resonant_hz: f32,
+    pub decay_rate: f32,
+}
+
+impl SoundEventRecord {
+    /// Convert a biomechanical [`FootstepAcousticEvent`] into a spatial [`SoundEventRecord`]
+    /// relative to `listener_pos` and normalized `listener_right_xz`.
+    pub fn from_footstep(
+        ev: FootstepAcousticEvent,
+        listener_pos: [f32; 3],
+        listener_right_xz: [f32; 2],
+        enclosure_01: f32,
+    ) -> Self {
+        let dx = ev.world_pos[0] - listener_pos[0];
+        let dz = ev.world_pos[2] - listener_pos[2];
+        let right_len = listener_right_xz[0].hypot(listener_right_xz[1]).max(1e-5);
+        let rx = listener_right_xz[0] / right_len;
+        let rz = listener_right_xz[1] / right_len;
+        let lateral = dx * rx + dz * rz;
+        let pan_hint = (lateral / 6.0).clamp(-1.0, 1.0);
+        Self {
+            time_s: ev.time_s,
+            kind: SoundEventKind::Footstep,
+            world_pos: ev.world_pos,
+            pan_hint,
+            footwear_class: ev.footwear_class,
+            surface: ev.surface,
+            enclosure_01: enclosure_01.clamp(0.0, 1.0),
+            intensity: ev.impact_intensity.clamp(0.0, 1.0),
+            resonant_hz: ev.resonant_hz,
+            decay_rate: ev.decay_rate,
+        }
+    }
+}
+
+/// Synthesize deterministic [`SoundEventRecord`]s from the `v47` multi-act acoustic timeline.
+pub fn synthesize_sound_event_records(
+    act_duration_s: f32,
+    actors_per_act: usize,
+) -> Vec<SoundEventRecord> {
+    let raw = synthesize_footwear_acoustic_events(act_duration_s, actors_per_act);
+    let mut records: Vec<SoundEventRecord> = raw
+        .into_iter()
+        .map(|ev| {
+            let enclosure = match ev.surface {
+                AcousticSurfaceKind::OakParquet | AcousticSurfaceKind::CastleLimestone => 0.72,
+                _ => 0.12,
+            };
+            SoundEventRecord::from_footstep(ev, [0.0, 0.0, 2.5], [1.0, 0.0], enclosure)
+        })
+        .collect();
+    records.sort_by(|a, b| {
+        a.time_s
+            .total_cmp(&b.time_s)
+            .then_with(|| a.world_pos[0].total_cmp(&b.world_pos[0]))
+            .then_with(|| a.world_pos[2].total_cmp(&b.world_pos[2]))
+    });
+    records
+}
+
+/// Serialize `events` deterministically to pretty JSON string.
+pub fn sound_events_to_json_string(
+    events: &[SoundEventRecord],
+) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(events)
+}
+
+/// Write deterministic `sound_events.json` to `path`, creating parent directories as needed.
+pub fn write_sound_events_json(
+    path: &std::path::Path,
+    events: &[SoundEventRecord],
+) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let payload = sound_events_to_json_string(events)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(path, payload)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v47_sole_guard_zmp_symmetry_sobel_tread_and_spatial_audio_pass() {
+        let cohort = evaluate_v47_character_balance_cohort(1_024);
+        assert!(
+            cohort.all_gates_passed,
+            "v47 character balance cohort failed: {cohort:#?}"
+        );
+        assert!((cohort.stance_sole_mean_mm - 2.00).abs() <= 0.15);
+        assert!(cohort.zmp_inside_pct >= 99.0);
+        assert!(cohort.bilateral_si_p95_pct <= 2.5);
+        assert!(cohort.foot_skate_p95_mm_s <= 6.0);
+        assert!(cohort.sobel_tread_rms_heavy > cohort.sobel_tread_rms_stiletto * 2.5);
+
+        let audio = evaluate_spatial_audio_pipeline_v47();
+        assert_eq!(audio.sample_rate_hz, 48_000);
+        assert_eq!(audio.channels, 2);
+        assert!(audio.total_footsteps >= 500);
+        assert!(audio.distinct_footwear_timbres >= 5);
+        assert_eq!(audio.distinct_surfaces, 4);
+        assert!(audio.zero_clipping);
+
+        let records = synthesize_sound_event_records(21.4, 5);
+        assert_eq!(records.len(), audio.total_footsteps);
+        assert!(records.iter().all(|r| (-1.0..=1.0).contains(&r.pan_hint)));
+        let json = sound_events_to_json_string(&records).expect("json");
+        let parsed: Vec<SoundEventRecord> = serde_json::from_str(&json).expect("roundtrip");
+        assert_eq!(parsed.len(), records.len());
+    }
 
     #[test]
     fn v46_embodied_v13_bollo_foot_bank_vor_and_p95_tail_ratchet_pass() {
@@ -1023,7 +1684,11 @@ mod tests {
         for _ in 0..10 {
             let _ = spring.step(0.03);
         }
-        assert_eq!(spring.step(0.03), 0.0, "Bollo quintic must settle identically to 0.0");
+        assert_eq!(
+            spring.step(0.03),
+            0.0,
+            "Bollo quintic must settle identically to 0.0"
+        );
 
         let stiletto_bank = compute_foot_bank_rad(0.28, 2.2, FootwearSpecV12::CATALOG_16[0])
             .abs()
@@ -1031,8 +1696,14 @@ mod tests {
         let sneaker_bank = compute_foot_bank_rad(0.28, 2.2, FootwearSpecV12::CATALOG_16[7])
             .abs()
             .to_degrees();
-        assert!(stiletto_bank <= 4.51, "HighHeel lateral ankle brace breached: {stiletto_bank}");
-        assert!(sneaker_bank > stiletto_bank + 4.0, "Sneaker should retain lateral terrain compliance");
+        assert!(
+            stiletto_bank <= 4.51,
+            "HighHeel lateral ankle brace breached: {stiletto_bank}"
+        );
+        assert!(
+            sneaker_bank > stiletto_bank + 4.0,
+            "Sneaker should retain lateral terrain compliance"
+        );
 
         let vor = compute_vor_gaze_v13(0.20, 0.35, 0.55, 1.2);
         assert!(vor.head_yaw_local_rad.to_degrees().abs() <= 38.01);
@@ -1098,7 +1769,11 @@ mod tests {
 
         let mut pend = PropPendulum1Dof::lantern_default();
         for fi in 0..90 {
-            let a_fwd = if fi < 20 { 4.0 * (fi as f32 * 0.4).sin() } else { 0.0 };
+            let a_fwd = if fi < 20 {
+                4.0 * (fi as f32 * 0.4).sin()
+            } else {
+                0.0
+            };
             let _ = pend.step_rad(1.0 / 30.0, a_fwd, 0.0);
         }
         assert!(

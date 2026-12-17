@@ -1041,32 +1041,60 @@ impl RegionAtlas {
 
     /// Continuous regional DEM height in centimetres (`0..=12_000` cm = 0–120 m in `v300`).
     pub fn base_height_cm(&self, point: Point) -> i32 {
+        self.base_height_cm_with_cliff_hint(point).0
+    }
+
+    /// Continuous DEM height paired with a conservative flag indicating whether `terrain_slope_permille`
+    /// at `point` could mathematically reach `ROCK_CLIFF_SLOPE_PERMILLE`. When `false`, the slope is
+    /// provably `<= 125 permille < 420` so callers can skip 4 neighbor DEM lookups bit-exactly.
+    fn base_height_cm_with_cliff_hint(&self, point: Point) -> (i32, bool) {
         if !Self::contains(point) {
-            return 0;
+            return (0, false);
         }
         if !self.pcg_v2 {
-            return self
-                .sample(point)
-                .map_or(0, |s| i32::from(s.elevation_m) * 100);
+            return (
+                self.sample(point)
+                    .map_or(0, |s| i32::from(s.elevation_m) * 100),
+                false,
+            );
         }
-        let mut h = if self.geology_v3 {
-            geology::raw_dem_geology_v3_cm(self.seed, point)
+        let (mut h, mut cliff_possible) = if self.geology_v3 {
+            (geology::raw_dem_geology_v3_cm(self.seed, point), true)
         } else if self.macro_v2 {
-            raw_dem_macro_v2_cm(self.seed, point)
+            (raw_dem_macro_v2_cm(self.seed, point), true)
         } else {
-            raw_dem_cm(self.seed, point)
+            raw_dem_cm_cliff_hint(self.seed, point)
         };
+        if !cliff_possible {
+            let bx = (point.x - REGION_MIN_X).rem_euclid(INDEX_CELL);
+            let by = (point.y - REGION_MIN_Y).rem_euclid(INDEX_CELL);
+            if !(4..INDEX_CELL - 4).contains(&bx) || !(4..INDEX_CELL - 4).contains(&by) {
+                cliff_possible = true;
+            }
+        }
         // Sculpt smooth inland lakes/kettles.
         let bin = self.bin(point);
-        for &idx in &bin.inland_bodies {
-            let body = &self.inland_bodies[idx];
-            h = body.bed_or_bank_cm(point, h);
+        if !bin.inland_bodies.is_empty() {
+            cliff_possible = true;
+            for &idx in &bin.inland_bodies {
+                let body = &self.inland_bodies[idx];
+                h = body.bed_or_bank_cm(point, h);
+            }
         }
         // Sculpt smooth river valley incision without any 43 m floodplain cliff.
         for &idx in &bin.rivers {
             let reach = &self.river_reaches_v2[idx];
             let hw = reach.segment.half_width_metres();
             let valley_half = (hw + reach.floodplain_margin_m.min(180)).max(16);
+            let pad = valley_half + 4;
+            if point.x < reach.segment.from.x.min(reach.segment.to.x) - pad
+                || point.x > reach.segment.from.x.max(reach.segment.to.x) + pad
+                || point.y < reach.segment.from.y.min(reach.segment.to.y) - pad
+                || point.y > reach.segment.from.y.max(reach.segment.to.y) + pad
+            {
+                continue;
+            }
+            cliff_possible = true;
             if point.x < reach.segment.from.x.min(reach.segment.to.x) - valley_half
                 || point.x > reach.segment.from.x.max(reach.segment.to.x) + valley_half
                 || point.y < reach.segment.from.y.min(reach.segment.to.y) - valley_half
@@ -1101,7 +1129,10 @@ impl RegionAtlas {
             let shore_dist = lake.shore_distance(point);
             let pool_cm = i32::from(lake.surface_elevation_m) * 100;
             if lake.contains(point) {
-                return pool_cm.saturating_sub(150).max(0);
+                return (pool_cm.saturating_sub(150).max(0), true);
+            }
+            if shore_dist < 264 {
+                cliff_possible = true;
             }
             if shore_dist < 256 {
                 let t = f64::from(shore_dist) / 256.0;
@@ -1110,7 +1141,7 @@ impl RegionAtlas {
                 h = (f64::from(shore_cm) + f64::from(h - shore_cm) * smooth).round() as i32;
             }
         }
-        h.clamp(0, self.dem_max_cm())
+        (h.clamp(0, self.dem_max_cm()), cliff_possible)
     }
 
     /// Terrain slope magnitude in permille (`Δcm / 100cm * 1000 / span`).
@@ -1215,32 +1246,42 @@ impl RegionAtlas {
     }
 
     pub(crate) fn astar_cell_cost_grid(&self) -> (Vec<i32>, Vec<u8>) {
+        use rayon::prelude::*;
         let cols = (REGION_WIDTH / 1_500) as usize;
         let rows = (REGION_HEIGHT / 1_500) as usize;
-        let count = cols * rows;
-        let mut heights = vec![0i32; count];
-        let mut flags = vec![0u8; count]; // 1 = lake/inland water, 2 = channel
-        for r in 0..rows {
-            for c in 0..cols {
-                let idx = r * cols + c;
-                let pt = Point::new(
-                    REGION_MIN_X + c as i32 * 1_500 + 750,
-                    REGION_MIN_Y + r as i32 * 1_500 + 750,
-                );
-                heights[idx] = self
-                    .hydrology_v2
-                    .as_ref()
-                    .map_or_else(|| raw_dem_cm(self.seed, pt), |h| h.raw_cm_at(c, r));
-                if self.is_lake(pt) || self.is_inland_water(pt) {
-                    flags[idx] = 1;
-                } else if self
-                    .hydrology_v2
-                    .as_ref()
-                    .is_some_and(|h| h.is_channel_cell(c, r))
-                {
-                    flags[idx] = 2;
+        let row_data: Vec<(Vec<i32>, Vec<u8>)> = (0..rows)
+            .into_par_iter()
+            .map(|r| {
+                let mut h_row = vec![0i32; cols];
+                let mut f_row = vec![0u8; cols];
+                for c in 0..cols {
+                    let pt = Point::new(
+                        REGION_MIN_X + c as i32 * 1_500 + 750,
+                        REGION_MIN_Y + r as i32 * 1_500 + 750,
+                    );
+                    h_row[c] = self
+                        .hydrology_v2
+                        .as_ref()
+                        .map_or_else(|| raw_dem_cm(self.seed, pt), |h| h.raw_cm_at(c, r));
+                    if self.is_lake(pt) || self.is_inland_water(pt) {
+                        f_row[c] = 1;
+                    } else if self
+                        .hydrology_v2
+                        .as_ref()
+                        .is_some_and(|h| h.is_channel_cell(c, r))
+                    {
+                        f_row[c] = 2;
+                    }
                 }
-            }
+                (h_row, f_row)
+            })
+            .collect();
+        let count = cols * rows;
+        let mut heights = Vec::with_capacity(count);
+        let mut flags = Vec::with_capacity(count);
+        for (h_row, f_row) in row_data {
+            heights.extend_from_slice(&h_row);
+            flags.extend_from_slice(&f_row);
         }
         (heights, flags)
     }
@@ -1445,7 +1486,7 @@ impl RegionAtlas {
         let (water, reach) = self.water_reach_at(point, bin);
 
         if self.pcg_v2 {
-            let elev_cm = self.base_height_cm(point);
+            let (elev_cm, cliff_possible) = self.base_height_cm_with_cliff_hint(point);
             let elevation_m = (elev_cm / 100).max(0) as u16;
             let climate_sample = self.climate_grid().sample(point);
             let land_use = if water == Water::Channel {
@@ -1491,6 +1532,7 @@ impl RegionAtlas {
             } else if self.geology_v3 && water == Water::Dry && settlement.is_none() {
                 let g = geology::sample_geology(self.seed, point);
                 if elev_cm > cliff_min_cm
+                    && cliff_possible
                     && self.terrain_slope_permille(point) >= ROCK_CLIFF_SLOPE_PERMILLE
                 {
                     Terrain::Rock
@@ -1512,6 +1554,7 @@ impl RegionAtlas {
             } else if water == Water::Dry
                 && settlement.is_none()
                 && elev_cm > cliff_min_cm
+                && cliff_possible
                 && self.terrain_slope_permille(point) >= ROCK_CLIFF_SLOPE_PERMILLE
             {
                 Terrain::Rock
@@ -1596,6 +1639,59 @@ impl RegionAtlas {
             && self.water_at(point, self.bin(point)) == Water::Dry
     }
 
+    /// Fast bit-exact pasture/cropland elevation check (equivalent to `sample(p)` + dry/road/settlement
+    /// filters without evaluating `terrain_slope_permille`). Used heavily during airfield siting.
+    pub(crate) fn sample_pasture_elevation(&self, point: Point) -> Option<u16> {
+        if !Self::contains(point)
+            || self.lake_at(point).is_some()
+            || self.is_inland_water(point)
+            || self.lakes.iter().any(|lake| lake.bank_at(point))
+            || self.inland_body_bank_at(point).is_some()
+        {
+            return None;
+        }
+        let bin = self.bin(point);
+        if self.settlement_at(point, bin).is_some() || self.water_at(point, bin) != Water::Dry {
+            return None;
+        }
+        if bin.roads.iter().any(|&index| {
+            let (from, to, class) = self.road_segments[index];
+            in_corridor(point, from, to, class.half_width_metres())
+        }) {
+            return None;
+        }
+        if county::covers(self, point) {
+            return None;
+        }
+        if self.pcg_v2 {
+            let elev_cm = self.base_height_cm(point);
+            let elevation_m = (elev_cm / 100).max(0) as u16;
+            let climate_sample = self.climate_grid().sample(point);
+            let land_use = if self.geology_v3 {
+                match geology::sample_geology(self.seed, point).biome {
+                    geology::WhittakerBiome::AlpineGlacier
+                    | geology::WhittakerBiome::AridSteppe
+                    | geology::WhittakerBiome::PrairieSavanna => LandUse::Pasture,
+                    _ => return None,
+                }
+            } else if self.macro_v2 {
+                countryside_macro_v2(self.seed, point, elevation_m, Water::Dry, &climate_sample)
+            } else {
+                countryside_with_climate(self.seed, point, elevation_m, Water::Dry, &climate_sample)
+            };
+            return matches!(land_use, LandUse::Cropland | LandUse::Pasture).then_some(elevation_m);
+        }
+        let base_elevation = elevation(self.seed, point, false);
+        let land_use = countryside(self.seed, point, base_elevation, Water::Dry);
+        if !matches!(land_use, LandUse::Cropland | LandUse::Pasture) {
+            return None;
+        }
+        let elevation_m = self.lake_drainage.as_ref().map_or(base_elevation, |_| {
+            self.lakes[0].grade_shore(point, base_elevation)
+        });
+        Some(elevation_m)
+    }
+
     pub(crate) fn is_unsettled_dry_ground(&self, point: Point) -> bool {
         self.is_dry_ground(point) && self.settlement_at(point, self.bin(point)).is_none()
     }
@@ -1668,6 +1764,11 @@ fn elevation(seed: u64, point: Point, floodplain: bool) -> u16 {
 /// Smooth continuous multi-scale DEM in centimetres (`0..=12_000` cm = 0–120 m) with
 /// Shawnee Hills escarpment relief in the south and glacial moraine basins in the north.
 pub(crate) fn raw_dem_cm(seed: u64, point: Point) -> i32 {
+    raw_dem_cm_cliff_hint(seed, point).0
+}
+
+#[inline]
+fn raw_dem_cm_cliff_hint(seed: u64, point: Point) -> (i32, bool) {
     let lat_norm = (f64::from(point.y - REGION_MIN_Y) / f64::from(REGION_HEIGHT)).clamp(0.0, 1.0);
     // Smooth tectonic base: 18 m .. 48 m
     let macro_n = smooth_noise_01(seed, DEM_TILT, point, 48_000);
@@ -1685,10 +1786,17 @@ pub(crate) fn raw_dem_cm(seed: u64, point: Point) -> i32 {
     let detail_n = smooth_noise_01(seed, DEM_DETAIL, point, 320) - 0.5;
     // Escarpment cliff faces along Shawnee ridge flanks (exposes Terrain::Rock on steep slopes).
     let cliff_mask = ((ridge_sq - 0.30) / 0.35).clamp(0.0, 1.0);
-    let bluff_n = smooth_noise_01(seed, DEM_DETAIL ^ 0x7711, point, 96) - 0.5;
-    let cliff_m = cliff_mask * (bluff_n * 6.5).tanh() * 9.5;
+    let cliff_m = if cliff_mask > 0.0 {
+        let bluff_n = smooth_noise_01(seed, DEM_DETAIL ^ 0x7711, point, 96) - 0.5;
+        cliff_mask * (bluff_n * 6.5).tanh() * 9.5
+    } else {
+        0.0
+    };
     let total_m = base_m + shawnee_m + glacial_n * 14.0 + detail_n * 4.0 + cliff_m;
-    (total_m * 100.0).round().clamp(0.0, 12_000.0) as i32
+    (
+        (total_m * 100.0).round().clamp(0.0, 12_000.0) as i32,
+        ridge_sq > 0.24,
+    )
 }
 
 /// Calmer `v8e` (`macro_atlas_v2`) glacial till-plain DEM (`0..=34_000` cm = 0–340 m):

@@ -9,8 +9,8 @@ use crate::{
 };
 
 const NONE: usize = usize::MAX;
-const MAX_HOUSE_PLANS: usize = 256;
-const MAX_CACHED_BLOCKS: usize = 2_048;
+const MAX_HOUSE_PLANS: usize = 512;
+const MAX_CACHED_BLOCKS: usize = 4_096;
 
 struct LruNode<K, V> {
     key: K,
@@ -110,9 +110,9 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
 
 type HousePlanEntry = (BuildingLot, bool, Arc<BuildingPlan>);
 
-const HOUSE_PLAN_SHARDS: usize = 16;
+const HOUSE_PLAN_SHARDS: usize = 32;
 const HOUSE_PLANS_PER_SHARD: usize = MAX_HOUSE_PLANS / HOUSE_PLAN_SHARDS;
-const BLOCK_CACHE_SHARDS: usize = 16;
+const BLOCK_CACHE_SHARDS: usize = 64;
 const BLOCKS_PER_SHARD: usize = MAX_CACHED_BLOCKS / BLOCK_CACHE_SHARDS;
 
 #[inline]

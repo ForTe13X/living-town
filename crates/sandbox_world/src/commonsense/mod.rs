@@ -440,11 +440,8 @@ pub fn eval_synthesized_zone(
     let mut base = SpaceTraits(zone.traits);
     if grid_outage {
         base = SpaceTraits(base.0 & !(SpaceTraits::POWERED | SpaceTraits::WATER_ACTIVE));
-        base = apply_offgrid_utility_bridge(
-            base,
-            has_local_power_bridge,
-            has_local_water_catchment,
-        );
+        base =
+            apply_offgrid_utility_bridge(base, has_local_power_bridge, has_local_water_catchment);
     }
     let input = EvalInput {
         action,
@@ -1573,17 +1570,17 @@ mod tests {
             false,
             true,
         );
-        assert!(!cook_no_bridge.is_valid(), "H07 should fail without power bridge");
-
-        let shower_no_bridge = eval_synthesized_zone(
-            bath,
-            "TakeShower",
-            ActionClass::Hygiene,
-            false,
-            false,
-            true,
+        assert!(
+            !cook_no_bridge.is_valid(),
+            "H07 should fail without power bridge"
         );
-        assert!(!shower_no_bridge.is_valid(), "H06 should fail without water catchment");
+
+        let shower_no_bridge =
+            eval_synthesized_zone(bath, "TakeShower", ActionClass::Hygiene, false, false, true);
+        assert!(
+            !shower_no_bridge.is_valid(),
+            "H06 should fail without water catchment"
+        );
 
         // WITH local off-grid bridge, both H07 & H06 pass cleanly against untouched frozen pack!
         let cook_bridged = eval_synthesized_zone(
@@ -1594,7 +1591,10 @@ mod tests {
             alpine.has_local_water_catchment,
             true,
         );
-        assert!(cook_bridged.is_valid(), "H07 should pass with off-grid bridge");
+        assert!(
+            cook_bridged.is_valid(),
+            "H07 should pass with off-grid bridge"
+        );
 
         let shower_bridged = eval_synthesized_zone(
             bath,
@@ -1604,7 +1604,10 @@ mod tests {
             alpine.has_local_water_catchment,
             true,
         );
-        assert!(shower_bridged.is_valid(), "H06 should pass with rainwater catchment");
+        assert!(
+            shower_bridged.is_valid(),
+            "H06 should pass with rainwater catchment"
+        );
     }
 
     #[test]

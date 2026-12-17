@@ -321,22 +321,26 @@ impl RoomView<'_> {
                     Vec3::new(0.0, 0.022, 0.0),
                     Vec3::new(0.28, 0.044, 0.28),
                     walnut,
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
                 stand.surface_box(
                     Vec3::new(0.0, 0.056, 0.0),
                     Vec3::new(0.14, 0.024, 0.14),
                     brass,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
                 stand.surface_box(
                     Vec3::new(0.0, 0.468, 0.0),
                     Vec3::new(0.048, 0.80, 0.048),
                     walnut,
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
                 stand.surface_box(
                     Vec3::new(0.0, 0.870, 0.0),
                     Vec3::new(0.17, 0.024, 0.17),
                     brass,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
                 stand.spawn(cmd, self.meshes, self.assets, parent);
                 cmd.spawn((
                     WorldAssetRoot(models.scene(accent)),
@@ -396,17 +400,20 @@ fn support_panel(mesh: &mut Batch, role: DomesticRole) {
         Vec3::new(0., 1.044, 0.047),
         Vec3::new(1.0, 2.086, 0.089),
         color(finish, 1.0),
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     mesh.surface_box(
         Vec3::new(0., 0.086, 0.002),
         Vec3::new(1.0, 0.112, 0.034),
         color(trim, 1.0),
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     mesh.surface_box(
         Vec3::new(0., 2.055, 0.034),
         Vec3::new(1.0, 0.056, 0.113),
         color(trim, 0.92),
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
 }
 
 fn accessory(mesh: &mut Batch, role: DomesticRole, height: f32) {
@@ -416,13 +423,15 @@ fn accessory(mesh: &mut Batch, role: DomesticRole, height: f32) {
             Vec3::new(x, height, -0.027),
             Vec3::new(0.030, 0.042, 0.054),
             brass,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
     }
     mesh.surface_box(
         Vec3::new(0., height, -0.065),
         Vec3::new(0.33, 0.017, 0.018),
         brass,
-     Surface::Sheet,);
+        Surface::Sheet,
+    );
     if role == TowelRail {
         for (i, x) in [-0.098, -0.048, 0.002, 0.052, 0.102]
             .into_iter()
@@ -432,7 +441,8 @@ fn accessory(mesh: &mut Batch, role: DomesticRole, height: f32) {
                 Vec3::new(x, height - 0.106, -0.085 - (i % 2) as f32 * 0.009),
                 Vec3::new(0.049, 0.234 - (i % 3) as f32 * 0.006, 0.023),
                 color([0.69, 0.78, 0.71], 0.92 + (i % 2) as f32 * 0.08),
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
     } else {
         mesh.surface_oriented_box(
@@ -440,11 +450,13 @@ fn accessory(mesh: &mut Batch, role: DomesticRole, height: f32) {
             Vec3::new(0.131, 0.098, 0.099),
             Quat::IDENTITY,
             color([0.94, 0.90, 0.80], 1.0),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         mesh.surface_box(
             Vec3::new(0.008, height - 0.061, -0.132),
             Vec3::new(0.12, 0.082, 0.004),
             color([0.91, 0.87, 0.77], 1.0),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
 }

@@ -170,6 +170,8 @@ pub struct Resident {
     pub jobs: u32,
     pub deliveries: u32,
     pub carrying: Option<ItemKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dna: Option<crate::resident_dna::ResidentDNA>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -552,6 +554,24 @@ impl Sandbox {
                 &self.agents,
                 &self.households,
             );
+            resident.dna = Some(
+                self.agents
+                    .dna_for_stable_id(resident.id)
+                    .unwrap_or_else(|| {
+                        let culture = (plan::mix(resident.id ^ 0x4355_4c54) % 12) as u8;
+                        let birth_year = crate::resident_dna::DNA_REFERENCE_YEAR
+                            .saturating_sub(u16::from(resident.age_years));
+                        crate::resident_dna::ResidentDNA::from_resident(
+                            resident.id,
+                            birth_year,
+                            culture,
+                            resident.occupation,
+                            resident.interior_use,
+                            resident.temperament,
+                            resident.appearance,
+                        )
+                    }),
+            );
         }
         people
     }
@@ -606,14 +626,33 @@ impl Sandbox {
                             .map(|a| (a.position.point, a.facing))
                     })
                     .or_else(|| duties[i].occupied_seat(p));
+                let age_years = 18 + (plan::mix(id.rotate_right(17)) % 59) as u8;
+                let occupation = duties[i].occupation();
+                let interior_use = duties[i].interior_use();
+                let temperament = Temperament::for_id(id);
+                let appearance = plan::mix(id.rotate_left(29));
+                let dna = self.agents.dna_for_stable_id(id).unwrap_or_else(|| {
+                    let culture = (plan::mix(id ^ 0x4355_4c54) % 12) as u8;
+                    let birth_year = crate::resident_dna::DNA_REFERENCE_YEAR
+                        .saturating_sub(u16::from(age_years));
+                    crate::resident_dna::ResidentDNA::from_resident(
+                        id,
+                        birth_year,
+                        culture,
+                        occupation,
+                        interior_use,
+                        temperament,
+                        appearance,
+                    )
+                });
                 Resident {
                     id,
                     name: plan::name(id),
-                    occupation: duties[i].occupation(),
-                    interior_use: duties[i].interior_use(),
-                    temperament: Temperament::for_id(id),
-                    appearance: plan::mix(id.rotate_left(29)),
-                    age_years: 18 + (plan::mix(id.rotate_right(17)) % 59) as u8,
+                    occupation,
+                    interior_use,
+                    temperament,
+                    appearance,
+                    age_years,
                     social: social::closest(&self.life.sites[index], self.seed(), i),
                     at: p.at(key),
                     patient_bed: duties[i].patient_bed.map(|bed| key.at(bed)),
@@ -654,6 +693,7 @@ impl Sandbox {
                     jobs: p.jobs,
                     deliveries: p.deliveries,
                     carrying: p.parcel.or(p.portion),
+                    dna: Some(dna),
                 }
             })
             .collect()
@@ -708,6 +748,17 @@ impl Sandbox {
             return false;
         }
         self.life.sites[i].people[slot].meal();
+        let person = &self.life.sites[i].people[slot];
+        if let Some(agent_id) = self.agents.slot_for_stable_id(id) {
+            if let Some(k) = self.agents.get_kinematic_mut(agent_id) {
+                k.activity = person.activity as u8;
+                k.hold = person.hold;
+            }
+            if let Some(w) = self.agents.get_warm_mut(agent_id) {
+                w.hunger = person.hunger;
+                w.meals = person.meals;
+            }
+        }
         true
     }
 
@@ -1009,20 +1060,38 @@ impl Sandbox {
                     w.jobs = person.jobs;
                     w.set_carrying(person.parcel.or(person.portion));
                 }
+                if self.agents.dna_of(agent_id).is_none() {
+                    let age_years = 18 + (plan::mix(stable_id.rotate_right(17)) % 59) as u8;
+                    let birth_year = crate::resident_dna::DNA_REFERENCE_YEAR
+                        .saturating_sub(u16::from(age_years));
+                    let culture = (plan::mix(stable_id ^ 0x4355_4c54) % 12) as u8;
+                    let dna = crate::resident_dna::ResidentDNA::from_resident(
+                        stable_id,
+                        birth_year,
+                        culture,
+                        site.duties[slot].occupation(),
+                        site.duties[slot].interior_use(),
+                        Temperament::for_id(stable_id),
+                        plan::mix(stable_id.rotate_left(29)),
+                    );
+                    self.agents.set_dna(agent_id, dna);
+                }
             } else {
+                let age_years = 18 + (plan::mix(stable_id.rotate_right(17)) % 59) as u8;
+                let temperament = Temperament::for_id(stable_id);
                 let mut warm = crate::agents::AgentWarm {
                     stable_id,
                     hunger: person.hunger,
                     fatigue: 0,
-                    temperament: Temperament::for_id(stable_id) as u8,
-                    age_years: 18 + (plan::mix(stable_id.rotate_right(17)) % 59) as u8,
+                    temperament: temperament as u8,
+                    age_years,
                     carrying: crate::agents::AgentWarm::CARRY_NONE,
                     flags: 0,
                     meals: person.meals,
                     jobs: person.jobs,
                 };
                 warm.set_carrying(person.parcel.or(person.portion));
-                let _ = self.agents.spawn(
+                if let Ok(agent_id) = self.agents.spawn(
                     crate::agents::AgentKinematic {
                         pos_x: pos.point.x,
                         pos_y: pos.point.y,
@@ -1038,7 +1107,21 @@ impl Sandbox {
                         ..Default::default()
                     },
                     warm,
-                );
+                ) {
+                    let birth_year = crate::resident_dna::DNA_REFERENCE_YEAR
+                        .saturating_sub(u16::from(age_years));
+                    let culture = (plan::mix(stable_id ^ 0x4355_4c54) % 12) as u8;
+                    let dna = crate::resident_dna::ResidentDNA::from_resident(
+                        stable_id,
+                        birth_year,
+                        culture,
+                        site.duties[slot].occupation(),
+                        site.duties[slot].interior_use(),
+                        temperament,
+                        plan::mix(stable_id.rotate_left(29)),
+                    );
+                    self.agents.set_dna(agent_id, dna);
+                }
             }
         }
     }

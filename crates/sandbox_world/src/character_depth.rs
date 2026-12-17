@@ -111,7 +111,8 @@ impl DeepCharacterState {
         let weekly_income_cents = ((profile.annual_income_usd * 100.0) / 52.0).round() as i64;
         let weekly_rent_cents =
             ((weekly_income_cents as f32) * profile.housing_share).round() as i64;
-        let init_weeks = 2.0 + (profile.income_quintile as f32) * 1.5 + profile.ocean.conscientiousness * 2.0;
+        let init_weeks =
+            2.0 + (profile.income_quintile as f32) * 1.5 + profile.ocean.conscientiousness * 2.0;
         let savings_cents = ((weekly_rent_cents as f32) * init_weeks).round() as i64;
 
         Self {
@@ -127,10 +128,17 @@ impl DeepCharacterState {
             mood_valence: (0.30 - profile.ocean.neuroticism * 0.25).clamp(-1.0, 1.0),
             burnout_01: (0.14 + profile.ocean.neuroticism * 0.18).clamp(0.0, 1.0),
             skills: BTreeMap::from([
-                (SkillDomain::HomeCooking, 35.0 + profile.ocean.conscientiousness * 25.0),
-                (SkillDomain::FinancialLiteracy, 35.0 + (profile.income_quintile as f32) * 9.0),
+                (
+                    SkillDomain::HomeCooking,
+                    35.0 + profile.ocean.conscientiousness * 25.0,
+                ),
+                (
+                    SkillDomain::FinancialLiteracy,
+                    35.0 + (profile.income_quintile as f32) * 9.0,
+                ),
             ]),
-            weekday_habit_strength_01: (0.45 + profile.ocean.conscientiousness * 0.35).clamp(0.1, 0.95),
+            weekday_habit_strength_01: (0.45 + profile.ocean.conscientiousness * 0.35)
+                .clamp(0.1, 0.95),
             flow_sessions_logged: 0,
             memories: Vec::with_capacity(DEFAULT_EPISODIC_MEMORY_CAP),
             savings_cents,
@@ -215,8 +223,9 @@ impl DeepCharacterState {
     ) {
         // --- LAYER 1: Physiology, Circadian Sleep Debt, Caffeine, Alcohol & Immunity ---
         // Morning caffeine clears across ~15h (`0.5^3 = 0.125`), evening lingers strongly!
-        self.caffeine_mg =
-            self.caffeine_mg * 0.04 + sched.morning_caffeine_mg * 0.125 + sched.evening_caffeine_mg * 0.574;
+        self.caffeine_mg = self.caffeine_mg * 0.04
+            + sched.morning_caffeine_mg * 0.125
+            + sched.evening_caffeine_mg * 0.574;
         let sleep_eff = Self::sleep_efficiency_with_tolerance(
             sched.evening_caffeine_mg,
             habitual_caffeine_tolerance_mg,
@@ -228,19 +237,23 @@ impl DeepCharacterState {
         // Overnight alcohol clearance (`-15 hp/hr` over sleep hours).
         let peak_bac = (sched.alcoholic_drinks_tenths as u32 * 24) / 10;
         self.bac_hp = peak_bac.saturating_sub((sched.sleep_hours * 15.0) as u32) as u16;
-        self.glycemic_stability_01 =
-            (self.glycemic_stability_01 * 0.35 + sched.whole_food_quality_01 * 0.65).clamp(0.15, 1.0);
+        self.glycemic_stability_01 = (self.glycemic_stability_01 * 0.35
+            + sched.whole_food_quality_01 * 0.65)
+            .clamp(0.15, 1.0);
 
         // Immune reserve erodes under compounded sleep debt + stress + cold exposure.
         let immune_drain = (self.sleep_debt_hours / 36.0) * 0.12
             + sched.cold_exposure_01 * 0.08
             + self.burnout_01 * 0.05;
-        let immune_gain = if effective_sleep >= personal_sleep_need_h - 0.6 && sched.whole_food_quality_01 >= 0.72 {
+        let immune_gain = if effective_sleep >= personal_sleep_need_h - 0.6
+            && sched.whole_food_quality_01 >= 0.72
+        {
             0.09
         } else {
             0.02
         };
-        self.immune_reserve_01 = (self.immune_reserve_01 + immune_gain - immune_drain).clamp(0.10, 1.0);
+        self.immune_reserve_01 =
+            (self.immune_reserve_01 + immune_gain - immune_drain).clamp(0.10, 1.0);
         if self.sick_days_remaining > 0 {
             self.sick_days_remaining -= 1;
             self.immune_reserve_01 = (self.immune_reserve_01 + 0.10).min(1.0);
@@ -260,14 +273,16 @@ impl DeepCharacterState {
         // --- LAYER 4a: Household Economics (Wages, Rent & Financial Stress) ---
         let overtime = (sched.work_hours - 8.0).max(0.0);
         let regular = sched.work_hours.min(8.0);
-        let day_income = ((regular + overtime * 1.5) * sched.hourly_wage_cents as f32).round() as i64;
+        let day_income =
+            ((regular + overtime * 1.5) * sched.hourly_wage_cents as f32).round() as i64;
         let rent_due = if day.is_multiple_of(7) {
             self.weekly_rent_cents
         } else {
             0
         };
         self.savings_cents += day_income - sched.dining_and_grocery_spend_cents - rent_due;
-        let rent_buffer = (self.savings_cents as f32) / (self.weekly_rent_cents.max(1) as f32 * 2.0);
+        let rent_buffer =
+            (self.savings_cents as f32) / (self.weekly_rent_cents.max(1) as f32 * 2.0);
         self.financial_stress_01 = (1.0 - rent_buffer.clamp(0.0, 1.0)) * 0.85;
 
         // --- LAYER 2: OCEAN-Modulated Burnout & Affect Inertia ---
@@ -338,7 +353,11 @@ impl DeepCharacterState {
         };
         let target_valence = (0.35
             + social_boost
-            + if sched.is_thermal_spa_or_holiday { 0.36 } else { 0.0 }
+            + if sched.is_thermal_spa_or_holiday {
+                0.36
+            } else {
+                0.0
+            }
             + (self.glycemic_stability_01 - 0.5) * 0.25
             - self.burnout_01 * 0.72
             - (self.sleep_debt_hours / 20.0) * 0.35
@@ -669,11 +688,19 @@ mod tests {
     fn calibrated_365_day_personalized_character_avoids_sleep_debt_runaway_and_caps_memory() {
         let priors = crate::empirical_calibration::EmpiricalSurveyPriors::global();
         let prof = priors.sample_calibrated_resident(2_026_007);
-        let mut ch = DeepCharacterState::from_calibrated_profile("CalibratedResident", "Civic Worker", &prof);
+        let mut ch = DeepCharacterState::from_calibrated_profile(
+            "CalibratedResident",
+            "Civic Worker",
+            &prof,
+        );
 
         for day in 1..=365_u16 {
             let is_weekend = day % 7 == 6 || day % 7 == 0;
-            let b = if is_weekend { prof.weekend_budget } else { prof.weekday_budget };
+            let b = if is_weekend {
+                prof.weekend_budget
+            } else {
+                prof.weekday_budget
+            };
             ch.simulate_day_personalized(
                 day,
                 DailyLifeSchedule {

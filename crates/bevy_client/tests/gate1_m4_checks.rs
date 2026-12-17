@@ -211,17 +211,29 @@ fn gate1_crowd_telemetry_1050_agents_and_grounded_y() {
         telemetry.total_visible
     );
     assert!(
-        telemetry.lod1_draw_batches <= 12,
-        "expected <= 12 lod1 draw batches, got {}",
-        telemetry.lod1_draw_batches
+        telemetry.lod1_draw_batches + telemetry.lod2_draw_batches <= 12,
+        "expected <= 12 instanced draw batches, got lod1={} lod2={}",
+        telemetry.lod1_draw_batches,
+        telemetry.lod2_draw_batches
     );
     assert!(telemetry.lod0_hero_count > 0);
+    assert!(telemetry.lod0_hero_count <= bevy_client::assembly_view::crowd::MAX_LOD0_HERO_ENTITIES);
+    assert!(telemetry.lod1_mid_count <= bevy_client::assembly_view::crowd::MAX_LOD1_MID_ENTITIES);
     assert!(telemetry.lod1_vat_count > 0);
-    // When clamped inside the loaded 5x5 streamed chunk footprint (radius <= ~82 m < 120 m),
-    // outer agents intentionally stay in VAT LOD1 instead of floating in unloaded void past 120 m.
+    // Under the 5-tier CharGen-ECS v2.0 pyramid (Lod0Hero 0-18m, Lod1Mid 18-65m cap 512,
+    // Lod2Vat 65-250m, Lod3Impostor 250-1000m), all visible agents inside the loaded 5x5
+    // chunk ring partition cleanly across LOD0 + LOD1Mid + LOD2Vat (+ LOD3 if >250m).
+    assert_eq!(
+        telemetry.lod0_hero_count
+            + telemetry.lod1_mid_count
+            + telemetry.lod1_vat_count
+            + telemetry.lod2_impostor_count,
+        telemetry.total_visible
+    );
     assert!(
-        telemetry.lod1_vat_count + telemetry.lod2_impostor_count >= 900,
-        "expected >= 900 instanced LOD1/LOD2 crowd agents inside loaded chunks, got lod1={} lod2={}",
+        telemetry.lod1_mid_count + telemetry.lod1_vat_count + telemetry.lod2_impostor_count >= 950,
+        "expected >= 950 non-LOD0 crowd agents inside loaded chunks, got mid={} vat={} imp={}",
+        telemetry.lod1_mid_count,
         telemetry.lod1_vat_count,
         telemetry.lod2_impostor_count
     );

@@ -1,5 +1,5 @@
-//! `v43`–`v44` Interactive Diegetic Life-Sim, Desiring-Function, Gastronomy & Live 24h Resident
-//! Anatomy Editorial HUD (`F7`).
+//! `v43`–`v49` Interactive Diegetic Life-Sim, Desiring-Function, Gastronomy, Live 24h Resident
+//! Anatomy & `Q-004` Housing/Career/Quest/Dialogue/Acoustics Editorial HUD (`F7`).
 //!
 //! Opens a sleek translucent editorial glass telemetry panel (toggled via `F7` or launched open
 //! via `--life-hud [0..3]`, stepping across 4 live tabs via `[`/`]` and cycling ANY live rigged
@@ -21,8 +21,16 @@
 //!   income, posture, held prop, world coordinates, and `v11` thoracic breathing telemetry.
 #![warn(clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
+
 use bevy::{prelude::*, window::PrimaryWindow};
 use sandbox_world::{
+    agents::AgentId,
+    ai::social_acting::{
+        DialogueWorldContext, DualGpuSlmDirector, MultiTurnDialogueSession,
+        Radeon8060sModelProfile, SightingEventKind, SightingProvenanceLedger, SlmDirectorSession,
+        SlmWeatherKind, WorldContextSnapshot,
+    },
     biomech_v12::{FootwearGaitClass, FootwearSpecV12},
     biopic_odyssey::{CulinaryBiopicReport, simulate_culinary_master_biopic},
     commonsense::{
@@ -35,8 +43,13 @@ use sandbox_world::{
         DesiringWorldContext, evaluate_desiring_grounded,
     },
     empirical_calibration::{AtusDayBudget, EmpiricalSurveyPriors, EmploymentArchetype},
+    gameplay_loop::{
+        HousingStanding, HousingTenure, HousingTier, QUEST_TEMPLATE_CATALOG, QuestDomain,
+        QuestObjectiveKind, QuestStatus,
+    },
     gastronomy::{MorningReceivingReport, ReceivingGrade, simulate_morning_purveyor_delivery},
-    site_cast_sim::{ActorArchetype, ActorHeldProp, ActorPosture},
+    resident_dna::ResidentDNA,
+    site_cast_sim::{ActorHeldProp, ActorPosture},
 };
 use worldgen::citadel::castle_hotel_holiday_stages;
 
@@ -44,9 +57,10 @@ use crate::{
     ACCENT, Expedition, INK, MUTED, PANEL, PANEL_BORDER, PANEL_SHADOW, SimSet,
     character_cast::{CharacterCastPostSet, SimCastActor},
     cinema_scope::{CinemaScopePostSet, CinemaScopeState},
+    footfall_audio::LiveAcoustics3dState,
 };
 
-pub const TAB_COUNT: usize = 4;
+pub const TAB_COUNT: usize = 5;
 const GAUGE_CELLS: usize = 12;
 
 #[derive(Resource, Default, Clone, Copy, Debug)]
@@ -99,7 +113,7 @@ pub struct LiveResidentAnatomy {
     pub display_name: String,
     pub actor_index: usize,
     pub actor_count: usize,
-    pub archetype: ActorArchetype,
+    pub dna: ResidentDNA,
     pub posture: ActorPosture,
     pub held_prop: ActorHeldProp,
     pub move_speed_mps: f32,
@@ -116,6 +130,116 @@ pub struct LiveResidentAnatomy {
     pub desiring: DesiringHudSnapshot,
 }
 
+#[derive(Clone, Debug)]
+pub struct GameplayHudSnapshot {
+    pub cash_usd: f64,
+    pub reputation: i16,
+    pub mode_badge: &'static str,
+    pub trades_executed: u32,
+    pub meals_cooked: u32,
+    pub meals_shared: u32,
+    pub completed_commissions: u32,
+    pub open_commissions: usize,
+    pub shocks_resolved: u32,
+    pub supply_shock_active: bool,
+    pub next_commission: String,
+    pub last_event: String,
+    pub completion_net_pct: f32,
+    pub completion_raw_pct: f32,
+    pub completion_gap_pct: f32,
+    // `Q-004` multi-week housing/mortgage, 4-tier career, 50+ quest board & multi-turn dialogue
+    pub current_week: u32,
+    pub days_elapsed: u32,
+    pub housing_tier: &'static str,
+    pub housing_tenure: &'static str,
+    pub housing_standing: &'static str,
+    pub mortgage_principal_usd: f64,
+    pub housing_equity_usd: f64,
+    pub housing_arrears_usd: f64,
+    pub career_tier: &'static str,
+    pub career_rank: u8,
+    pub career_weekly_stipend_usd: f64,
+    pub career_promotions: u32,
+    pub quests_total: usize,
+    pub quests_active: usize,
+    pub quests_completed: usize,
+    pub active_quest_label: String,
+    pub active_hazard: &'static str,
+    pub mutual_aid_tier: u8,
+    pub dialogue_npc: String,
+    pub dialogue_stage: &'static str,
+    pub dialogue_turn: u8,
+    pub dialogue_provenance_count: usize,
+    pub dialogue_snippet: String,
+    pub dialogue_memories_count: usize,
+    // `v49` live 3D positional acoustics & 8060S System-2 SLM director telemetry
+    pub acoustics_room_label: String,
+    pub acoustics_rt60_sabine_s: f32,
+    pub acoustics_rt60_eyring_s: f32,
+    pub acoustics_occlusion_db: f32,
+    pub acoustics_enclosure_01: f32,
+    pub acoustics_wall_hits: u8,
+    pub slm_director_status: String,
+}
+
+impl Default for GameplayHudSnapshot {
+    fn default() -> Self {
+        let comp = sandbox_world::completion_metrics::evaluate_honest_project_completion();
+        Self {
+            cash_usd: 120.0,
+            reputation: 0,
+            mode_badge: "ISO (PZ)",
+            trades_executed: 0,
+            meals_cooked: 0,
+            meals_shared: 0,
+            completed_commissions: 0,
+            open_commissions: 2,
+            shocks_resolved: 0,
+            supply_shock_active: false,
+            next_commission: "Cook & Share Warm Hearth Meal at Third Place".to_string(),
+            last_event: "Ready: [F9] Cook [F10] Shock [F11] Trade [F12] Q-004 Cycle".to_string(),
+            completion_net_pct: comp.overall_net_completion_pct,
+            completion_raw_pct: comp.overall_raw_pct,
+            completion_gap_pct: comp.overall_gap_deduction_pct,
+            current_week: 0,
+            days_elapsed: 0,
+            housing_tier: HousingTier::SharedRoom.label(),
+            housing_tenure: "Rented",
+            housing_standing: "Current",
+            mortgage_principal_usd: 0.0,
+            housing_equity_usd: 0.0,
+            housing_arrears_usd: 0.0,
+            career_tier: sandbox_world::gameplay_loop::CareerTier::Apprentice.label(),
+            career_rank: 0,
+            career_weekly_stipend_usd: 20.0,
+            career_promotions: 0,
+            quests_total: 0,
+            quests_active: 0,
+            quests_completed: 0,
+            active_quest_label: format!(
+                "{} [{}]",
+                QUEST_TEMPLATE_CATALOG[0].title,
+                QUEST_TEMPLATE_CATALOG[0].domain.label()
+            ),
+            active_hazard: sandbox_world::gameplay_loop::HazardKind::Clear.label(),
+            mutual_aid_tier: 0,
+            dialogue_npc: "Neighborhood NPC".to_string(),
+            dialogue_stage: "Ready",
+            dialogue_turn: 0,
+            dialogue_provenance_count: 0,
+            dialogue_snippet: "Press [F12] for 50+ Quest Board, Career & 3-5 Turn Talk".to_string(),
+            dialogue_memories_count: 0,
+            acoustics_room_label: "Outdoor Plaza".to_string(),
+            acoustics_rt60_sabine_s: 0.12,
+            acoustics_rt60_eyring_s: 0.11,
+            acoustics_occlusion_db: 0.0,
+            acoustics_enclosure_01: 0.0,
+            acoustics_wall_hits: 0,
+            slm_director_status: "8060S Async Ready (0ms Fallback, 8/8 FW)".to_string(),
+        }
+    }
+}
+
 #[derive(Resource, Debug)]
 pub struct LifeSimHudState {
     pub visible: bool,
@@ -128,6 +252,12 @@ pub struct LifeSimHudState {
     pub receiving: MorningReceivingReport,
     pub biopic: CulinaryBiopicReport,
     pub castle_stages: usize,
+    pub gameplay_snap: GameplayHudSnapshot,
+    pub active_dialogue: Option<MultiTurnDialogueSession>,
+    pub slm_director: DualGpuSlmDirector,
+    slm_ledger: SightingProvenanceLedger,
+    slm_sessions: BTreeMap<u64, SlmDirectorSession>,
+    pub f12_cycle_count: u32,
     last_actor_sig: u64,
 }
 
@@ -142,7 +272,7 @@ pub fn actor_key_seed(actor_key: &str) -> u64 {
     h.max(1)
 }
 
-pub fn humanize_actor_key(actor_key: &str, archetype: ActorArchetype) -> String {
+pub fn humanize_actor_key(actor_key: &str, dna: ResidentDNA) -> String {
     if let Some(id_str) = actor_key.strip_prefix("resident_") {
         return format!("Town Resident #{}", id_str);
     }
@@ -165,7 +295,7 @@ pub fn humanize_actor_key(actor_key: &str, archetype: ActorArchetype) -> String 
         .collect::<Vec<_>>()
         .join(" ");
     if clean.is_empty() {
-        format!("{:?}", archetype)
+        format!("Citizen #{}", dna.seed % 10_000)
     } else {
         clean
     }
@@ -332,29 +462,30 @@ pub fn evaluate_live_v9c_clause_trace(
         garment_bits |= GarmentTraits::WORK_APPROPRIATE;
     }
     let key_l = actor_key.to_ascii_lowercase();
-    let space_bits = if key_l.contains("castle") || key_l.contains("vault") || key_l.contains("atelier") {
-        SpaceTraits::ENCLOSED_INDOOR
-            | SpaceTraits::OVERHEAD_SHELTER
-            | SpaceTraits::DRESS_SMART
-            | SpaceTraits::VALET_ARRIVAL
-            | SpaceTraits::SEAT_SUPPORT
-            | SpaceTraits::TABLE_SUPPORT
-    } else if key_l.contains("bear") || key_l.contains("burger") || key_l.contains("legend") {
-        SpaceTraits::ENCLOSED_INDOOR
-            | SpaceTraits::OVERHEAD_SHELTER
-            | SpaceTraits::DRESS_SMART
-            | SpaceTraits::CO_DINING
-            | SpaceTraits::SEAT_SUPPORT
-            | SpaceTraits::TABLE_SUPPORT
-    } else {
-        SpaceTraits::PUBLIC_ZONE
-            | SpaceTraits::THIRD_PLACE
-            | SpaceTraits::CIVIC_COMMONS
-            | SpaceTraits::OUTDOOR_PATIO
-            | SpaceTraits::LIVE_MUSIC
-            | SpaceTraits::STAGE_VIEW
-            | SpaceTraits::DRESS_SMART
-    };
+    let space_bits =
+        if key_l.contains("castle") || key_l.contains("vault") || key_l.contains("atelier") {
+            SpaceTraits::ENCLOSED_INDOOR
+                | SpaceTraits::OVERHEAD_SHELTER
+                | SpaceTraits::DRESS_SMART
+                | SpaceTraits::VALET_ARRIVAL
+                | SpaceTraits::SEAT_SUPPORT
+                | SpaceTraits::TABLE_SUPPORT
+        } else if key_l.contains("bear") || key_l.contains("burger") || key_l.contains("legend") {
+            SpaceTraits::ENCLOSED_INDOOR
+                | SpaceTraits::OVERHEAD_SHELTER
+                | SpaceTraits::DRESS_SMART
+                | SpaceTraits::CO_DINING
+                | SpaceTraits::SEAT_SUPPORT
+                | SpaceTraits::TABLE_SUPPORT
+        } else {
+            SpaceTraits::PUBLIC_ZONE
+                | SpaceTraits::THIRD_PLACE
+                | SpaceTraits::CIVIC_COMMONS
+                | SpaceTraits::OUTDOOR_PATIO
+                | SpaceTraits::LIVE_MUSIC
+                | SpaceTraits::STAGE_VIEW
+                | SpaceTraits::DRESS_SMART
+        };
     let (action, action_class, obj_bits) = match held_prop {
         ActorHeldProp::EspressoCup => (
             "sip_espresso",
@@ -420,7 +551,7 @@ pub fn compute_live_resident_anatomy(
     actor_key: &str,
     actor_index: usize,
     actor_count: usize,
-    archetype: ActorArchetype,
+    dna: ResidentDNA,
     posture: ActorPosture,
     held_prop: ActorHeldProp,
     move_speed_mps: f32,
@@ -429,23 +560,18 @@ pub fn compute_live_resident_anatomy(
 ) -> LiveResidentAnatomy {
     let seed = actor_key_seed(actor_key);
     let profile = EmpiricalSurveyPriors::global().sample_calibrated_resident(seed);
-    let display_name = humanize_actor_key(actor_key, archetype);
+    let display_name = humanize_actor_key(actor_key, dna);
     let desiring =
         compute_live_desiring_snapshot_for_actor(display_name.clone(), seed, posture, held_prop);
-    let footwear = FootwearSpecV12::for_resident_seed(seed);
+    let footwear = dna.footwear_spec();
     let v9c_trace = evaluate_live_v9c_clause_trace(actor_key, posture, held_prop, footwear);
-    let base_h = match archetype {
-        ActorArchetype::ClaireParisian => 1.66,
-        ActorArchetype::ElenaAlpine => 1.68,
-        ActorArchetype::JulienParisian => 1.82,
-        ActorArchetype::MarcusEngineer => 1.84,
-    };
+    let base_h = dna.height_meters();
     LiveResidentAnatomy {
         actor_key: actor_key.to_string(),
         display_name,
         actor_index,
         actor_count: actor_count.max(1),
-        archetype,
+        dna,
         posture,
         held_prop,
         move_speed_mps,
@@ -522,6 +648,11 @@ pub fn follow_cam_target_pose(
 impl LifeSimHudState {
     pub fn new(open_on_start: bool, initial_tab: usize) -> Self {
         let default_fw = FootwearSpecV12::for_resident_seed(42);
+        let slm_director = DualGpuSlmDirector::new(Radeon8060sModelProfile::Uma32B, 250.0, 42);
+        let gameplay_snap = GameplayHudSnapshot {
+            slm_director_status: slm_director.hud_status_line(),
+            ..Default::default()
+        };
         Self {
             visible: open_on_start,
             active_tab: initial_tab % TAB_COUNT,
@@ -538,16 +669,23 @@ impl LifeSimHudState {
             receiving: simulate_morning_purveyor_delivery(42, 180, true),
             biopic: simulate_culinary_master_biopic(),
             castle_stages: castle_hotel_holiday_stages().len(),
+            gameplay_snap,
+            active_dialogue: None,
+            slm_director,
+            slm_ledger: SightingProvenanceLedger::new(42),
+            slm_sessions: BTreeMap::new(),
+            f12_cycle_count: 0,
             last_actor_sig: 0,
         }
     }
 
     pub const fn tab_title(tab: usize) -> &'static str {
         match tab % TAB_COUNT {
-            0 => "TAB 1/4: DESIRING-FUNCTION & AUTONOMOUS LIFE-TRAJECTORY",
-            1 => "TAB 2/4: THE BEAR BRIGADE & FARM-TO-PASS COLD CHAIN",
-            2 => "TAB 3/4: 12-ACT BIOPIC ODYSSEY & CASTLE HOLIDAY LOOP",
-            _ => "TAB 4/4: LIVE 24H ATUS TRAJECTORY & RESIDENT ANATOMY",
+            0 => "TAB 1/5: DESIRING-FUNCTION & AUTONOMOUS LIFE-TRAJECTORY",
+            1 => "TAB 2/5: THE BEAR BRIGADE & FARM-TO-PASS COLD CHAIN",
+            2 => "TAB 3/5: 12-ACT BIOPIC ODYSSEY & CASTLE HOLIDAY LOOP",
+            3 => "TAB 4/5: LIVE 24H ATUS TRAJECTORY & RESIDENT ANATOMY",
+            _ => "TAB 5/5: Q-004 HOUSING, CAREER, QUESTS, DIALOGUE & ACOUSTICS",
         }
     }
 }
@@ -562,6 +700,7 @@ enum LifeHudText {
     GaugeLabel,
     DetailLineA,
     DetailLineB,
+    DetailLineC,
     FooterBadge,
 }
 
@@ -576,6 +715,12 @@ impl Plugin for LifeSimHudPlugin {
         app.insert_resource(LifeSimHudState::new(false, 0))
             .init_resource::<ResidentFollowCamState>()
             .add_systems(Startup, setup_life_sim_hud)
+            .add_systems(
+                Update,
+                handle_gameplay_loop_agency_keys
+                    .in_set(SimSet::Input)
+                    .after(crate::input),
+            )
             .add_systems(
                 Update,
                 (
@@ -635,9 +780,9 @@ fn setup_life_sim_hud(
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                left: px(18),
-                top: px(16),
-                width: px(474),
+                right: px(16),
+                top: px(118),
+                width: px(468),
                 padding: UiRect {
                     left: px(15),
                     right: px(15),
@@ -680,10 +825,7 @@ fn setup_life_sim_hud(
                 hud_text("Primary telemetry", 10.4, INK),
                 LifeHudText::PrimaryMetrics,
             ));
-            root.spawn((
-                hud_text("Gauge", 9.9, MUTED),
-                LifeHudText::GaugeLabel,
-            ));
+            root.spawn((hud_text("Gauge", 9.9, MUTED), LifeHudText::GaugeLabel));
 
             // 12-cell color-coded vitality / freshness / odyssey progress ribbon
             root.spawn((
@@ -711,19 +853,502 @@ fn setup_life_sim_hud(
                 }
             });
 
-            root.spawn((
-                hud_text("Detail A", 10.1, INK),
-                LifeHudText::DetailLineA,
-            ));
-            root.spawn((
-                hud_text("Detail B", 10.1, INK),
-                LifeHudText::DetailLineB,
-            ));
-            root.spawn((
-                hud_text("Footer", 9.6, MUTED),
-                LifeHudText::FooterBadge,
-            ));
+            root.spawn((hud_text("Detail A", 10.1, INK), LifeHudText::DetailLineA));
+            root.spawn((hud_text("Detail B", 10.1, INK), LifeHudText::DetailLineB));
+            root.spawn((hud_text("", 9.9, ACCENT), LifeHudText::DetailLineC));
+            root.spawn((hud_text("Footer", 9.6, MUTED), LifeHudText::FooterBadge));
         });
+}
+
+fn housing_tenure_label(t: HousingTenure) -> &'static str {
+    match t {
+        HousingTenure::Rented => "Rented",
+        HousingTenure::Mortgaged => "Mortgaged",
+        HousingTenure::OwnedOutright => "Owned",
+    }
+}
+
+fn housing_standing_label(s: HousingStanding) -> &'static str {
+    match s {
+        HousingStanding::Current => "Current",
+        HousingStanding::GraceWarning => "Grace",
+        HousingStanding::FinalNotice => "FinalNotice",
+        HousingStanding::DelinquentShelter => "Delinquent",
+        HousingStanding::EvictedDowngraded => "Downgraded",
+    }
+}
+
+fn short_quest_domain(d: QuestDomain) -> &'static str {
+    match d {
+        QuestDomain::CulinaryGastronomy => "Culinary",
+        QuestDomain::SupplyShockLogistics => "Logistics",
+        QuestDomain::MedicalCareEscort => "Medical",
+        QuestDomain::CraftRepair => "Craft",
+        QuestDomain::CulturalSalonPerformance => "Salon",
+        QuestDomain::RuralVillageTrade => "RuralTrade",
+    }
+}
+
+fn truncate_hud_ascii(raw: &str, max_chars: usize) -> String {
+    let cleaned = raw
+        .replace('\u{2014}', " - ")
+        .replace('\u{2013}', "-")
+        .replace(['\u{2018}', '\u{2019}'], "'")
+        .replace(['\u{201c}', '\u{201d}'], "\"");
+    let count = cleaned.chars().count();
+    if count <= max_chars {
+        cleaned
+    } else {
+        let take = max_chars.saturating_sub(3);
+        let mut out: String = cleaned.chars().take(take).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+/// Execute one deterministic `Q-004` interactive cycle (`[F12]`) on the authoritative `Sandbox`
+/// world: populates the 50+ 6-domain quest board, accepts/completes eligible quests with exact
+/// conservation, evaluates 4-tier career promotion & housing/mortgage settlement, and steps a
+/// provenanced 3-to-5 turn NPC dialogue session committing outcomes into `SocialLedger`.
+pub fn cycle_q004_quest_career_dialogue(
+    world: &mut sandbox_world::Sandbox,
+    state: &mut LifeSimHudState,
+) {
+    let shop = world.ensure_playable_town_loop_seeded();
+    world.seed_expanded_market_stock(shop);
+    if world.gameplay_loop().quests.is_empty() {
+        let _ = world.populate_quest_board(54);
+    }
+
+    let step = state.f12_cycle_count;
+    state.f12_cycle_count = state.f12_cycle_count.wrapping_add(1);
+
+    // 1. Step or open a grounded 3-to-5 turn NPC dialogue session.
+    if state
+        .active_dialogue
+        .as_ref()
+        .is_none_or(MultiTurnDialogueSession::is_finished)
+    {
+        let opened = world.start_npc_dialogue_session(AgentId(1)).or_else(|| {
+            let gl = world.gameplay_loop();
+            let npc_id = 10_042_u64;
+            let prev_mem = gl.npc_dialogue_memories.get(&npc_id);
+            let ctx = DialogueWorldContext {
+                npc_stable_id: npc_id,
+                npc_name: "Claire Moreau".to_string(),
+                player_stable_id: 0,
+                tick: world.inhabitant_tick(),
+                player_career_tier: gl.career.tier,
+                active_hazard: gl.hazard.active_hazard,
+                local_shortage_active: gl.supply_shock_active,
+                community_meals_shared: gl.meals_shared,
+                shared_meals_with_npc: prev_mem.map_or(0, |m| m.shared_meals_remembered),
+                player_reputation: world.player_reputation_at(None),
+                npc_needs: sandbox_world::needs::NeedsPacked::default(),
+                npc_traits: sandbox_world::ai::traits::Traits::default(),
+                npc_temperament: sandbox_world::inhabitants::Temperament::Steady,
+            };
+            Some(MultiTurnDialogueSession::start(
+                ctx,
+                None,
+                world.social_ledger(),
+                prev_mem,
+            ))
+        });
+        state.active_dialogue = opened;
+    } else if let Some(dlg) = state.active_dialogue.as_mut() {
+        let pick_idx = (step as usize) % dlg.available_choices().len().max(1);
+        if let Some(choice) = dlg.available_choices().get(pick_idx).map(|c| c.kind) {
+            let _ = dlg.choose(choice, None, world.social_ledger());
+        }
+        if let Some(outcome) = dlg.outcome().cloned() {
+            world.commit_npc_dialogue_outcome(&outcome);
+        }
+    }
+
+    // 2. Quest board accept/complete + career promotion + weekly housing/mortgage progression.
+    let active_quest = world
+        .gameplay_loop()
+        .quests
+        .iter()
+        .find(|q| q.status == QuestStatus::Active)
+        .map(|q| (q.quest_id, q.objective));
+
+    match (step % 3, active_quest) {
+        (0, None) | (_, None) => {
+            let career_tier = world.gameplay_loop().career.tier;
+            let done_tpls = world.gameplay_loop().completed_quest_templates.clone();
+            if let Some(next_id) = world
+                .gameplay_loop()
+                .quests
+                .iter()
+                .find(|q| {
+                    q.status == QuestStatus::Available
+                        && career_tier >= q.min_career_tier
+                        && q.prerequisite_template
+                            .as_ref()
+                            .is_none_or(|pre| done_tpls.contains(pre))
+                })
+                .map(|q| q.quest_id)
+            {
+                let _ = world.accept_quest(next_id);
+            }
+        }
+        (1, Some((qid, objective))) => {
+            let p_site = world.player();
+            let needed = match objective {
+                QuestObjectiveKind::DeliverItem { item, qty } => Some((item, qty)),
+                QuestObjectiveKind::CookAndShareMeals {
+                    ingredient,
+                    meals_required,
+                    ..
+                } => Some((ingredient, meals_required)),
+                QuestObjectiveKind::MedicalCareAid {
+                    requires_bandage: true,
+                    ..
+                } => Some((sandbox_world::stock::ItemKind::Bandage, 1)),
+                QuestObjectiveKind::CraftAndDeliver {
+                    input_item, qty, ..
+                } => Some((input_item, qty)),
+                QuestObjectiveKind::HostCulturalSalon {
+                    refreshment, qty, ..
+                } => Some((refreshment, qty)),
+                QuestObjectiveKind::RuralCaravanTrade {
+                    export_item, qty, ..
+                } => Some((export_item, qty)),
+                _ => None,
+            };
+            if let Some((item, qty)) = needed {
+                let have = world.economy().spoilage.site_qty(p_site, item);
+                if have < qty {
+                    let _ = world.player_buy_item(shop, item, qty - have);
+                }
+            }
+            let _ = world.complete_quest(qid);
+        }
+        (2, Some(_)) => {
+            let _ = world.evaluate_career_promotion();
+            if world.gameplay_loop().housing.tier == HousingTier::SharedRoom
+                && world.player_cents() >= HousingTier::StudioFlat.down_payment_cents() + 2_000
+            {
+                let _ = world.player_take_mortgage(HousingTier::StudioFlat);
+            } else {
+                let _ = world.process_weekly_housing_and_career();
+            }
+        }
+        _ => {}
+    }
+    let _ = world.evaluate_career_promotion();
+
+    // 3. Advance non-blocking `DualGpuSlmDirector` (8060S System-2 + 8/8 firewall, 0 stalls).
+    let npc_id = state
+        .active_dialogue
+        .as_ref()
+        .map_or(10_042_u64, |d| d.context.npc_stable_id);
+    let sim_tick = world.inhabitant_tick().max(1) + u64::from(state.f12_cycle_count) * 90;
+    let w_snap = WorldContextSnapshot {
+        sim_tick,
+        context_epoch: sim_tick / 120,
+        weather: SlmWeatherKind::from(world.weather().kind),
+        temperature_c: 14.5,
+        bread_price_cents: world
+            .economy()
+            .prices
+            .price_cents(shop, sandbox_world::stock::ItemKind::Bread),
+        supply_shock_index: if world.gameplay_loop().supply_shock_active {
+            0.85
+        } else {
+            0.12
+        },
+        district_mood: 0.68,
+    };
+    let sighting = state.slm_ledger.record_sighting(
+        npc_id,
+        0,
+        1,
+        if world.gameplay_loop().supply_shock_active {
+            SightingEventKind::PriceSpikeNotice
+        } else {
+            SightingEventKind::SupplyDelivery
+        },
+        sim_tick,
+    );
+    let sess = state
+        .slm_sessions
+        .entry(npc_id)
+        .or_insert_with(|| SlmDirectorSession::new(npc_id));
+    let _ = state
+        .slm_director
+        .request_dialogue_turn(sess, w_snap, Some(sighting));
+    state.slm_director.step_async_8060s_worker(sim_tick + 20);
+    let poll_world = WorldContextSnapshot {
+        sim_tick: sim_tick + 20,
+        ..w_snap
+    };
+    let _ = state.slm_director.poll_system1_tick(
+        &poll_world,
+        &state.slm_ledger,
+        &mut state.slm_sessions,
+    );
+    state.gameplay_snap.slm_director_status = state.slm_director.hud_status_line();
+}
+
+/// Snapshot authoritative `Q-004` (`GameplayLoopState` housing/mortgage, career, 50+ quest board,
+/// hazard, and multi-turn dialogue state) into [`GameplayHudSnapshot`] without mutating `Sandbox`.
+pub fn snapshot_q004_gameplay_hud(
+    world: &sandbox_world::Sandbox,
+    mode_badge: &'static str,
+    active_dialogue: Option<&MultiTurnDialogueSession>,
+    snap: &mut GameplayHudSnapshot,
+) -> bool {
+    let cash_usd = world.player_cents() as f64 / 100.0;
+    let rep = world.player_reputation_at(None);
+    let gl = world.gameplay_loop();
+    let open_comms = gl
+        .active_commissions
+        .iter()
+        .filter(|c| !c.completed)
+        .count();
+    let quests_total = gl.quests.len();
+    let quests_active = gl
+        .quests
+        .iter()
+        .filter(|q| q.status == QuestStatus::Active)
+        .count();
+    let quests_completed = gl
+        .quests
+        .iter()
+        .filter(|q| q.status == QuestStatus::Completed)
+        .count();
+    let housing_tier = gl.housing.tier.label();
+    let housing_tenure = housing_tenure_label(gl.housing.tenure);
+    let housing_standing = housing_standing_label(gl.housing.standing);
+    let mortgage_principal_usd = gl.housing.mortgage_principal_cents as f64 / 100.0;
+    let housing_equity_usd = gl.housing.equity_cents as f64 / 100.0;
+    let housing_arrears_usd = gl.housing.arrears_cents as f64 / 100.0;
+    let career_tier = gl.career.tier.label();
+    let career_rank = gl.career.tier.rank();
+    let career_weekly_stipend_usd = gl.career.tier.weekly_stipend_cents() as f64 / 100.0;
+    let career_promotions = gl.career.promotions_earned;
+    let active_hazard = gl.hazard.active_hazard.label();
+    let mutual_aid_tier = gl.hazard.mutual_aid_tier;
+    let dialogue_memories_count = gl.npc_dialogue_memories.len();
+
+    let (dlg_npc, dlg_stage, dlg_turn, dlg_prov, dlg_snippet) = if let Some(dlg) = active_dialogue {
+        let last = dlg.history.last();
+        (
+            dlg.context.npc_name.clone(),
+            dlg.stage.label(),
+            dlg.turn_count(),
+            last.map_or(0, |t| t.provenance.len()),
+            last.map_or_else(
+                || "Session active".to_string(),
+                |t| truncate_hud_ascii(&t.npc_utterance, 44),
+            ),
+        )
+    } else if let Some(mem) = gl.npc_dialogue_memories.values().next() {
+        (
+            format!("NPC #{}", mem.npc_stable_id % 1000),
+            "Remembered",
+            0,
+            mem.remembered_topics.len(),
+            format!(
+                "{} chats, {} shared meals",
+                mem.conversations_held, mem.shared_meals_remembered
+            ),
+        )
+    } else {
+        (
+            "Neighborhood NPC".to_string(),
+            "Ready",
+            0,
+            0,
+            "Press [F12] for 50+ Quests, Career & 3-5 Turn Talk".to_string(),
+        )
+    };
+
+    let active_quest_label = gl
+        .quests
+        .iter()
+        .find(|q| q.status == QuestStatus::Active)
+        .or_else(|| {
+            gl.quests
+                .iter()
+                .find(|q| q.status == QuestStatus::Available)
+        })
+        .map(|q| {
+            format!(
+                "{} [{}]",
+                truncate_hud_ascii(&q.title, 34),
+                short_quest_domain(q.domain)
+            )
+        })
+        .unwrap_or_else(|| {
+            gl.active_commissions
+                .iter()
+                .find(|c| !c.completed)
+                .map_or_else(
+                    || {
+                        format!(
+                            "{} [{}]",
+                            QUEST_TEMPLATE_CATALOG[0].title,
+                            short_quest_domain(QUEST_TEMPLATE_CATALOG[0].domain)
+                        )
+                    },
+                    |c| truncate_hud_ascii(&c.title, 44),
+                )
+        });
+
+    let changed = snap.mode_badge != mode_badge
+        || (snap.cash_usd - cash_usd).abs() > 0.005
+        || snap.reputation != rep
+        || snap.trades_executed != gl.trades_executed
+        || snap.meals_cooked != gl.meals_cooked
+        || snap.completed_commissions != gl.completed_commissions
+        || snap.supply_shock_active != gl.supply_shock_active
+        || snap.current_week != gl.current_week
+        || snap.housing_tier != housing_tier
+        || snap.housing_tenure != housing_tenure
+        || snap.housing_standing != housing_standing
+        || (snap.mortgage_principal_usd - mortgage_principal_usd).abs() > 0.005
+        || snap.career_tier != career_tier
+        || snap.career_promotions != career_promotions
+        || snap.quests_total != quests_total
+        || snap.quests_active != quests_active
+        || snap.quests_completed != quests_completed
+        || snap.active_quest_label != active_quest_label
+        || snap.active_hazard != active_hazard
+        || snap.mutual_aid_tier != mutual_aid_tier
+        || snap.dialogue_stage != dlg_stage
+        || snap.dialogue_turn != dlg_turn
+        || snap.dialogue_memories_count != dialogue_memories_count
+        || snap.dialogue_npc != dlg_npc;
+
+    if changed {
+        snap.cash_usd = cash_usd;
+        snap.reputation = rep;
+        snap.mode_badge = mode_badge;
+        snap.trades_executed = gl.trades_executed;
+        snap.meals_cooked = gl.meals_cooked;
+        snap.meals_shared = gl.meals_shared;
+        snap.completed_commissions = gl.completed_commissions;
+        snap.open_commissions = open_comms;
+        snap.shocks_resolved = gl.shocks_resolved;
+        snap.supply_shock_active = gl.supply_shock_active;
+        snap.current_week = gl.current_week;
+        snap.days_elapsed = gl.days_elapsed;
+        snap.housing_tier = housing_tier;
+        snap.housing_tenure = housing_tenure;
+        snap.housing_standing = housing_standing;
+        snap.mortgage_principal_usd = mortgage_principal_usd;
+        snap.housing_equity_usd = housing_equity_usd;
+        snap.housing_arrears_usd = housing_arrears_usd;
+        snap.career_tier = career_tier;
+        snap.career_rank = career_rank;
+        snap.career_weekly_stipend_usd = career_weekly_stipend_usd;
+        snap.career_promotions = career_promotions;
+        snap.quests_total = quests_total;
+        snap.quests_active = quests_active;
+        snap.quests_completed = quests_completed;
+        snap.active_quest_label = active_quest_label;
+        snap.active_hazard = active_hazard;
+        snap.mutual_aid_tier = mutual_aid_tier;
+        snap.dialogue_npc = dlg_npc;
+        snap.dialogue_stage = dlg_stage;
+        snap.dialogue_turn = dlg_turn;
+        snap.dialogue_provenance_count = dlg_prov;
+        snap.dialogue_snippet = dlg_snippet;
+        snap.dialogue_memories_count = dialogue_memories_count;
+        snap.next_commission = gl
+            .active_commissions
+            .iter()
+            .find(|c| !c.completed)
+            .map_or_else(
+                || "Cook & Share Warm Hearth Meal at Third Place ([F9]/[F10]/[F11])".to_string(),
+                |c| c.title.clone(),
+            );
+        snap.last_event = gl.ledger.last().map_or_else(
+            || "Ready: [F9] Cook [F10] Shock [F11] Trade [F12] Q-004 Cycle".to_string(),
+            |e| truncate_hud_ascii(&e.action, 44),
+        );
+    }
+    changed
+}
+
+/// `v48`–`v49` (`EPIC-Z6-GAMEPLAY` + `Q-004`): live interactive town agency hotkeys
+/// (`F9`/`F10`/`F11`/`F12`) running in `SimSet::Input` after `crate::input` (zero ambiguity
+/// with `SimSet::Hud`) and operating atomically on the authoritative `AccountLedger`,
+/// `SpoilageLedger`, `SocialLedger`, and `GameplayLoopState`.
+fn handle_gameplay_loop_agency_keys(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut expedition: ResMut<Expedition>,
+    mut state: ResMut<LifeSimHudState>,
+) {
+    let mut changed = false;
+    if keys.just_pressed(KeyCode::F9) {
+        let shop = expedition.world.ensure_playable_town_loop_seeded();
+        let p_site = expedition.world.player();
+        if expedition
+            .world
+            .economy()
+            .spoilage
+            .site_qty(p_site, sandbox_world::stock::ItemKind::Bread)
+            == 0
+        {
+            let _ =
+                expedition
+                    .world
+                    .player_buy_item(shop, sandbox_world::stock::ItemKind::Bread, 1);
+        }
+        let _ = expedition
+            .world
+            .player_cook_and_serve_meal(sandbox_world::stock::ItemKind::Bread, true);
+        state.visible = true;
+        state.active_tab = 4;
+        changed = true;
+    } else if keys.just_pressed(KeyCode::F10) {
+        let shop = expedition.world.ensure_playable_town_loop_seeded();
+        let resolve = expedition.world.gameplay_loop().supply_shock_active;
+        let _ = expedition
+            .world
+            .player_trigger_or_resolve_supply_shock(shop, resolve);
+        state.visible = true;
+        state.active_tab = 4;
+        changed = true;
+    } else if keys.just_pressed(KeyCode::F11) {
+        let shop = expedition.world.ensure_playable_town_loop_seeded();
+        let _ = expedition
+            .world
+            .player_buy_item(shop, sandbox_world::stock::ItemKind::Apple, 2);
+        let _ = expedition
+            .world
+            .player_sell_item(shop, sandbox_world::stock::ItemKind::Apple, 2);
+        state.visible = true;
+        state.active_tab = 4;
+        changed = true;
+    } else if keys.just_pressed(KeyCode::F12) {
+        cycle_q004_quest_career_dialogue(&mut expedition.world, &mut state);
+        state.visible = true;
+        state.active_tab = 4;
+        changed = true;
+    }
+
+    let mode_badge = expedition.camera_mode.badge();
+    let LifeSimHudState {
+        gameplay_snap,
+        active_dialogue,
+        dirty,
+        ..
+    } = &mut *state;
+    if snapshot_q004_gameplay_hud(
+        &expedition.world,
+        mode_badge,
+        active_dialogue.as_ref(),
+        gameplay_snap,
+    ) || changed
+    {
+        *dirty = true;
+    }
 }
 
 fn handle_life_sim_hud_keys(
@@ -826,7 +1451,12 @@ fn apply_resident_follow_cam(
     parent_tfs: Query<&Transform, (Without<SimCastActor>, Without<Camera3d>)>,
     mut cameras: Query<(&mut Transform, &mut Projection), (With<Camera3d>, Without<SimCastActor>)>,
 ) {
-    if !follow.active || cinema_scope.as_deref().is_some_and(|c| c.rail_active) {
+    if !follow.active
+        || expedition
+            .as_deref()
+            .is_some_and(|e| e.camera_mode.is_isometric_default())
+        || cinema_scope.as_deref().is_some_and(|c| c.rail_active)
+    {
         return;
     }
     let indoor = expedition
@@ -861,8 +1491,12 @@ fn apply_resident_follow_cam(
         chosen
     };
 
-    let (desired_eye, desired_target) =
-        follow_cam_target_pose(world_pos, actor.smoothed_yaw_rad, indoor, time.elapsed_secs());
+    let (desired_eye, desired_target) = follow_cam_target_pose(
+        world_pos,
+        actor.smoothed_yaw_rad,
+        indoor,
+        time.elapsed_secs(),
+    );
     let dt = time.delta_secs().clamp(1e-4, 0.1);
     if !follow.initialized {
         follow.smoothed_eye = desired_eye;
@@ -917,7 +1551,7 @@ fn sync_inspected_live_resident(
             &actor.actor_key,
             idx,
             count,
-            actor.archetype,
+            actor.dna,
             actor.desired_posture,
             actor.desired_held_prop,
             actor.move_speed_mps,
@@ -936,10 +1570,28 @@ fn sync_inspected_live_resident(
 fn refresh_life_sim_hud(
     mut state: ResMut<LifeSimHudState>,
     follow: Res<ResidentFollowCamState>,
+    acoustics: Option<Res<LiveAcoustics3dState>>,
     mut root_q: Query<&mut Visibility, With<LifeSimHudRoot>>,
-    mut text_q: Query<(&LifeHudText, &mut Text)>,
+    mut text_q: Query<(&LifeHudText, &mut Text, &mut Node)>,
     mut cell_q: Query<(&LifeGaugeCell, &mut BackgroundColor)>,
 ) {
+    if let Some(ac) = acoustics.as_deref() {
+        let st = ac.latest_state;
+        let gs = &mut state.gameplay_snap;
+        if gs.acoustics_room_label != ac.active_room_label
+            || (gs.acoustics_rt60_sabine_s - st.rt60_sabine_s).abs() > 0.015
+            || (gs.acoustics_occlusion_db - st.occlusion_db).abs() > 0.25
+            || gs.acoustics_wall_hits != st.wall_hits
+        {
+            gs.acoustics_room_label = ac.active_room_label.clone();
+            gs.acoustics_rt60_sabine_s = st.rt60_sabine_s;
+            gs.acoustics_rt60_eyring_s = st.rt60_eyring_s;
+            gs.acoustics_occlusion_db = st.occlusion_db;
+            gs.acoustics_enclosure_01 = st.enclosure_factor;
+            gs.acoustics_wall_hits = st.wall_hits;
+            state.dirty = true;
+        }
+    }
     if !state.dirty {
         return;
     }
@@ -954,62 +1606,69 @@ fn refresh_life_sim_hud(
         vis.set_if_neq(target_vis);
     }
 
-    let (header, primary, gauge_lbl, fill_01, gauge_rgb, det_a, det_b, footer) =
-        match state.active_tab % TAB_COUNT {
-            0 => {
-                let d = &state.desiring;
-                let roster_tag = state.inspected.as_ref().map_or_else(
-                    || "Calibrated #42".to_string(),
-                    |ins| format!("Live {}/{}", ins.actor_index + 1, ins.actor_count),
-                );
-                (
-                    LifeSimHudState::tab_title(0).to_string(),
-                    format!(
-                        "{} [{}]  |  Choice: {} ({:?})",
-                        d.resident_name, roster_tag, d.chosen_id, d.chosen_kind
-                    ),
-                    format!(
-                        "Spinoza Conatus Vitality: {:.0}%  |  Dominant Drive: {}  |  Surplus Joy: {:+.2}",
-                        d.conatus_01 * 100.0,
-                        d.dominant_driver,
-                        d.surplus_joy
-                    ),
-                    d.conatus_01,
-                    Color::srgb(0.32, 0.84, 0.72),
-                    format!(
-                        "OCEAN: Open {:.2} / Consc {:.2}  |  Bergson MemoryCone: {} active slices",
-                        d.openness_01, d.conscientiousness_01, d.memory_slices
-                    ),
-                    format!(
-                        "v9c Guard: {} ({} viol, {:+}ml)  |  Hit: {} ({:+}ml)",
-                        if state.v9c_trace.violated_count == 0 { "PASS" } else { "REPAIR" },
-                        state.v9c_trace.violated_count,
-                        state.v9c_trace.soft_energy_ml,
-                        state.v9c_trace.top_clause_id,
-                        state.v9c_trace.top_clause_ml
-                    ),
-                    format!(
-                        "Runtime Pack: {}H/{}S modular_variants_v9c [blake3:{}]  |  Savings ${:.0}",
-                        state.v9c_trace.hard_axioms,
-                        state.v9c_trace.soft_clauses,
-                        state.v9c_trace.pack_hash_short,
-                        d.savings_usd
-                    ),
-                )
-            }
-            1 => {
-                let r = &state.receiving;
-                let heirloom = r
-                    .lots
-                    .iter()
-                    .filter(|l| l.grade == ReceivingGrade::Heirloom)
-                    .count();
-                let prime = r
-                    .lots
-                    .iter()
-                    .filter(|l| l.grade == ReceivingGrade::Prime)
-                    .count();
-                (
+    let (header, primary, gauge_lbl, fill_01, gauge_rgb, det_a, det_b, det_c, footer) = match state
+        .active_tab
+        % TAB_COUNT
+    {
+        0 => {
+            let d = &state.desiring;
+            let roster_tag = state.inspected.as_ref().map_or_else(
+                || "Calibrated #42".to_string(),
+                |ins| format!("Live {}/{}", ins.actor_index + 1, ins.actor_count),
+            );
+            (
+                LifeSimHudState::tab_title(0).to_string(),
+                format!(
+                    "{} [{}]  |  Choice: {} ({:?})",
+                    d.resident_name, roster_tag, d.chosen_id, d.chosen_kind
+                ),
+                format!(
+                    "Spinoza Conatus Vitality: {:.0}%  |  Dominant Drive: {}  |  Surplus Joy: {:+.2}",
+                    d.conatus_01 * 100.0,
+                    d.dominant_driver,
+                    d.surplus_joy
+                ),
+                d.conatus_01,
+                Color::srgb(0.32, 0.84, 0.72),
+                format!(
+                    "OCEAN: Open {:.2} / Consc {:.2}  |  Bergson MemoryCone: {} active slices",
+                    d.openness_01, d.conscientiousness_01, d.memory_slices
+                ),
+                format!(
+                    "v9c Guard: {} ({} viol, {:+}ml)  |  Hit: {} ({:+}ml)",
+                    if state.v9c_trace.violated_count == 0 {
+                        "PASS"
+                    } else {
+                        "REPAIR"
+                    },
+                    state.v9c_trace.violated_count,
+                    state.v9c_trace.soft_energy_ml,
+                    state.v9c_trace.top_clause_id,
+                    state.v9c_trace.top_clause_ml
+                ),
+                String::new(),
+                format!(
+                    "Runtime Pack: {}H/{}S modular_variants_v9c [blake3:{}]  |  Savings ${:.0}",
+                    state.v9c_trace.hard_axioms,
+                    state.v9c_trace.soft_clauses,
+                    state.v9c_trace.pack_hash_short,
+                    d.savings_usd
+                ),
+            )
+        }
+        1 => {
+            let r = &state.receiving;
+            let heirloom = r
+                .lots
+                .iter()
+                .filter(|l| l.grade == ReceivingGrade::Heirloom)
+                .count();
+            let prime = r
+                .lots
+                .iter()
+                .filter(|l| l.grade == ReceivingGrade::Prime)
+                .count();
+            (
                     LifeSimHudState::tab_title(1).to_string(),
                     format!(
                         "Cold-Chain Purveyors: {}/{} Accepted  |  Service Status: {}",
@@ -1034,118 +1693,214 @@ fn refresh_life_sim_hud(
                         .to_string(),
                     "Patisserie & Bar: Copenhagen Chocolate Cake $16 | Honey Brioche $9 | Basque $14"
                         .to_string(),
+                    String::new(),
                     "Live Supply: Fishery, Dairy, Orchard, Ranch, BakeryMill, Roastery, Winery, Garden"
                         .to_string(),
                 )
-            }
-            2 => {
-                let b = &state.biopic;
-                let clean_opus = b
-                    .magnum_opus_dish
-                    .poetic_title
-                    .replace('\u{2014}', " - ")
-                    .replace('\u{2013}', "-");
-                (
-                    LifeSimHudState::tab_title(2).to_string(),
-                    format!(
-                        "Protagonist: {} (Age {})  |  Magnum Opus: {}",
-                        b.protagonist_name, b.final_age, clean_opus
-                    ),
-                    format!(
-                        "Biopic Conatus Arc: {:.0}% -> {:.0}%  |  12/12 Acts  |  {}/9 Biome Spices",
-                        b.hubris_fall_conatus_trough * 100.0,
-                        b.final_conatus_01 * 100.0,
-                        b.acquired_ingredients.len()
-                    ),
-                    b.final_conatus_01,
-                    Color::srgb(0.82, 0.56, 0.98),
-                    format!(
-                        "Power Web: {} Disciples | Partner: {} | Relics: {} (Meteoric Wok, Cleaver)",
-                        b.disciples_count,
-                        b.married_partner,
-                        b.acquired_relics.len()
-                    ),
-                    format!(
-                        "Schloss Cordillera Heritage Hotel: {} Holiday Stages (Porte-Cochere -> Banquet)",
-                        state.castle_stages
-                    ),
-                    "Live Coupling: Biopic Odyssey + Peak Castle Stormveil 12z/16e Spatial Graph"
-                        .to_string(),
+        }
+        2 => {
+            let b = &state.biopic;
+            let clean_opus = b
+                .magnum_opus_dish
+                .poetic_title
+                .replace('\u{2014}', " - ")
+                .replace('\u{2013}', "-");
+            (
+                LifeSimHudState::tab_title(2).to_string(),
+                format!(
+                    "Protagonist: {} (Age {})  |  Magnum Opus: {}",
+                    b.protagonist_name, b.final_age, clean_opus
+                ),
+                format!(
+                    "Biopic Conatus Arc: {:.0}% -> {:.0}%  |  12/12 Acts  |  {}/9 Biome Spices",
+                    b.hubris_fall_conatus_trough * 100.0,
+                    b.final_conatus_01 * 100.0,
+                    b.acquired_ingredients.len()
+                ),
+                b.final_conatus_01,
+                Color::srgb(0.82, 0.56, 0.98),
+                format!(
+                    "Power Web: {} Disciples | Partner: {} | Relics: {} (Meteoric Wok, Cleaver)",
+                    b.disciples_count,
+                    b.married_partner,
+                    b.acquired_relics.len()
+                ),
+                format!(
+                    "Schloss Cordillera Heritage Hotel: {} Holiday Stages (Porte-Cochere -> Banquet)",
+                    state.castle_stages
+                ),
+                String::new(),
+                "Live Coupling: Biopic Odyssey + Peak Castle Stormveil 12z/16e Spatial Graph"
+                    .to_string(),
+            )
+        }
+        3 => {
+            let fallback = compute_live_resident_anatomy(
+                "resident_42",
+                0,
+                1,
+                ResidentDNA::default(),
+                ActorPosture::WalkNatural,
+                ActorHeldProp::WovenMarketTote,
+                1.12,
+                1.0,
+                Vec3::ZERO,
+            );
+            let ins = state.inspected.as_ref().unwrap_or(&fallback);
+            let a = ins.atus;
+            let total_h = a.total_hours();
+            (
+                LifeSimHudState::tab_title(3).to_string(),
+                format!(
+                    "Actor {}/{}: {} ({:.2}m)  |  {:?}  |  Prop: {:?}  |  {:.2} m/s",
+                    ins.actor_index + 1,
+                    ins.actor_count,
+                    ins.display_name,
+                    ins.height_m,
+                    ins.posture,
+                    ins.held_prop,
+                    ins.move_speed_mps
+                ),
+                format!(
+                    "ATUS 24h ({:.2}h): Sleep {:.1}h | Work {:.1}h | Food {:.1}h | Chores {:.1}h | Leisure {:.1}h | Care {:.1}h",
+                    total_h,
+                    a.sleep,
+                    a.paid_work_and_commute,
+                    a.food_prep_and_eating,
+                    a.household_chores_care,
+                    a.leisure_and_social,
+                    a.personal_care_other
+                ),
+                ins.desiring.conatus_01,
+                Color::srgb(0.28, 0.78, 0.96),
+                format!(
+                    "Desiring: {} ({:.0}% Conatus)  |  Income: ${:.0}/yr  |  Dining Out: {:.0}%",
+                    ins.desiring.chosen_id,
+                    ins.desiring.conatus_01 * 100.0,
+                    ins.annual_income_usd,
+                    ins.food_away_pct * 100.0
+                ),
+                format!(
+                    "Footwear: {} ({:.0}mm)  |  Role: {}  |  Follow [F8]: {}",
+                    ins.footwear.label,
+                    ins.footwear.heel_height_mm,
+                    ins.employment_label,
+                    if follow.active { "ACTIVE" } else { "OFF" }
+                ),
+                String::new(),
+                format!(
+                    "World ({:.1}, {:.1}, {:.1})  |  VOR Gaze {:+.1} deg  |  v13 Bollo + c_foot_bank",
+                    ins.world_pos.x, ins.world_pos.y, ins.world_pos.z, ins.vor_gaze_deg
+                ),
+            )
+        }
+        _ => {
+            let gs = &state.gameplay_snap;
+            let debt_str = if gs.mortgage_principal_usd > 0.01 {
+                format!(
+                    "Debt ${:.0}/Eq ${:.0}",
+                    gs.mortgage_principal_usd, gs.housing_equity_usd
                 )
-            }
-            _ => {
-                let fallback = compute_live_resident_anatomy(
-                    "resident_42",
-                    0,
-                    1,
-                    ActorArchetype::ClaireParisian,
-                    ActorPosture::WalkNatural,
-                    ActorHeldProp::WovenMarketTote,
-                    1.12,
-                    1.0,
-                    Vec3::ZERO,
-                );
-                let ins = state.inspected.as_ref().unwrap_or(&fallback);
-                let a = ins.atus;
-                let total_h = a.total_hours();
-                (
-                    LifeSimHudState::tab_title(3).to_string(),
-                    format!(
-                        "Actor {}/{}: {} ({:.2}m)  |  {:?}  |  Prop: {:?}  |  {:.2} m/s",
-                        ins.actor_index + 1,
-                        ins.actor_count,
-                        ins.display_name,
-                        ins.height_m,
-                        ins.posture,
-                        ins.held_prop,
-                        ins.move_speed_mps
-                    ),
-                    format!(
-                        "ATUS 24h ({:.2}h): Sleep {:.1}h | Work {:.1}h | Food {:.1}h | Chores {:.1}h | Leisure {:.1}h | Care {:.1}h",
-                        total_h,
-                        a.sleep,
-                        a.paid_work_and_commute,
-                        a.food_prep_and_eating,
-                        a.household_chores_care,
-                        a.leisure_and_social,
-                        a.personal_care_other
-                    ),
-                    ins.desiring.conatus_01,
-                    Color::srgb(0.28, 0.78, 0.96),
-                    format!(
-                        "Desiring: {} ({:.0}% Conatus)  |  Income: ${:.0}/yr  |  Dining Out: {:.0}%",
-                        ins.desiring.chosen_id,
-                        ins.desiring.conatus_01 * 100.0,
-                        ins.annual_income_usd,
-                        ins.food_away_pct * 100.0
-                    ),
-                    format!(
-                        "Footwear: {} ({:.0}mm)  |  Role: {}  |  Follow [F8]: {}",
-                        ins.footwear.label,
-                        ins.footwear.heel_height_mm,
-                        ins.employment_label,
-                        if follow.active { "ACTIVE" } else { "OFF" }
-                    ),
-                    format!(
-                        "World ({:.1}, {:.1}, {:.1})  |  VOR Gaze {:+.1} deg  |  v13 Bollo + c_foot_bank",
-                        ins.world_pos.x,
-                        ins.world_pos.y,
-                        ins.world_pos.z,
-                        ins.vor_gaze_deg
-                    ),
+            } else if gs.housing_arrears_usd > 0.01 {
+                format!("Arrears ${:.0}", gs.housing_arrears_usd)
+            } else {
+                gs.housing_standing.to_string()
+            };
+            let agency_fill = ((f32::from(gs.career_rank) * 0.18)
+                + (gs.completed_commissions as f32 * 0.12)
+                + (gs.quests_completed as f32 * 0.14)
+                + (gs.meals_shared as f32 * 0.10)
+                + (gs.trades_executed as f32 * 0.06)
+                + 0.22)
+                .clamp(0.18, 1.0);
+            let board_str = if gs.quests_total > 0 {
+                format!("{}/{} Board", gs.quests_active, gs.quests_total)
+            } else {
+                format!("{} Tpl/6 Dom", QUEST_TEMPLATE_CATALOG.len())
+            };
+            let dlg_line = if gs.dialogue_turn > 0 {
+                format!(
+                    "Talk: {} [{} T{}/5, {} prov] - {}",
+                    gs.dialogue_npc,
+                    gs.dialogue_stage,
+                    gs.dialogue_turn,
+                    gs.dialogue_provenance_count,
+                    gs.dialogue_snippet
                 )
-            }
-        };
+            } else {
+                format!(
+                    "Talk: {} [{} | {} mem] - {}",
+                    gs.dialogue_npc,
+                    gs.dialogue_stage,
+                    gs.dialogue_memories_count,
+                    gs.dialogue_snippet
+                )
+            };
+            (
+                LifeSimHudState::tab_title(4).to_string(),
+                format!(
+                    "${:.2} | Rep {:+} | Wk {} | {} ({}, {}) | {}",
+                    gs.cash_usd,
+                    gs.reputation,
+                    gs.current_week,
+                    gs.housing_tier,
+                    gs.housing_tenure,
+                    debt_str,
+                    gs.mode_badge
+                ),
+                format!(
+                    "Career: {} (${:.0}/wk) | Quests: {} Done ({}) | {} Trades | {} Meals",
+                    gs.career_tier,
+                    gs.career_weekly_stipend_usd,
+                    gs.quests_completed,
+                    board_str,
+                    gs.trades_executed,
+                    gs.meals_cooked
+                ),
+                agency_fill,
+                if gs.supply_shock_active {
+                    Color::srgb(0.95, 0.42, 0.34)
+                } else {
+                    Color::srgb(0.24, 0.86, 0.56)
+                },
+                format!(
+                    "Quest: {} | Hazard: {} (Aid T{})",
+                    gs.active_quest_label, gs.active_hazard, gs.mutual_aid_tier
+                ),
+                dlg_line,
+                format!(
+                    "Acoustics3D: {} RT60 {:.2}s/{:.2}s Occl {:.1}dB ({}w) | SLM: {} | R70 {:.1}%",
+                    gs.acoustics_room_label,
+                    gs.acoustics_rt60_sabine_s,
+                    gs.acoustics_rt60_eyring_s,
+                    gs.acoustics_occlusion_db,
+                    gs.acoustics_wall_hits,
+                    gs.slm_director_status,
+                    gs.completion_net_pct
+                ),
+                "Keys: [V] ISO/ArchViz | [F9] Cook | [F10] Shock | [F11] Trade | [F12] Q-004 Cycle"
+                    .to_string(),
+            )
+        }
+    };
 
-    for (slot, mut txt) in &mut text_q {
+    for (slot, mut txt, mut node) in &mut text_q {
         let next = match slot {
             LifeHudText::TabHeader => &header,
             LifeHudText::PrimaryMetrics => &primary,
             LifeHudText::GaugeLabel => &gauge_lbl,
             LifeHudText::DetailLineA => &det_a,
             LifeHudText::DetailLineB => &det_b,
+            LifeHudText::DetailLineC => &det_c,
             LifeHudText::FooterBadge => &footer,
         };
+        if matches!(slot, LifeHudText::DetailLineC) {
+            node.display = if next.is_empty() {
+                Display::None
+            } else {
+                Display::Flex
+            };
+        }
         if txt.0 != *next {
             txt.0.clone_from(next);
         }
@@ -1188,7 +1943,11 @@ mod tests {
             "bear_hotline_carmy",
             0,
             4,
-            ActorArchetype::MarcusEngineer,
+            ResidentDNA::from_stable_id(
+                101,
+                34,
+                sandbox_world::inhabitants::Temperament::Industrious,
+            ),
             ActorPosture::WorkTending,
             ActorHeldProp::CastIronSkillet,
             0.0,
@@ -1199,7 +1958,7 @@ mod tests {
             "resident_17",
             2,
             36,
-            ActorArchetype::ClaireParisian,
+            ResidentDNA::from_stable_id(17, 29, sandbox_world::inhabitants::Temperament::Steady),
             ActorPosture::WalkNatural,
             ActorHeldProp::WovenMarketTote,
             1.15,
@@ -1243,13 +2002,12 @@ mod tests {
 
         let (eye_out, tgt_out) = follow_cam_target_pose(Vec3::new(8.0, 0.2, 8.0), 0.4, false, 3.0);
         assert!((eye_out.distance(tgt_out) - 3.0).abs() < 1.2);
-        let (eye_in, tgt_in) = follow_cam_target_pose(
-            Vec3::new(-0.8, 0.0, -2.5),
-            std::f32::consts::PI,
-            true,
-            1.5,
+        let (eye_in, tgt_in) =
+            follow_cam_target_pose(Vec3::new(-0.8, 0.0, -2.5), std::f32::consts::PI, true, 1.5);
+        assert!(
+            eye_in.z > -2.5,
+            "indoor over-shoulder follow cam must stay clear of north wall"
         );
-        assert!(eye_in.z > -2.5, "indoor over-shoulder follow cam must stay clear of north wall");
         assert!(tgt_in.y > 1.0);
 
         // `v46`: Verify live Tab 1/4 `modular_variants_v9c.json` clause trace fires real `V9_S*` clauses!
@@ -1262,11 +2020,73 @@ mod tests {
         assert_eq!(trace.hard_axioms, 15);
         assert_eq!(trace.soft_clauses, 24);
         assert_eq!(trace.violated_count, 0);
-        assert!(trace.soft_energy_ml > 0, "formal wear + live music patio must score positive v9c energy");
+        assert!(
+            trace.soft_energy_ml > 0,
+            "formal wear + live music patio must score positive v9c energy"
+        );
         assert!(
             trace.top_clause_id.starts_with("V9_S"),
             "expected live V9_S* overlay clause hit, got {}",
             trace.top_clause_id
         );
+    }
+
+    #[test]
+    fn v49_q004_f12_cycle_snapshots_housing_career_quests_and_dialogue_cleanly() {
+        let mut world = sandbox_world::Sandbox::new(42);
+        world.populate_regional_living_world(32);
+        let mut state = LifeSimHudState::new(true, 4);
+
+        // Press [F12] 4 times to exercise 54-quest board, quest accept/complete,
+        // housing/mortgage & career settlement, and multi-turn provenanced NPC dialogue.
+        for _ in 0..4 {
+            cycle_q004_quest_career_dialogue(&mut world, &mut state);
+            let LifeSimHudState {
+                gameplay_snap,
+                active_dialogue,
+                ..
+            } = &mut state;
+            let _ = snapshot_q004_gameplay_hud(
+                &world,
+                "ISO (PZ)",
+                active_dialogue.as_ref(),
+                gameplay_snap,
+            );
+        }
+
+        let gs = &state.gameplay_snap;
+        assert!(
+            gs.quests_total >= 50,
+            "expected 50+ quest board populated, got {}",
+            gs.quests_total
+        );
+        assert!(
+            gs.quests_completed >= 1 || gs.quests_active >= 1,
+            "expected active or completed Q-004 quest after F12 cycle"
+        );
+        assert!(
+            gs.dialogue_turn >= 2 || gs.dialogue_memories_count >= 1,
+            "expected live multi-turn NPC dialogue progression (turn={}, mem={})",
+            gs.dialogue_turn,
+            gs.dialogue_memories_count
+        );
+        assert_eq!(
+            world.economy().accounts.sum_all_balances(),
+            world.economy().accounts.total_cents_issued,
+            "Q-004 F12 cycle must preserve exact integer-cent conservation"
+        );
+        assert!(
+            world.economy().spoilage.check_item_conservation().is_ok(),
+            "Q-004 F12 cycle must preserve exact item conservation"
+        );
+        assert_eq!(
+            state.slm_director.system1_stalls, 0,
+            "DualGpuSlmDirector must sustain 0 System-1 stalls"
+        );
+        assert!(
+            state.slm_director.total_requests_enqueued >= 1,
+            "expected F12 cycle to exercise DualGpuSlmDirector"
+        );
+        assert!(gs.slm_director_status.contains("Stalls 0"));
     }
 }

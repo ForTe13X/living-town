@@ -1,5 +1,6 @@
 //! Uses shared by generated room fixtures, independent of building shell and storey.
 pub mod activity;
+pub mod affordance;
 pub mod civic_wall;
 pub mod domestic;
 pub mod dressing;
@@ -13,6 +14,11 @@ pub mod service_landing;
 pub mod upper_home;
 pub mod wall_groups;
 use crate::{PropRole, RoomKind, regional::ShopGoods};
+pub use affordance::{
+    FurnAffordanceSDF, FurnKind, FurnPrimitive, MAX_FURN_OBSTACLES, SlideRail,
+    affordance_for_activity_role, affordance_for_domestic_role, affordance_for_prop_slot,
+    affordance_for_transit_seat,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StockSurface {

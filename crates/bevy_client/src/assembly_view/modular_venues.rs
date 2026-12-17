@@ -440,7 +440,8 @@ impl Pen<'_> {
                 Vec3::new(r * sx, h * sy, r * sx * 0.92),
                 Quat::from_rotation_y(yaw),
                 c,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
     }
 
@@ -2448,7 +2449,8 @@ fn build_cutaway_interior(
                     Vec3::new(1.65, 0.06, 1.72),
                     Quat::from_rotation_z(0.38),
                     iron,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
                 p.rect(3.55, 3.63, 0.46, 1.92, 7.65, 7.73, glow);
                 p.rect(3.48, 3.70, 1.90, 2.04, 7.58, 7.80, marble);
             }

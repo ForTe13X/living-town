@@ -371,8 +371,7 @@ pub(super) fn assemble(
                 1 => ("kits/models/living128-top-reading.glb", 1.05),
                 _ => ("kits/models/living128-top-greenery.glb", 0.90),
             };
-            let ay =
-                crate::scene_kit::fixture_catalog::grounded_prop_y(style.size[1], accent);
+            let ay = crate::scene_kit::fixture_catalog::grounded_prop_y(style.size[1], accent);
             out.interior_imports.push(ImportedFixture {
                 path: accent,
                 pose: Transform::from_translation(
@@ -739,7 +738,13 @@ fn facade_face(base: Vec3, side: usize) -> FacadeFace {
 }
 
 fn architecture_box(batch: &mut Batch, face: &FacadeFace, at: Vec3, size: Vec3, tint: Tint) {
-    batch.surface_oriented_box(face.base + face.rotation * at, size, face.rotation, tint, Surface::ResidentialLimestone);
+    batch.surface_oriented_box(
+        face.base + face.rotation * at,
+        size,
+        face.rotation,
+        tint,
+        Surface::ResidentialLimestone,
+    );
 }
 
 fn facade_wall(
@@ -973,7 +978,8 @@ pub(super) fn washroom_fixture(
             Vec3::new(width, height, depth),
             rotation,
             tint,
-         Surface::ResidentialLimestone,);
+            Surface::ResidentialLimestone,
+        );
     };
     if placement.role == Role::Counter {
         piece(0.0, 0.33, 0.0, 0.18, 0.66, 0.22, enamel);
@@ -1013,7 +1019,8 @@ fn planting(batch: &mut Batch, base: Vec3, palette: &Palette, lod: Lod, seed: u6
         base + Vec3::Y * 0.06,
         Vec3::new(0.89, 0.12, 0.89),
         palette.coping,
-     Surface::ResidentialLimestone,);
+        Surface::ResidentialLimestone,
+    );
     batch.horizontal(base + Vec3::Y * 0.123, Vec2::splat(0.77), palette.mulch);
     batch.tapered(
         base + Vec3::Y * 0.12,
@@ -1051,7 +1058,8 @@ fn planting_border(
                 1.0 - 0.915 * normal.z.abs(),
             ),
             shade(palette.coping, 0.82),
-         Surface::ResidentialLimestone,);
+            Surface::ResidentialLimestone,
+        );
     }
 }
 
@@ -1106,7 +1114,13 @@ fn book_stack(
     let rot = placement.rotation;
     let base = placement.origin;
     let mut piece = |offset: Vec3, dim: Vec3, tint| {
-        batch.surface_oriented_box(base + rot * (offset * size), dim * size, rot, tint, Surface::ResidentialLimestone);
+        batch.surface_oriented_box(
+            base + rot * (offset * size),
+            dim * size,
+            rot,
+            tint,
+            Surface::ResidentialLimestone,
+        );
     };
     for end in [-0.46, 0.46] {
         piece(Vec3::new(end, 0.44, 0.0), Vec3::new(0.08, 0.88, 1.0), trim);
@@ -1151,7 +1165,8 @@ fn open_book(batch: &mut Batch, placement: ModelPlacement, size: [f32; 3], palet
             Vec3::new(0.116, 0.030, 0.17),
             rotation * Quat::from_rotation_z(-half * 0.14),
             palette.letters,
-         Surface::ResidentialLimestone,);
+            Surface::ResidentialLimestone,
+        );
     }
 }
 

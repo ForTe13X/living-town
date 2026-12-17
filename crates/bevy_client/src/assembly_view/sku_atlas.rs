@@ -104,7 +104,12 @@ impl SkuAtlasBatch {
     fn header_uv(atlas_slot: u8) -> (f32, f32, f32, f32) {
         let (u0, v0, u1, v1) = Self::cell_uv(atlas_slot);
         let h = v1 - v0;
-        (u0 + (u1 - u0) * 0.08, v0 + h * 0.03, u0 + (u1 - u0) * 0.20, v0 + h * 0.11)
+        (
+            u0 + (u1 - u0) * 0.08,
+            v0 + h * 0.03,
+            u0 + (u1 - u0) * 0.20,
+            v0 + h * 0.11,
+        )
     }
 
     /// Push one SKU facing into the batch (grounded cleanly on `base_center.y`).
@@ -323,8 +328,11 @@ impl SkuAtlasBatch {
             let idx = self.positions.len() as u32;
             let (tu0, tv0, tu1, tv1) = trim_uv;
             let tc = [(tu0 + tu1) * 0.5, (tv0 + tv1) * 0.5];
-            self.positions
-                .push(Self::xform(item.base_center, item.yaw, Vec3::new(0.0, h, 0.0)));
+            self.positions.push(Self::xform(
+                item.base_center,
+                item.yaw,
+                Vec3::new(0.0, h, 0.0),
+            ));
             self.normals.push([0.0, 1.0, 0.0]);
             self.uvs.push(tc);
             for s in 0..segs {
@@ -340,7 +348,8 @@ impl SkuAtlasBatch {
             }
             for s in 0..segs as u32 {
                 let next = 1 + ((s + 1) % segs as u32);
-                self.indices.extend_from_slice(&[idx, idx + 1 + s, idx + next]);
+                self.indices
+                    .extend_from_slice(&[idx, idx + 1 + s, idx + next]);
             }
         } else {
             // Flat tin/can lid
@@ -367,7 +376,8 @@ impl SkuAtlasBatch {
             }
             for s in 0..segs as u32 {
                 let next = 1 + ((s + 1) % segs as u32);
-                self.indices.extend_from_slice(&[idx, idx + 1 + s, idx + next]);
+                self.indices
+                    .extend_from_slice(&[idx, idx + 1 + s, idx + next]);
             }
         }
     }

@@ -8,8 +8,8 @@ use worldgen::{
 };
 
 use super::{
-    Batch, BuildingPlan, FRAC_PI_2, FacadeFace, Lod, Point, Quat, SIDES, Style, Surface, Tint, Vec2, Vec3,
-    color, exterior_faces, mix_color, visual_sample,
+    Batch, BuildingPlan, FRAC_PI_2, FacadeFace, Lod, Point, Quat, SIDES, Style, Surface, Tint,
+    Vec2, Vec3, color, exterior_faces, mix_color, visual_sample,
 };
 
 /// Dress the walls behind the occupied room; keep the foreground cutaway low.
@@ -60,7 +60,8 @@ pub(super) fn flat_room(
                     Vec3::new(w, h, d),
                     turn,
                     t,
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
             };
             panel(0., 0.98, 0., 1.005, 1.96, 0.10, plaster);
             panel(0., 0.10, 0.063, 1.003, 0.2, 0.054, timber);
@@ -86,7 +87,13 @@ pub(super) fn flat_room(
         let c = super::ground(s.point) + translation;
         let turn = Quat::from_rotation_y(-FRAC_PI_2 * f32::from(s.facing));
         let mut part = |x, y, z, w, h, d, t| {
-            mesh.surface_oriented_box(c + turn * Vec3::new(x, y, z), Vec3::new(w, h, d), turn, t, Surface::Concrete)
+            mesh.surface_oriented_box(
+                c + turn * Vec3::new(x, y, z),
+                Vec3::new(w, h, d),
+                turn,
+                t,
+                Surface::Concrete,
+            )
         };
         part(0., 0.018, 0.29, 1.40, 0.025, 1.85, cloth);
         for z in [0.92, 1.03] {
@@ -144,7 +151,8 @@ pub(super) fn gallery_leaf(
                 Vec3::new(w, height, depth),
                 turn,
                 tint,
-             Surface::Concrete,)
+                Surface::Concrete,
+            )
         };
     for x in [-0.464, 0.464] {
         plank(
@@ -193,7 +201,8 @@ pub(super) fn gallery_plaque(mesh: &mut Batch, base: Vec3, side: usize, h: f32, 
         Vec3::new(0.34, 0.19, 0.035),
         turn,
         color([0.78, 0.64, 0.38], 1.1),
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     for i in 0..=usize::from(second) {
         let x = if second { (i as f32 - 0.5) * 0.092 } else { 0. };
         mesh.surface_oriented_box(
@@ -201,7 +210,8 @@ pub(super) fn gallery_plaque(mesh: &mut Batch, base: Vec3, side: usize, h: f32, 
             Vec3::new(0.032, 0.12, 0.014),
             turn,
             color([0.17, 0.21, 0.19], 0.9),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
 }
 
@@ -518,20 +528,23 @@ impl ResidentPortal {
             Vec3::new(0.98, 0.10, 0.48),
             rotation,
             self.canopy,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         batch.surface_oriented_box(
             center(0.0, y - 0.045, -0.968),
             Vec3::new(1.0, 0.073, 0.04),
             rotation,
             self.trim,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         if lod != Lod::Far {
             batch.surface_oriented_box(
                 center(0.0, y - 0.151, -0.66),
                 Vec3::new(0.13, 0.15, 0.13),
                 rotation,
                 self.lamp,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
     }
 
@@ -542,7 +555,8 @@ impl ResidentPortal {
             Vec3::new(0.93, 0.036, 0.70),
             rotation,
             self.trim,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
 }
 

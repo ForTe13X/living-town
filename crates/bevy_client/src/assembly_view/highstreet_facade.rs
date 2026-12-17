@@ -96,7 +96,8 @@ pub(super) fn compact_lobby_entry(
         Vec3::new(1., height - HEAD, 0.432),
         face.rotation,
         backing,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
 
     let detail = exterior;
     let cream = color([0.88, 0.83, 0.71], 1.0);
@@ -154,7 +155,8 @@ pub(super) fn compact_lobby_entry(
             size,
             face.rotation,
             tint,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     };
     let enamel = color([0.14, 0.25, 0.23], 1.0);
     let plate = Vec3::new(0., 2.245, -0.521);

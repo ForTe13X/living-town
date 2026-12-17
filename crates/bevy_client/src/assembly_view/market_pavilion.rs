@@ -159,30 +159,39 @@ fn market_facing(point: Point, center: Point) -> Quat {
 fn post(mesh: &mut Batch, at: Vec3, lod: Lod) {
     let dark = color(FRAME, 0.74);
     let base = color([0.58, 0.54, 0.44], 0.94);
-    mesh.surface_box(at + Vec3::Y * 0.20, Vec3::new(0.47, 0.40, 0.47), base, Surface::Concrete);
+    mesh.surface_box(
+        at + Vec3::Y * 0.20,
+        Vec3::new(0.47, 0.40, 0.47),
+        base,
+        Surface::Concrete,
+    );
     mesh.surface_box(
         at + Vec3::Y * 0.40,
         Vec3::new(0.51, 0.075, 0.51),
         color([0.73, 0.70, 0.58], 0.95),
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     mesh.surface_box(
         at + Vec3::Y * ((EAVE + 0.40) * 0.5),
         Vec3::new(0.192, EAVE - 0.40, 0.192),
         dark,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     if lod != Lod::Far {
         mesh.surface_box(
             at + Vec3::Y * 0.47,
             Vec3::new(0.28, 0.045, 0.28),
             color(FRAME, 1.30),
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         for x in [-0.111, 0.111] {
             for z in [-0.111, 0.111] {
                 mesh.surface_box(
                     at + Vec3::new(x, 0.50, z),
                     Vec3::splat(0.035),
                     color(TRIM, 0.80),
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
             }
         }
     }
@@ -196,7 +205,8 @@ fn side_table(mesh: &mut Batch, at: Vec3, turn: Quat, tone: [f32; 3], tray: bool
             Vec3::from_array(size),
             turn,
             color(rgb, shade),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     };
     piece([0., 0.725, 0.], [0.98, 0.08, 0.64], wood, 1.0);
     piece([0., 0.60, -0.278], [0.96, 0.18, 0.07], tone, 0.94);
@@ -220,7 +230,8 @@ fn side_table(mesh: &mut Batch, at: Vec3, turn: Quat, tone: [f32; 3], tray: bool
         Vec3::new(2. * x, 0.035, 2. * z),
         turn,
         inside,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     for side in [-1., 1.] {
         for (offset, size) in [
             (
@@ -232,7 +243,13 @@ fn side_table(mesh: &mut Batch, at: Vec3, turn: Quat, tone: [f32; 3], tray: bool
                 Vec3::new(x * 2., 0.12, 0.035),
             ),
         ] {
-            mesh.surface_oriented_box(at + turn * offset, size, turn, color(wood, 0.99), Surface::Oak);
+            mesh.surface_oriented_box(
+                at + turn * offset,
+                size,
+                turn,
+                color(wood, 0.99),
+                Surface::Oak,
+            );
         }
     }
 }
@@ -272,12 +289,14 @@ fn roof(site: &MarketPavilion, origin: Point, mesh: &mut Batch, lod: Lod, use_sh
             at(0., EAVE - 0.06, end * z),
             Vec3::new(2. * x, 0.16, 0.19),
             frame,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         mesh.surface_box(
             at(0., EAVE - 0.205, end * (z - 0.50)),
             Vec3::new(2. * x - 0.75, 0.26, 0.17),
             frame,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         if lod != Lod::Far {
             for fraction in [0.32, 0.67] {
                 mesh.surface_box(
@@ -288,13 +307,15 @@ fn roof(site: &MarketPavilion, origin: Point, mesh: &mut Batch, lod: Lod, use_sh
                     ),
                     Vec3::new(2. * x - 0.30, 0.10, 0.096),
                     frame,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
             }
             mesh.surface_box(
                 at(0., EAVE - 0.01, end * (z + 0.10)),
                 Vec3::new(2. * x, 0.092, 0.15),
                 color(TRIM, 0.92),
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
     }
     for &post in &site.posts {
@@ -306,7 +327,8 @@ fn roof(site: &MarketPavilion, origin: Point, mesh: &mut Batch, lod: Lod, use_sh
             at(u, EAVE - 0.20, 0.),
             Vec3::new(0.138, 0.17, 2. * z - 0.82),
             frame,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         for end in [-1., 1.] {
             bar(
                 mesh,
@@ -324,12 +346,18 @@ fn roof(site: &MarketPavilion, origin: Point, mesh: &mut Batch, lod: Lod, use_sh
                     frame,
                 );
                 let fixture = at(u, EAVE - 0.33, end * z * 0.44);
-                mesh.surface_box(fixture, Vec3::new(0.23, 0.10, 0.96), color(FRAME, 0.66), Surface::Sheet);
+                mesh.surface_box(
+                    fixture,
+                    Vec3::new(0.23, 0.10, 0.96),
+                    color(FRAME, 0.66),
+                    Surface::Sheet,
+                );
                 mesh.surface_box(
                     fixture - Vec3::Y * 0.055,
                     Vec3::new(0.17, 0.022, 0.87),
                     color([0.94, 0.87, 0.70], 1.),
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
             }
         }
     }
@@ -338,7 +366,8 @@ fn roof(site: &MarketPavilion, origin: Point, mesh: &mut Batch, lod: Lod, use_sh
             at(0., peak + 0.027, 0.),
             Vec3::new(2. * x, 0.055, 0.20),
             color(TRIM, 1.03),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
     for end in [-1., 1.] {
         let turn = Quat::from_rotation_y(-end * FRAC_PI_2);
@@ -346,7 +375,13 @@ fn roof(site: &MarketPavilion, origin: Point, mesh: &mut Batch, lod: Lod, use_sh
             base: at(end * (x - 0.42), EAVE - 0.47, 0.),
             rotation: turn,
         };
-        mesh.surface_oriented_box(face.base, Vec3::new(1.96, 0.56, 0.10), turn, frame, Surface::Sheet);
+        mesh.surface_oriented_box(
+            face.base,
+            Vec3::new(1.96, 0.56, 0.10),
+            turn,
+            frame,
+            Surface::Sheet,
+        );
         if lod != Lod::Far {
             face.panel(
                 mesh,
@@ -373,7 +408,8 @@ fn bar(mesh: &mut Batch, a: Vec3, b: Vec3, gauge: f32, tint: Tint) {
         Vec3::new(gauge, axis.length(), gauge),
         Quat::from_rotation_arc(Vec3::Y, axis.normalize()),
         tint,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
 }
 
 #[derive(Component, Clone, Copy)]

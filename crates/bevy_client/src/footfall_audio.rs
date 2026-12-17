@@ -1,6 +1,10 @@
 //! Original action sounds. Both live playback and the movie use the same samples.
 use super::{Expedition, native_movie::MovieCapture};
 use bevy::prelude::*;
+use sandbox_world::acoustics_3d::{
+    self, AcousticMaterial, AcousticObvh, AcousticSourceInput, ListenerPose, SourceAcousticState,
+    Vec3 as AcVec3,
+};
 use sandbox_world::television::TelevisionChannel;
 use sandbox_world::{
     Sandbox, WorldSource,
@@ -154,10 +158,54 @@ pub(crate) fn household_step(
     )
 }
 
-#[path = "upright_audio.rs"]
-mod upright;
+#[rustfmt::skip]
+mod upright_host {
+    pub(super) const RATE: u32 = 24_000;
+    pub(super) fn impact(
+        out: &mut [i32],
+        start: usize,
+        length: usize,
+        frequency: u32,
+        gain: i32,
+        grit: i32,
+    ) {
+        super::impact_at_rate(out, start, length, frequency, gain, grit, RATE);
+    }
+    #[path = "../../upright_audio.rs"]
+    mod upright;
+    pub(super) fn note_samples(note: u8, gain: u8) -> Vec<i16> {
+        upright::note_samples(note, gain)
+    }
+}
 
-pub(crate) const RATE: u32 = 24_000;
+pub(crate) const RATE: u32 = 48_000;
+const RATE_SCALE: usize = (RATE / 24_000) as usize;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SpatialSound {
+    pub(crate) sound: Sound,
+    pub(crate) world_pos: [f32; 3],
+    pub(crate) pan_hint: f32,
+    pub(crate) intensity: f32,
+    pub(crate) gain_l: f32,
+    pub(crate) gain_r: f32,
+}
+
+/// Computes `(pan_hint, attenuation, gain_l, gain_r)` from world positions and listener right axis.
+pub(crate) fn spatial_pan_gains(
+    source_pos: Vec3,
+    listener_pos: Vec3,
+    listener_right: Vec3,
+) -> (f32, f32, f32, f32) {
+    let delta = source_pos - listener_pos;
+    let dist = delta.length() + 0.65;
+    let right_xz = Vec3::new(listener_right.x, 0.0, listener_right.z).normalize_or(Vec3::X);
+    let pan = ((delta.x * right_xz.x + delta.z * right_xz.z) / (dist + 0.5)).clamp(-0.88, 0.88);
+    let att = (2.2 / (dist * 0.85 + 0.6)).min(1.0);
+    let gl = att * (0.5 * (1.0 - pan)).sqrt();
+    let gr = att * (0.5 * (1.0 + pan)).sqrt();
+    (pan, att, gl, gr)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Cue {
@@ -410,13 +458,17 @@ impl Sound {
 }
 // These 17, 41 and 66 ms first reflections are an original room treatment.
 // The raw impact and its onset are retained even at full enclosure.
+pub(crate) const REFLECTION_17MS_SAMPLES: usize = (RATE as usize * 17) / 1000;
+pub(crate) const REFLECTION_41MS_SAMPLES: usize = (RATE as usize * 41) / 1000;
+pub(crate) const REFLECTION_66MS_SAMPLES: usize = (RATE as usize * 66) / 1000;
+
 fn early_reflections(dry: &[i16], bin: u8) -> Vec<i16> {
-    let mut mix = vec![0i32; dry.len() + 1584];
+    let mut mix = vec![0i32; dry.len() + REFLECTION_66MS_SAMPLES];
     for (delay, gain) in [
         (0, 256),
-        (408, 9 * i32::from(bin)),
-        (984, 5 * i32::from(bin)),
-        (1584, 3 * i32::from(bin)),
+        (REFLECTION_17MS_SAMPLES, 9 * i32::from(bin)),
+        (REFLECTION_41MS_SAMPLES, 5 * i32::from(bin)),
+        (REFLECTION_66MS_SAMPLES, 3 * i32::from(bin)),
     ] {
         for (target, sample) in mix[delay..].iter_mut().zip(dry) {
             *target += i32::from(*sample) * gain / 256;
@@ -429,20 +481,60 @@ fn early_reflections(dry: &[i16], bin: u8) -> Vec<i16> {
 
 // Each impact combines a damped contact resonance and filtered friction noise.
 // Integer envelopes keep replacement samples reproducible across game runs.
-fn impact(out: &mut [i32], start: usize, length: usize, frequency: u32, gain: i32, grit: i32) {
+fn impact_at_rate(
+    out: &mut [i32],
+    start: usize,
+    length: usize,
+    frequency: u32,
+    gain: i32,
+    grit: i32,
+    rate: u32,
+) {
+    if length == 0 {
+        return;
+    }
+    let attack_len = 36 * (rate / 24_000).max(1) as i32;
     let mut noise = frequency.wrapping_mul(2654435761);
     let mut smooth = 0;
     for (i, sample) in out.iter_mut().skip(start).take(length).enumerate() {
         noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
         smooth = (smooth * 3 + (noise >> 16) as i32 - 32768) / 4;
-        let phase = (i as u32 * frequency * 2 % RATE) as i32;
-        let triangle = ((phase - RATE as i32 / 2).abs() * 4 - RATE as i32) / 2;
+        let phase = (i as u32 * frequency * 2 % rate) as i32;
+        let triangle = ((phase - rate as i32 / 2).abs() * 4 - rate as i32) / 2;
         let env = ((length - i) * 256 / length) as i32;
-        let attack = (i as i32).min(36);
+        let attack = (i as i32).min(attack_len);
         let wave = (triangle * (100 - grit) + smooth * grit) / 100;
         *sample += ((i64::from(wave) * i64::from(gain * attack) * i64::from(env * env))
-            / (100 * 36 * 65536)) as i32;
+            / (100 * i64::from(attack_len) * 65536)) as i32;
     }
+}
+
+fn impact(out: &mut [i32], start: usize, length: usize, frequency: u32, gain: i32, grit: i32) {
+    impact_at_rate(
+        out,
+        start * RATE_SCALE,
+        length * RATE_SCALE,
+        frequency,
+        gain,
+        grit,
+        RATE,
+    );
+}
+
+fn upsample_2x(src: &[i16]) -> Vec<i16> {
+    if src.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(src.len() * 2);
+    for w in src.windows(2) {
+        out.push(w[0]);
+        out.push(((i32::from(w[0]) + i32::from(w[1])) / 2) as i16);
+    }
+    if let Some(&last) = src.last() {
+        out.push(last);
+        out.push(last / 2);
+    }
+    out
 }
 
 fn synthesize(cue: Cue) -> Vec<i16> {
@@ -450,68 +542,72 @@ fn synthesize(cue: Cue) -> Vec<i16> {
         return super::television::station_audio(station, gain);
     }
     if let Cue::UprightPiano { note, gain } = cue {
-        return upright::note_samples(note, gain);
+        let pcm_24k = upright_host::note_samples(note, gain);
+        return upsample_2x(&pcm_24k);
     }
     let mut out = vec![
         0;
-        if matches!(
-            cue,
-            Cue::AmbientRain { .. }
-                | Cue::AmbientDawnBirds
-                | Cue::AmbientWind
-                | Cue::AmbientNightCrickets
-        ) {
-            33_600
-        } else if matches!(cue, Cue::RailRoll | Cue::AirportShuttleRoll) {
-            32_000
-        } else if matches!(
-            cue,
-            Cue::ShowerSpray | Cue::ToiletFlush | Cue::CoffeeBrew | Cue::PanSizzle
-        ) {
-            24_000
-        } else if matches!(cue, Cue::LaundryDrive { .. }) {
-            21_600
-        } else if matches!(
-            cue,
-            Cue::LibraryPress | Cue::OilseedDrive | Cue::ConstructionDrive { .. }
-        ) {
-            25_200
-        } else if matches!(cue, Cue::RailDoor { .. } | Cue::MokaPour | Cue::BrushTeeth) {
-            16_000
-        } else if matches!(cue, Cue::LoadingShutter { .. } | Cue::ShuttleDoor { .. }) {
-            15000
-        } else if matches!(
-            cue,
-            Cue::ShelfToBag
-                | Cue::ShelfHandling
-                | Cue::Curtain { .. }
-                | Cue::AlarmChime
-                | Cue::TradeChime
-        ) {
-            11_200
-        } else if matches!(
-            cue,
-            Cue::Stretcher { .. }
-                | Cue::Stairs
-                | Cue::MetalStairs
-                | Cue::ClothRustle
-                | Cue::DialogueMurmur
-        ) {
-            9500
-        } else {
-            5200
-        }
+        RATE_SCALE
+            * if matches!(
+                cue,
+                Cue::AmbientRain { .. }
+                    | Cue::AmbientDawnBirds
+                    | Cue::AmbientWind
+                    | Cue::AmbientNightCrickets
+            ) {
+                33_600
+            } else if matches!(cue, Cue::RailRoll | Cue::AirportShuttleRoll) {
+                32_000
+            } else if matches!(
+                cue,
+                Cue::ShowerSpray | Cue::ToiletFlush | Cue::CoffeeBrew | Cue::PanSizzle
+            ) {
+                24_000
+            } else if matches!(cue, Cue::LaundryDrive { .. }) {
+                21_600
+            } else if matches!(
+                cue,
+                Cue::LibraryPress | Cue::OilseedDrive | Cue::ConstructionDrive { .. }
+            ) {
+                25_200
+            } else if matches!(cue, Cue::RailDoor { .. } | Cue::MokaPour | Cue::BrushTeeth) {
+                16_000
+            } else if matches!(cue, Cue::LoadingShutter { .. } | Cue::ShuttleDoor { .. }) {
+                15000
+            } else if matches!(
+                cue,
+                Cue::ShelfToBag
+                    | Cue::ShelfHandling
+                    | Cue::Curtain { .. }
+                    | Cue::AlarmChime
+                    | Cue::TradeChime
+            ) {
+                11_200
+            } else if matches!(
+                cue,
+                Cue::Stretcher { .. }
+                    | Cue::Stairs
+                    | Cue::MetalStairs
+                    | Cue::ClothRustle
+                    | Cue::DialogueMurmur
+            ) {
+                9500
+            } else {
+                5200
+            }
     ];
     match cue {
         Cue::ConstructionDrive { mixer } => {
             let length = out.len();
             let rise = if mixer { 34 } else { 56 };
             let mut phase = 0u32;
+            let ramp = 4_800 * RATE_SCALE;
+            let fade_len = 1_500 * RATE_SCALE;
             for (i, sample) in out.iter_mut().enumerate() {
-                phase = (phase + 25 + i.min(4_800) as u32 * rise / 4_800) % RATE;
+                phase = (phase + 25 + i.min(ramp) as u32 * rise / ramp as u32) % RATE;
                 let fundamental = (phase as i32 - RATE as i32 / 2).abs() / 11 - 545;
-                let fade = i.min((length - 1 - i) / 3).min(1_500) as i32;
-                *sample = fundamental * fade / 1_500;
+                let fade = i.min((length - 1 - i) / 3).min(fade_len) as i32;
+                *sample = fundamental * fade / fade_len as i32;
             }
             impact(&mut out, 0, 2_050, 167, 17, 45);
             for (at, pitch) in [(5_800, 77), (11_400, 66), (17_600, 73)] {
@@ -521,24 +617,31 @@ fn synthesize(cue: Cue) -> Vec<i16> {
         Cue::OilseedDrive => {
             let length = out.len();
             let mut shaft = 0u32;
+            let spin_lim = 6_200 * RATE_SCALE;
+            let fade_lim = 1_800 * RATE_SCALE;
             for (i, sample) in out.iter_mut().enumerate() {
-                let spinup = i.min(6_200) as u32;
-                shaft = (shaft + 27 + spinup * 43 / 6_200) % RATE;
+                let spinup = i.min(spin_lim) as u32;
+                shaft = (shaft + 27 + spinup * 43 / spin_lim as u32) % RATE;
                 let motor = (shaft as i32 - RATE as i32 / 2).abs() / 6 - 1000;
                 let ribs = ((shaft * 3 % RATE) as i32 - RATE as i32 / 2).abs() / 17 - 352;
-                let fade = i.min((length - 1 - i) / 2).min(1_800) as i32;
-                *sample = (motor + ribs) * fade / 1_800;
+                let fade = i.min((length - 1 - i) / 2).min(fade_lim) as i32;
+                *sample = (motor + ribs) * fade / fade_lim as i32;
             }
             impact(&mut out, 0, 1_640, 324, 18, 42);
             impact(&mut out, 6_120, 8_400, 74, 11, 81);
         }
         Cue::LibraryPress => {
-            for (index, sample) in out.iter_mut().enumerate().skip(900).take(21_500) {
-                let elapsed = index - 900;
-                let phase = (elapsed as u32 * 143 + (elapsed as u32 / 24) * 11) % RATE;
+            let skip_n = 900 * RATE_SCALE;
+            let take_n = 21_500 * RATE_SCALE;
+            let fade_lim = 950 * RATE_SCALE;
+            for (index, sample) in out.iter_mut().enumerate().skip(skip_n).take(take_n) {
+                let elapsed = index - skip_n;
+                let phase = (elapsed as u32 * 143
+                    + (elapsed as u32 / (24 * RATE_SCALE as u32)) * 11)
+                    % RATE;
                 let pulse = (phase as i32 - RATE as i32 / 2).abs() / 13 - 455;
-                let fade = elapsed.min(21_499 - elapsed).min(950) as i32;
-                *sample = pulse * fade / 950;
+                let fade = elapsed.min(take_n - 1 - elapsed).min(fade_lim) as i32;
+                *sample = pulse * fade / fade_lim as i32;
             }
             impact(&mut out, 0, 1_280, 531, 11, 27);
             impact(&mut out, 10_600, 3_400, 183, 12, 58);
@@ -550,14 +653,16 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             let mut airflow = 0_i32;
             let length = out.len();
             let target_hz = if dry { 92 } else { 62 };
+            let ramp = 5_400 * RATE_SCALE as u32;
+            let win_lim = 1_440 * RATE_SCALE;
             for (i, sample) in out.iter_mut().enumerate() {
                 noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 airflow = (11 * airflow + (noise >> 16) as i32 - 32_768) / 12;
-                phase = (phase + 32 + target_hz * (i as u32).min(5_400) / 5_400) % RATE;
+                phase = (phase + 32 + target_hz * (i as u32).min(ramp) / ramp) % RATE;
                 let motor = (phase as i32 - RATE as i32 / 2).abs() / 9 - 667;
                 let air = airflow / if dry { 14 } else { 29 };
-                let window = i.min(length - 1 - i).min(1_440) as i32;
-                *sample = (motor + air) * window / 1_440;
+                let window = i.min(length - 1 - i).min(win_lim) as i32;
+                *sample = (motor + air) * window / win_lim as i32;
             }
             impact(&mut out, 0, 1_680, 191, 25, 55);
             if !dry {
@@ -579,13 +684,14 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             let n = out.len();
             let mut noise = 0xc4e1_c5d7_u32;
             let mut low = 0_i32;
+            let fade_lim = 950 * RATE_SCALE;
             for (index, sample) in out.iter_mut().enumerate() {
                 noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
                 low = (15 * low + (noise >> 16) as i32 - 32768) / 16;
                 let phase = (index as u32 * 42 % RATE) as i32;
                 let traction = (phase - RATE as i32 / 2).abs() / 14 - 424;
-                let fade = index.min(n - 1 - index).min(950) as i32;
-                *sample = (traction + low / 13) * fade / 950;
+                let fade = index.min(n - 1 - index).min(fade_lim) as i32;
+                *sample = (traction + low / 13) * fade / fade_lim as i32;
             }
             for at in [2800, 5530, 15680, 18410, 27870, 30600] {
                 impact(&mut out, at, 1800, 96, 8, 58);
@@ -604,13 +710,14 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             let n = out.len();
             let mut seed = 0x4d05_89ec_u32;
             let mut tire = 0;
+            let fade_lim = 720 * RATE_SCALE;
             for (index, sample) in out.iter_mut().enumerate() {
                 seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
                 tire = (7 * tire + (seed >> 16) as i32 - 32768) / 8;
                 let crank = (index as u32 * 73 % RATE) as i32;
                 let motor = ((crank - RATE as i32 / 2).abs() - 6000) / 19;
-                let fade = index.min(n - 1 - index).min(720) as i32;
-                *sample = (motor + tire / 12) * fade / 720;
+                let fade = index.min(n - 1 - index).min(fade_lim) as i32;
+                *sample = (motor + tire / 12) * fade / fade_lim as i32;
             }
         }
         Cue::TelevisionOn | Cue::TelevisionOff | Cue::TelevisionTune => {
@@ -840,13 +947,15 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             // Crisp filtered skillet crackle + warm cast-iron hiss envelope.
             let mut rng = 0x51A2_7E11_u32;
             let len = out.len();
+            let fade_lim = 3_200 * RATE_SCALE;
             let mut prev = 0i32;
             for (i, s) in out.iter_mut().enumerate() {
                 rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let white = ((rng >> 16) as i32) - 32_768;
                 let hp = (white - prev) / 2;
                 prev = white;
-                let env = (i.min(len - 1 - i).min(3_200) as f32 / 3_200.0).clamp(0.0, 1.0);
+                let env =
+                    (i.min(len - 1 - i).min(fade_lim) as f32 / fade_lim as f32).clamp(0.0, 1.0);
                 let pop = if (rng & 0x1ff) == 0 { 2_200 } else { 0 };
                 *s = ((hp as f32 * 0.048 + pop as f32) * env) as i32;
             }
@@ -873,12 +982,14 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             let mut rng = 0x93C1_40B7_u32;
             let mut lp = 0i32;
             let len = out.len();
+            let fade_lim = 4_200 * RATE_SCALE;
             for (i, s) in out.iter_mut().enumerate() {
                 rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let white = ((rng >> 16) as i32) - 32_768;
                 lp = (lp * 3 + white) / 4;
                 let bp = (white - lp) / 2 + lp / 4;
-                let env = (i.min(len - 1 - i).min(4_200) as f32 / 4_200.0).clamp(0.0, 1.0);
+                let env =
+                    (i.min(len - 1 - i).min(fade_lim) as f32 / fade_lim as f32).clamp(0.0, 1.0);
                 *s = (bp as f32 * 0.082 * env) as i32;
             }
         }
@@ -888,11 +999,12 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             let mut rng = 0x47E3_2189_u32;
             let mut lp = 0i32;
             let len = out.len();
-            for (i, s) in out.iter_mut().enumerate().skip(1_400) {
+            let start = 1_400 * RATE_SCALE;
+            for (i, s) in out.iter_mut().enumerate().skip(start) {
                 rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let white = ((rng >> 16) as i32) - 32_768;
                 lp = (lp * 5 + white) / 6;
-                let t = (i - 1_400) as f32 / (len - 1_400) as f32;
+                let t = (i - start) as f32 / (len - start) as f32;
                 let env = (t * 4.0).min(1.0) * (1.0 - t).powf(0.75);
                 *s += (lp as f32 * 0.11 * env) as i32;
             }
@@ -950,9 +1062,14 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             // Subtle distant morning bird chirps under a gentle Hann bed.
             let len = out.len();
             for &(start, dur, f0, f1) in &[
-                (4_800usize, 2_800usize, 2_450.0_f32, 3_150.0_f32),
-                (9_600, 2_200, 2_900.0, 2_380.0),
-                (21_000, 3_000, 2_600.0, 3_350.0),
+                (
+                    4_800usize * RATE_SCALE,
+                    2_800usize * RATE_SCALE,
+                    2_450.0_f32,
+                    3_150.0_f32,
+                ),
+                (9_600 * RATE_SCALE, 2_200 * RATE_SCALE, 2_900.0, 2_380.0),
+                (21_000 * RATE_SCALE, 3_000 * RATE_SCALE, 2_600.0, 3_350.0),
             ] {
                 let mut ph = 0.0_f32;
                 for j in 0..dur.min(len.saturating_sub(start)) {
@@ -980,7 +1097,10 @@ fn synthesize(cue: Cue) -> Vec<i16> {
         Cue::AmbientNightCrickets => {
             // Subtle soft evening cricket pulses (4.1 kHz carrier modulated at 18 Hz).
             let len = out.len();
-            for &(start, dur) in &[(4_000usize, 8_000usize), (17_500, 9_500)] {
+            for &(start, dur) in &[
+                (4_000usize * RATE_SCALE, 8_000usize * RATE_SCALE),
+                (17_500 * RATE_SCALE, 9_500 * RATE_SCALE),
+            ] {
                 for j in 0..dur.min(len.saturating_sub(start)) {
                     let u = j as f32 / dur as f32;
                     let t = j as f32 / RATE as f32;
@@ -997,36 +1117,188 @@ fn synthesize(cue: Cue) -> Vec<i16> {
         .collect()
 }
 
-fn wave(samples: &[i16]) -> AudioSource {
-    let len = samples.len() as u32 * 2;
+fn wave_stereo(samples: &[i16]) -> AudioSource {
+    let channels: u16 = 2;
+    let byte_rate = RATE * u32::from(channels) * 2;
+    let block_align = channels * 2;
+    let len = samples.len() as u32 * u32::from(channels) * 2;
     let mut wav = Vec::with_capacity(44 + len as usize);
     wav.extend(b"RIFF");
     wav.extend((36 + len).to_le_bytes());
     wav.extend(b"WAVEfmt ");
     wav.extend(16_u32.to_le_bytes());
-    wav.extend([1, 0, 1, 0]);
+    wav.extend(1_u16.to_le_bytes());
+    wav.extend(channels.to_le_bytes());
     wav.extend(RATE.to_le_bytes());
-    wav.extend((RATE * 2).to_le_bytes());
-    wav.extend([2, 0, 16, 0]);
+    wav.extend(byte_rate.to_le_bytes());
+    wav.extend(block_align.to_le_bytes());
+    wav.extend(16_u16.to_le_bytes());
     wav.extend(b"data");
     wav.extend(len.to_le_bytes());
-    wav.extend(samples.iter().flat_map(|s| s.to_le_bytes()));
+    for &s in samples {
+        let bytes = s.to_le_bytes();
+        wav.extend(bytes);
+        wav.extend(bytes);
+    }
     AudioSource { bytes: wav.into() }
 }
 
-#[derive(Resource)]
+#[derive(Resource, Default)]
 pub(crate) struct Sounds(BTreeMap<Sound, Handle<AudioSource>>);
 
-pub(crate) fn setup(mut commands: Commands, mut assets: ResMut<Assets<AudioSource>>) {
-    commands.insert_resource(Sounds(
-        cues()
-            .flat_map(|cue| {
-                let max = if is_dry_only(cue) { 0 } else { 4 };
-                (0..=max).map(move |enclosure| Sound { cue, enclosure })
-            })
-            .map(|sound| (sound, assets.add(wave(sound.samples()))))
-            .collect(),
-    ));
+/// Live `v49` 3D positional room-acoustics evaluator bridging `sandbox_world::acoustics_3d`
+/// (Sabine/Eyring RT60, wall/doorway occlusion, and binaural ILD/ITD) into live Bevy audio
+/// playback, `MovieCapture` spatial mixing, and the Tab 5/5 Editorial HUD.
+#[derive(Resource)]
+pub struct LiveAcoustics3dState {
+    indoor_wood_room: AcousticObvh,
+    indoor_stone_hall: AcousticObvh,
+    outdoor_plaza: AcousticObvh,
+    pub active_room_label: String,
+    pub latest_state: SourceAcousticState,
+}
+
+impl Default for LiveAcoustics3dState {
+    fn default() -> Self {
+        let indoor_wood_room = acoustics_3d::build_interior_room_obvh(
+            [0.0, 0.0],
+            0.0,
+            5.5,
+            3.2,
+            5.0,
+            AcousticMaterial::Wood,
+            AcousticMaterial::Wood,
+            true,
+        );
+        let indoor_stone_hall = acoustics_3d::build_interior_room_obvh(
+            [0.0, 0.0],
+            0.0,
+            7.5,
+            4.4,
+            7.0,
+            AcousticMaterial::Stone,
+            AcousticMaterial::Stone,
+            true,
+        );
+        let outdoor_plaza = acoustics_3d::build_plaza_to_tavern_scene();
+        let init_pose =
+            ListenerPose::looking_along(AcVec3::new(-4.5, 1.55, 0.0), AcVec3::new(1.0, 0.0, 0.0));
+        let latest_state = outdoor_plaza.evaluate_source(
+            init_pose,
+            AcousticSourceInput {
+                source_id: 0,
+                position: AcVec3::new(-2.0, 1.4, 0.5),
+                gain: 1.0,
+            },
+        );
+        Self {
+            indoor_wood_room,
+            indoor_stone_hall,
+            outdoor_plaza,
+            active_room_label: "Outdoor Plaza".to_string(),
+            latest_state,
+        }
+    }
+}
+
+impl LiveAcoustics3dState {
+    /// Evaluate real `acoustics_3d` Sabine/Eyring RT60, occlusion, and binaural cues for an
+    /// active indoor or outdoor room and source offset relative to the listener.
+    pub fn evaluate_live_acoustics_for_cue(
+        &mut self,
+        indoors: bool,
+        stone_interior: bool,
+        listener_pos: Vec3,
+        listener_fwd: Vec3,
+        source_pos: Vec3,
+    ) -> SourceAcousticState {
+        let (obvh, label, base_listener) = match (indoors, stone_interior) {
+            (true, true) => (
+                &self.indoor_stone_hall,
+                "Stone Hall",
+                AcVec3::new(0.0, 1.55, 0.8),
+            ),
+            (true, false) => (
+                &self.indoor_wood_room,
+                "Timber Interior",
+                AcVec3::new(0.0, 1.55, 0.5),
+            ),
+            (false, _) => (
+                &self.outdoor_plaza,
+                "Outdoor Plaza",
+                AcVec3::new(-4.5, 1.55, 0.0),
+            ),
+        };
+        let rel = source_pos - listener_pos;
+        let src_ac = AcVec3::new(
+            base_listener.x + rel.x.clamp(-6.5, 6.5),
+            (base_listener.y + rel.y.clamp(-1.2, 2.2)).max(0.2),
+            base_listener.z + rel.z.clamp(-6.5, 6.5),
+        );
+        let fwd_ac = AcVec3::new(listener_fwd.x, listener_fwd.y, listener_fwd.z);
+        let pose = ListenerPose::looking_along(base_listener, fwd_ac);
+        let st = obvh.evaluate_source(
+            pose,
+            AcousticSourceInput {
+                source_id: 1,
+                position: src_ac,
+                gain: 1.0,
+            },
+        );
+        if self.active_room_label != label {
+            self.active_room_label = label.to_string();
+        }
+        self.latest_state = st;
+        st
+    }
+}
+
+/// Apply live `sandbox_world::acoustics_3d` room enclosure/reverb, occlusion attenuation, and
+/// binaural ILD cues onto a dispatched [`Sound`] without clipping or silencing dry UI/ambience.
+pub(crate) fn apply_acoustics_to_enclosure_and_gains(
+    base_sound: Sound,
+    state: &SourceAcousticState,
+    base_gl: f32,
+    base_gr: f32,
+    base_att: f32,
+) -> (Sound, f32, f32, f32, f32) {
+    let enclosure = if is_dry_only(base_sound.cue) {
+        0
+    } else {
+        let ac_bin =
+            ((state.enclosure_factor * 0.65 + state.reverb_wet_gain * 0.55).clamp(0.0, 1.0) * 4.0)
+                .round() as u8;
+        if state.enclosure_factor > 0.35 {
+            base_sound.enclosure.max(ac_bin).min(4)
+        } else {
+            base_sound.enclosure.min(4)
+        }
+    };
+    let occ_scale = if is_dry_only(base_sound.cue) {
+        1.0
+    } else {
+        state.direct_gain.clamp(0.35, 1.0)
+    };
+    let live_volume =
+        (occ_scale * (0.78 + 0.22 * state.reverb_wet_gain.clamp(0.0, 1.0))).clamp(0.30, 1.0);
+    let gl = (base_gl * 0.72 + (state.ild_left * occ_scale) * 0.28).clamp(0.0, 1.0);
+    let gr = (base_gr * 0.72 + (state.ild_right * occ_scale) * 0.28).clamp(0.0, 1.0);
+    let att = (base_att * occ_scale).clamp(0.15, 1.0);
+    (
+        Sound {
+            cue: base_sound.cue,
+            enclosure,
+        },
+        live_volume,
+        gl,
+        gr,
+        att,
+    )
+}
+
+pub(crate) fn setup(mut commands: Commands) {
+    // Populate AudioSources lazily on first cue playback so cold startup stays < 5 s (zero ~450-WAV startup stall).
+    commands.insert_resource(Sounds::default());
 }
 
 #[derive(Default)]
@@ -1128,13 +1400,52 @@ impl LivingSoundscape {
     }
 }
 
+fn estimate_cue_world_pos(
+    cue: Cue,
+    expedition: &Expedition,
+    listener_pos: Vec3,
+    listener_right: Vec3,
+    tick: u64,
+) -> (Vec3, bool) {
+    let foot_side = |alt: bool| -> f32 { if alt { 0.22 } else { -0.22 } };
+    match cue {
+        Cue::Wood(alt)
+        | Cue::Paved(alt)
+        | Cue::Earth(alt)
+        | Cue::Gravel(alt)
+        | Cue::Metal(alt)
+        | Cue::Carpet(alt)
+        | Cue::Ceramic(alt) => (listener_pos + listener_right * foot_side(alt), false),
+        Cue::ClinicalStep(alt) => (
+            listener_pos + listener_right * (foot_side(alt) * 3.5) + Vec3::new(1.2, 0.0, -0.8),
+            false,
+        ),
+        Cue::UiTick
+        | Cue::UiConfirm
+        | Cue::TradeChime
+        | Cue::DialogueMurmur
+        | Cue::AmbientRain { .. }
+        | Cue::AmbientDawnBirds
+        | Cue::AmbientWind
+        | Cue::AmbientNightCrickets => (listener_pos, true),
+        _ => {
+            let phase = ((tick.wrapping_mul(2654435761) & 255) as f32 / 255.0 - 0.5) * 1.4;
+            let _ = expedition;
+            (listener_pos + listener_right * phase, false)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn dispatch(
     mut commands: Commands,
     mut expedition: ResMut<Expedition>,
     mut residents: MessageReader<ResidentFootfall>,
     mut queued_cues: MessageReader<crate::SoundCueMessage>,
-    bank: Option<Res<Sounds>>,
+    mut bank: Option<ResMut<Sounds>>,
+    mut audio_assets: Option<ResMut<Assets<AudioSource>>>,
+    mut acoustics: Option<ResMut<LiveAcoustics3dState>>,
+    camera_q: Query<&GlobalTransform, With<Camera3d>>,
     movie: Option<Res<MovieCapture>>,
     time: Res<Time<Real>>,
     mut contacts: Local<(
@@ -1155,14 +1466,81 @@ pub(crate) fn dispatch(
     for queued in queued_cues.read() {
         super::sound(&mut expedition, queued.0);
     }
-    for cue in expedition.sounds.drain(..) {
-        if let Some(bank) = &bank
-            && let Some(handle) = bank.0.get(&cue)
-        {
-            commands.spawn((AudioPlayer(handle.clone()), PlaybackSettings::DESPAWN));
+    let listener_pos = crate::ground(expedition.world.player())
+        - crate::ground(expedition.render_origin)
+        + Vec3::Y * 1.55;
+    let (listener_right, listener_fwd) = camera_q.single().map_or((Vec3::X, Vec3::NEG_Z), |gtf| {
+        (gtf.right().as_vec3(), gtf.forward().as_vec3())
+    });
+    let indoors =
+        expedition.proc_interior.is_some() || expedition.world.active_building_plan().is_some();
+    let stone_interior = expedition.proc_interior.is_some()
+        || matches!(
+            expedition.world.active_building_kind(),
+            Some(BuildingKind::Hospital | BuildingKind::Civic | BuildingKind::Workshop)
+        );
+    if let Some(ac) = acoustics.as_deref_mut() {
+        let probe_src = listener_pos + listener_fwd.normalize_or(Vec3::NEG_Z) * 2.2;
+        let _ = ac.evaluate_live_acoustics_for_cue(
+            indoors,
+            stone_interior,
+            listener_pos,
+            listener_fwd,
+            probe_src,
+        );
+    }
+    let tick = expedition.world.inhabitant_tick();
+    let drained: Vec<Sound> = expedition.sounds.drain(..).collect();
+    for cue in drained {
+        let (source_pos, centered) =
+            estimate_cue_world_pos(cue.cue, &expedition, listener_pos, listener_right, tick);
+        let (pan, base_att, base_gl, base_gr) = if centered {
+            (
+                0.0,
+                1.0,
+                std::f32::consts::FRAC_1_SQRT_2,
+                std::f32::consts::FRAC_1_SQRT_2,
+            )
+        } else {
+            spatial_pan_gains(source_pos, listener_pos, listener_right)
+        };
+        let (eff_cue, live_vol, gl, gr, att) = if let Some(ac) = acoustics.as_deref_mut() {
+            let ac_state = ac.evaluate_live_acoustics_for_cue(
+                indoors,
+                stone_interior,
+                listener_pos,
+                listener_fwd,
+                source_pos,
+            );
+            apply_acoustics_to_enclosure_and_gains(cue, &ac_state, base_gl, base_gr, base_att)
+        } else {
+            (cue, 1.0, base_gl, base_gr, base_att)
+        };
+        if let (Some(bank), Some(assets)) = (bank.as_deref_mut(), audio_assets.as_deref_mut()) {
+            let handle = bank
+                .0
+                .entry(eff_cue)
+                .or_insert_with(|| assets.add(wave_stereo(eff_cue.samples())))
+                .clone();
+            commands.spawn((
+                AudioPlayer(handle),
+                PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(live_vol)),
+            ));
         }
         if let Some(movie) = &movie {
-            movie.sound(time.elapsed(), cue);
+            let world_offset = crate::ground(expedition.render_origin);
+            let world_abs = source_pos + world_offset;
+            movie.sound_spatial(
+                time.elapsed(),
+                SpatialSound {
+                    sound: eff_cue,
+                    world_pos: [world_abs.x, world_abs.y, world_abs.z],
+                    pan_hint: pan,
+                    intensity: att,
+                    gain_l: gl,
+                    gain_r: gr,
+                },
+            );
         }
     }
 }
@@ -1296,19 +1674,43 @@ mod tests {
     }
     #[test]
     fn enclosure_leaves_the_attack_intact_and_adds_the_first_reflection_at_17_ms() {
+        assert_eq!(RATE, 48_000);
         let dry = Sound::new(Cue::Open, None);
         let wet = Sound::new(Cue::Open, Some(1.));
         assert_eq!(dry.samples(), Cue::Open.samples());
         assert_eq!(wet.enclosure, 4);
-        assert_eq!(&wet.samples()[..408], &dry.samples()[..408]);
-        for i in 408..984 {
+        assert_eq!(
+            &wet.samples()[..REFLECTION_17MS_SAMPLES],
+            &dry.samples()[..REFLECTION_17MS_SAMPLES]
+        );
+        for i in REFLECTION_17MS_SAMPLES..REFLECTION_41MS_SAMPLES {
             assert_eq!(
                 i32::from(wet.samples()[i]),
-                i32::from(dry.samples()[i]) + i32::from(dry.samples()[i - 408]) * 36 / 256
+                i32::from(dry.samples()[i])
+                    + i32::from(dry.samples()[i - REFLECTION_17MS_SAMPLES]) * 36 / 256
             );
         }
-        assert_eq!(wet.samples().len(), dry.samples().len() + 1584);
+        assert_eq!(
+            wet.samples().len(),
+            dry.samples().len() + REFLECTION_66MS_SAMPLES
+        );
         assert_eq!(Sound::new(Cue::Open, Some(0.49)).enclosure, 2);
+    }
+
+    #[test]
+    fn spatial_pan_gains_attenuates_with_distance_and_pans_left_right() {
+        let listener = Vec3::new(0.0, 1.55, 0.0);
+        let right = Vec3::X;
+        let (pan_l, att_l, gl_l, gr_l) =
+            spatial_pan_gains(Vec3::new(-4.0, 1.55, 0.0), listener, right);
+        let (pan_r, att_r, gl_r, gr_r) =
+            spatial_pan_gains(Vec3::new(4.0, 1.55, 0.0), listener, right);
+        let (_pan_far, att_far, _, _) =
+            spatial_pan_gains(Vec3::new(20.0, 1.55, 0.0), listener, right);
+        assert!(pan_l < -0.5 && gl_l > gr_l);
+        assert!(pan_r > 0.5 && gr_r > gl_r);
+        assert!((att_l - att_r).abs() < 1e-5);
+        assert!(att_far < att_r);
     }
 
     #[test]
@@ -1332,7 +1734,11 @@ mod tests {
             let wet = Sound::new(cue, Some(1.0)).samples();
             let peak = dry.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0);
             assert!(peak > 100 && peak < 18_000, "{cue:?} peak={peak}");
-            assert_eq!(wet.len(), dry.len() + 1584, "{cue:?} wet len");
+            assert_eq!(
+                wet.len(),
+                dry.len() + REFLECTION_66MS_SAMPLES,
+                "{cue:?} wet len"
+            );
         }
         for cue in DRY_ONLY_EXTRAS {
             let s = Sound::new(cue, Some(1.0));
@@ -1352,5 +1758,45 @@ mod tests {
             };
             assert!(peak > 40 && peak <= max_allowed, "{cue:?} peak={peak}");
         }
+    }
+
+    #[test]
+    fn v49_acoustics_3d_modulates_room_reverb_and_occlusion_safely() {
+        let mut live = LiveAcoustics3dState::default();
+        let outdoor = live.evaluate_live_acoustics_for_cue(
+            false,
+            false,
+            Vec3::new(0.0, 1.55, 0.0),
+            Vec3::X,
+            Vec3::new(2.0, 1.4, 0.3),
+        );
+        assert_eq!(live.active_room_label, "Outdoor Plaza");
+        let stone = live.evaluate_live_acoustics_for_cue(
+            true,
+            true,
+            Vec3::new(0.0, 1.55, 0.0),
+            Vec3::NEG_Z,
+            Vec3::new(1.5, 1.4, -2.0),
+        );
+        assert_eq!(live.active_room_label, "Stone Hall");
+        assert!(
+            stone.enclosure_factor > outdoor.enclosure_factor,
+            "stone hall enclosure ({}) must exceed outdoor plaza ({})",
+            stone.enclosure_factor,
+            outdoor.enclosure_factor
+        );
+        assert!(stone.rt60_sabine_s.is_finite() && stone.rt60_sabine_s > 0.25);
+
+        let (modulated, vol, gl, gr, att) = apply_acoustics_to_enclosure_and_gains(
+            Sound::new(Cue::Wood(false), Some(0.2)),
+            &stone,
+            0.70,
+            0.70,
+            0.85,
+        );
+        assert!(modulated.enclosure >= 1 && modulated.enclosure <= 4);
+        assert!((0.30..=1.0).contains(&vol));
+        assert!((0.0..=1.0).contains(&gl) && (0.0..=1.0).contains(&gr));
+        assert!((0.15..=1.0).contains(&att));
     }
 }

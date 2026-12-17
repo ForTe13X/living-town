@@ -37,13 +37,13 @@ use super::surfaces::{
     PatchyWetnessMaterial, PatchyWetnessParams,
 };
 use super::{Batch, ImportedFixture, Surface, color};
+use crate::character_cast::SiteCastRoot;
+use crate::scene_kit::fixture_catalog::grounded_prop_y;
 use sandbox_world::physics_kinetics::{
     ArchimedeanBoatBody, AvbdCableChain, glacial_tarn_pier_boarding_load,
 };
 use sandbox_world::site_cast_sim::{SiteCastSite, SiteSimInputs, evaluate_site_cast};
 use worldgen::physics_oracle::{SettlingPropInput, settle_slope_props};
-use crate::character_cast::SiteCastRoot;
-use crate::scene_kit::fixture_catalog::grounded_prop_y;
 
 /// Live Report 54 Phase 2 8-Pontoon Archimedean hydrostatic buoyancy component (`0.08 µs/frame`).
 /// Replaces scripted `sin(t)` bobbing with real displacement, wave torque & hydrodynamic damping!
@@ -89,8 +89,8 @@ pub(crate) fn animate_lake_bobbing(
     .map(|a| a.local_pos);
 
     for (mut bob, mut tf) in &mut boats {
-        bob.body.passenger_load = pier_pilgrim_pos
-            .and_then(|p| glacial_tarn_pier_boarding_load(p, bob.body.anchor_xz));
+        bob.body.passenger_load =
+            pier_pilgrim_pos.and_then(|p| glacial_tarn_pier_boarding_load(p, bob.body.anchor_xz));
         bob.body.step(dt, t);
         tf.translation = Vec3::new(
             bob.body.anchor_xz[0],
@@ -180,7 +180,11 @@ pub(crate) fn load_tiled_pbr_material(
         perceptual_roughness: 1.0,
         reflectance: 0.36,
         double_sided,
-        cull_mode: if double_sided { None } else { Some(bevy::render::render_resource::Face::Back) },
+        cull_mode: if double_sided {
+            None
+        } else {
+            Some(bevy::render::render_resource::Face::Back)
+        },
         ..default()
     })
 }
@@ -357,7 +361,10 @@ pub(crate) fn build_tiled_ground_mesh(
             indices.extend_from_slice(&[a, c, b, b, c, d]);
         }
     }
-    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
@@ -373,12 +380,81 @@ pub(crate) fn build_tiled_box_mesh(size: Vec3, uv_tile_m: f32) -> Mesh {
     let hz = size.z * 0.5;
     let t = uv_tile_m.max(0.25);
     let faces: [([f32; 3], [[f32; 3]; 4], [[f32; 2]; 4]); 6] = [
-        ([0.0, 0.0, 1.0], [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]], [[0.0, size.y / t], [size.x / t, size.y / t], [size.x / t, 0.0], [0.0, 0.0]]),
-        ([0.0, 0.0, -1.0], [[hx, -hy, -hz], [-hx, -hy, -hz], [-hx, hy, -hz], [hx, hy, -hz]], [[0.0, size.y / t], [size.x / t, size.y / t], [size.x / t, 0.0], [0.0, 0.0]]),
-        ([1.0, 0.0, 0.0], [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]], [[0.0, size.y / t], [size.z / t, size.y / t], [size.z / t, 0.0], [0.0, 0.0]]),
-        ([-1.0, 0.0, 0.0], [[-hx, -hy, -hz], [-hx, -hy, hz], [-hx, hy, hz], [-hx, hy, -hz]], [[0.0, size.y / t], [size.z / t, size.y / t], [size.z / t, 0.0], [0.0, 0.0]]),
-        ([0.0, 1.0, 0.0], [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]], [[0.0, size.z / t], [size.x / t, size.z / t], [size.x / t, 0.0], [0.0, 0.0]]),
-        ([0.0, -1.0, 0.0], [[-hx, -hy, -hz], [hx, -hy, -hz], [hx, -hy, hz], [-hx, -hy, hz]], [[0.0, size.z / t], [size.x / t, size.z / t], [size.x / t, 0.0], [0.0, 0.0]]),
+        (
+            [0.0, 0.0, 1.0],
+            [[-hx, -hy, hz], [hx, -hy, hz], [hx, hy, hz], [-hx, hy, hz]],
+            [
+                [0.0, size.y / t],
+                [size.x / t, size.y / t],
+                [size.x / t, 0.0],
+                [0.0, 0.0],
+            ],
+        ),
+        (
+            [0.0, 0.0, -1.0],
+            [
+                [hx, -hy, -hz],
+                [-hx, -hy, -hz],
+                [-hx, hy, -hz],
+                [hx, hy, -hz],
+            ],
+            [
+                [0.0, size.y / t],
+                [size.x / t, size.y / t],
+                [size.x / t, 0.0],
+                [0.0, 0.0],
+            ],
+        ),
+        (
+            [1.0, 0.0, 0.0],
+            [[hx, -hy, hz], [hx, -hy, -hz], [hx, hy, -hz], [hx, hy, hz]],
+            [
+                [0.0, size.y / t],
+                [size.z / t, size.y / t],
+                [size.z / t, 0.0],
+                [0.0, 0.0],
+            ],
+        ),
+        (
+            [-1.0, 0.0, 0.0],
+            [
+                [-hx, -hy, -hz],
+                [-hx, -hy, hz],
+                [-hx, hy, hz],
+                [-hx, hy, -hz],
+            ],
+            [
+                [0.0, size.y / t],
+                [size.z / t, size.y / t],
+                [size.z / t, 0.0],
+                [0.0, 0.0],
+            ],
+        ),
+        (
+            [0.0, 1.0, 0.0],
+            [[-hx, hy, hz], [hx, hy, hz], [hx, hy, -hz], [-hx, hy, -hz]],
+            [
+                [0.0, size.z / t],
+                [size.x / t, size.z / t],
+                [size.x / t, 0.0],
+                [0.0, 0.0],
+            ],
+        ),
+        (
+            [0.0, -1.0, 0.0],
+            [
+                [-hx, -hy, -hz],
+                [hx, -hy, -hz],
+                [hx, -hy, hz],
+                [-hx, -hy, hz],
+            ],
+            [
+                [0.0, size.z / t],
+                [size.x / t, size.z / t],
+                [size.x / t, 0.0],
+                [0.0, 0.0],
+            ],
+        ),
     ];
     let mut positions = Vec::with_capacity(24);
     let mut normals = Vec::with_capacity(24);
@@ -393,7 +469,10 @@ pub(crate) fn build_tiled_box_mesh(size: Vec3, uv_tile_m: f32) -> Mesh {
         }
         indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     }
-    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uvs);
@@ -480,7 +559,11 @@ fn build_distant_alpine_horizon_ring(
             if n.y < 0.0 {
                 n = -n;
             }
-            normals[ir * (n_az + 1) + ia] = if n.length_squared() < 1e-4 { Vec3::Y } else { n };
+            normals[ir * (n_az + 1) + ia] = if n.length_squared() < 1e-4 {
+                Vec3::Y
+            } else {
+                n
+            };
         }
     }
 
@@ -491,8 +574,8 @@ fn build_distant_alpine_horizon_ring(
             let idx = ir * (n_az + 1) + ia;
             let p = pts[idx];
             let n = normals[idx];
-            let snow_blend = ((p.y - snowline_y) / 14.0).clamp(0.0, 1.0)
-                * (0.35 + 0.65 * n.y.clamp(0.0, 1.0));
+            let snow_blend =
+                ((p.y - snowline_y) / 14.0).clamp(0.0, 1.0) * (0.35 + 0.65 * n.y.clamp(0.0, 1.0));
             // Alpine slate-granite -> crisp neve snow -> Rayleigh blue-silver atmospheric horizon haze
             let rock = [0.34, 0.37, 0.43];
             let snow = [0.90, 0.93, 0.98];
@@ -525,7 +608,10 @@ fn build_distant_alpine_horizon_ring(
         }
     }
 
-    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    let mut mesh = Mesh::new(
+        PrimitiveTopology::TriangleList,
+        RenderAssetUsages::default(),
+    );
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
     mesh.insert_attribute(
         Mesh::ATTRIBUTE_NORMAL,
@@ -577,11 +663,14 @@ fn build_alpine_massif_mesh(
             let h = if lake_bowl_mode {
                 let twin_left = (-(u - 0.28).powi(2) * 15.0 - (v - 0.16).powi(2) * 14.0).exp();
                 let twin_right = (-(u - 0.74).powi(2) * 14.0 - (v - 0.18).powi(2) * 13.0).exp();
-                let west_wall = (-(u - 0.04).powi(2) * 18.0 - (v - 0.52).powi(2) * 4.5).exp() * 0.58;
-                let east_wall = (-(u - 0.96).powi(2) * 18.0 - (v - 0.52).powi(2) * 4.5).exp() * 0.54;
+                let west_wall =
+                    (-(u - 0.04).powi(2) * 18.0 - (v - 0.52).powi(2) * 4.5).exp() * 0.58;
+                let east_wall =
+                    (-(u - 0.96).powi(2) * 18.0 - (v - 0.52).powi(2) * 4.5).exp() * 0.54;
                 let back_wall = (1.0 - v).powf(2.4) * 0.56;
-                let env = (twin_left * 1.15 + twin_right * 1.05 + west_wall + east_wall + back_wall)
-                    .min(1.36);
+                let env =
+                    (twin_left * 1.15 + twin_right * 1.05 + west_wall + east_wall + back_wall)
+                        .min(1.36);
                 let lake_clear = (-(u - 0.50).powi(2) * 9.0 - (v - 0.66).powi(2) * 11.0).exp();
                 let raw = env * (0.50 + 0.50 * f) * peak_height;
                 (raw * (1.0 - lake_clear * 0.96) - 0.85 * lake_clear).max(-1.15)
@@ -590,10 +679,10 @@ fn build_alpine_massif_mesh(
                 let east_horn = (-(u - 0.84).powi(2) * 14.0 - (v - 0.24).powi(2) * 9.0).exp();
                 let west_buttress = (-(u - 0.10).powi(2) * 15.0 - (v - 0.32).powi(2) * 8.0).exp();
                 let back_ridge = (1.0 - v).powf(2.1) * 0.62;
-                let env = (main_spire * 1.16 + east_horn * 0.90 + west_buttress * 0.82 + back_ridge)
-                    .min(1.36);
-                let plateau_clear =
-                    (-(u - 0.50).powi(2) * 10.0 - (v - 0.72).powi(2) * 9.0).exp();
+                let env =
+                    (main_spire * 1.16 + east_horn * 0.90 + west_buttress * 0.82 + back_ridge)
+                        .min(1.36);
+                let plateau_clear = (-(u - 0.50).powi(2) * 10.0 - (v - 0.72).powi(2) * 9.0).exp();
                 let raw = env * (0.48 + 0.52 * f) * peak_height;
                 (raw * (1.0 - plateau_clear * 0.98) - 0.45).max(-0.55)
             };
@@ -1060,7 +1149,11 @@ impl BotanicalMeshBuf {
         let first = self.positions.len() as u32;
         let stride = (sides + 1) as u32;
         let axis_main = (rings[rings.len() - 1].0 - rings[0].0).normalize_or_zero();
-        let ref_v = if axis_main.z.abs() < 0.82 { Vec3::Z } else { Vec3::X };
+        let ref_v = if axis_main.z.abs() < 0.82 {
+            Vec3::Z
+        } else {
+            Vec3::X
+        };
         let mut len_acc = 0.0_f32;
         for (ri, &(center, radius)) in rings.iter().enumerate() {
             let prev = rings[ri.saturating_sub(1)].0;
@@ -1069,7 +1162,11 @@ impl BotanicalMeshBuf {
             let u_axis = tangent_dir.cross(ref_v).normalize_or_zero();
             let v_axis = tangent_dir.cross(u_axis).normalize_or_zero();
             len_acc += prev.distance(center);
-            let root_ao = if ri == 0 { 0.56 } else { 0.78 + 0.22 * (ri as f32 / (rings.len() - 1) as f32) };
+            let root_ao = if ri == 0 {
+                0.56
+            } else {
+                0.78 + 0.22 * (ri as f32 / (rings.len() - 1) as f32)
+            };
             for s in 0..=sides {
                 let a = (s % sides) as f32 * TAU / sides as f32;
                 let (sa, ca) = a.sin_cos();
@@ -1078,13 +1175,10 @@ impl BotanicalMeshBuf {
                 let p = center + n * (radius * rib);
                 self.positions.push(p.to_array());
                 self.normals.push(n.to_array());
-                self.uvs.push([s as f32 / sides as f32, len_acc * 0.65 + phase * 0.1]);
-                self.colors.push([
-                    col[0] * root_ao,
-                    col[1] * root_ao,
-                    col[2] * root_ao,
-                    1.0,
-                ]);
+                self.uvs
+                    .push([s as f32 / sides as f32, len_acc * 0.65 + phase * 0.1]);
+                self.colors
+                    .push([col[0] * root_ao, col[1] * root_ao, col[2] * root_ao, 1.0]);
             }
         }
         for ri in 0..(rings.len() - 1) as u32 {
@@ -1169,7 +1263,10 @@ impl BotanicalMeshBuf {
         if self.indices.is_empty() {
             return None;
         }
-        let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, self.positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals);
         mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, self.uvs);
@@ -1201,14 +1298,23 @@ fn build_botanical_alpine_forest_meshes(
     for (ti, &(origin, height, is_golden_larch, snow_dusted)) in trees.iter().enumerate() {
         let seed = ti as f32 * 1.73 + origin.x * 0.19 - origin.z * 0.23;
         let lean_scale = if wind_sculpted_krummholz { 0.22 } else { 0.055 };
-        let lean_x = (seed.sin() * 0.6 + if wind_sculpted_krummholz { 0.75 } else { 0.0 }) * height * lean_scale;
+        let lean_x = (seed.sin() * 0.6 + if wind_sculpted_krummholz { 0.75 } else { 0.0 })
+            * height
+            * lean_scale;
         let lean_z = (seed * 1.37).cos() * height * lean_scale * 0.7;
-        let base_r = height * if wind_sculpted_krummholz { 0.044 } else { 0.033 };
+        let base_r = height
+            * if wind_sculpted_krummholz {
+                0.044
+            } else {
+                0.033
+            };
 
         // 1. Organically curved, root-flared 8-sided main bark trunk
         let trunk_pt = |f: f32| -> Vec3 {
             let bend = f * f;
-            let s_wiggle = (f * PI * 1.5 + seed).sin() * height * if wind_sculpted_krummholz { 0.04 } else { 0.014 };
+            let s_wiggle = (f * PI * 1.5 + seed).sin()
+                * height
+                * if wind_sculpted_krummholz { 0.04 } else { 0.014 };
             origin + Vec3::new(lean_x * bend + s_wiggle, height * f, lean_z * bend)
         };
         let trunk_rings = [
@@ -1249,7 +1355,11 @@ fn build_botanical_alpine_forest_meshes(
                 let p1 = p0 + dir * (height * 0.085);
                 let p2 = p1 + (dir + Vec3::new(0.0, -0.15, 0.0)) * (height * 0.055);
                 bark.push_tube(
-                    &[(p0, base_r * 0.28), (p1, base_r * 0.16), (p2, base_r * 0.06)],
+                    &[
+                        (p0, base_r * 0.28),
+                        (p1, base_r * 0.16),
+                        (p2, base_r * 0.06),
+                    ],
                     4,
                     a,
                     [0.62, 0.56, 0.52, 1.0],
@@ -1258,7 +1368,11 @@ fn build_botanical_alpine_forest_meshes(
         }
 
         // 3. Sweeping 3D Structural Boughs + Multi-Angle Feathered Needle Fronds (Fibonacci spiral!)
-        let bough_count = if wind_sculpted_krummholz { 20usize } else { 28usize };
+        let bough_count = if wind_sculpted_krummholz {
+            20usize
+        } else {
+            28usize
+        };
         let crown_start = if wind_sculpted_krummholz { 0.16 } else { 0.20 };
         let crown_end = 0.94_f32;
         let max_radius = height * if wind_sculpted_krummholz { 0.42 } else { 0.30 };
@@ -1301,7 +1415,8 @@ fn build_botanical_alpine_forest_meshes(
             }
 
             // Pick target mesh: snow-laden upper/outer fronds for snow-dusted trees vs pure green/gold!
-            let use_snow_upper = snow_dusted && (u >= 0.38 || (wind_sculpted_krummholz && u >= 0.20));
+            let use_snow_upper =
+                snow_dusted && (u >= 0.38 || (wind_sculpted_krummholz && u >= 0.20));
             let bough_dir = (p_tip - p_root).normalize_or_zero();
             let side_dir = Vec3::Y.cross(bough_dir).normalize_or_zero();
             let frond_len = (bough_len * 0.86).clamp(0.45, 2.35);
@@ -1328,7 +1443,9 @@ fn build_botanical_alpine_forest_meshes(
 
             // (b) Left & right flanking side branchlet plumes (splayed ±38 deg for natural broad fan)
             for &side_sign in &[-1.0_f32, 1.0] {
-                let fl_dir = (bough_dir * 0.78 + side_dir * (side_sign * 0.62) + Vec3::Y * (0.08 - 0.14 * (1.0 - u)))
+                let fl_dir = (bough_dir * 0.78
+                    + side_dir * (side_sign * 0.62)
+                    + Vec3::Y * (0.08 - 0.14 * (1.0 - u)))
                     .normalize_or_zero();
                 let fl_roll = side_sign * (0.36 + 0.15 * (1.0 - u));
                 // Keep lower underside flank dark emerald even on snow-dusted trees for crisp contrast!
@@ -1620,7 +1737,11 @@ pub(super) fn build_alpine_pilgrim_scene(
         batch.surface_box(
             Vec3::new(sx, sy * 0.5, sz),
             Vec3::new(2.35, sy, 1.05),
-            if step % 3 == 0 { stone_dark } else { alpine_stone },
+            if step % 3 == 0 {
+                stone_dark
+            } else {
+                alpine_stone
+            },
             Surface::TowerDressedStone,
         );
     }
@@ -1640,7 +1761,11 @@ pub(super) fn build_alpine_pilgrim_scene(
             batch.surface_box(
                 Vec3::new(c.x, c.y + 0.10 + tier as f32 * 0.16, c.z),
                 Vec3::new(s, 0.16, s * 0.92),
-                if tier % 2 == 0 { alpine_stone } else { stone_dark },
+                if tier % 2 == 0 {
+                    alpine_stone
+                } else {
+                    stone_dark
+                },
                 Surface::TowerDressedStone,
             );
         }
@@ -1691,7 +1816,11 @@ pub(super) fn build_alpine_pilgrim_scene(
         color([0.82, 0.86, 0.92], 1.0),
         Surface::Sheet,
     );
-    bulbs.box_at(Vec3::new(-3.82, 1.04, 1.60), Vec3::new(0.16, 0.22, 0.16), hearth_amber);
+    bulbs.box_at(
+        Vec3::new(-3.82, 1.04, 1.60),
+        Vec3::new(0.16, 0.22, 0.16),
+        hearth_amber,
+    );
     lights.push((Vec3::new(-3.82, 1.35, 1.65), 950_000.0, [1.0, 0.76, 0.38]));
 
     // Carved Granite Ordeal Trailhead Tablet
@@ -1801,7 +1930,12 @@ pub(super) fn build_alpine_pilgrim_scene(
         alpine_stone,
         Surface::TowerDressedStone,
     );
-    for &(bx, bz) in &[(-2.15_f32, -7.65_f32), (-0.55, -7.65), (-2.15, -6.05), (-0.55, -6.05)] {
+    for &(bx, bz) in &[
+        (-2.15_f32, -7.65_f32),
+        (-0.55, -7.65),
+        (-2.15, -6.05),
+        (-0.55, -6.05),
+    ] {
         batch.surface_box(
             Vec3::new(bx, yc + 7.55, bz),
             Vec3::new(0.32, 1.45, 0.32),
@@ -1920,9 +2054,21 @@ pub(super) fn build_alpine_pilgrim_scene(
         );
     }
 
-    lights.push((Vec3::new(2.85, yc + 2.85, -3.55), 2_200_000.0, [1.0, 0.78, 0.42]));
-    lights.push((Vec3::new(-1.35, yc + 7.45, -6.20), 1_150_000.0, [1.0, 0.82, 0.48]));
-    lights.push((Vec3::new(1.55, yc + 1.25, -4.05), 1_350_000.0, [1.0, 0.70, 0.30]));
+    lights.push((
+        Vec3::new(2.85, yc + 2.85, -3.55),
+        2_200_000.0,
+        [1.0, 0.78, 0.42],
+    ));
+    lights.push((
+        Vec3::new(-1.35, yc + 7.45, -6.20),
+        1_150_000.0,
+        [1.0, 0.82, 0.48],
+    ));
+    lights.push((
+        Vec3::new(1.55, yc + 1.25, -4.05),
+        1_350_000.0,
+        [1.0, 0.70, 0.30],
+    ));
 
     (batch, bulbs, lights)
 }
@@ -1963,20 +2109,59 @@ pub(super) fn spawn_alpine_pilgrim_extras(
     // 2. Report 54 Phase 1 Offline 6-DoF Settled Granite Scree Erratics & Expedition Crates
     //    (dropped onto exact analytic snow/couloir terrain at scene build -> 0.000 ms live cost!)
     let boulder_specs = [
-        (Vec3::new(2.8, 0.0, 4.2), Vec3::new(1.28, 0.72, 1.05), 1.1_f32, [0.42, 0.44, 0.48, 1.0]),
-        (Vec3::new(6.4, 0.0, 2.2), Vec3::new(1.75, 1.08, 1.42), 2.4, [0.38, 0.40, 0.44, 1.0]),
-        (Vec3::new(-1.8, 0.0, 5.1), Vec3::new(1.15, 0.62, 0.92), 3.7, [0.45, 0.47, 0.52, 1.0]),
-        (Vec3::new(8.2, 0.0, -2.4), Vec3::new(1.92, 1.20, 1.58), 5.2, [0.40, 0.42, 0.46, 1.0]),
-        (Vec3::new(-7.4, 0.0, 0.8), Vec3::new(1.52, 0.96, 1.28), 6.5, [0.44, 0.48, 0.54, 1.0]),
-        (Vec3::new(-9.0, 0.0, -3.6), Vec3::new(1.82, 1.18, 1.48), 7.8, [0.40, 0.44, 0.50, 1.0]),
-        (Vec3::new(4.1, 0.0, -0.4), Vec3::new(0.95, 0.52, 0.86), 9.1, [0.46, 0.48, 0.52, 1.0]),
+        (
+            Vec3::new(2.8, 0.0, 4.2),
+            Vec3::new(1.28, 0.72, 1.05),
+            1.1_f32,
+            [0.42, 0.44, 0.48, 1.0],
+        ),
+        (
+            Vec3::new(6.4, 0.0, 2.2),
+            Vec3::new(1.75, 1.08, 1.42),
+            2.4,
+            [0.38, 0.40, 0.44, 1.0],
+        ),
+        (
+            Vec3::new(-1.8, 0.0, 5.1),
+            Vec3::new(1.15, 0.62, 0.92),
+            3.7,
+            [0.45, 0.47, 0.52, 1.0],
+        ),
+        (
+            Vec3::new(8.2, 0.0, -2.4),
+            Vec3::new(1.92, 1.20, 1.58),
+            5.2,
+            [0.40, 0.42, 0.46, 1.0],
+        ),
+        (
+            Vec3::new(-7.4, 0.0, 0.8),
+            Vec3::new(1.52, 0.96, 1.28),
+            6.5,
+            [0.44, 0.48, 0.54, 1.0],
+        ),
+        (
+            Vec3::new(-9.0, 0.0, -3.6),
+            Vec3::new(1.82, 1.18, 1.48),
+            7.8,
+            [0.40, 0.44, 0.50, 1.0],
+        ),
+        (
+            Vec3::new(4.1, 0.0, -0.4),
+            Vec3::new(0.95, 0.52, 0.86),
+            9.1,
+            [0.46, 0.48, 0.52, 1.0],
+        ),
     ];
     let boulder_inputs: Vec<SettlingPropInput> = boulder_specs
         .iter()
         .enumerate()
         .map(|(i, &(p, rad, seed, _))| SettlingPropInput {
             id: i as u32,
-            pos: [p.x, alpine_snow_terrain_height(p.x, p.z) + rad.y + 0.45, p.z],
+            pos: [
+                p.x,
+                alpine_snow_terrain_height(p.x, p.z) + rad.y + 0.45,
+                p.z,
+            ],
             half_extents: [rad.x * 0.65, rad.y * 0.52, rad.z * 0.65],
             yaw_rad: seed,
             mass_kg: 480.0,
@@ -2052,13 +2237,12 @@ pub(super) fn spawn_alpine_pilgrim_extras(
             Name::new(format!("AlpineSettledSupplyCrate_{}", ci + 1)),
             Mesh3d(meshes.add(build_tiled_box_mesh(size, 0.85))),
             MeshMaterial3d(crate_mat.clone()),
-            Transform::from_translation(Vec3::from_array(pose.pos))
-                .with_rotation(Quat::from_xyzw(
-                    pose.rot_xyzw[0],
-                    pose.rot_xyzw[1],
-                    pose.rot_xyzw[2],
-                    pose.rot_xyzw[3],
-                )),
+            Transform::from_translation(Vec3::from_array(pose.pos)).with_rotation(Quat::from_xyzw(
+                pose.rot_xyzw[0],
+                pose.rot_xyzw[1],
+                pose.rot_xyzw[2],
+                pose.rot_xyzw[3],
+            )),
             ChildOf(root),
         ));
     }
@@ -2083,12 +2267,42 @@ pub(super) fn spawn_alpine_pilgrim_extras(
         ));
 
         let krummholz = [
-            (Vec3::new(-9.4, alpine_snow_terrain_height(-9.4, 2.2), 2.2), 4.2, false, true),
-            (Vec3::new(-10.8, alpine_snow_terrain_height(-10.8, -0.8), -0.8), 3.6, true, true),
-            (Vec3::new(-8.3, alpine_snow_terrain_height(-8.3, 3.9), 3.9), 3.2, false, true),
-            (Vec3::new(9.2, alpine_snow_terrain_height(9.2, -1.6), -1.6), 4.4, false, true),
-            (Vec3::new(10.5, alpine_snow_terrain_height(10.5, -4.5), -4.5), 3.7, true, true),
-            (Vec3::new(7.4, alpine_snow_terrain_height(7.4, 3.6), 3.6), 3.5, false, true),
+            (
+                Vec3::new(-9.4, alpine_snow_terrain_height(-9.4, 2.2), 2.2),
+                4.2,
+                false,
+                true,
+            ),
+            (
+                Vec3::new(-10.8, alpine_snow_terrain_height(-10.8, -0.8), -0.8),
+                3.6,
+                true,
+                true,
+            ),
+            (
+                Vec3::new(-8.3, alpine_snow_terrain_height(-8.3, 3.9), 3.9),
+                3.2,
+                false,
+                true,
+            ),
+            (
+                Vec3::new(9.2, alpine_snow_terrain_height(9.2, -1.6), -1.6),
+                4.4,
+                false,
+                true,
+            ),
+            (
+                Vec3::new(10.5, alpine_snow_terrain_height(10.5, -4.5), -4.5),
+                3.7,
+                true,
+                true,
+            ),
+            (
+                Vec3::new(7.4, alpine_snow_terrain_height(7.4, 3.6), 3.6),
+                3.5,
+                false,
+                true,
+            ),
         ];
         spawn_botanical_alpine_forest(
             commands,
@@ -2255,7 +2469,11 @@ pub(super) fn build_glacial_lake_scene(
         cedar_dark,
         Surface::Oak,
     );
-    bulbs.box_at(Vec3::new(0.95, 2.26, -1.40), Vec3::new(0.24, 0.28, 0.24), lantern_gold);
+    bulbs.box_at(
+        Vec3::new(0.95, 2.26, -1.40),
+        Vec3::new(0.24, 0.28, 0.24),
+        lantern_gold,
+    );
     lights.push((Vec3::new(0.95, 2.25, -1.35), 1_150_000.0, [1.0, 0.80, 0.44]));
 
     // 3. LAKESIDE STONE & CEDAR CONTEMPLATION PAVILION (`x = -5.8, z = +4.6`)
@@ -2373,7 +2591,11 @@ pub(super) fn build_glacial_lake_scene(
         cedar_pier,
         Surface::Oak,
     );
-    bulbs.box_at(Vec3::new(-5.8, 3.10, 4.6), Vec3::new(0.32, 0.36, 0.32), lantern_gold);
+    bulbs.box_at(
+        Vec3::new(-5.8, 3.10, 4.6),
+        Vec3::new(0.32, 0.36, 0.32),
+        lantern_gold,
+    );
     lights.push((Vec3::new(-5.8, 2.95, 4.6), 1_450_000.0, [1.0, 0.82, 0.48]));
 
     // Carved Granite Lakeshore Reverence Tablet placed cleanly in the open lakeside foreground (100% unobstructed!)
@@ -2436,16 +2658,66 @@ pub(super) fn spawn_glacial_lake_extras(
     ));
 
     let shore_boulders = [
-        (Vec3::new(-4.8, 0.24, 4.2), Vec3::new(1.25, 0.68, 1.05), 0.4, [0.46, 0.49, 0.46, 1.0]),
-        (Vec3::new(-2.4, 0.08, 4.5), Vec3::new(0.88, 0.48, 0.78), 1.1, [0.44, 0.47, 0.45, 1.0]),
-        (Vec3::new(3.6, 0.22, 4.3), Vec3::new(1.38, 0.72, 1.12), 2.2, [0.45, 0.48, 0.44, 1.0]),
-        (Vec3::new(6.4, 0.40, 3.6), Vec3::new(1.65, 0.95, 1.35), 3.5, [0.42, 0.46, 0.42, 1.0]),
-        (Vec3::new(-7.6, 0.36, -1.6), Vec3::new(1.60, 0.92, 1.32), 4.7, [0.44, 0.48, 0.44, 1.0]),
-        (Vec3::new(8.2, 0.34, -2.4), Vec3::new(1.52, 0.85, 1.24), 5.9, [0.46, 0.50, 0.46, 1.0]),
-        (Vec3::new(1.6, -0.22, 1.8), Vec3::new(0.75, 0.34, 0.68), 7.1, [0.42, 0.52, 0.54, 1.0]),
-        (Vec3::new(-1.8, -0.20, 0.6), Vec3::new(0.72, 0.32, 0.64), 8.3, [0.42, 0.52, 0.54, 1.0]),
-        (Vec3::new(4.9, 0.16, 2.2), Vec3::new(0.95, 0.52, 0.82), 9.4, [0.45, 0.49, 0.46, 1.0]),
-        (Vec3::new(-6.4, 0.22, 1.2), Vec3::new(1.15, 0.62, 0.94), 10.6, [0.44, 0.48, 0.45, 1.0]),
+        (
+            Vec3::new(-4.8, 0.24, 4.2),
+            Vec3::new(1.25, 0.68, 1.05),
+            0.4,
+            [0.46, 0.49, 0.46, 1.0],
+        ),
+        (
+            Vec3::new(-2.4, 0.08, 4.5),
+            Vec3::new(0.88, 0.48, 0.78),
+            1.1,
+            [0.44, 0.47, 0.45, 1.0],
+        ),
+        (
+            Vec3::new(3.6, 0.22, 4.3),
+            Vec3::new(1.38, 0.72, 1.12),
+            2.2,
+            [0.45, 0.48, 0.44, 1.0],
+        ),
+        (
+            Vec3::new(6.4, 0.40, 3.6),
+            Vec3::new(1.65, 0.95, 1.35),
+            3.5,
+            [0.42, 0.46, 0.42, 1.0],
+        ),
+        (
+            Vec3::new(-7.6, 0.36, -1.6),
+            Vec3::new(1.60, 0.92, 1.32),
+            4.7,
+            [0.44, 0.48, 0.44, 1.0],
+        ),
+        (
+            Vec3::new(8.2, 0.34, -2.4),
+            Vec3::new(1.52, 0.85, 1.24),
+            5.9,
+            [0.46, 0.50, 0.46, 1.0],
+        ),
+        (
+            Vec3::new(1.6, -0.22, 1.8),
+            Vec3::new(0.75, 0.34, 0.68),
+            7.1,
+            [0.42, 0.52, 0.54, 1.0],
+        ),
+        (
+            Vec3::new(-1.8, -0.20, 0.6),
+            Vec3::new(0.72, 0.32, 0.64),
+            8.3,
+            [0.42, 0.52, 0.54, 1.0],
+        ),
+        (
+            Vec3::new(4.9, 0.16, 2.2),
+            Vec3::new(0.95, 0.52, 0.82),
+            9.4,
+            [0.45, 0.49, 0.46, 1.0],
+        ),
+        (
+            Vec3::new(-6.4, 0.22, 1.2),
+            Vec3::new(1.15, 0.62, 0.94),
+            10.6,
+            [0.44, 0.48, 0.45, 1.0],
+        ),
     ];
     commands.spawn((
         Name::new("GlacialTarnSculptedBoulders"),
@@ -2676,11 +2948,26 @@ pub(super) fn build_nuclear_twin_scene(
     let mut lights = Vec::new();
 
     let units = [
-        GridGeneratorUnit { label: "Unit1", capacity_mw: 1_100.0 },
-        GridGeneratorUnit { label: "Unit2", capacity_mw: 1_100.0 },
-        GridGeneratorUnit { label: "HydroA", capacity_mw: 480.0 },
-        GridGeneratorUnit { label: "HydroB", capacity_mw: 480.0 },
-        GridGeneratorUnit { label: "Peaker", capacity_mw: 420.0 },
+        GridGeneratorUnit {
+            label: "Unit1",
+            capacity_mw: 1_100.0,
+        },
+        GridGeneratorUnit {
+            label: "Unit2",
+            capacity_mw: 1_100.0,
+        },
+        GridGeneratorUnit {
+            label: "HydroA",
+            capacity_mw: 480.0,
+        },
+        GridGeneratorUnit {
+            label: "HydroB",
+            capacity_mw: 480.0,
+        },
+        GridGeneratorUnit {
+            label: "Peaker",
+            capacity_mw: 420.0,
+        },
     ];
     let bp = PublicNuclearBlueprintSpec::gen3_plus_twin_2200mwe();
     let twin = compile_nuclear_digital_twin(
@@ -2728,7 +3015,11 @@ pub(super) fn build_nuclear_twin_scene(
         steel_cladding,
         Surface::Sheet,
     );
-    bulbs.box_at(Vec3::new(0.0, 2.75, 4.18), Vec3::new(13.2, 0.42, 0.08), flood_warm);
+    bulbs.box_at(
+        Vec3::new(0.0, 2.75, 4.18),
+        Vec3::new(13.2, 0.42, 0.08),
+        flood_warm,
+    );
     for gx in [-4.5_f32, 0.0, 4.5] {
         batch.surface_box(
             Vec3::new(gx, 3.48, 2.45),
@@ -3112,7 +3403,12 @@ pub(super) fn spawn_nuclear_twin_extras(
         );
         commands.spawn((
             Name::new("NuclearPatchyWetConcreteApron2K"),
-            Mesh3d(meshes.add(build_tiled_ground_mesh(Vec3::new(2.0, 0.014, -2.5), 40.0, 21.0, 4.0))),
+            Mesh3d(meshes.add(build_tiled_ground_mesh(
+                Vec3::new(2.0, 0.014, -2.5),
+                40.0,
+                21.0,
+                4.0,
+            ))),
             MeshMaterial3d(wet_apron_mat),
             Transform::IDENTITY,
             ChildOf(root),

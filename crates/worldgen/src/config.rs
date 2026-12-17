@@ -889,7 +889,7 @@ mod tests {
             CivicArchetypeKind::ALL.len()
         );
         assert_eq!(specs.archetypes.r2_venues.len(), 5);
-        assert_eq!(specs.biomes.biomes.len(), 4);
+        assert_eq!(specs.biomes.biomes.len(), 10);
         assert_eq!(specs.design_schools.eras.len(), 4);
     }
 

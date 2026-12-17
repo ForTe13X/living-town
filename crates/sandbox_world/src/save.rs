@@ -301,6 +301,8 @@ pub(crate) struct Snapshot {
     weather: crate::weather::WeatherSnapshot,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pinned_legacy_building: Option<Point>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    resident_dna: Vec<(u64, crate::resident_dna::ResidentDNA)>,
 }
 
 /// Zero-clone borrowing view of `Snapshot` for `to_json(&self)` without cloning `self.life`.
@@ -379,6 +381,8 @@ struct SnapshotRef<'a> {
     weather: crate::weather::WeatherSnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     pinned_legacy_building: Option<Point>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    resident_dna: Vec<(u64, crate::resident_dna::ResidentDNA)>,
 }
 
 fn is_ground_floor(level: &i8) -> bool {
@@ -401,6 +405,7 @@ impl Sandbox {
             tick_phase: self.tick_phase,
             weather: self.weather.snapshot(),
             pinned_legacy_building: self.pinned_legacy_building,
+            resident_dna: self.agents.saved_dnas(),
             player: self.player,
             player_level: self.player_level(),
             bed_rest: self.player_bed_rest(),
@@ -742,6 +747,7 @@ impl Sandbox {
         sandbox
             .restore_life(snapshot.life)
             .map_err(SaveError::InvalidLife)?;
+        sandbox.agents.restore_stable_dnas(snapshot.resident_dna);
         if !sandbox.restore_postal(snapshot.postal) {
             return Err(SaveError::InvalidPostal);
         }

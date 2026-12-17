@@ -278,7 +278,9 @@ impl TreeAssets {
                         ..ImageSamplerDescriptor::linear()
                     });
                 })
-                .load(format!("kits/vegetation/alpine-conifer-spray-{suffix}.ktx2"))
+                .load(format!(
+                    "kits/vegetation/alpine-conifer-spray-{suffix}.ktx2"
+                ))
         };
         let conifer_arm = load_conifer("arm", false);
         let conifer_foliage = materials.add(StandardMaterial {

@@ -489,3 +489,389 @@ fn gate2_repair_round1_car_5x5_footprint_and_rv_bay_facing_preserved() {
         world.exit_showcase_vehicle();
     }
 }
+
+#[test]
+fn gate2_zeroclip_v14_extreme_poses_singularity_ccd_and_ogc_midsurface() {
+    use sandbox_world::zeroclip_v14::{
+        CapsuleSdf, LegPoseSample, Vec3, WholeSceneChairTableSDF, audit_whole_scene_leg_foot_ccd,
+        evaluate_ergonomic_chair_pullback, ogc_resolve_layer,
+        project_foot_clear_of_chair_and_table, solve_swivel_sdf_ik, solve_twostage_zeroclip_arm_ik,
+        steer_hip_approach_corridor, swept_capsule_ccd,
+    };
+
+    // 1. Extreme chair/hip/foot configurations across yaws and pullback phases
+    let home_xy = [0.64, 0.0];
+    let rad_out = [1.0, 0.0];
+    for t_s in [-1.0_f32, 0.0, 7.2, 7.8, 8.5, 9.95, 11.3, 20.0] {
+        let cb = evaluate_ergonomic_chair_pullback(t_s, home_xy, rad_out, 0.165, 0.075);
+        assert!(cb.chair_xy[0].is_finite() && cb.chair_xy[1].is_finite());
+        assert!(cb.pull_offset_m.is_finite());
+        assert!((0.0..=1.0).contains(&cb.hand_on_chair_weight));
+    }
+
+    let mut failures: Vec<String> = Vec::new();
+
+    for yaw in [
+        0.0_f32,
+        std::f32::consts::FRAC_PI_2,
+        std::f32::consts::PI,
+        -std::f32::consts::FRAC_PI_2,
+        0.73,
+    ] {
+        let scene = WholeSceneChairTableSDF::bistro_thonet_and_table(
+            [0.64, 0.0],
+            yaw,
+            0.455,
+            [0.0, 0.0],
+            0.745,
+            0.448,
+        );
+        // Extreme foot positions inside splayed legs, Z=0.19 stretcher ring, and table tripod
+        let extreme_ankles = [
+            Vec3::new(0.64 + 0.186, 0.0, 0.08),
+            Vec3::new(0.64 - 0.186, 0.0, 0.08),
+            Vec3::new(0.64, 0.186, 0.08),
+            Vec3::new(0.05, 0.05, 0.08),
+        ];
+        for ank in extreme_ankles {
+            let (proj, clr) = project_foot_clear_of_chair_and_table(
+                ank,
+                Vec3::new(-1.0, 0.0, 0.0),
+                &scene,
+                0.052,
+                0.056,
+                0.018,
+                20,
+            );
+            assert!(proj.x.is_finite() && proj.y.is_finite() && proj.z.is_finite());
+            if clr < 0.012 {
+                failures.push(format!(
+                    "yaw={yaw}: extreme ankle {ank:?} failed to clear ({clr:.4}m)"
+                ));
+            }
+        }
+
+        // Extreme pelvis inside unpulled chair backrest / table edge at t=0.0s
+        let (steered_xy, hip_clr) =
+            steer_hip_approach_corridor([0.55, 0.0], 0.88, &scene, 0.14, 0.02, 20);
+        assert!(steered_xy[0].is_finite() && steered_xy[1].is_finite());
+        if hip_clr < 0.012 {
+            failures.push(format!(
+                "yaw={yaw}: extreme hip failed corridor steering ({hip_clr:.4}m)"
+            ));
+        }
+    }
+
+    // 2. 0.88 reach clamp & shoulder singularity probes
+    let shoulder = Vec3::new(0.0, 0.0, 1.35);
+    let l1 = 0.29_f32;
+    let l2 = 0.27_f32;
+    let max_088 = 0.88 * (l1 + l2);
+
+    // 2a. Unreachable wrist target WITHOUT obstacle: two-stage IK advertises 0.88 * (l1 + l2) clamp
+    let far_res_clear = solve_twostage_zeroclip_arm_ik(
+        shoulder,
+        Vec3::new(0.0, -1.5, 1.35),
+        l1,
+        l2,
+        Vec3::new(0.0, 0.0, -1.0),
+        0.0,
+        0.045,
+        0.022,
+        0.12,
+        &[],
+    );
+    let reach_clear = far_res_clear.wrist.sub(shoulder).len();
+    if reach_clear > max_088 + 1e-4 {
+        failures.push(format!(
+            "two-stage IK breached 0.88 reach clamp on clear target: {reach_clear:.4} > {max_088:.4}"
+        ));
+    }
+
+    // 2b. Exact shoulder singularity (wrist_target == shoulder) with relax_pole == Vec3::Z
+    let sing_res = solve_swivel_sdf_ik(shoulder, shoulder, l1, l2, Vec3::Z, 0.0, 0.045, 0.022, &[]);
+    let upper_len = sing_res.elbow.sub(shoulder).len();
+    let fore_len = sing_res.wrist.sub(sing_res.elbow).len();
+    if (upper_len - l1).abs() >= 1e-3 {
+        failures.push(format!(
+            "shoulder singularity distorted upper arm length: {upper_len:.4} vs {l1:.4}"
+        ));
+    }
+    if (fore_len - l2).abs() >= 1e-3 {
+        failures.push(format!(
+            "shoulder singularity distorted forearm length: {fore_len:.4} vs {l2:.4}"
+        ));
+    }
+
+    // 3. 4x swept-capsule CCD across thin tabletop & chair stretcher ring at >= 10 m/s step
+    let thin_tabletop = [CapsuleSdf {
+        a: Vec3::new(0.0, -0.45, 0.745),
+        b: Vec3::new(0.0, 0.45, 0.745),
+        radius: 0.012,
+    }];
+    // 10.8 m/s at 24 fps = 0.45 m/frame; tabletop positioned between substeps u=0.50 and u=0.75
+    let (caught_24fps, clr_24fps) = swept_capsule_ccd(
+        Vec3::new(-0.28125, 0.0, 0.73),
+        Vec3::new(-0.28125, 0.0, 0.76),
+        Vec3::new(0.16875, 0.0, 0.73),
+        Vec3::new(0.16875, 0.0, 0.76),
+        0.025,
+        &thin_tabletop,
+        4,
+    );
+    if !caught_24fps {
+        failures.push(format!(
+            "4x swept_capsule_ccd missed thin tabletop at 10.8 m/s (0.45 m step), clr={clr_24fps:.4}"
+        ));
+    }
+
+    // 10 m/s over 1.0 s step across WholeSceneChairTableSDF stretcher ring & table
+    let scene_ccd = WholeSceneChairTableSDF::bistro_thonet_and_table(
+        [0.64, 0.0],
+        -std::f32::consts::FRAC_PI_2,
+        0.455,
+        [0.0, 0.0],
+        0.745,
+        0.448,
+    );
+    let pose_pre = LegPoseSample {
+        hip_l: Vec3::new(-4.0, 0.09, 0.56),
+        knee_l: Vec3::new(-4.0, 0.09, 0.35),
+        ankle_l: Vec3::new(-4.0, 0.09, 0.19),
+        toe_l: Vec3::new(-3.88, 0.09, 0.19),
+        hip_r: Vec3::new(-4.0, -0.09, 0.56),
+        knee_r: Vec3::new(-4.0, -0.09, 0.35),
+        ankle_r: Vec3::new(-4.0, -0.09, 0.19),
+        toe_r: Vec3::new(-3.88, -0.09, 0.19),
+    };
+    let pose_post = LegPoseSample {
+        hip_l: Vec3::new(6.0, 0.09, 0.56),
+        knee_l: Vec3::new(6.0, 0.09, 0.35),
+        ankle_l: Vec3::new(6.0, 0.09, 0.19),
+        toe_l: Vec3::new(6.12, 0.09, 0.19),
+        hip_r: Vec3::new(6.0, -0.09, 0.56),
+        knee_r: Vec3::new(6.0, -0.09, 0.35),
+        ankle_r: Vec3::new(6.0, -0.09, 0.19),
+        toe_r: Vec3::new(6.12, -0.09, 0.19),
+    };
+    let ccd_rep =
+        audit_whole_scene_leg_foot_ccd(&[pose_pre, pose_post], &[scene_ccd.clone(), scene_ccd], 4);
+    if ccd_rep.table_ccd_tunnels == 0 || ccd_rep.chair_legs_stretcher_ccd_tunnels == 0 {
+        failures.push(format!(
+            "4x audit_whole_scene_leg_foot_ccd had false negative across 10 m/s sweep: {ccd_rep:#?}"
+        ));
+    }
+
+    // 4. Outward-normal OGC midsurface stability (including centerline degeneracy)
+    let y_capsule = [CapsuleSdf {
+        a: Vec3::new(0.0, -0.5, 0.0),
+        b: Vec3::new(0.0, 0.5, 0.0),
+        radius: 0.10,
+    }];
+    let mut centerline_verts = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.1, 0.0)];
+    let bubbles = vec![0.025_f32; 2];
+    let (_, center_clr) = ogc_resolve_layer(&mut centerline_verts, &bubbles, &y_capsule, 0.004, 12);
+    if center_clr < 0.0 {
+        failures.push(format!(
+            "OGC failed to escape Y-aligned capsule centerline: clr={center_clr:.4}"
+        ));
+    }
+
+    assert!(
+        failures.is_empty(),
+        "zeroclip_v14 adversarial probe failures ({}):\n- {}",
+        failures.len(),
+        failures.join("\n- ")
+    );
+}
+
+#[test]
+fn gate2_resident_dna_fuzz_extremes_and_legacy_save_compat() {
+    use sandbox_world::PrecipitationState;
+    use sandbox_world::inhabitants::Temperament;
+    use sandbox_world::resident_dna::{
+        CULTURE_HERITAGE_CLUSTERS, DNA_FLAG_EVENING_ATTIRE, DNA_FLAG_PPE, DNA_FLAG_RAINCOAT,
+        DNA_FLAG_UMBRELLA, DNA_FLAG_WINTER_OVERCOAT, DNA_FLAG_WORK_APRON, FABRIC_PALETTE_COUNT,
+        MODULAR_ACCESSORY_COUNT, MODULAR_BOTTOM_COUNT, MODULAR_FOOTWEAR_COUNT,
+        MODULAR_HAIRSTYLE_COUNT, MODULAR_HEADWEAR_COUNT, MODULAR_INNER_TOP_COUNT,
+        MODULAR_OUTER_LAYER_COUNT, ResidentDNA,
+    };
+    use worldgen::furnishing::InteriorUse;
+
+    assert_eq!(std::mem::size_of::<ResidentDNA>(), 64);
+    assert_eq!(std::mem::align_of::<ResidentDNA>(), 8);
+
+    let occupations = [
+        ("Nurse", InteriorUse::Clinical),
+        ("Patient", InteriorUse::Nursing),
+        ("Machinist", InteriorUse::Metalworking),
+        ("Cook", InteriorUse::Catering),
+        ("Clerk", InteriorUse::Retail),
+        ("Officer", InteriorUse::Meeting),
+        ("Alpine Guide", InteriorUse::General),
+        ("Transit Porter", InteriorUse::Service),
+        ("Archivist", InteriorUse::Reading),
+        ("Luthier", InteriorUse::Woodworking),
+        ("Resident", InteriorUse::Domestic),
+    ];
+    let temps = [
+        Temperament::Steady,
+        Temperament::Industrious,
+        Temperament::Easygoing,
+    ];
+    let precips = [
+        PrecipitationState::None,
+        PrecipitationState::LightRain,
+        PrecipitationState::Rain,
+        PrecipitationState::HeavyStorm,
+        PrecipitationState::Snow,
+    ];
+
+    // Fuzz culture_region 0..=255, age_years 0..=120, sex_chrom 0..=255, and weather extremes
+    for i in 0..=255u16 {
+        let culture_region = i as u8;
+        let age_input = i % 121;
+        let (occ, iuse) = occupations[(i as usize) % occupations.len()];
+        let temp = temps[(i as usize) % temps.len()];
+        let mut dna = ResidentDNA::from_resident(
+            100_000 + u64::from(i),
+            age_input,
+            culture_region,
+            occ,
+            iuse,
+            temp,
+            u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        );
+        dna.sex_chrom = i as u8;
+        dna.age_years = (8 + (i % 88)) as u8;
+
+        assert!(dna.culture_heritage < CULTURE_HERITAGE_CLUSTERS);
+        assert!((8..=95).contains(&dna.age_years));
+        assert!(dna.hair_style_id < MODULAR_HAIRSTYLE_COUNT);
+        assert!(dna.wardrobe_slots[0] < MODULAR_INNER_TOP_COUNT);
+        assert!(dna.wardrobe_slots[1] < MODULAR_BOTTOM_COUNT);
+        assert!(dna.wardrobe_slots[2] < MODULAR_OUTER_LAYER_COUNT);
+        assert!(dna.wardrobe_slots[3] < MODULAR_FOOTWEAR_COUNT);
+        assert!(dna.wardrobe_slots[4] < MODULAR_HEADWEAR_COUNT);
+        assert!(dna.wardrobe_slots[5] < MODULAR_ACCESSORY_COUNT);
+        assert!(
+            dna.fabric_palettes
+                .iter()
+                .all(|&p| p < FABRIC_PALETTE_COUNT)
+        );
+        let h = dna.height_meters();
+        assert!((1.24..=1.98).contains(&h), "height out of bounds: {h}");
+        let _fw = dna.footwear_spec();
+
+        let base_copy = dna;
+        for &precip in &precips {
+            for &temp_c in &[-40.0_f32, 0.0, 1.0, 7.0, 7.1, 20.0, 48.0] {
+                for &hour in &[-1.0_f32, 0.0, 4.99, 5.0, 12.0, 17.99, 18.0, 23.99, 25.0] {
+                    for working in [false, true] {
+                        let slots = dna.contextual_wardrobe(hour, precip, temp_c, working);
+                        let flags = dna.contextual_flags(hour, precip, temp_c, working);
+                        assert_eq!(dna, base_copy);
+                        assert!(slots[0] < MODULAR_INNER_TOP_COUNT);
+                        assert!(slots[1] < MODULAR_BOTTOM_COUNT);
+                        assert!(slots[2] < MODULAR_OUTER_LAYER_COUNT);
+                        assert!(slots[3] < MODULAR_FOOTWEAR_COUNT);
+                        assert!(slots[4] < MODULAR_HEADWEAR_COUNT);
+                        assert!(slots[5] < MODULAR_ACCESSORY_COUNT);
+                        if matches!(
+                            precip,
+                            PrecipitationState::LightRain
+                                | PrecipitationState::Rain
+                                | PrecipitationState::HeavyStorm
+                        ) {
+                            assert_ne!(flags & (DNA_FLAG_RAINCOAT | DNA_FLAG_UMBRELLA), 0);
+                        }
+                        if temp_c <= 7.0 || precip == PrecipitationState::Snow {
+                            assert_ne!(flags & DNA_FLAG_WINTER_OVERCOAT, 0);
+                        }
+                        let _ =
+                            flags & (DNA_FLAG_PPE | DNA_FLAG_WORK_APRON | DNA_FLAG_EVENING_ATTIRE);
+                    }
+                }
+            }
+        }
+    }
+
+    // Legacy JSON (with #[serde(deny_unknown_fields)]) & SLSAVE01 binary roundtrip with missing `resident_dna`
+    let mut world = Sandbox::new_site_visit(573114, SiteKind::Grocery).expect("grocery site visit");
+    for _ in 0..8 {
+        world.advance_inhabitants();
+    }
+    world.populate_regional_living_world(32);
+    let inhabitants_before = world.inhabitants();
+    assert!(!inhabitants_before.is_empty());
+    assert!(inhabitants_before.iter().all(|r| r.dna.is_some()));
+
+    // Verify #[serde(deny_unknown_fields)] rejects unknown fields on Snapshot
+    let json = world.to_json().expect("to_json");
+    let mut bad_val: Value = serde_json::from_str(&json).expect("parse json");
+    bad_val
+        .as_object_mut()
+        .unwrap()
+        .insert("unknown_legacy_field".to_string(), Value::Bool(true));
+    assert!(
+        Sandbox::from_json(&bad_val.to_string()).is_err(),
+        "Snapshot must enforce #[serde(deny_unknown_fields)]"
+    );
+
+    // Strip `resident_dna` from JSON and verify deterministic restore
+    let mut legacy_json_val: Value = serde_json::from_str(&json).expect("parse json");
+    legacy_json_val
+        .as_object_mut()
+        .unwrap()
+        .remove("resident_dna");
+    let loaded_json =
+        Sandbox::from_json(&legacy_json_val.to_string()).expect("legacy json without resident_dna");
+    assert_eq!(loaded_json.inhabitants(), inhabitants_before);
+
+    // Strip `resident_dna` from SLSAVE01 binary `snapshot` payload and verify load + derivation
+    let bin = world.to_binary().expect("to_binary");
+    let global_uncompressed_len = u32::from_le_bytes(bin[36..40].try_into().unwrap()) as usize;
+    let global_compressed_len = u32::from_le_bytes(bin[40..44].try_into().unwrap()) as usize;
+    let mut dec = DeflateDecoder::new(&bin[80..80 + global_compressed_len]);
+    let mut global_raw = Vec::with_capacity(global_uncompressed_len);
+    dec.read_to_end(&mut global_raw).expect("inflate");
+    let mut global_json: Value = serde_json::from_slice(&global_raw).expect("parse global_raw");
+    if let Some(snap) = global_json
+        .get_mut("snapshot")
+        .and_then(|v| v.as_object_mut())
+    {
+        assert!(
+            snap.remove("resident_dna").is_some(),
+            "expected resident_dna in binary snapshot"
+        );
+    }
+    let legacy_global_raw = serde_json::to_vec(&global_json).expect("encode legacy global");
+    let legacy_global_hash = *blake3::hash(&legacy_global_raw).as_bytes();
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(&legacy_global_raw).expect("deflate");
+    let legacy_global_comp = enc.finish().expect("finish deflate");
+    let tail_chunks = &bin[80 + global_compressed_len..bin.len() - 32];
+    let mut legacy_bin = Vec::with_capacity(80 + legacy_global_comp.len() + tail_chunks.len() + 32);
+    legacy_bin.extend_from_slice(&bin[0..36]);
+    legacy_bin.extend_from_slice(&(legacy_global_raw.len() as u32).to_le_bytes());
+    legacy_bin.extend_from_slice(&(legacy_global_comp.len() as u32).to_le_bytes());
+    legacy_bin.extend_from_slice(&legacy_global_hash);
+    legacy_bin.extend_from_slice(&bin[76..80]);
+    legacy_bin.extend_from_slice(&legacy_global_comp);
+    legacy_bin.extend_from_slice(tail_chunks);
+    let file_hash = blake3::hash(&legacy_bin);
+    legacy_bin.extend_from_slice(file_hash.as_bytes());
+
+    let loaded_bin =
+        Sandbox::from_binary(&legacy_bin).expect("load legacy SLSAVE01 without resident_dna");
+    assert_eq!(loaded_bin.inhabitants(), inhabitants_before);
+    for (idx, k) in loaded_bin.agents.kinematics().iter().enumerate() {
+        if (k.flags & FLAG_ALIVE) != 0 {
+            let derived = loaded_bin.agents.dna_or_derive(AgentId(idx as u32));
+            assert!(
+                derived.is_some(),
+                "agent {idx} failed dna_or_derive after legacy binary load"
+            );
+        }
+    }
+}

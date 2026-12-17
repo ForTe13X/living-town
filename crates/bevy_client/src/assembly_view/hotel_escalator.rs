@@ -1,6 +1,6 @@
 //! A moving tread band, its housing and the guarded concourse opening.
 
-use super::{Surface, Batch, FLOOR, Tint, ViewAssets, color, ground};
+use super::{Batch, FLOOR, Surface, Tint, ViewAssets, color, ground};
 use crate::Expedition;
 use bevy::{light::NotShadowCaster, prelude::*};
 use sandbox_world::{Sandbox, WorldSource};
@@ -37,7 +37,8 @@ fn beam(batch: &mut Batch, a: Vec3, b: Vec3, width: f32, depth: f32, tint: Tint)
         Vec3::new(width, depth, delta.length() + 0.014),
         Quat::from_rotation_arc(Vec3::Z, delta.normalize()),
         tint,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
 }
 
 fn machinery() -> (Batch, Batch) {
@@ -97,7 +98,8 @@ fn machinery() -> (Batch, Batch) {
                 Vec3::new(side, rise_at(d) + 0.48, d),
                 Vec3::new(0.09, 0.89, 0.075),
                 steel,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
         }
         for index in 0..7 {
             let d = 0.10 + index as f32 * 0.092;
@@ -105,7 +107,8 @@ fn machinery() -> (Batch, Batch) {
                 Vec3::new(sign * 0.875, -0.17, d),
                 Vec3::new(0.012, 0.12, 0.027),
                 dark,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
     }
     for (d, h) in [(0.0, 0.0), (RUN, RISE)] {
@@ -113,19 +116,22 @@ fn machinery() -> (Batch, Batch) {
             Vec3::new(0.0, h + 0.011, d),
             Vec3::new(1.73, 0.032, 0.71),
             steel,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         for index in -10..=10 {
             housing.surface_box(
                 Vec3::new(index as f32 * 0.061, h + 0.029, d),
                 Vec3::new(0.016, 0.005, 0.50),
                 dark,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
         housing.surface_box(
             Vec3::new(0.0, h + 0.030, d + if d == 0.0 { 0.31 } else { -0.31 }),
             Vec3::new(1.40, 0.009, 0.045),
             brass,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
     }
     (housing, glazing)
 }
@@ -139,7 +145,8 @@ fn tread() -> Batch {
         Vec3::new(0.0, -0.10, 0.0),
         Vec3::new(1.22, 0.20, 0.398),
         rubber,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     for index in -8..=8 {
         batch.horizontal(
             Vec3::new(index as f32 * 0.063, 0.001, 0.0),
@@ -166,12 +173,14 @@ fn concourse_guard() -> Batch {
                 Vec3::new(x, slab + 0.009, z),
                 Vec3::new(0.12, 0.018, 0.12),
                 steel,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
             guard.surface_box(
                 Vec3::new(x, slab + 0.53, z),
                 Vec3::new(0.067, 1.04, 0.067),
                 steel,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
         }
         for y in [0.31, 0.66, 1.04] {
             beam(

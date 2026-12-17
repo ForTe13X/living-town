@@ -13,12 +13,13 @@
 use std::collections::BTreeSet;
 
 use serde::Serialize;
+use worldgen::Point;
 use worldgen::building_genome::CulturalStyle;
 use worldgen::config::WorldgenSpecs;
 use worldgen::region::{RegionAtlas, SettlementKind};
 use worldgen::regional::{EconomicBase, TransectZone, UrbanPlanAtlas};
-use worldgen::Point;
 
+use crate::Sandbox;
 use crate::city_block_slice::RealCityBlockSlice;
 use crate::coupled_life_cohort::CoupledCohortEngine;
 use crate::inhabitants::Activity;
@@ -31,7 +32,6 @@ use crate::urban_demographics::{
     DwellingOffer, HouseholdSubKind, inverted_u_homophily, menu_price_cents, nearest_school,
     sample_ipf_household, score_dwelling_bid_rent,
 };
-use crate::Sandbox;
 
 /// Measured empirical telemetry gathered from live simulation modules for the AEH Critic.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -147,8 +147,12 @@ pub fn score_anthropological_telemetry(t: AnthropologicalTelemetry) -> Anthropol
         + (t.mean_conatus_01.clamp(0.0, 0.85) / 0.85) * 18.0
         + (t.pearson_care_vs_burnout.clamp(0.0, 0.6) / 0.6) * 15.0
         + ((15.0 - t.ping_pong_rate_pct).clamp(0.0, 15.0) / 15.0) * 10.0
-        + if t.apperception_lock_pct < 1.0 { 5.0 } else { 0.0 })
-        .clamp(0.0, 100.0);
+        + if t.apperception_lock_pct < 1.0 {
+            5.0
+        } else {
+            0.0
+        })
+    .clamp(0.0, 100.0);
 
     // AEH-4: Historical & Cultural Material Continuity (Braudel Longue Duree)
     let aeh4_pass = t.settlement_epoch_span_years >= 30
@@ -164,9 +168,16 @@ pub fn score_anthropological_telemetry(t: AnthropologicalTelemetry) -> Anthropol
         && t.supply_fill_rate_01 >= 0.90
         && t.affordability_penalty_works
         && t.dining_tier_price_span >= 5.0;
-    let aeh5_score = (if t.shock_price_ratio > 1.01 { 25.0 } else { 5.0 }
-        + (t.supply_fill_rate_01.clamp(0.0, 1.0) * 32.0)
-        + if t.affordability_penalty_works { 23.0 } else { 0.0 }
+    let aeh5_score = (if t.shock_price_ratio > 1.01 {
+        25.0
+    } else {
+        5.0
+    } + (t.supply_fill_rate_01.clamp(0.0, 1.0) * 32.0)
+        + if t.affordability_penalty_works {
+            23.0
+        } else {
+            0.0
+        }
         + (t.dining_tier_price_span.clamp(1.0, 6.0) / 6.0) * 20.0)
         .clamp(0.0, 100.0);
 
@@ -181,8 +192,11 @@ pub fn score_anthropological_telemetry(t: AnthropologicalTelemetry) -> Anthropol
         45.0
     } else {
         (35.0 - onto_penalty).max(0.0)
-    } + if t.site_cast_grounding_valid { 30.0 } else { 0.0 }
-        + if t.site_cast_shock_reacted { 15.0 } else { 0.0 }
+    } + if t.site_cast_grounding_valid {
+        30.0
+    } else {
+        0.0
+    } + if t.site_cast_shock_reacted { 15.0 } else { 0.0 }
         + (t.site_cast_actors_verified.min(14) as f32 / 14.0) * 10.0)
         .clamp(0.0, 100.0);
 
@@ -380,7 +394,11 @@ pub fn run_anthropological_ethical_historical_critic(
     let mut youth_total = 0usize;
     let mut youth_enrolled = 0usize;
     let mut retiree_hh = 0usize;
-    let schools = [Point::new(120, 80), Point::new(-95, 140), Point::new(40, -110)];
+    let schools = [
+        Point::new(120, 80),
+        Point::new(-95, 140),
+        Point::new(40, -110),
+    ];
     let contexts = [
         (SettlementKind::Metro, EconomicBase::MetropolitanHub),
         (SettlementKind::Regional, EconomicBase::UniversityCivic),
@@ -389,7 +407,9 @@ pub fn run_anthropological_ethical_historical_critic(
     ];
     for i in 0..600u64 {
         let (sk, eb) = contexts[(i as usize) % contexts.len()];
-        let draw = seed.wrapping_mul(6364136223846793005).wrapping_add(i.wrapping_mul(1442695040888963407));
+        let draw = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(i.wrapping_mul(1442695040888963407));
         let (sub, _q) = sample_ipf_household(draw, sk, eb);
         stages_seen.insert(sub as u8);
         if sub == HouseholdSubKind::SoloRetiree {
@@ -412,9 +432,9 @@ pub fn run_anthropological_ethical_historical_critic(
         0.0
     };
     let retiree_share_pct = 100.0 * retiree_hh as f32 / 600.0;
-    let integrated_homophily_advantage =
-        (inverted_u_homophily(0.50) - inverted_u_homophily(1.0).max(inverted_u_homophily(0.05)))
-            as f32;
+    let integrated_homophily_advantage = (inverted_u_homophily(0.50)
+        - inverted_u_homophily(1.0).max(inverted_u_homophily(0.05)))
+        as f32;
     let pcts = obs.macro_cohort_report.assemblage_pcts;
     // CareOfTheSelfRest (1) + SensoryCampImmersion (5) + MutualRecognitionFeast (6)
     let social_third_place_share_pct = pcts[1] + pcts[5] + pcts[6];
@@ -423,8 +443,18 @@ pub fn run_anthropological_ethical_historical_critic(
     let atlas = RegionAtlas::new(seed);
     let specs = WorldgenSpecs::embedded().expect("embedded worldgen specs");
     let urban_plan = UrbanPlanAtlas::build_macro(seed, &atlas, specs);
-    let min_yr = urban_plan.profiles().iter().map(|p| p.founded_year).min().unwrap_or(1850);
-    let max_yr = urban_plan.profiles().iter().map(|p| p.founded_year).max().unwrap_or(1850);
+    let min_yr = urban_plan
+        .profiles()
+        .iter()
+        .map(|p| p.founded_year)
+        .min()
+        .unwrap_or(1850);
+    let max_yr = urban_plan
+        .profiles()
+        .iter()
+        .map(|p| p.founded_year)
+        .max()
+        .unwrap_or(1850);
     let epoch_span = max_yr.saturating_sub(min_yr);
 
     let ht = CulturalStyle::HaussmannParisian.storey_heights_m();
@@ -491,7 +521,10 @@ pub fn run_anthropological_ethical_historical_critic(
             }
             if (actor.affordance == ActorAffordance::SeatedAtBistroTable
                 || actor.affordance == ActorAffordance::SeatedAtPavilionTeaTable)
-                && !matches!(actor.posture, ActorPosture::SitTable | ActorPosture::SitReading)
+                && !matches!(
+                    actor.posture,
+                    ActorPosture::SitTable | ActorPosture::SitReading
+                )
             {
                 grounding_valid = false;
             }
@@ -499,15 +532,29 @@ pub fn run_anthropological_ethical_historical_critic(
     }
     let paris_normal = evaluate_site_cast(SiteCastSite::RueDeSeine, normal_in);
     let paris_shock = evaluate_site_cast(SiteCastSite::RueDeSeine, shock_in);
-    let clerk_norm = paris_normal.iter().find(|a| a.actor_id == "paris_konbini_clerk");
-    let clerk_shock = paris_shock.iter().find(|a| a.actor_id == "paris_konbini_clerk");
+    let clerk_norm = paris_normal
+        .iter()
+        .find(|a| a.actor_id == "paris_konbini_clerk");
+    let clerk_shock = paris_shock
+        .iter()
+        .find(|a| a.actor_id == "paris_konbini_clerk");
     let site_cast_shock_reacted = matches!(
-        (clerk_norm.map(|a| a.affordance), clerk_shock.map(|a| a.affordance)),
-        (Some(ActorAffordance::TendingPosCounter), Some(ActorAffordance::AuditingImportShelf))
+        (
+            clerk_norm.map(|a| a.affordance),
+            clerk_shock.map(|a| a.affordance)
+        ),
+        (
+            Some(ActorAffordance::TendingPosCounter),
+            Some(ActorAffordance::AuditingImportShelf)
+        )
     );
 
     // 6. Biographical divergence across 12 spotlight residents
-    let arch_set: BTreeSet<&str> = obs.spotlights.iter().map(|s| s.emergent_archetype).collect();
+    let arch_set: BTreeSet<&str> = obs
+        .spotlights
+        .iter()
+        .map(|s| s.emergent_archetype)
+        .collect();
     let min_m = obs
         .spotlights
         .iter()
@@ -536,7 +583,10 @@ pub fn run_anthropological_ethical_historical_critic(
         .map(|&act| ActorPosture::from_resident_activity(act, act == Activity::Eating).clip_index())
         .collect();
     let sample_occupations = [
-        ("Plant Engineer", worldgen::furnishing::InteriorUse::Metalworking),
+        (
+            "Plant Engineer",
+            worldgen::furnishing::InteriorUse::Metalworking,
+        ),
         ("Clinic Nurse", worldgen::furnishing::InteriorUse::Clinical),
         ("Baker", worldgen::furnishing::InteriorUse::Catering),
         ("Librarian", worldgen::furnishing::InteriorUse::Reading),
@@ -573,7 +623,8 @@ pub fn run_anthropological_ethical_historical_critic(
         settlement_epoch_span_years: epoch_span,
         haussmann_taper_valid,
         cultural_stocked_skus: usize::from(block.konbini_shelves.stocked_slots),
-        shock_price_ratio: obs.shock_peak_food_price_index / obs.baseline_food_price_index.max(0.01),
+        shock_price_ratio: obs.shock_peak_food_price_index
+            / obs.baseline_food_price_index.max(0.01),
         supply_fill_rate_01: obs.macro_cohort_report.supply_report.mean_fill_rate_01,
         affordability_penalty_works,
         dining_tier_price_span,
@@ -657,6 +708,10 @@ mod tests {
         let report = score_anthropological_telemetry(dystopia);
         assert!(!report.all_passed);
         assert_eq!(report.passed_count, 0, "Every dystopian gate must FAIL!");
-        assert!(report.mean_score < 35.0, "dystopia score={:.1}", report.mean_score);
+        assert!(
+            report.mean_score < 35.0,
+            "dystopia score={:.1}",
+            report.mean_score
+        );
     }
 }

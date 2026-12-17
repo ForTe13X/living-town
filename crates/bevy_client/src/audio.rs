@@ -22,7 +22,8 @@ impl Default for AudioPlugin {
 
 impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
-        app.add_message::<footfall_audio::ResidentFootfall>()
+        app.init_resource::<footfall_audio::LiveAcoustics3dState>()
+            .add_message::<footfall_audio::ResidentFootfall>()
             .add_message::<SoundCueMessage>();
         if self.enable_sound_bank {
             app.add_systems(Startup, footfall_audio::setup);

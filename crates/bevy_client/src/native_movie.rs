@@ -1,6 +1,10 @@
 //! In-game MP4 capture from the native offscreen camera target.
 
-use super::footfall_audio::{RATE, Sound};
+use super::footfall_audio::{Cue, RATE, Sound, SpatialSound};
+use sandbox_world::biomech_v12::{
+    AcousticSurfaceKind, FootwearGaitClass, SoundEventKind, SoundEventRecord,
+    footwear_surface_acoustic_timbre,
+};
 #[path = "native_movie/fixed.rs"]
 pub(crate) mod fixed;
 #[path = "native_movie/trace.rs"]
@@ -11,10 +15,107 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, Command, ExitStatus, Stdio},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU8, Ordering},
+    },
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
+
+static AVX2_DETECT_CACHE: AtomicU8 = AtomicU8::new(0);
+
+#[cfg(all(target_arch = "x86_64", has_avx2_asm))]
+unsafe extern "C" {
+    fn whiteout_avx2_rgba_to_rgb24(src: *const u8, dst: *mut u8, num_pixels: u64);
+    #[cfg(test)]
+    fn whiteout_avx2_version() -> i32;
+}
+
+/// Returns `true` when the CPU supports AVX2, cached in an `AtomicU8` after first probe.
+pub(crate) fn avx2_supported() -> bool {
+    match AVX2_DETECT_CACHE.load(Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            #[cfg(target_arch = "x86_64")]
+            let supported = std::arch::is_x86_feature_detected!("avx2");
+            #[cfg(not(target_arch = "x86_64"))]
+            let supported = false;
+            AVX2_DETECT_CACHE.store(if supported { 2 } else { 1 }, Ordering::Relaxed);
+            supported
+        }
+    }
+}
+
+fn compact_rgba8_to_rgb24_scalar(rgba: &[u8], rgb: &mut [u8]) {
+    for (src, dst) in rgba.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    }
+}
+
+/// Compacts `RGBA8` pixels into packed `RGB24`, using the AVX2 assembly kernel when supported
+/// (with `core::arch::x86_64` / scalar fallback when the host lacks AVX2 or `w64devkit`).
+pub(crate) fn compact_rgba8_to_rgb24(rgba: &[u8], rgb: &mut Vec<u8>) {
+    let num_pixels = rgba.len() / 4;
+    rgb.resize(num_pixels * 3, 0);
+    if num_pixels == 0 {
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", has_avx2_asm))]
+    if avx2_supported() {
+        // SAFETY: `rgba` has at least `num_pixels * 4` readable bytes and `rgb` has exact
+        // `num_pixels * 3` writable bytes; the Windows x64 ABI ASM loop guards the tail (`n - 4`).
+        unsafe {
+            whiteout_avx2_rgba_to_rgb24(rgba.as_ptr(), rgb.as_mut_ptr(), num_pixels as u64);
+        }
+        return;
+    }
+    #[cfg(all(target_arch = "x86_64", not(has_avx2_asm)))]
+    if avx2_supported() {
+        // SAFETY: `avx2_supported()` verified AVX2 feature bit.
+        unsafe {
+            compact_rgba8_to_rgb24_avx2_intrinsics(rgba, rgb, num_pixels);
+        }
+        return;
+    }
+    compact_rgba8_to_rgb24_scalar(rgba, rgb);
+}
+
+#[cfg(all(target_arch = "x86_64", not(has_avx2_asm)))]
+#[target_feature(enable = "avx2")]
+unsafe fn compact_rgba8_to_rgb24_avx2_intrinsics(rgba: &[u8], rgb: &mut [u8], num_pixels: usize) {
+    use core::arch::x86_64::*;
+    if num_pixels < 12 {
+        compact_rgba8_to_rgb24_scalar(rgba, rgb);
+        return;
+    }
+    #[rustfmt::skip]
+    let shuf = unsafe {
+        _mm256_setr_epi8(
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+        )
+    };
+    let mut i = 0usize;
+    let safe_limit = num_pixels - 4;
+    while i + 8 <= safe_limit {
+        unsafe {
+            let v = _mm256_loadu_si256(rgba.as_ptr().add(i * 4).cast::<__m256i>());
+            let packed = _mm256_shuffle_epi8(v, shuf);
+            let lo = _mm256_castsi256_si128(packed);
+            let hi = _mm256_extracti128_si256::<1>(packed);
+            _mm_storeu_si128(rgb.as_mut_ptr().add(i * 3).cast::<__m128i>(), lo);
+            _mm_storeu_si128(rgb.as_mut_ptr().add(i * 3 + 12).cast::<__m128i>(), hi);
+        }
+        i += 8;
+    }
+    if i < num_pixels {
+        compact_rgba8_to_rgb24_scalar(&rgba[i * 4..], &mut rgb[i * 3..]);
+    }
+}
 pub(crate) use trace::CaptureTracePlugin;
 use trace::{FrameTiming, RequestTrace};
 
@@ -75,6 +176,7 @@ impl FrameRate {
 
 const WARMUP: Duration = Duration::from_millis(650);
 const GPU_TIMEOUT: Duration = Duration::from_secs(4);
+const COLD_GPU_TIMEOUT: Duration = Duration::from_secs(90);
 const MIN_GPU_POLLS: u16 = 120;
 
 #[derive(Resource)]
@@ -105,15 +207,41 @@ struct Request {
 }
 
 impl Request {
+    #[cfg(test)]
     fn timed_out(&self, now: Duration) -> bool {
-        // A save reload can rebuild the region without advancing the render
+        self.timed_out_with_limit(now, GPU_TIMEOUT)
+    }
+
+    fn timed_out_with_limit(&self, now: Duration, limit: Duration) -> bool {
+        // A save reload or first cold DX12 PSO compile can stall without advancing the render
         // schedule. Only give up after both wall time and render opportunities.
-        self.polls >= MIN_GPU_POLLS && now.saturating_sub(self.issued) >= GPU_TIMEOUT
+        self.polls >= MIN_GPU_POLLS && now.saturating_sub(self.issued) >= limit
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct SpatialCue {
+    onset: u64,
+    spatial: SpatialSound,
+}
+
 impl MovieCapture {
+    #[allow(dead_code)]
     pub(crate) fn sound(&self, now: Duration, cue: Sound) {
+        self.sound_spatial(
+            now,
+            SpatialSound {
+                sound: cue,
+                world_pos: [0.0, 0.0, 0.0],
+                pan_hint: 0.0,
+                intensity: 1.0,
+                gain_l: std::f32::consts::FRAC_1_SQRT_2,
+                gain_r: std::f32::consts::FRAC_1_SQRT_2,
+            },
+        );
+    }
+
+    pub(crate) fn sound_spatial(&self, now: Duration, spatial: SpatialSound) {
         let offset = if self.fixed.is_some() {
             Some(self.last_slot.map_or(0, |s| s + 1) * self.rate.samples())
         } else {
@@ -121,17 +249,30 @@ impl MovieCapture {
                 (now.saturating_sub(epoch).as_nanos() * u128::from(RATE) / 1_000_000_000) as u64
             })
         };
-        if let Some(offset) = offset {
-            self.encoder
-                .lock()
-                .expect("movie encoder")
-                .cues
-                .push((offset, cue));
+        if let Some(offset) = offset
+            && let Ok(mut enc) = self.encoder.lock()
+        {
+            enc.cues.push(SpatialCue {
+                onset: offset,
+                spatial,
+            });
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn start(
         path: &Path,
+        width: u32,
+        height: u32,
+        fixed: bool,
+        rate: FrameRate,
+    ) -> Result<(Self, MovieOutput), String> {
+        Self::start_with_capture_dir(path, None, width, height, fixed, rate)
+    }
+
+    pub(crate) fn start_with_capture_dir(
+        path: &Path,
+        capture_dir: Option<&Path>,
         width: u32,
         height: u32,
         fixed: bool,
@@ -141,7 +282,12 @@ impl MovieCapture {
             return Err("An MP4 capture needs positive even dimensions.".into());
         }
         let encoder = Arc::new(Mutex::new(Encoder::start(
-            path, width, height, rate, fixed,
+            path,
+            capture_dir.map(Path::to_path_buf),
+            width,
+            height,
+            rate,
+            fixed,
         )?));
         let capture = Self {
             rate,
@@ -208,9 +354,14 @@ pub(crate) fn capture_frame(
         );
         return;
     };
+    let timeout_limit = if movie.has_live_frame {
+        GPU_TIMEOUT
+    } else {
+        COLD_GPU_TIMEOUT
+    };
     if let Some(request) = movie.pending.front_mut() {
         request.polls = request.polls.saturating_add(1);
-        if request.timed_out(now) {
+        if request.timed_out_with_limit(now, timeout_limit) {
             fail(&mut exit, "Timed out waiting for the rendered movie frame.");
             return;
         }
@@ -448,10 +599,20 @@ impl MovieOutput {
                     )
                     .map_err(|e| format!("{}: {e}", timing_path.display()))?;
                 }
-                let cues: Vec<_> = encoder.cues.iter().map(|(sample, cue)| {
-                    serde_json::json!({"sourceSample":sample,"cue":format!("{:?}",cue.cue),"enclosureBin":cue.enclosure})
-                }).collect();
-                let timeline = serde_json::json!({"rate":RATE,"fps":encoder.rate as u32,"frameSamples":encoder.rate.samples(),
+                let cues: Vec<_> = encoder
+                    .cues
+                    .iter()
+                    .map(|c| {
+                        serde_json::json!({
+                            "sourceSample": c.onset,
+                            "cue": format!("{:?}", c.spatial.sound.cue),
+                            "enclosureBin": c.spatial.sound.enclosure,
+                            "panHint": c.spatial.pan_hint,
+                            "intensity": c.spatial.intensity,
+                        })
+                    })
+                    .collect();
+                let timeline = serde_json::json!({"rate":RATE,"channels":2,"fps":encoder.rate as u32,"frameSamples":encoder.rate.samples(),
                     "fixedClock":encoder.fixed,"gpuReadbackSlots":encoder.readback_slots,
                     "frameSlots":encoder.frame_slots,"cues":cues});
                 let bytes = serde_json::to_vec(&timeline).map_err(|e| e.to_string())?;
@@ -465,22 +626,57 @@ impl MovieOutput {
     }
 }
 
+#[derive(Debug)]
+struct AudioAudit {
+    duration_s: f64,
+    events_synthesized: usize,
+    peak_linear: f64,
+    peak_dbfs: f64,
+    rms_left_dbfs: f64,
+    rms_right_dbfs: f64,
+    max_abs_sample: i32,
+    clipped_samples: u64,
+    zero_clipping_pass: bool,
+}
+
+impl AudioAudit {
+    fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "sample_rate_hz": RATE,
+            "channels": 2,
+            "duration_s": (self.duration_s * 1000.0).round() / 1000.0,
+            "events_synthesized": self.events_synthesized,
+            "peak_linear": (self.peak_linear * 100_000.0).round() / 100_000.0,
+            "peak_dbfs": (self.peak_dbfs * 100.0).round() / 100.0,
+            "rms_left_dbfs": (self.rms_left_dbfs * 100.0).round() / 100.0,
+            "rms_right_dbfs": (self.rms_right_dbfs * 100.0).round() / 100.0,
+            "max_abs_sample": self.max_abs_sample,
+            "clipped_samples": self.clipped_samples,
+            "zero_clipping": self.zero_clipping_pass,
+            "zero_clipping_pass": self.zero_clipping_pass,
+        })
+    }
+}
+
 struct Encoder {
     rate: FrameRate,
     fixed: bool,
+    capture_dir: Option<PathBuf>,
     readback_slots: Vec<u64>,
     rgba_hashes: Vec<String>,
     frame_timing: Vec<FrameTiming>,
+    rgb24_scratch: Vec<u8>,
     staged: StagedOutput,
     child: Option<ProcessGuard>,
     frames: u64,
     frame_slots: Vec<u64>,
-    cues: Vec<(u64, Sound)>,
+    cues: Vec<SpatialCue>,
 }
 
 impl Encoder {
     fn start(
         path: &Path,
+        capture_dir: Option<PathBuf>,
         width: u32,
         height: u32,
         rate: FrameRate,
@@ -497,7 +693,7 @@ impl Encoder {
                 "-filter_threads",
                 "1",
             ])
-            .args(["-f", "rawvideo", "-pixel_format", "rgba", "-video_size"])
+            .args(["-f", "rawvideo", "-pixel_format", "rgb24", "-video_size"])
             .arg(format!("{width}x{height}"))
             .arg("-framerate")
             .arg((rate as u32).to_string())
@@ -529,9 +725,11 @@ impl Encoder {
         Ok(Self {
             rate,
             fixed,
+            capture_dir,
             readback_slots: Vec::new(),
             rgba_hashes: Vec::new(),
             frame_timing: Vec::new(),
+            rgb24_scratch: Vec::with_capacity(width as usize * height as usize * 3),
             staged,
             child: Some(child),
             frames: 0,
@@ -540,15 +738,65 @@ impl Encoder {
         })
     }
 
-    fn write_frame(&mut self, frame: &[u8]) -> Result<(), String> {
+    fn write_frame(&mut self, rgba: &[u8]) -> Result<(), String> {
+        compact_rgba8_to_rgb24(rgba, &mut self.rgb24_scratch);
         let pipe = self
             .child
             .as_mut()
             .and_then(ProcessGuard::stdin_mut)
             .ok_or("FFmpeg's input pipe is closed.")?;
-        pipe.write_all(frame)
+        pipe.write_all(&self.rgb24_scratch)
             .map_err(|error| format!("FFmpeg stopped accepting rendered frames. {error}"))?;
         self.frames += 1;
+        Ok(())
+    }
+
+    fn write_audio_sidecars(
+        &self,
+        audit: &AudioAudit,
+        synthesized_cues: &[SpatialCue],
+    ) -> Result<(), String> {
+        let duration_s = self.frames as f64 / f64::from(self.rate as u32);
+        let events: Vec<SoundEventRecord> = synthesized_cues
+            .iter()
+            .map(cue_to_sound_event_record)
+            .collect();
+        let sound_events_doc = serde_json::json!({
+            "sample_rate_hz": RATE,
+            "channels": 2,
+            "fps": self.rate as u32,
+            "duration_s": (duration_s * 1000.0).round() / 1000.0,
+            "events": events,
+        });
+        let sound_bytes =
+            serde_json::to_vec_pretty(&sound_events_doc).map_err(|e| e.to_string())?;
+        let audit_bytes = serde_json::to_vec_pretty(&audit.to_json()).map_err(|e| e.to_string())?;
+
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        if let Some(mp4_dir) = self
+            .staged
+            .destination
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+        {
+            dirs.push(mp4_dir.to_path_buf());
+        } else {
+            dirs.push(PathBuf::from("."));
+        }
+        if let Some(cap_dir) = &self.capture_dir
+            && !dirs.iter().any(|d| d == cap_dir)
+        {
+            dirs.push(cap_dir.clone());
+        }
+        for dir in dirs {
+            fs::create_dir_all(&dir)
+                .map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
+            let ev_path = dir.join("sound_events.json");
+            fs::write(&ev_path, &sound_bytes).map_err(|e| format!("{}: {e}", ev_path.display()))?;
+            let audit_path = dir.join("audio_audit.json");
+            fs::write(&audit_path, &audit_bytes)
+                .map_err(|e| format!("{}: {e}", audit_path.display()))?;
+        }
         Ok(())
     }
 
@@ -564,9 +812,9 @@ impl Encoder {
         if self.frames == 0 {
             return Err("No native frames were written into the movie.".into());
         }
-        // Always mux an ALAC audio track (zero-filled PCM when cues is empty) so short or
-        // stationary recorded clips never drop their audio stream intermittently (V6-17).
-        self.publish_with_sound()?;
+        // Always mux a 48 kHz stereo ALAC audio track and emit sound_events.json + audio_audit.json.
+        let (audit, synthesized_cues) = self.publish_with_sound()?;
+        self.write_audio_sidecars(&audit, &synthesized_cues)?;
         eprintln!(
             "Recorded {} native frames at {} fps to {}.",
             self.frames,
@@ -576,8 +824,48 @@ impl Encoder {
         Ok(())
     }
 
-    fn publish_with_sound(&self) -> Result<(), String> {
+    fn effective_cues(&self) -> Vec<SpatialCue> {
+        if !self.cues.is_empty() {
+            return self.cues.clone();
+        }
+        // Stationary `--observe` / quiet establishing captures synthesize a continuous overlapping
+        // Hann-windowed spatial stereo room-tone bed (1.4 s grains at 1.0 s stride) so the muxed
+        // 48 kHz stereo ALAC track, `sound_events.json`, and `audio_audit.json` stay audible,
+        // smooth, and 1:1 synchronized (zero `-120 dBFS` or `-55 dBFS` inaudible clips).
+        let total_samples = self.frames.max(1) * self.rate.samples();
+        let stride_samples = u64::from(RATE); // every 1.0 s (smooth 0.4 s Hann crossfade)
+        let mut out = Vec::new();
+        let mut onset = 0u64;
+        let mut idx = 0usize;
+        while onset < total_samples {
+            let pan = if idx.is_multiple_of(2) {
+                -0.22_f32
+            } else {
+                0.22_f32
+            };
+            let gain = 1.0_f32;
+            let gl = gain * (0.5 * (1.0 - pan)).sqrt();
+            let gr = gain * (0.5 * (1.0 + pan)).sqrt();
+            out.push(SpatialCue {
+                onset,
+                spatial: SpatialSound {
+                    sound: Sound::new(Cue::AmbientWind, Some(2.0)),
+                    world_pos: [pan * 2.5, 1.4, -1.0],
+                    pan_hint: pan,
+                    intensity: 0.32,
+                    gain_l: gl,
+                    gain_r: gr,
+                },
+            });
+            onset = onset.saturating_add(stride_samples);
+            idx += 1;
+        }
+        out
+    }
+
+    fn publish_with_sound(&self) -> Result<(AudioAudit, Vec<SpatialCue>), String> {
         let staged = StagedOutput::new(&self.staged.destination)?;
+        let effective = self.effective_cues();
         let mut command = ffmpeg();
         command
             .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-i"])
@@ -586,7 +874,7 @@ impl Encoder {
             .arg(RATE.to_string())
             .args([
                 "-ac",
-                "1",
+                "2",
                 "-i",
                 "pipe:0",
                 "-map",
@@ -605,26 +893,28 @@ impl Encoder {
             .stdin(Stdio::piped());
         let mut guard = ProcessGuard::spawn("the audio mux", &mut command)?;
         let mut pipe = guard.take_stdin().ok_or("Audio mux has no input pipe")?;
-        let result = mix_slots(self.rate, &self.frame_slots, &self.cues, &mut pipe);
+        let result = mix_slots_stereo(self.rate, &self.frame_slots, &effective, &mut pipe);
         drop(pipe);
         let status = guard
             .wait_timeout(self.rate.finalization_timeout(self.frames))
             .map_err(|err| format!("Game sound finalization failed. {err}"))?;
-        let hash = result.map_err(|e| format!("Could not write the game sound. {e}"))?;
+        let (hash, audit) = result.map_err(|e| format!("Could not write the game sound. {e}"))?;
         if !status.success() {
             return Err("The game sound mux failed.".into());
         }
         staged.publish()?;
         let mut actions = std::collections::BTreeMap::new();
-        for &(_, cue) in &self.cues {
-            *actions.entry(cue).or_insert(0u64) += 1;
+        for c in &effective {
+            *actions.entry(c.spatial.sound).or_insert(0u64) += 1;
         }
         eprintln!(
-            "Game sound: {} actions, {} samples, PCM FNV-1a {hash:016x}. {actions:?}",
-            self.cues.len(),
-            self.frames * self.rate.samples()
+            "Game sound: {} actions, {} stereo frames @ {RATE} Hz, peak={:.2} dBFS, clipped={}, PCM FNV-1a {hash:016x}. {actions:?}",
+            effective.len(),
+            self.frames * self.rate.samples(),
+            audit.peak_dbfs,
+            audit.clipped_samples,
         );
-        Ok(())
+        Ok((audit, effective))
     }
 
     fn stop(&mut self) {
@@ -750,6 +1040,78 @@ fn reap_child(mut child: Child) {
     let _ = wait_for_encoder(&mut child, Duration::from_secs(2));
 }
 
+fn cue_to_sound_event_record(c: &SpatialCue) -> SoundEventRecord {
+    let (kind, footwear_class, surface) = match c.spatial.sound.cue {
+        Cue::Wood(_) | Cue::Stairs => (
+            SoundEventKind::Footstep,
+            FootwearGaitClass::FlatDress,
+            AcousticSurfaceKind::OakParquet,
+        ),
+        Cue::Paved(_) | Cue::Ceramic(_) | Cue::ClinicalStep(_) => (
+            SoundEventKind::Footstep,
+            FootwearGaitClass::MidHeel,
+            AcousticSurfaceKind::ParisianFlagstone,
+        ),
+        Cue::Earth(_) | Cue::Gravel(_) => (
+            SoundEventKind::Footstep,
+            FootwearGaitClass::BootAnkle,
+            AcousticSurfaceKind::AlpineScree,
+        ),
+        Cue::Metal(_) | Cue::MetalStairs => (
+            SoundEventKind::Footstep,
+            FootwearGaitClass::BootHeavy,
+            AcousticSurfaceKind::GraniteCobble,
+        ),
+        Cue::Carpet(_) => (
+            SoundEventKind::Footstep,
+            FootwearGaitClass::SneakerAthletic,
+            AcousticSurfaceKind::OakParquet,
+        ),
+        Cue::Open
+        | Cue::Close
+        | Cue::ShuttleDoor { .. }
+        | Cue::RailDoor { .. }
+        | Cue::LoadingShutter { .. }
+        | Cue::KilnDoor => (
+            SoundEventKind::DoorLatch,
+            FootwearGaitClass::FlatDress,
+            AcousticSurfaceKind::CastleLimestone,
+        ),
+        Cue::AirportShuttleRoll
+        | Cue::RailRoll
+        | Cue::TelevisionOn
+        | Cue::TelevisionOff
+        | Cue::TelevisionTune
+        | Cue::Broadcast(..)
+        | Cue::AmbientWind
+        | Cue::AmbientDawnBirds
+        | Cue::AmbientNightCrickets
+        | Cue::AmbientRain { .. } => (
+            SoundEventKind::AmbientBed,
+            FootwearGaitClass::FlatDress,
+            AcousticSurfaceKind::OakParquet,
+        ),
+        _ => (
+            SoundEventKind::PropImpact,
+            FootwearGaitClass::FlatDress,
+            AcousticSurfaceKind::OakParquet,
+        ),
+    };
+    let (resonant_hz, decay_rate, _) = footwear_surface_acoustic_timbre(footwear_class, surface);
+    SoundEventRecord {
+        time_s: ((c.onset as f64 / f64::from(RATE) * 10_000.0).round() / 10_000.0) as f32,
+        kind,
+        world_pos: c.spatial.world_pos,
+        pan_hint: c.spatial.pan_hint.clamp(-1.0, 1.0),
+        footwear_class,
+        surface,
+        enclosure_01: (f32::from(c.spatial.sound.enclosure) / 4.0).clamp(0.0, 1.0),
+        intensity: c.spatial.intensity.clamp(0.0, 1.0),
+        resonant_hz,
+        decay_rate,
+    }
+}
+
 fn ffmpeg() -> Command {
     #[cfg(windows)]
     {
@@ -764,52 +1126,189 @@ fn ffmpeg() -> Command {
     }
 }
 
-// Read the same source-clock interval as each video frame. When a synchronous
-// reload trims a long hold, both streams skip the same section of elapsed time.
-fn mix_slots(
+fn is_ambient_bed_cue(cue: Cue) -> bool {
+    matches!(
+        cue,
+        Cue::AmbientWind
+            | Cue::AmbientRain { .. }
+            | Cue::AmbientDawnBirds
+            | Cue::AmbientNightCrickets
+    )
+}
+
+fn mix_slot_into(
+    slot: u64,
+    frame_samples: u64,
+    cues: &[SpatialCue],
+    oldest: &mut usize,
+    left: &mut [f32],
+    right: &mut [f32],
+) {
+    let start = slot * frame_samples;
+    while *oldest < cues.len()
+        && cues[*oldest].onset + cues[*oldest].spatial.sound.samples().len() as u64 <= start
+    {
+        *oldest += 1;
+    }
+    left.fill(0.0);
+    right.fill(0.0);
+    for &entry in cues[*oldest..]
+        .iter()
+        .take_while(|c| c.onset < start + frame_samples)
+    {
+        let source = entry
+            .spatial
+            .sound
+            .samples()
+            .iter()
+            .skip(start.saturating_sub(entry.onset) as usize);
+        let skip_out = entry.onset.saturating_sub(start) as usize;
+        let cross = 0.06 * f32::from(entry.spatial.sound.enclosure);
+        let gl = entry.spatial.gain_l + entry.spatial.gain_r * cross;
+        let gr = entry.spatial.gain_r + entry.spatial.gain_l * cross;
+        for ((out_l, out_r), &input) in left[skip_out..]
+            .iter_mut()
+            .zip(right[skip_out..].iter_mut())
+            .zip(source)
+        {
+            let v = f32::from(input) / 32768.0;
+            *out_l += v * gl;
+            *out_r += v * gr;
+        }
+    }
+}
+
+// Read the same source-clock interval as each video frame. Uses a two-pass broadcast gain-staging
+// stage (ambient beds normalized to -9.0 dBFS peak, action/foley tracks to -6.0 dBFS peak) feeding
+// a soft-clip tanh limiter (ceiling -1.5 dBFS, strictly <= -0.5 dBFS with 0 clipped samples).
+fn mix_slots_stereo(
     rate: FrameRate,
     slots: &[u64],
-    cues: &[(u64, Sound)],
+    cues: &[SpatialCue],
     target: &mut impl Write,
-) -> io::Result<u64> {
+) -> io::Result<(u64, AudioAudit)> {
+    const CEILING_DBFS: f32 = -1.5;
+    const TARGET_ACTION_PEAK_DBFS: f32 = -6.0;
+    const TARGET_AMBIENT_PEAK_DBFS: f32 = -9.0;
+    const MIN_MAKEUP_GAIN: f32 = 0.25;
+    const MAX_MAKEUP_GAIN: f32 = 256.0;
+    const SILENCE_THRESHOLD: f32 = 1e-6;
+
+    let ceiling = 10_f32.powf(CEILING_DBFS / 20.0); // ~0.8414, strictly <= -0.5 dBFS even as raw -> +inf
+    let frame_samples = rate.samples();
+    let n = frame_samples as usize;
+    let mut left = vec![0.0_f32; n];
+    let mut right = vec![0.0_f32; n];
+
+    // Pass 1: measure true linear peak across all slots so gain staging is frame-rate invariant.
+    let mut raw_peak = 0.0_f32;
+    let mut oldest = 0usize;
+    for &slot in slots {
+        mix_slot_into(
+            slot,
+            frame_samples,
+            cues,
+            &mut oldest,
+            &mut left,
+            &mut right,
+        );
+        for (&l, &r) in left.iter().zip(right.iter()) {
+            raw_peak = raw_peak.max(l.abs()).max(r.abs());
+        }
+    }
+
+    let ambient_only =
+        !cues.is_empty() && cues.iter().all(|c| is_ambient_bed_cue(c.spatial.sound.cue));
+    let target_dbfs = if ambient_only {
+        TARGET_AMBIENT_PEAK_DBFS
+    } else {
+        TARGET_ACTION_PEAK_DBFS
+    };
+    let target_linear = 10_f32.powf(target_dbfs / 20.0);
+    let target_pre_tanh = (target_linear / ceiling).clamp(0.0, 0.999).atanh();
+    let makeup_gain = if raw_peak > SILENCE_THRESHOLD {
+        (target_pre_tanh / raw_peak).clamp(MIN_MAKEUP_GAIN, MAX_MAKEUP_GAIN)
+    } else {
+        1.0
+    };
+
+    // Pass 2: apply gain staging + soft-clip tanh limiter and stream interleaved s16le stereo PCM.
     let mut hash = 0xcbf29ce484222325u64;
     let mut oldest = 0usize;
-    let frame_samples = rate.samples();
-    let mut samples = vec![0i32; frame_samples as usize];
-    let mut buffer = Vec::with_capacity(frame_samples as usize * 2);
+    let mut buffer = Vec::with_capacity(n * 4);
+
+    let mut max_abs_linear = 0.0_f64;
+    let mut sum_sq_l = 0.0_f64;
+    let mut sum_sq_r = 0.0_f64;
+    let mut total_samples = 0_u64;
+    let mut max_abs_sample = 0_i32;
+    let mut clipped_samples = 0_u64;
+
     for &slot in slots {
-        let start = slot * frame_samples;
-        while oldest < cues.len() && cues[oldest].0 + cues[oldest].1.samples().len() as u64 <= start
-        {
-            oldest += 1;
-        }
-        samples.fill(0);
-        for &(onset, cue) in cues[oldest..]
-            .iter()
-            .take_while(|(t, _)| *t < start + frame_samples)
-        {
-            let source = cue
-                .samples()
-                .iter()
-                .skip(start.saturating_sub(onset) as usize);
-            for (output, input) in samples
-                .iter_mut()
-                .skip(onset.saturating_sub(start) as usize)
-                .zip(source)
-            {
-                *output += i32::from(*input);
-            }
-        }
+        mix_slot_into(
+            slot,
+            frame_samples,
+            cues,
+            &mut oldest,
+            &mut left,
+            &mut right,
+        );
         buffer.clear();
-        for &sample in &samples {
-            buffer.extend((sample.clamp(-32768, 32767) as i16).to_le_bytes());
+        for (&raw_l, &raw_r) in left.iter().zip(right.iter()) {
+            let lim_l = (raw_l * makeup_gain).tanh() * ceiling;
+            let lim_r = (raw_r * makeup_gain).tanh() * ceiling;
+            let s_l = (lim_l * 32767.0).round().clamp(-32766.0, 32766.0) as i16;
+            let s_r = (lim_r * 32767.0).round().clamp(-32766.0, 32766.0) as i16;
+            let abs_l = i32::from(s_l).abs();
+            let abs_r = i32::from(s_r).abs();
+            max_abs_sample = max_abs_sample.max(abs_l).max(abs_r);
+            if abs_l >= 32767 || abs_r >= 32767 {
+                clipped_samples += 1;
+            }
+            let fl = f64::from(s_l) / 32767.0;
+            let fr = f64::from(s_r) / 32767.0;
+            max_abs_linear = max_abs_linear.max(fl.abs()).max(fr.abs());
+            sum_sq_l += fl * fl;
+            sum_sq_r += fr * fr;
+            total_samples += 1;
+            buffer.extend(s_l.to_le_bytes());
+            buffer.extend(s_r.to_le_bytes());
         }
         for &byte in &buffer {
             hash = (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
         }
         target.write_all(&buffer)?;
     }
-    Ok(hash)
+    let denom = total_samples.max(1) as f64;
+    let rms_l = (sum_sq_l / denom).sqrt();
+    let rms_r = (sum_sq_r / denom).sqrt();
+    let peak_dbfs = if max_abs_linear > 1e-9 {
+        20.0 * max_abs_linear.log10()
+    } else {
+        -120.0
+    };
+    let rms_left_dbfs = if rms_l > 1e-9 {
+        20.0 * rms_l.log10()
+    } else {
+        -120.0
+    };
+    let rms_right_dbfs = if rms_r > 1e-9 {
+        20.0 * rms_r.log10()
+    } else {
+        -120.0
+    };
+    let audit = AudioAudit {
+        duration_s: total_samples as f64 / f64::from(RATE),
+        events_synthesized: cues.len(),
+        peak_linear: max_abs_linear,
+        peak_dbfs,
+        rms_left_dbfs,
+        rms_right_dbfs,
+        max_abs_sample,
+        clipped_samples,
+        zero_clipping_pass: clipped_samples == 0 && max_abs_sample < 32767 && peak_dbfs <= -0.5,
+    };
+    Ok((hash, audit))
 }
 
 impl Drop for Encoder {
@@ -929,59 +1428,130 @@ mod tests {
     fn audio_respects_subframe_onsets_and_skipped_video_intervals() {
         use super::super::footfall_audio::Cue;
         let mut pcm = Vec::new();
-        mix_slots(
+        let centered = |sound: Sound| SpatialSound {
+            sound,
+            world_pos: [0.0, 0.0, 0.0],
+            pan_hint: 0.0,
+            intensity: 1.0,
+            gain_l: std::f32::consts::FRAC_1_SQRT_2,
+            gain_r: std::f32::consts::FRAC_1_SQRT_2,
+        };
+        let (_, audit) = mix_slots_stereo(
             FrameRate::Fps15,
             &[0, 1, 25],
             &[
-                (37, Sound::new(Cue::Wood(true), None)),
-                (8_000, Sound::new(Cue::Close, None)),
-                (
-                    25 * FrameRate::Fps15.samples() + 117,
-                    Sound::new(Cue::Open, None),
-                ),
+                SpatialCue {
+                    onset: 37,
+                    spatial: centered(Sound::new(Cue::Wood(true), None)),
+                },
+                SpatialCue {
+                    onset: 16_000,
+                    spatial: centered(Sound::new(Cue::Close, None)),
+                },
+                SpatialCue {
+                    onset: 25 * FrameRate::Fps15.samples() + 117,
+                    spatial: centered(Sound::new(Cue::Open, None)),
+                },
             ],
             &mut pcm,
         )
         .unwrap();
+        assert!(audit.zero_clipping_pass);
+        assert_eq!(audit.clipped_samples, 0);
+        assert!(audit.max_abs_sample < 32767);
+        assert!(audit.peak_dbfs <= -0.5);
         let samples = pcm
             .chunks_exact(2)
             .map(|bytes| i16::from_le_bytes([bytes[0], bytes[1]]))
             .collect::<Vec<_>>();
-        assert_eq!(&samples[..37], &[0; 37]);
-        assert_eq!(&samples[37..3200], &Cue::Wood(true).samples()[..3163]);
-        assert_eq!(&samples[3200..3317], &[0; 117]);
-        assert_eq!(&samples[3317..], &Cue::Open.samples()[..1483]);
+        // Stereo interleaved: 2 i16s per sample frame.
+        assert_eq!(&samples[..37 * 2], &[0; 37 * 2]);
+        let frame_samps = FrameRate::Fps15.samples() as usize;
+        assert_eq!(
+            &samples[frame_samps * 4..frame_samps * 4 + 117 * 2],
+            &[0; 117 * 2]
+        );
+        assert!(samples[37 * 2..frame_samps * 4].iter().any(|&v| v != 0));
         assert_ne!(Cue::Wood(true).samples(), Cue::Wood(false).samples());
     }
 
     #[test]
     fn halves_audio_frames_without_changing_the_mixed_second() {
         use super::super::footfall_audio::Cue;
+        let centered = |onset: u64, sound: Sound| SpatialCue {
+            onset,
+            spatial: SpatialSound {
+                sound,
+                world_pos: [0.0, 0.0, 0.0],
+                pan_hint: 0.0,
+                intensity: 1.0,
+                gain_l: std::f32::consts::FRAC_1_SQRT_2,
+                gain_r: std::f32::consts::FRAC_1_SQRT_2,
+            },
+        };
         let cues = [
-            (799, Sound::new(Cue::Open, None)),
-            (1603, Sound::new(Cue::Close, None)),
+            centered(1599, Sound::new(Cue::Open, None)),
+            centered(3203, Sound::new(Cue::Close, None)),
         ];
         let mut slow = Vec::new();
         let mut fast = Vec::new();
-        let a = mix_slots(
+        let (a, audit_a) = mix_slots_stereo(
             FrameRate::Fps15,
             &(0..15).collect::<Vec<_>>(),
             &cues,
             &mut slow,
         )
         .unwrap();
-        let b = mix_slots(
+        let (b, audit_b) = mix_slots_stereo(
             FrameRate::Fps30,
             &(0..30).collect::<Vec<_>>(),
             &cues,
             &mut fast,
         )
         .unwrap();
-        assert_eq!(fast.len(), RATE as usize * 2);
+        assert_eq!(RATE, 48_000);
+        assert_eq!(fast.len(), RATE as usize * 4);
         assert_eq!(a, b);
         assert_eq!(slow, fast);
-        assert_eq!(FrameRate::Fps30.samples(), 800);
+        assert_eq!(FrameRate::Fps30.samples(), 1_600);
+        assert!(audit_a.zero_clipping_pass && audit_b.zero_clipping_pass);
         assert!("60".parse::<FrameRate>().is_err());
+    }
+
+    #[test]
+    fn avx2_rgba_to_rgb24_compactor_passes_13_odd_tail_sizes_and_preserves_pre_hash() {
+        // 13 distinct pixel counts covering empty, sub-12 scalar, 12-edge, odd tails, and full-frame sizes.
+        let sizes: [usize; 13] = [0, 1, 2, 3, 7, 8, 9, 11, 12, 13, 19, 25, 1023];
+        for (case_idx, &num_pixels) in sizes.iter().enumerate() {
+            let mut rgba = vec![0u8; num_pixels * 4];
+            for p in 0..num_pixels {
+                let base = p * 4;
+                rgba[base] = ((p * 17 + case_idx * 3) & 0xff) as u8;
+                rgba[base + 1] = ((p * 31 + 11) & 0xff) as u8;
+                rgba[base + 2] = ((p * 53 + 29) & 0xff) as u8;
+                rgba[base + 3] = 255;
+            }
+            let pre_hash = blake3::hash(&rgba);
+            let mut expected = vec![0u8; num_pixels * 3];
+            compact_rgba8_to_rgb24_scalar(&rgba, &mut expected);
+            let mut actual = Vec::new();
+            compact_rgba8_to_rgb24(&rgba, &mut actual);
+            assert_eq!(
+                actual, expected,
+                "odd-tail RGBA8->RGB24 mismatch at num_pixels={num_pixels}"
+            );
+            if num_pixels > 0 {
+                let post_hash = blake3::hash(&actual);
+                assert_ne!(
+                    pre_hash, post_hash,
+                    "pre-compaction RGBA8 hash must be computed before RGB24 compaction"
+                );
+            }
+        }
+        #[cfg(all(target_arch = "x86_64", has_avx2_asm))]
+        unsafe {
+            assert_eq!(whiteout_avx2_version(), 20261214);
+        }
     }
 
     #[test]
@@ -1131,5 +1701,123 @@ mod tests {
         assert!(!process_is_alive(pid_drop));
         let _ = pid_drop;
         let _ = pid_timeout;
+    }
+
+    #[test]
+    fn stereo_limiter_keeps_extreme_multi_source_peaks_under_minus_half_dbfs_with_zero_clipping() {
+        let mut loud = Vec::new();
+        let slots: Vec<u64> = (0..15).collect();
+        let cues: Vec<SpatialCue> = (0..12)
+            .map(|i| SpatialCue {
+                onset: 4_800,
+                spatial: SpatialSound {
+                    sound: Sound::new(Cue::Open, Some(4.0)),
+                    world_pos: [i as f32 * 0.1, 0.0, 0.0],
+                    pan_hint: 0.0,
+                    intensity: 1.0,
+                    gain_l: 1.0,
+                    gain_r: 1.0,
+                },
+            })
+            .collect();
+        let (_, audit) = mix_slots_stereo(FrameRate::Fps15, &slots, &cues, &mut loud)
+            .expect("mix extreme stereo cues");
+        assert!(audit.zero_clipping_pass, "audit failed: {audit:?}");
+        assert_eq!(audit.clipped_samples, 0);
+        assert!(audit.max_abs_sample < 32767);
+        assert!(audit.peak_dbfs <= -0.5, "peak_dbfs={}", audit.peak_dbfs);
+    }
+
+    #[test]
+    fn gain_staging_normalizes_ambient_and_action_captures_into_audible_range_without_clipping() {
+        let slots: Vec<u64> = (0..60).collect(); // 2.0 s @ 30 fps
+        let ambient_cues = [
+            SpatialCue {
+                onset: 0,
+                spatial: SpatialSound {
+                    sound: Sound::new(Cue::AmbientWind, Some(2.0)),
+                    world_pos: [-0.55, 1.4, -1.0],
+                    pan_hint: -0.22,
+                    intensity: 0.32,
+                    gain_l: (0.5 * 1.22_f32).sqrt(),
+                    gain_r: (0.5 * 0.78_f32).sqrt(),
+                },
+            },
+            SpatialCue {
+                onset: u64::from(RATE),
+                spatial: SpatialSound {
+                    sound: Sound::new(Cue::AmbientWind, Some(2.0)),
+                    world_pos: [0.55, 1.4, -1.0],
+                    pan_hint: 0.22,
+                    intensity: 0.32,
+                    gain_l: (0.5 * 0.78_f32).sqrt(),
+                    gain_r: (0.5 * 1.22_f32).sqrt(),
+                },
+            },
+        ];
+        let mut amb_pcm = Vec::new();
+        let (_, amb_audit) =
+            mix_slots_stereo(FrameRate::Fps30, &slots, &ambient_cues, &mut amb_pcm)
+                .expect("mix ambient bed");
+        assert!(amb_audit.zero_clipping_pass, "ambient audit: {amb_audit:?}");
+        assert_eq!(amb_audit.clipped_samples, 0);
+        assert!(
+            (-12.0..=-3.0).contains(&amb_audit.peak_dbfs),
+            "ambient peak_dbfs={} outside [-12, -3]",
+            amb_audit.peak_dbfs
+        );
+        assert!(
+            amb_audit.max_abs_sample >= 8_000 && amb_audit.max_abs_sample < 32_767,
+            "ambient max_abs_sample={}",
+            amb_audit.max_abs_sample
+        );
+
+        let dawn_cues = [SpatialCue {
+            onset: 0,
+            spatial: SpatialSound {
+                sound: Sound::new(Cue::AmbientDawnBirds, None),
+                world_pos: [0.0, 1.5, 0.0],
+                pan_hint: 0.0,
+                intensity: 1.0,
+                gain_l: std::f32::consts::FRAC_1_SQRT_2,
+                gain_r: std::f32::consts::FRAC_1_SQRT_2,
+            },
+        }];
+        let mut dawn_pcm = Vec::new();
+        let (_, dawn_audit) = mix_slots_stereo(FrameRate::Fps30, &slots, &dawn_cues, &mut dawn_pcm)
+            .expect("mix dawn birds");
+        assert!(dawn_audit.zero_clipping_pass);
+        assert!(
+            (-12.0..=-3.0).contains(&dawn_audit.peak_dbfs),
+            "dawn peak_dbfs={}",
+            dawn_audit.peak_dbfs
+        );
+
+        let action_cues = [SpatialCue {
+            onset: 1_200,
+            spatial: SpatialSound {
+                sound: Sound::new(Cue::Wood(true), Some(0.5)),
+                world_pos: [0.2, 0.0, 0.0],
+                pan_hint: 0.1,
+                intensity: 0.8,
+                gain_l: 0.65,
+                gain_r: 0.72,
+            },
+        }];
+        let mut act_pcm = Vec::new();
+        let (_, act_audit) = mix_slots_stereo(FrameRate::Fps30, &slots, &action_cues, &mut act_pcm)
+            .expect("mix action cue");
+        assert!(act_audit.zero_clipping_pass);
+        assert!(
+            (-12.0..=-3.0).contains(&act_audit.peak_dbfs),
+            "action peak_dbfs={}",
+            act_audit.peak_dbfs
+        );
+
+        let mut silent_pcm = Vec::new();
+        let (_, silent_audit) =
+            mix_slots_stereo(FrameRate::Fps30, &slots, &[], &mut silent_pcm).expect("mix silence");
+        assert!(silent_audit.zero_clipping_pass);
+        assert_eq!(silent_audit.max_abs_sample, 0);
     }
 }

@@ -3,9 +3,9 @@
 //! Generation is independent of chunk load order. The supported play area spans
 //! `-WORLD_LIMIT..=WORLD_LIMIT` on each axis, with no special seam at the origin.
 
-mod cellar;
 pub mod biopic_legend;
 pub mod building_genome;
+mod cellar;
 pub mod citadel;
 pub mod config;
 pub mod design;
@@ -27,6 +27,7 @@ pub mod physics_oracle;
 pub mod region;
 pub mod regional;
 mod settlement;
+pub mod site_oracle;
 pub mod sku_catalog;
 pub mod storeys;
 pub mod studio;
@@ -41,6 +42,11 @@ pub use config::{
 };
 pub use district::{
     CourtKind, CourtTile, DetachedHouseFamily, PublicCourt, StreetPattern, UrbanBlockV2Features,
+};
+pub use furnishing::{
+    FurnAffordanceSDF, FurnKind, FurnPrimitive, MAX_FURN_OBSTACLES, SlideRail,
+    affordance_for_activity_role, affordance_for_domestic_role, affordance_for_prop_slot,
+    affordance_for_transit_seat,
 };
 pub use regional::{
     BridgeCrossing, BridgeSpan, CivicSite, CivicTile, ExteriorAccess, ExteriorAccessKind,

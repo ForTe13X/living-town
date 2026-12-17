@@ -229,7 +229,8 @@ pub(super) fn reading_chair(b: &mut Face, cloth: Tint) {
                 ring(x * 0.35, 0., z * 0.345, 0.021),
                 ring(x * 0.293, 0.37, z * 0.25, 0.036),
                 oak,
-             Surface::Oak,);
+                Surface::Oak,
+            );
         }
         b.block(
             [x * ARM_POST_OFFSET, 0.469, -0.18],

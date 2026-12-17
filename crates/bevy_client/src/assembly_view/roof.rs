@@ -148,7 +148,12 @@ impl<'a> RoofProfile<'a> {
                 if self.cover != Surface::Sheet && lod != Lod::Far {
                     let end = x.signum();
                     let g = (a + b) * 0.5 - Vec3::Y * 0.055 + Vec3::X * end * 0.038;
-                    batch.surface_box(g, Vec3::new(0.11, 0.081, (front - rear).abs()), trim, Surface::Slate);
+                    batch.surface_box(
+                        g,
+                        Vec3::new(0.11, 0.081, (front - rear).abs()),
+                        trim,
+                        Surface::Slate,
+                    );
                     if south {
                         let top = g.y - base.y;
                         let down = g + Vec3::new(-end * 0.10, -top * 0.5, 0.32);
@@ -156,12 +161,14 @@ impl<'a> RoofProfile<'a> {
                             down + Vec3::Y * 0.10,
                             Vec3::new(0.067, top - 0.20, 0.072),
                             trim,
-                         Surface::Slate,);
+                            Surface::Slate,
+                        );
                         batch.surface_box(
                             down + Vec3::new(end * 0.045, top * 0.5 - 0.027, 0.),
                             Vec3::new(0.14, 0.06, 0.072),
                             trim,
-                         Surface::Slate,);
+                            Surface::Slate,
+                        );
                     }
                 }
             }
@@ -197,7 +204,8 @@ impl<'a> RoofProfile<'a> {
                         Vec3::new(0.044, 0.43, 0.071),
                         rotation,
                         trim,
-                     Surface::Slate,);
+                        Surface::Slate,
+                    );
                 }
                 for y in [0., 0.40] {
                     batch.surface_oriented_box(
@@ -205,7 +213,8 @@ impl<'a> RoofProfile<'a> {
                         Vec3::new(0.71, 0.038, 0.08),
                         rotation,
                         trim,
-                     Surface::Slate,);
+                        Surface::Slate,
+                    );
                 }
                 for blade in 1..5 {
                     let y = 0.077 * blade as f32;
@@ -214,7 +223,8 @@ impl<'a> RoofProfile<'a> {
                         Vec3::new(0.60, 0.037, 0.072),
                         rotation * Quat::from_rotation_x(-0.40),
                         trim,
-                     Surface::Slate,);
+                        Surface::Slate,
+                    );
                 }
             }
         }
@@ -249,7 +259,8 @@ impl<'a> RoofProfile<'a> {
                     Vec3::new(1.0, 0.25, 0.11),
                     rotation,
                     cap,
-                 Surface::Slate,);
+                    Surface::Slate,
+                );
             }
         }
         if lod == Lod::Near
@@ -295,7 +306,12 @@ pub(in crate::assembly_view) fn chimney_stack(batch: &mut Batch, roof: Vec3, pit
     let metal = color([0.36, 0.40, 0.40], 1.);
     // The low end of the flashing intersects both faces on a pitched ridge.
     let foot = roof - Vec3::Y * (0.30 * pitch);
-    batch.surface_box(foot + Vec3::Y * 0.11, Vec3::new(0.66, 0.22, 0.58), metal, Surface::Sheet);
+    batch.surface_box(
+        foot + Vec3::Y * 0.11,
+        Vec3::new(0.66, 0.22, 0.58),
+        metal,
+        Surface::Sheet,
+    );
     for side in 0..4 {
         let rot = Quat::from_rotation_y(-FRAC_PI_2 * side as f32);
         let (w, z) = if side % 2 == 0 {
@@ -315,7 +331,12 @@ pub(in crate::assembly_view) fn chimney_stack(batch: &mut Batch, roof: Vec3, pit
             Surface::Brick,
         );
     }
-    batch.surface_box(foot + Vec3::Y * 1.095, Vec3::new(0.58, 0.08, 0.51), mortar, Surface::Slate);
+    batch.surface_box(
+        foot + Vec3::Y * 1.095,
+        Vec3::new(0.58, 0.08, 0.51),
+        mortar,
+        Surface::Slate,
+    );
     let pot = color([0.62, 0.35, 0.24], 1.);
     let dark = color([0.17, 0.16, 0.15], 0.73);
     let center = foot + Vec3::Y * 1.13;
@@ -346,13 +367,38 @@ fn rooftop_exhaust(batch: &mut Batch, deck: Vec3, style: &Style) {
     let zinc = mix_color(style.color, [0.57, 0.60, 0.59], 0.83);
     let dark = color([0.22, 0.26, 0.26], 0.75);
     let at = |x, y, z| deck + Vec3::new(x, y, z);
-    batch.surface_box(at(0., 0.022, 0.), Vec3::new(0.83, 0.044, 0.75), zinc, Surface::Sheet);
-    batch.surface_box(at(0., 0.15, 0.), Vec3::new(0.58, 0.25, 0.50), zinc, Surface::Sheet);
-    batch.surface_box(at(0., 0.40, 0.), Vec3::new(0.56, 0.30, 0.48), dark, Surface::Slate);
+    batch.surface_box(
+        at(0., 0.022, 0.),
+        Vec3::new(0.83, 0.044, 0.75),
+        zinc,
+        Surface::Sheet,
+    );
+    batch.surface_box(
+        at(0., 0.15, 0.),
+        Vec3::new(0.58, 0.25, 0.50),
+        zinc,
+        Surface::Sheet,
+    );
+    batch.surface_box(
+        at(0., 0.40, 0.),
+        Vec3::new(0.56, 0.30, 0.48),
+        dark,
+        Surface::Slate,
+    );
     for y in [0.30, 0.37, 0.44, 0.51] {
-        batch.surface_box(at(0., y, 0.), Vec3::new(0.62, 0.024, 0.54), zinc, Surface::Sheet);
+        batch.surface_box(
+            at(0., y, 0.),
+            Vec3::new(0.62, 0.024, 0.54),
+            zinc,
+            Surface::Sheet,
+        );
     }
-    batch.surface_box(at(0., 0.565, 0.), Vec3::new(0.74, 0.075, 0.66), zinc, Surface::Sheet);
+    batch.surface_box(
+        at(0., 0.565, 0.),
+        Vec3::new(0.74, 0.075, 0.66),
+        zinc,
+        Surface::Sheet,
+    );
 }
 
 pub(super) fn low_wall(batch: &mut Batch, base: Vec3, style: &Style) {
@@ -360,10 +406,12 @@ pub(super) fn low_wall(batch: &mut Batch, base: Vec3, style: &Style) {
         base + Vec3::Y * 0.36,
         Vec3::new(1.0, 0.72, 1.0),
         color(style.color, 0.88),
-     Surface::Slate,);
+        Surface::Slate,
+    );
     batch.surface_box(
         base + Vec3::Y * 0.75,
         Vec3::new(1.01, 0.06, 1.01),
         color(style.accent, 0.56),
-     Surface::Slate,);
+        Surface::Slate,
+    );
 }

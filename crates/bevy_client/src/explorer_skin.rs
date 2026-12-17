@@ -313,6 +313,7 @@ pub(super) fn spawn(
 
 pub(crate) fn sync(
     expedition: Res<Expedition>,
+    dx12_compat: Option<Res<crate::assembly_view::quality::Dx12ForwardCompat>>,
     server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     poses: Res<Assets<SkinnedMeshInverseBindposes>>,
@@ -408,9 +409,20 @@ pub(crate) fn sync(
                         // instead of flat chalky 0.89 matte.
                         outfit_mat.perceptual_roughness = 0.72;
                         outfit_mat.reflectance = 0.36;
+                        outfit_mat.metallic = 0.0;
                         // Keep base_color white; garment colors are tinted per UV chart on cloned meshes
                         // so skin, hair, cap, and boots never shift tint.
                         outfit_mat.base_color = Color::WHITE;
+                        if dx12_compat.as_deref().is_some_and(|c| c.0)
+                            && crate::adapter::active_dx12_compiler_is_fxc()
+                        {
+                            // Fallback guard when DXC is absent and legacy FXC (SM 5.1) runs on
+                            // AMD RDNA 3.5 DX12; under DXC (SM 6.x) keep full normal/AO/MR PBR maps
+                            // for 1:1 visual parity with RTX 4090 Vulkan.
+                            outfit_mat.normal_map_texture = None;
+                            outfit_mat.occlusion_texture = None;
+                            outfit_mat.metallic_roughness_texture = None;
+                        }
                         view.material.0 = materials.rendered.add(outfit_mat);
                         let variant = build_outfit_variant(mesh, clothing, show_pack);
                         let handle = meshes.add(variant);
@@ -471,7 +483,9 @@ pub(crate) fn sync(
                 view.state.show_pack = show_pack;
             }
         }
-        let show_skin = wanted && view.state.valid == Some(true);
+        let fxc_skinned_blocked = dx12_compat.as_deref().is_some_and(|c| c.0)
+            && crate::adapter::active_dx12_compiler_is_fxc();
+        let show_skin = wanted && view.state.valid == Some(true) && !fxc_skinned_blocked;
         let Ok(mut fallback) = rigid.get_mut(view.rig.joints[0]) else {
             continue;
         };

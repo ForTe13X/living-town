@@ -742,6 +742,11 @@ pub(crate) fn sync(
                 Quat::from_rotation_y(-FRAC_PI_2 * f32::from(container.facing)),
             );
             let mut display = commands.spawn((transform, visibility(at.point)));
+            if container.role == PropRole::Chair {
+                display.insert(crate::character_cast::PullableChairAnchor {
+                    base_translation: transform.translation,
+                });
+            }
             if !mesh.positions.is_empty() {
                 display.insert((
                     Mesh3d(meshes.add(mesh.into_mesh())),
@@ -814,6 +819,10 @@ pub(crate) fn sync(
         });
         scene.upgraded_v35.clear();
         let mut bridged_residents = Vec::new();
+        // Collect `FurnAffordanceSDF`s for the active building floor (plus domestic/activity/transit
+        // categories) so `zeroclip_v14` & WGPU OGC cloth/hair collide cleanly against every seat,
+        // table, bench, desk, counter, bed, and transit shelter!
+        let floor_furn_sdfs = collect_floor_furn_sdfs(world, section, kind);
         for resident in observed
             .into_iter()
             .take(super::crowd::MAX_LOD0_HERO_ENTITIES)
@@ -849,16 +858,38 @@ pub(crate) fn sync(
                 && kind == BuildingKind::Hospital
                 && resident.patient_bed.is_some();
             if use_v35_cast && !patient && resident.resting_at.is_none() {
-                use sandbox_world::site_cast_sim::{ActorArchetype, ActorPosture};
+                use sandbox_world::{
+                    inhabitants::Activity,
+                    resident_dna::{DNA_REFERENCE_YEAR, ResidentDNA},
+                    site_cast_sim::ActorPosture,
+                };
                 scene.upgraded_v35.insert(resident.id);
                 let yaw_rad = std::f32::consts::PI - FRAC_PI_2 * f32::from(resident.facing);
-                bridged_residents.push(crate::character_cast::ObservedLivingResident {
-                    resident_id: resident.id,
-                    archetype: ActorArchetype::for_living_resident(
-                        resident.appearance,
+                let dna = resident.dna.unwrap_or_else(|| {
+                    ResidentDNA::from_resident(
+                        resident.id,
+                        DNA_REFERENCE_YEAR.saturating_sub(u16::from(resident.age_years)),
+                        (resident.id % 12) as u8,
                         resident.occupation,
                         resident.interior_use,
-                    ),
+                        resident.temperament,
+                        resident.appearance,
+                    )
+                });
+                let seat_pt = resident
+                    .seated_at
+                    .or(resident.assigned_seat)
+                    .or(resident.home_activity_fixture);
+                let seat_affordance = seat_pt.and_then(|sp| {
+                    floor_furn_sdfs
+                        .iter()
+                        .find(|(pt, _)| *pt == sp.point)
+                        .map(|(_, sdf)| sdf.clone())
+                });
+                let nearby_furn_sdfs = build_nearby_furn_sdfs(&floor_furn_sdfs, resident.at.point);
+                bridged_residents.push(crate::character_cast::ObservedLivingResident {
+                    resident_id: resident.id,
+                    dna,
                     posture: ActorPosture::from_resident_context(
                         resident.activity,
                         resident.seated_at.is_some(),
@@ -870,6 +901,9 @@ pub(crate) fn sync(
                     yaw_rad,
                     phase_offset_s: (resident.appearance & 31) as f32 * 0.11,
                     visible: visibility(resident.at.point) != Visibility::Hidden,
+                    working: resident.activity == Activity::Working,
+                    seat_affordance,
+                    nearby_furn_sdfs,
                 });
             }
             let mut person = if let Some(existing) = previous.remove(&resident.id) {
@@ -1024,6 +1058,137 @@ fn profile(mesh: &mut Batch, origin: Vec3, rows: &[[f32; 3]], tint: Tint) {
             }
         }
     }
+}
+
+fn collect_floor_furn_sdfs(
+    world: &Sandbox,
+    section: Section,
+    kind: BuildingKind,
+) -> Vec<(
+    worldgen::Point,
+    worldgen::furnishing::affordance::FurnAffordanceSDF,
+)> {
+    use worldgen::furnishing::affordance::{
+        affordance_for_activity_role, affordance_for_domestic_role, affordance_for_prop_slot,
+        affordance_for_transit_seat,
+    };
+
+    let mut out = Vec::new();
+    let origin_pt = section.origin;
+
+    if let Some(plan) = world.active_building_plan() {
+        let props = plan
+            .resolved_storeys
+            .as_ref()
+            .and_then(|s| s.floor(section.level))
+            .map(|f| f.props.as_slice())
+            .unwrap_or(plan.props.as_slice());
+        for &slot in props {
+            let room = plan
+                .room_tiles
+                .iter()
+                .find(|&&(p, _)| p == slot.point)
+                .map_or(worldgen::RoomKind::Circulation, |&(_, r)| r);
+            if let Some(sdf) = affordance_for_prop_slot(slot, room) {
+                let floor_y = section
+                    .base(
+                        StoreyPosition {
+                            point: slot.point,
+                            level: section.level,
+                        },
+                        kind,
+                    )
+                    .y;
+                out.push((
+                    slot.point,
+                    sdf.translated([-(origin_pt.x as f32), floor_y, -(origin_pt.y as f32)]),
+                ));
+            }
+        }
+
+        for room in plan.domestic_rooms(section.level) {
+            for fix in &room.fixtures {
+                if let Some(sdf) = affordance_for_domestic_role(fix.role, fix.point, fix.facing) {
+                    let floor_y = section
+                        .base(
+                            StoreyPosition {
+                                point: fix.point,
+                                level: section.level,
+                            },
+                            kind,
+                        )
+                        .y;
+                    out.push((
+                        fix.point,
+                        sdf.translated([-(origin_pt.x as f32), floor_y, -(origin_pt.y as f32)]),
+                    ));
+                }
+            }
+        }
+
+        for group in worldgen::furnishing::activity::activity_groups(plan, section.level) {
+            for fix in &group.fixtures {
+                if let Some(sdf) = affordance_for_activity_role(fix.role, fix.point, fix.facing) {
+                    let floor_y = section
+                        .base(
+                            StoreyPosition {
+                                point: fix.point,
+                                level: section.level,
+                            },
+                            kind,
+                        )
+                        .y;
+                    out.push((
+                        fix.point,
+                        sdf.translated([-(origin_pt.x as f32), floor_y, -(origin_pt.y as f32)]),
+                    ));
+                }
+            }
+        }
+    }
+
+    if section.level == 0
+        && let sandbox_world::WorldSource::Region(region) = world.worldgen()
+    {
+        for bus_loop in region.bus_loops() {
+            for stop in &bus_loop.stops {
+                if let Some(shelter) = stop.shelter {
+                    let facing = match shelter.forward {
+                        [0, -1] => 0,
+                        [1, 0] => 1,
+                        [0, 1] => 2,
+                        _ => 3,
+                    };
+                    let sdf = affordance_for_transit_seat(shelter.center, facing);
+                    out.push((
+                        shelter.center,
+                        sdf.translated([
+                            -(origin_pt.x as f32),
+                            FLOOR + section.pad_y_cm as f32 * 0.01,
+                            -(origin_pt.y as f32),
+                        ]),
+                    ));
+                }
+            }
+        }
+    }
+
+    out
+}
+
+pub(crate) fn build_nearby_furn_sdfs(
+    floor_furn_sdfs: &[(
+        worldgen::Point,
+        worldgen::furnishing::affordance::FurnAffordanceSDF,
+    )],
+    resident_pt: worldgen::Point,
+) -> Vec<worldgen::furnishing::affordance::FurnAffordanceSDF> {
+    floor_furn_sdfs
+        .iter()
+        .filter(|(pt, _)| (pt.x - resident_pt.x).abs() <= 2 && (pt.y - resident_pt.y).abs() <= 2)
+        .take(4)
+        .map(|(_, sdf)| sdf.clone())
+        .collect()
 }
 
 fn ink(rgb: [u8; 3]) -> Tint {

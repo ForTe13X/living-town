@@ -389,10 +389,12 @@ mod tests {
         assert_eq!(merged.hard_axioms.len(), base.hard_axioms.len());
         assert_eq!(merged.soft_clauses.len(), base.soft_clauses.len() + 13);
         assert_ne!(merged.hash_prefix, base.hash_prefix);
-        assert!(merged
-            .soft_clauses
-            .iter()
-            .any(|c| c.id == "V9_S01_dress_smart_formal_bonus"));
+        assert!(
+            merged
+                .soft_clauses
+                .iter()
+                .any(|c| c.id == "V9_S01_dress_smart_formal_bonus")
+        );
     }
 
     #[test]
@@ -402,6 +404,11 @@ mod tests {
         assert_eq!(merged.hard_axioms.len(), base.hard_axioms.len());
         assert_eq!(merged.soft_clauses.len(), base.soft_clauses.len() + 13);
         assert_ne!(merged.hash_prefix, base.hash_prefix);
-        assert!(merged.soft_clauses.iter().any(|c| c.id == "V9_S13_late_night_youth_unaccompanied_penalty"));
+        assert!(
+            merged
+                .soft_clauses
+                .iter()
+                .any(|c| c.id == "V9_S13_late_night_youth_unaccompanied_penalty")
+        );
     }
 }

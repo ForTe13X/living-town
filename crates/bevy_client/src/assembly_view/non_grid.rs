@@ -571,7 +571,8 @@ fn draw_facade_openings(
                 size,
                 frot,
                 tint,
-             Surface::ResidentialLimestone,);
+                Surface::ResidentialLimestone,
+            );
         };
         let place_pbr = |batch: &mut Batch,
                          lx: f32,
@@ -857,7 +858,8 @@ fn draw_facade_openings(
                         Vec3::new(sw * 0.99, 0.09, 1.24),
                         awning_rot,
                         sc,
-                     Surface::ResidentialLimestone,);
+                        Surface::ResidentialLimestone,
+                    );
                     place(batch, sx, 2.09, 1.18, Vec3::new(sw * 0.99, 0.18, 0.06), sc);
                 }
                 if is_front {
@@ -1312,7 +1314,8 @@ fn draw_gable_roof(
         Vec3::new((rw + ov_x) * 2.0, 0.10, 0.22),
         rrot,
         mul_tint(roof_tint, 0.62),
-     Surface::Slate,);
+        Surface::Slate,
+    );
     let side_sign = if (h >> 12) & 1 == 0 { 1.0_f32 } else { -1.0 };
     let cx = side_sign * (rw * 0.45);
     let cz = -rd * 0.36;
@@ -1431,7 +1434,8 @@ fn draw_flat_parapet_roof(
             Vec3::new(0.76, 1.56, 0.06),
             rot,
             color([0.22, 0.24, 0.27], 1.0),
-         Surface::ResidentialLimestone,);
+            Surface::ResidentialLimestone,
+        );
         let hvac_z = hd * (-jz * 1.12);
         let hvac_rot =
             rot * Quat::from_rotation_y(if (h >> 25) & 1 == 0 { 0.0 } else { FRAC_PI_2 });
@@ -1451,13 +1455,15 @@ fn draw_flat_parapet_roof(
                     Vec3::new(0.92, 0.72, 0.78),
                     hvac_rot,
                     color([0.52, 0.55, 0.58], 1.0),
-                 Surface::ResidentialLimestone,);
+                    Surface::ResidentialLimestone,
+                );
                 batch.surface_oriented_box(
                     hp + Vec3::Y * 0.74,
                     Vec3::new(0.62, 0.06, 0.62),
                     hvac_rot,
                     color([0.22, 0.24, 0.26], 1.0),
-                 Surface::ResidentialLimestone,);
+                    Surface::ResidentialLimestone,
+                );
             }
         }
         let sw = (hw * 0.55).clamp(1.2, 2.6);
@@ -1467,7 +1473,8 @@ fn draw_flat_parapet_roof(
             Vec3::new(sw + 0.16, 0.28, sd + 0.16),
             rot,
             color([0.24, 0.26, 0.29], 1.0),
-         Surface::ResidentialLimestone,);
+            Surface::ResidentialLimestone,
+        );
         let sy = roof_y + 0.355;
         let sp = |x: f32, z: f32| pt(x, sy, 0.08 + z);
         projected_quad(
@@ -1499,25 +1506,29 @@ fn emit_roof_railing(batch: &mut Batch, center: Vec3, rot: Quat, hw: f32, hd: f3
             Vec3::new(rx * 2.0, 0.07, 0.07),
             rot,
             iron,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         batch.surface_oriented_box(
             center + rot * Vec3::new(0.0, ry, rz),
             Vec3::new(rx * 2.0, 0.07, 0.07),
             rot,
             iron,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         batch.surface_oriented_box(
             center + rot * Vec3::new(-rx, ry, 0.0),
             Vec3::new(0.07, 0.07, rz * 2.0),
             rot,
             iron,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         batch.surface_oriented_box(
             center + rot * Vec3::new(rx, ry, 0.0),
             Vec3::new(0.07, 0.07, rz * 2.0),
             rot,
             iron,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
     }
     let posts_x = ((rx * 2.0) / 2.8).round().max(2.0) as i32;
     for i in 0..=posts_x {
@@ -1528,7 +1539,8 @@ fn emit_roof_railing(batch: &mut Batch, center: Vec3, rot: Quat, hw: f32, hd: f3
                 Vec3::new(0.07, 1.02, 0.07),
                 rot,
                 iron,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
         }
     }
     let posts_z = ((rz * 2.0) / 2.8).round().max(2.0) as i32;
@@ -1540,7 +1552,8 @@ fn emit_roof_railing(batch: &mut Batch, center: Vec3, rot: Quat, hw: f32, hd: f3
                 Vec3::new(0.07, 1.02, 0.07),
                 rot,
                 iron,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
         }
     }
 }
@@ -1581,14 +1594,16 @@ fn emit_front_stoop(
             Vec3::new(0.07, 0.07, 1.48),
             rot,
             rail,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         for pz in [-0.28_f32, -1.52] {
             batch.surface_oriented_box(
                 center + rot * Vec3::new(side, base_y + 0.50, front_z + pz),
                 Vec3::new(0.07, 0.84, 0.07),
                 rot,
                 rail,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
         }
     }
 }
@@ -1823,7 +1838,8 @@ pub(super) fn emit_non_grid_buildings(
                     Vec3::new(hw * 2.0 + 0.58, 0.32, hd * 2.0 + 0.58),
                     rot,
                     trim_tint,
-                 Surface::ResidentialLimestone,);
+                    Surface::ResidentialLimestone,
+                );
                 let tw = (hw * 0.74).max(3.2);
                 let td = (hd * 0.74).max(3.0);
                 let shaft_st = storeys.saturating_sub(pod_st).max(2);
@@ -2557,7 +2573,8 @@ pub(super) fn emit_non_grid_buildings(
                             Vec3::new(0.14, 2.55, 0.14),
                             rot,
                             color([0.83, 0.81, 0.76], 1.0),
-                         Surface::ResidentialLimestone,);
+                            Surface::ResidentialLimestone,
+                        );
                     }
                     let hedge = color([0.22, 0.39, 0.20], 1.0);
                     for hs in [-1.0_f32, 1.0] {
@@ -2566,7 +2583,8 @@ pub(super) fn emit_non_grid_buildings(
                             Vec3::new((hw * 0.78).max(1.2), 0.78, 0.58),
                             rot,
                             hedge,
-                         Surface::Grass,);
+                            Surface::Grass,
+                        );
                     }
                 }
                 let tree_p = to_world(-side * (hw * 0.46), base_y + 0.04, hd * 0.54);
@@ -2796,7 +2814,8 @@ fn emit_genre_roof_and_motifs(
                 Vec3::new(hw * 2.0 + 0.34, 0.16, hd * 2.0 + 0.34),
                 rot,
                 trim_tint,
-             Surface::ResidentialLimestone,);
+                Surface::ResidentialLimestone,
+            );
             if genre == ArchitecturalGenre::ArtsAndCrafts {
                 for sx in [-hw * 0.72, 0.0, hw * 0.72] {
                     for sz in [-hd - 0.12, hd + 0.12] {
@@ -2805,7 +2824,8 @@ fn emit_genre_roof_and_motifs(
                             Vec3::new(0.16, 0.42, 0.24),
                             rot,
                             trim_tint,
-                         Surface::ResidentialLimestone,);
+                            Surface::ResidentialLimestone,
+                        );
                     }
                 }
             }
@@ -2820,7 +2840,8 @@ fn emit_genre_roof_and_motifs(
                 Vec3::new(eave_w, 0.22, eave_d),
                 rot,
                 trim_tint,
-             Surface::ResidentialLimestone,);
+                Surface::ResidentialLimestone,
+            );
             let b_corners = [
                 center + rot * Vec3::new(-eave_w * 0.5, eave_y + 0.19, -eave_d * 0.5),
                 center + rot * Vec3::new(-eave_w * 0.5, eave_y + 0.19, eave_d * 0.5),
@@ -2842,7 +2863,8 @@ fn emit_genre_roof_and_motifs(
                     Vec3::new(hw * 2.0 + 0.32, 0.22, hd * 2.0 + 0.32),
                     rot,
                     trim_tint,
-                 Surface::ResidentialLimestone,);
+                    Surface::ResidentialLimestone,
+                );
             }
         }
         RoofGrammar::SteppedDeco => {
@@ -2928,7 +2950,8 @@ fn emit_genre_roof_and_motifs(
                     Vec3::new(hw * 2.0 + 0.36, 0.18, hd * 2.0 + 0.36),
                     rot,
                     trim_tint,
-                 Surface::ResidentialLimestone,);
+                    Surface::ResidentialLimestone,
+                );
             }
         }
         RoofGrammar::Sawtooth => {
@@ -2990,7 +3013,8 @@ fn emit_genre_roof_and_motifs(
                         Vec3::new(0.38, eave_y - wall_y0 + 0.32, 0.38),
                         rot,
                         trim_tint,
-                     Surface::ResidentialLimestone,);
+                        Surface::ResidentialLimestone,
+                    );
                 }
             }
         }
@@ -3002,7 +3026,8 @@ fn emit_genre_roof_and_motifs(
                 Vec3::new(hw * 2.0 + 0.56, 0.28, hd * 2.0 + 0.56),
                 rot,
                 trim_tint,
-             Surface::ResidentialLimestone,);
+                Surface::ResidentialLimestone,
+            );
             let b_corners = [
                 center + rot * Vec3::new(-hw - 0.08, eave_y + 0.20, -hd - 0.08),
                 center + rot * Vec3::new(-hw - 0.08, eave_y + 0.20, hd + 0.08),
@@ -3025,13 +3050,15 @@ fn emit_genre_roof_and_motifs(
                         Vec3::new(0.95, 1.05, 0.72),
                         rot,
                         wall_tint,
-                     Surface::UpperLimewash,);
+                        Surface::UpperLimewash,
+                    );
                     batch.surface_oriented_box(
                         center + rot * Vec3::new(sx, eave_y + 1.54, sz),
                         Vec3::new(1.08, 0.14, 0.84),
                         rot,
                         accent_tint,
-                     Surface::ResidentialLimestone,);
+                        Surface::ResidentialLimestone,
+                    );
                 }
             }
             batch.surface_oriented_box(
@@ -3039,7 +3066,8 @@ fn emit_genre_roof_and_motifs(
                 Vec3::new(hw * 2.0 + 0.28, 0.20, hd * 2.0 + 0.28),
                 rot,
                 trim_tint,
-             Surface::ResidentialLimestone,);
+                Surface::ResidentialLimestone,
+            );
         }
         RoofGrammar::MachiyaEave => {
             // East Asian Machiya: charred yakisugi base, projecting tiled hisashi eave, koshi slats & noren.
@@ -3065,7 +3093,8 @@ fn emit_genre_roof_and_motifs(
                 Vec3::new(hw * 2.0 + 1.15, 0.20, hd * 2.0 + 1.15),
                 rot,
                 roof_tint,
-             Surface::Slate,);
+                Surface::Slate,
+            );
             let slat_tint = color([0.46, 0.34, 0.23], 1.0);
             let (f_rot, f_half, f_depth) = match front_side {
                 0 => (Quat::from_rotation_y(FRAC_PI_2), hd, hw),
@@ -3082,7 +3111,8 @@ fn emit_genre_roof_and_motifs(
                         Vec3::new(0.08, 2.25, 0.09),
                         srot,
                         slat_tint,
-                     Surface::ResidentialLimestone,);
+                        Surface::ResidentialLimestone,
+                    );
                 }
                 u += 0.28;
             }
@@ -3093,7 +3123,8 @@ fn emit_genre_roof_and_motifs(
                     Vec3::new(0.40, 0.62, 0.04),
                     srot,
                     accent_tint,
-                 Surface::ResidentialLimestone,);
+                    Surface::ResidentialLimestone,
+                );
             }
         }
         RoofGrammar::MinimalMonolith => {
@@ -3123,13 +3154,15 @@ fn emit_genre_roof_and_motifs(
                 Vec3::new(2.25, 2.75, 0.20),
                 srot,
                 trim_tint,
-             Surface::ResidentialLimestone,);
+                Surface::ResidentialLimestone,
+            );
             batch.surface_oriented_box(
                 center + srot * Vec3::new(hw * 0.48, (wall_y0 + eave_y) * 0.5, f_depth + 0.14),
                 Vec3::new(0.20, eave_y - wall_y0 - 0.3, 0.34),
                 srot,
                 accent_tint,
-             Surface::ResidentialLimestone,);
+                Surface::ResidentialLimestone,
+            );
         }
         RoofGrammar::GreenTerrace => {
             // Mass-Timber Contemporary (`v11a`): dark gravel terrace with muted olive-sage sedum
@@ -3175,7 +3208,8 @@ fn emit_genre_roof_and_motifs(
                     Vec3::new(hw * 2.0 + 0.32, 0.18, hd * 2.0 + 0.32),
                     rot,
                     trim_tint,
-                 Surface::ResidentialLimestone,);
+                    Surface::ResidentialLimestone,
+                );
             }
         }
     }

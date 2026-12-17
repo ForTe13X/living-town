@@ -173,21 +173,24 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
             Vec3::new(0.68, 0.84, seg_len),
             seg_rot,
             concrete_light,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         for side in [-1.0_f32, 1.0] {
             batch.surface_oriented_box(
                 to_world(Vec3::new(side * 0.56, ym, sm)) + up * 0.055,
                 Vec3::new(0.13, 0.025, seg_len),
                 seg_rot,
                 stripe_gold,
-             Surface::UpperLimewash,);
+                Surface::UpperLimewash,
+            );
             if i.is_multiple_of(2) {
                 batch.surface_oriented_box(
                     to_world(Vec3::new(side * (road_w * 0.52), ym, sm)) + up * 0.055,
                     Vec3::new(0.14, 0.025, seg_len * 0.52),
                     seg_rot,
                     stripe_white,
-                 Surface::UpperLimewash,);
+                    Surface::UpperLimewash,
+                );
             }
             // Cantilevered pedestrian overlook promenade + glass railing + stanchions.
             let walk_x = side * (road_w + 1.02);
@@ -196,7 +199,8 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
                 Vec3::new(1.96, 0.22, seg_len),
                 seg_rot,
                 walk_tint,
-             Surface::Terrazzo,);
+                Surface::Terrazzo,
+            );
             // Outer glass balustrade panel ribbon + steel handrail cap.
             let rail_x = side * (half_w - 0.06);
             let g0 = to_world(Vec3::new(rail_x, y0 + 0.28, s0));
@@ -210,13 +214,15 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
                 Vec3::new(0.14, 0.09, seg_len),
                 seg_rot,
                 steel_dark,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
             batch.surface_oriented_box(
                 to_world(Vec3::new(rail_x, y0, s0)) + up * 0.72,
                 Vec3::new(0.11, 1.08, 0.11),
                 seg_rot,
                 steel_dark,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
             // Repeating architectural deck lighting masts with warm diffuser bulbs.
             if i > 1 && i < segs - 1 && i.is_multiple_of(3) {
                 let mast_base = to_world(Vec3::new(side * (road_w + 0.14), y0 + 0.2, s0));
@@ -243,7 +249,8 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
             Vec3::new(plan.width_m + 2.4, 5.4, 7.6),
             rot,
             concrete_pier,
-         Surface::TowerDressedStone,);
+            Surface::TowerDressedStone,
+        );
         for side in [-1.0_f32, 1.0] {
             batch.surface_oriented_box(
                 to_world(Vec3::new(
@@ -254,7 +261,8 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
                 Vec3::new(0.95, 3.8, 7.8),
                 rot,
                 concrete_light,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
     }
 
@@ -273,7 +281,8 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
             Vec3::new(plan.width_m + 7.2, 8.6, 8.8),
             rot,
             concrete_pier,
-         Surface::TowerDressedStone,);
+            Surface::TowerDressedStone,
+        );
         let ice_rot = rot * Quat::from_rotation_y(std::f32::consts::FRAC_PI_4);
         for side in [-1.0_f32, 1.0] {
             batch.surface_oriented_box(
@@ -281,7 +290,8 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
                 Vec3::new(6.1, 8.4, 6.1),
                 ice_rot,
                 concrete_pier,
-             Surface::TowerDressedStone,);
+                Surface::TowerDressedStone,
+            );
         }
         // Horizontal lower portal girder carrying bridge deck bearings.
         batch.surface_oriented_box(
@@ -289,7 +299,8 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
             Vec3::new(plan.width_m + 3.8, 2.25, 3.4),
             rot,
             concrete_light,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         // Sculpted inclined A-frame legs (lower splayed foundation -> deck -> apex merge).
         for side in [-1.0_f32, 1.0] {
             let foot = to_world(Vec3::new(side * (half_w + 2.25), caisson_top_y - 0.6, ps));
@@ -306,7 +317,8 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
             Vec3::new(half_hi * 2.0 + 0.6, 2.15, 2.65),
             rot,
             concrete_light,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         // Upper monolithic vertical cable-saddle tower head & dark recessed anchor faces.
         let spire_h = pylon_top_y - merge_y + 1.4;
         let spire_mid = (pylon_top_y + merge_y - 1.4) * 0.5;
@@ -315,26 +327,30 @@ fn emit_cable_crossing_detail(geom: &mut ChunkGeometry, plan: &MegaStructurePlan
             Vec3::new(3.65, spire_h, 3.45),
             rot,
             concrete_light,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         batch.surface_oriented_box(
             to_world(Vec3::new(0.0, spire_mid + 0.4, ps)),
             Vec3::new(3.82, spire_h * 0.82, 2.15),
             rot,
             steel_dark,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         // Crown chamfer cap, stainless lightning finial & red aviation obstruction beacon.
         batch.surface_oriented_box(
             to_world(Vec3::new(0.0, pylon_top_y + 0.65, ps)),
             Vec3::new(3.05, 1.3, 2.85),
             rot,
             steel_girder,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         batch.surface_oriented_box(
             to_world(Vec3::new(0.0, pylon_top_y + 3.6, ps)),
             Vec3::new(0.28, 5.2, 0.28),
             rot,
             cable_tint,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         batch.oriented_box(
             to_world(Vec3::new(0.0, pylon_top_y + 6.35, ps)),
             Vec3::new(0.88, 0.88, 0.88),
@@ -416,17 +432,20 @@ pub(super) fn emit_distant_megaprojects(
                     anchor + Vec3::new(-32.0, y + 8.5, 0.0),
                     Vec3::new(18.0, 17.0, 46.0),
                     limestone,
-                 Surface::TowerDressedStone,);
+                    Surface::TowerDressedStone,
+                );
                 batch.surface_box(
                     anchor + Vec3::new(8.0, y + 8.0, 0.0),
                     Vec3::new(66.0, 16.0, 42.0),
                     iron,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
                 batch.surface_box(
                     anchor + Vec3::new(8.0, y + 17.5, 0.0),
                     Vec3::new(64.0, 4.5, 24.0),
                     glass,
-                 Surface::FacadeGlass,);
+                    Surface::FacadeGlass,
+                );
                 continue;
             }
             MegaKind::CathedralCistern => {
@@ -437,12 +456,14 @@ pub(super) fn emit_distant_megaprojects(
                     anchor + Vec3::new(0.0, y + 0.9, 0.0),
                     Vec3::new(74.0, 1.8, 42.0),
                     turf,
-                 Surface::Grass,);
+                    Surface::Grass,
+                );
                 batch.surface_box(
                     anchor + Vec3::new(-18.0, y + 6.5, -8.0),
                     Vec3::new(14.0, 10.5, 10.0),
                     conc,
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
                 continue;
             }
             MegaKind::CableStayedCrossing => {}
@@ -483,7 +504,8 @@ pub(super) fn emit_distant_megaprojects(
                 Vec3::new(3.8, spire_h, 3.6),
                 rot,
                 pylon_tint,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             batch.oriented_box(
                 to_world(Vec3::new(0.0, pylon_top_y + 3.2, ps)),
                 Vec3::new(1.8, 1.8, 1.8),
@@ -550,7 +572,8 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
             base + Vec3::new(0.0, 0.08, 0.0),
             Vec3::new(plan.width_m + 4.0, 0.16, plan.length_m + 4.0),
             plinth,
-         Surface::TowerDressedStone,);
+            Surface::TowerDressedStone,
+        );
         for ix in 0..8 {
             for iz in 0..10 {
                 let cx = -half_x + 2.0 + ix as f32 * 4.0;
@@ -564,7 +587,8 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                     base + Vec3::new(cx, 0.22, cz),
                     Vec3::new(3.96, 0.14, 4.36),
                     tint,
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
             }
         }
         // Central sculptural circular-octagonal bronze & marble ticket kiosk (`x = -26, z = 1`).
@@ -572,41 +596,48 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
             base + Vec3::new(-26.0, 0.78, 1.0),
             Vec3::new(5.8, 1.06, 5.8),
             walnut,
-         Surface::Oak,);
+            Surface::Oak,
+        );
         b.surface_box(
             base + Vec3::new(-26.0, 1.36, 1.0),
             Vec3::new(6.3, 0.16, 6.3),
             terrazzo_a,
-         Surface::Terrazzo,);
+            Surface::Terrazzo,
+        );
         for sx in [-2.3_f32, 2.3] {
             for sz in [-2.3_f32, 2.3] {
                 b.surface_box(
                     base + Vec3::new(-26.0 + sx, 2.85, 1.0 + sz),
                     Vec3::new(0.24, 2.95, 0.24),
                     brass,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
             }
         }
         b.surface_box(
             base + Vec3::new(-26.0, 4.38, 1.0),
             Vec3::new(6.1, 0.36, 6.1),
             bronze,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         b.surface_box(
             base + Vec3::new(-26.0, 5.32, 1.0),
             Vec3::new(1.55, 1.55, 1.55),
             brass,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         b.surface_box(
             base + Vec3::new(-26.0, 5.32, 1.0),
             Vec3::new(1.66, 1.15, 1.15),
             flap_ivory,
-         Surface::UpperLimewash,);
+            Surface::UpperLimewash,
+        );
         b.surface_box(
             base + Vec3::new(-26.0, 5.32, 1.0),
             Vec3::new(1.15, 1.15, 1.66),
             flap_ivory,
-         Surface::UpperLimewash,);
+            Surface::UpperLimewash,
+        );
 
         // Warm oak waiting benches arranged cleanly along the concourse axis.
         for bz in [-10.0_f32, -4.5, 7.0, 12.5] {
@@ -615,18 +646,21 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                     base + Vec3::new(bx, 0.56, bz),
                     Vec3::new(0.85, 0.14, 3.6),
                     oak,
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
                 b.surface_box(
                     base + Vec3::new(bx, 0.88, bz),
                     Vec3::new(0.14, 0.54, 3.6),
                     oak,
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
                 for lz in [-1.4_f32, 1.4] {
                     b.surface_box(
                         base + Vec3::new(bx, 0.38, bz + lz),
                         Vec3::new(0.72, 0.26, 0.16),
                         iron,
-                     Surface::Sheet,);
+                        Surface::Sheet,
+                    );
                 }
             }
         }
@@ -637,12 +671,14 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                 base + Vec3::new(15.0, 0.58, pz),
                 Vec3::new(52.0, 0.88, pw),
                 terrazzo_a,
-             Surface::Terrazzo,);
+                Surface::Terrazzo,
+            );
             b.surface_box(
                 base + Vec3::new(15.0, 1.04, pz),
                 Vec3::new(52.0, 0.05, pw - 1.4),
                 terrazzo_b,
-             Surface::Terrazzo,);
+                Surface::Terrazzo,
+            );
             for side in [-1.0_f32, 1.0] {
                 let edge_z = pz + side * (pw * 0.5 - 0.38);
                 if edge_z.abs() < half_z - 1.5 {
@@ -650,7 +686,8 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                         base + Vec3::new(15.0, 1.06, edge_z),
                         Vec3::new(51.6, 0.04, 0.42),
                         safety_amber,
-                     Surface::Concrete,);
+                        Surface::Concrete,
+                    );
                 }
             }
             for px in [-2.0_f32, 11.0, 24.0, 35.0] {
@@ -658,7 +695,8 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                     base + Vec3::new(px, 2.75, pz),
                     Vec3::new(0.24, 3.4, 0.24),
                     iron,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
                 b.box_at(
                     base + Vec3::new(px, 4.48, pz),
                     Vec3::new(0.64, 0.42, 0.64),
@@ -668,7 +706,8 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                     base + Vec3::new(px + 4.2, 1.32, pz),
                     Vec3::new(3.2, 0.52, 0.92),
                     oak,
-                 Surface::Oak,);
+                    Surface::Oak,
+                );
             }
         }
 
@@ -678,14 +717,16 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                 base + Vec3::new(15.0, 0.20, tz),
                 Vec3::new(52.5, 0.16, 7.3),
                 ballast,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             let mut tx = -10.4_f32;
             while tx < 41.0 {
                 b.surface_box(
                     base + Vec3::new(tx, 0.30, tz),
                     Vec3::new(0.22, 0.10, 2.55),
                     bronze,
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
                 tx += 0.95;
             }
             for rz in [-0.74_f32, 0.74] {
@@ -693,14 +734,16 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                     base + Vec3::new(15.2, 0.39, tz + rz),
                     Vec3::new(52.2, 0.12, 0.12),
                     steel,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
             }
             // Buffer stop beam facing concourse end (`x = -10.5`).
             b.surface_box(
                 base + Vec3::new(-10.3, 0.96, tz),
                 Vec3::new(0.65, 1.15, 2.35),
                 safety_amber,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
 
         // Sleek 3-car silver-and-navy regional express commuter consist berthed on north track (`z = -8.45`).
@@ -712,47 +755,55 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                 base + Vec3::new(cx, 0.88, tz),
                 Vec3::new(car_len - 1.2, 0.66, 2.68),
                 iron,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
             b.surface_box(
                 base + Vec3::new(cx, 2.36, tz),
                 Vec3::new(car_len, 2.38, 3.04),
                 train_silver,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             b.surface_box(
                 base + Vec3::new(cx, 1.54, tz),
                 Vec3::new(car_len + 0.04, 0.48, 3.08),
                 train_navy,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             b.surface_box(
                 base + Vec3::new(cx, 3.36, tz),
                 Vec3::new(car_len + 0.04, 0.28, 3.06),
                 train_navy,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             b.surface_box(
                 base + Vec3::new(cx, 2.54, tz),
                 Vec3::new(car_len - 0.6, 0.94, 3.10),
                 train_glass,
-             Surface::FacadeGlass,);
+                Surface::FacadeGlass,
+            );
             // Warm glowing interior stripe mullions & doors.
             for wx in [-4.8_f32, -2.4, 0.0, 2.4, 4.8] {
                 b.surface_box(
                     base + Vec3::new(cx + wx, 2.54, tz),
                     Vec3::new(0.24, 0.98, 3.13),
                     train_silver,
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
             }
             b.surface_box(
                 base + Vec3::new(cx, 3.74, tz),
                 Vec3::new(6.8, 0.34, 1.95),
                 steel,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
             if ci == 0 {
                 // Aerodynamic chamfered nose cone facing concourse + twin warm headlamps.
                 b.surface_box(
                     base + Vec3::new(cx - car_len * 0.5 - 0.65, 2.02, tz),
                     Vec3::new(1.45, 1.72, 2.90),
                     train_navy,
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
                 b.box_at(
                     base + Vec3::new(cx - car_len * 0.5 - 1.38, 1.58, tz - 0.82),
                     Vec3::new(0.16, 0.32, 0.42),
@@ -786,7 +837,8 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                     base + Vec3::new(cx - 0.1, 6.32, tz),
                     Vec3::new(0.16, 0.08, 1.75),
                     brass,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
             }
         }
         // Second arriving nose car peeking onto south track (`z = +8.45`).
@@ -797,22 +849,26 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                 base + Vec3::new(cx, 0.88, tz),
                 Vec3::new(12.6, 0.66, 2.68),
                 iron,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
             b.surface_box(
                 base + Vec3::new(cx, 2.36, tz),
                 Vec3::new(13.8, 2.38, 3.04),
                 train_silver,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             b.surface_box(
                 base + Vec3::new(cx, 1.54, tz),
                 Vec3::new(13.84, 0.48, 3.08),
                 color([0.58, 0.21, 0.18], 1.0),
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             b.surface_box(
                 base + Vec3::new(cx, 2.54, tz),
                 Vec3::new(13.2, 0.94, 3.10),
                 train_glass,
-             Surface::FacadeGlass,);
+                Surface::FacadeGlass,
+            );
         }
 
         // Procedural amber/ivory split-flap departure gantry board bridging platform entry (`x = -12.4`).
@@ -821,23 +877,27 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                 base + Vec3::new(-12.4, 4.15, gz),
                 Vec3::new(0.68, 7.8, 0.68),
                 iron,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
         }
         b.surface_box(
             base + Vec3::new(-12.4, 6.55, 0.0),
             Vec3::new(0.92, 3.75, 20.6),
             flap_board,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         b.surface_box(
             base + Vec3::new(-12.4, 8.50, 0.0),
             Vec3::new(1.04, 0.24, 21.0),
             brass,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         b.surface_box(
             base + Vec3::new(-12.4, 4.62, 0.0),
             Vec3::new(1.04, 0.22, 21.0),
             brass,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         let _ = flap_amber;
         // Real illuminated Split-Flap Regional Rail Departure Timetable on BOTH faces of concourse gantry!
         b.add_sign(DiegeticSign::new(
@@ -872,40 +932,47 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
             base + Vec3::new(-27.0, mez_y, -17.6),
             Vec3::new(28.0, 0.36, 9.2),
             oak,
-         Surface::Oak,);
+            Surface::Oak,
+        );
         for mx in [-39.0_f32, -31.0, -23.0, -15.0] {
             b.surface_box(
                 base + Vec3::new(mx, mez_y * 0.5, -13.3),
                 Vec3::new(0.46, mez_y, 0.46),
                 iron,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
             b.surface_box(
                 base + Vec3::new(mx + 2.8, mez_y + 0.56, -16.8),
                 Vec3::new(1.45, 0.82, 1.45),
                 walnut,
-             Surface::Oak,);
+                Surface::Oak,
+            );
             b.surface_box(
                 base + Vec3::new(mx + 2.8, mez_y + 0.99, -16.8),
                 Vec3::new(1.52, 0.06, 1.52),
                 terrazzo_a,
-             Surface::Terrazzo,);
+                Surface::Terrazzo,
+            );
         }
         b.surface_box(
             base + Vec3::new(-27.0, mez_y + 1.02, -13.1),
             Vec3::new(28.0, 0.12, 0.16),
             brass,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         // Espresso bar along mezzanine back wall.
         b.surface_box(
             base + Vec3::new(-27.0, mez_y + 0.62, -20.6),
             Vec3::new(11.0, 0.96, 1.45),
             walnut,
-         Surface::Oak,);
+            Surface::Oak,
+        );
         b.surface_box(
             base + Vec3::new(-27.0, mez_y + 1.13, -20.6),
             Vec3::new(11.3, 0.10, 1.65),
             terrazzo_a,
-         Surface::Terrazzo,);
+            Surface::Terrazzo,
+        );
 
         // Twin inclined escalators (`RUN = 10.0, RISE = 3.85, LEVEL_END = 1.25, PITCH = 0.4`, matching `hotel_escalator.rs`).
         let run = 10.0_f32;
@@ -920,7 +987,8 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                     base + Vec3::new(ex, sy - 0.16, sz),
                     Vec3::new(1.38, 0.30, 0.42),
                     steel,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
             }
             for side in [-0.78_f32, 0.78] {
                 let p0 = base + Vec3::new(ex + side, 0.75, -3.1);
@@ -939,7 +1007,8 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                 base + Vec3::new(ex, 0.30, -2.45),
                 Vec3::new(1.66, 0.18, 1.25),
                 steel,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
         }
     };
 
@@ -960,13 +1029,15 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                 base + Vec3::new(ax, 3.8, -(half_z - 0.6)),
                 Vec3::new(0.95, 7.6, 0.95),
                 iron,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
             if full_skin {
                 b.surface_box(
                     base + Vec3::new(ax, 3.8, half_z - 0.6),
                     Vec3::new(0.95, 7.6, 0.95),
                     iron,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
             }
             for s in 0..max_seg {
                 span_beam(b, arch_pt(ax, s), arch_pt(ax, s + 1), 0.72, 0.88, iron);
@@ -992,7 +1063,8 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
                     Vec3::new(53.0, 0.24, span_z + 0.14),
                     Quat::from_rotation_x(-tilt),
                     zinc,
-                 Surface::Sheet,);
+                    Surface::Sheet,
+                );
             }
         }
     };
@@ -1005,50 +1077,59 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
         base + Vec3::new(-26.8, 7.8, -(half_z - 0.8)),
         Vec3::new(31.2, 15.6, 1.6),
         limestone,
-     Surface::TowerDressedStone,);
+        Surface::TowerDressedStone,
+    );
     ext.surface_box(
         base + Vec3::new(-41.2, 7.8, 0.0),
         Vec3::new(1.8, 15.6, plan.length_m),
         limestone,
-     Surface::TowerDressedStone,);
+        Surface::TowerDressedStone,
+    );
     ext.surface_box(
         base + Vec3::new(-26.8, 15.8, 0.0),
         Vec3::new(32.4, 1.1, plan.length_m + 1.4),
         stone_trim,
-     Surface::TowerDressedStone,);
+        Surface::TowerDressedStone,
+    );
     ext.surface_box(
         base + Vec3::new(-26.8, 17.2, 0.0),
         Vec3::new(26.5, 2.2, 34.0),
         zinc,
-     Surface::Sheet,);
+        Surface::Sheet,
+    );
     // Rhythmic limestone piers & tall glazed bays across south facade + projecting bronze canopy.
     for px in [-41.0_f32, -35.4, -29.8, -24.2, -18.6, -12.6] {
         ext.surface_box(
             base + Vec3::new(px, 7.8, half_z - 0.7),
             Vec3::new(1.75, 15.6, 1.75),
             limestone,
-         Surface::TowerDressedStone,);
+            Surface::TowerDressedStone,
+        );
     }
     ext.surface_box(
         base + Vec3::new(-26.8, 13.6, half_z - 0.7),
         Vec3::new(31.2, 3.6, 1.6),
         limestone,
-     Surface::TowerDressedStone,);
+        Surface::TowerDressedStone,
+    );
     ext.surface_box(
         base + Vec3::new(-26.8, 7.2, half_z - 0.65),
         Vec3::new(28.5, 9.6, 0.35),
         glass,
-     Surface::FacadeGlass,);
+        Surface::FacadeGlass,
+    );
     ext.surface_box(
         base + Vec3::new(-26.8, 4.35, half_z + 2.2),
         Vec3::new(22.0, 0.46, 4.8),
         bronze,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     ext.surface_box(
         base + Vec3::new(-26.8, 4.18, half_z + 4.55),
         Vec3::new(22.2, 0.22, 0.24),
         brass,
-     Surface::Sheet,);
+        Surface::Sheet,
+    );
     // Grand Beaux-Arts Exterior Carved Limestone Terminal Crest crowning the South Entrance Marquee!
     ext.add_sign(DiegeticSign::new(
         base + Vec3::new(-26.8, 5.25, half_z + 4.62),
@@ -1066,38 +1147,45 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
         base + Vec3::new(-26.8, 16.4, half_z + 0.55),
         Vec3::new(4.4, 4.4, 0.9),
         brass,
-     Surface::Sheet,);
+        Surface::Sheet,
+    );
     ext.surface_box(
         base + Vec3::new(-26.8, 16.4, half_z + 0.98),
         Vec3::new(3.4, 3.4, 0.28),
         flap_ivory,
-     Surface::UpperLimewash,);
+        Surface::UpperLimewash,
+    );
     ext.surface_box(
         base + Vec3::new(-26.8, 17.05, half_z + 1.15),
         Vec3::new(0.18, 1.25, 0.10),
         iron,
-     Surface::Sheet,);
+        Surface::Sheet,
+    );
     ext.surface_box(
         base + Vec3::new(-26.25, 16.4, half_z + 1.15),
         Vec3::new(1.05, 0.18, 0.10),
         iron,
-     Surface::Sheet,);
+        Surface::Sheet,
+    );
     // South taxi forecourt drive strip & low north side masonry wall along train shed.
     ext.surface_box(
         base + Vec3::new(0.0, 0.06, half_z + 4.6),
         Vec3::new(plan.width_m + 4.0, 0.08, 5.2),
         asphalt,
-     Surface::Asphalt,);
+        Surface::Asphalt,
+    );
     ext.surface_box(
         base + Vec3::new(15.0, 3.8, -(half_z - 0.6)),
         Vec3::new(52.5, 7.4, 0.9),
         limestone,
-     Surface::TowerDressedStone,);
+        Surface::TowerDressedStone,
+    );
     ext.surface_box(
         base + Vec3::new(15.0, 3.8, half_z - 0.6),
         Vec3::new(52.5, 7.4, 0.45),
         glass,
-     Surface::FacadeGlass,);
+        Surface::FacadeGlass,
+    );
     emit_vault(ext, true);
 
     // --- 2. Dramatic Interior Cutaway (sliced headhouse & south barrel vault removed) ---
@@ -1107,38 +1195,45 @@ fn build_grand_central_station(plan: &MegaStructurePlan, anchor: Vec3) -> Buildi
         base + Vec3::new(-26.8, 5.4, -(half_z - 0.8)),
         Vec3::new(31.2, 10.8, 1.4),
         limestone,
-     Surface::TowerDressedStone,);
+        Surface::TowerDressedStone,
+    );
     cut.surface_box(
         base + Vec3::new(-41.2, 5.4, 0.0),
         Vec3::new(1.4, 10.8, plan.length_m),
         limestone,
-     Surface::TowerDressedStone,);
+        Surface::TowerDressedStone,
+    );
     cut.surface_box(
         base + Vec3::new(15.0, 4.1, -(half_z - 0.6)),
         Vec3::new(52.5, 8.2, 0.9),
         limestone,
-     Surface::TowerDressedStone,);
+        Surface::TowerDressedStone,
+    );
     cut.surface_box(
         base + Vec3::new(-26.8, 10.9, -(half_z - 0.8)),
         Vec3::new(31.4, 0.24, 1.56),
         poche,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     cut.surface_box(
         base + Vec3::new(-41.2, 10.9, 0.0),
         Vec3::new(1.56, 0.24, plan.length_m + 0.2),
         poche,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     // Low foreground south poché cutaway curb preserving full footprint read.
     cut.surface_box(
         base + Vec3::new(0.0, 0.42, half_z - 0.45),
         Vec3::new(plan.width_m, 0.72, 0.85),
         limestone,
-     Surface::TowerDressedStone,);
+        Surface::TowerDressedStone,
+    );
     cut.surface_box(
         base + Vec3::new(0.0, 0.82, half_z - 0.45),
         Vec3::new(plan.width_m + 0.1, 0.16, 0.96),
         poche,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     emit_vault(cut, false);
 
     bg.interior_lights.extend([
@@ -1202,30 +1297,35 @@ fn build_cathedral_cistern(plan: &MegaStructurePlan, anchor: Vec3) -> BuildingGe
         base + Vec3::new(0.0, 0.75, 0.0),
         Vec3::new(plan.width_m + 3.0, 1.5, plan.length_m + 3.0),
         conc_raw,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     ext.surface_box(
         base + Vec3::new(0.0, 1.56, 0.0),
         Vec3::new(plan.width_m, 0.24, plan.length_m),
         turf,
-     Surface::Grass,);
+        Surface::Grass,
+    );
     for ix in [-22.0_f32, 0.0, 22.0] {
         ext.surface_box(
             base + Vec3::new(ix, 1.69, 0.0),
             Vec3::new(14.5, 0.04, 28.0),
             turf_hi,
-         Surface::Grass,);
+            Surface::Grass,
+        );
     }
     // Cross-axial pedestrian park promenades & grand south terrace access steps.
     ext.surface_box(
         base + Vec3::new(0.0, 1.71, 0.0),
         Vec3::new(plan.width_m, 0.06, 4.4),
         walk,
-     Surface::Terrazzo,);
+        Surface::Terrazzo,
+    );
     ext.surface_box(
         base + Vec3::new(0.0, 1.71, 0.0),
         Vec3::new(4.4, 0.06, plan.length_m),
         walk,
-     Surface::Terrazzo,);
+        Surface::Terrazzo,
+    );
     for step in 0..5usize {
         let sy = 0.22 + step as f32 * 0.30;
         let sz = half_z + 3.6 - step as f32 * 0.65;
@@ -1233,7 +1333,8 @@ fn build_cathedral_cistern(plan: &MegaStructurePlan, anchor: Vec3) -> BuildingGe
             base + Vec3::new(0.0, sy, sz),
             Vec3::new(10.5, 0.28, 0.72),
             walk,
-         Surface::Terrazzo,);
+            Surface::Terrazzo,
+        );
     }
     // Low sculptural concrete park bench perimeter & benches.
     for &(bx, bz) in &[
@@ -1246,35 +1347,41 @@ fn build_cathedral_cistern(plan: &MegaStructurePlan, anchor: Vec3) -> BuildingGe
             base + Vec3::new(bx, 2.12, bz),
             Vec3::new(3.4, 0.34, 0.85),
             wood,
-         Surface::Oak,);
+            Surface::Oak,
+        );
     }
     // Modest brutalist intake control pavilion + louvered flood-ventilation tower.
     ext.surface_box(
         base + Vec3::new(-18.5, 4.2, -9.5),
         Vec3::new(15.5, 5.2, 10.5),
         conc_light,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     ext.surface_box(
         base + Vec3::new(-18.5, 6.95, -9.5),
         Vec3::new(16.4, 0.55, 11.4),
         conc_dark,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     ext.surface_box(
         base + Vec3::new(-18.5, 3.65, -4.15),
         Vec3::new(6.8, 3.4, 0.28),
         glass,
-     Surface::FacadeGlass,);
+        Surface::FacadeGlass,
+    );
     ext.surface_box(
         base + Vec3::new(-23.2, 7.6, -11.4),
         Vec3::new(5.4, 11.8, 5.4),
         conc_raw,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     for ly in [8.4_f32, 9.6, 10.8, 12.0] {
         ext.surface_box(
             base + Vec3::new(-23.2, ly, -11.4),
             Vec3::new(5.65, 0.42, 5.65),
             iron,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
     }
     // 4 subtle glazed ground skylight lanterns aligned over the hidden subterranean bays below.
     for &lx in &[-10.0_f32, 4.0, 18.0, 30.0] {
@@ -1282,12 +1389,14 @@ fn build_cathedral_cistern(plan: &MegaStructurePlan, anchor: Vec3) -> BuildingGe
             base + Vec3::new(lx, 2.25, 10.5),
             Vec3::new(5.2, 1.1, 4.2),
             conc_dark,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         ext.surface_box(
             base + Vec3::new(lx, 2.86, 10.5),
             Vec3::new(4.6, 0.28, 3.6),
             glass,
-         Surface::FacadeGlass,);
+            Surface::FacadeGlass,
+        );
     }
     // Layered multi-tier tapered park shade trees set inside pale stone planter curbs.
     let leaf_hi = color([0.30, 0.51, 0.26], 1.0);
@@ -1307,7 +1416,8 @@ fn build_cathedral_cistern(plan: &MegaStructurePlan, anchor: Vec3) -> BuildingGe
             base + Vec3::new(tx, 1.82, tz),
             Vec3::new(2.2, 0.24, 2.2),
             walk,
-         Surface::Terrazzo,);
+            Surface::Terrazzo,
+        );
         ext.tapered(
             base + Vec3::new(tx, 1.92, tz),
             Vec3::new(0.48, 3.1 * h_var, 0.48),
@@ -1342,7 +1452,8 @@ fn build_cathedral_cistern(plan: &MegaStructurePlan, anchor: Vec3) -> BuildingGe
         base + Vec3::new(0.0, 0.08, 0.0),
         Vec3::new(plan.width_m + 3.6, 0.16, plan.length_m + 3.6),
         conc_dark,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     cut.surface_face(
         [
             base + Vec3::new(-half_x + 1.0, 0.28, -half_z + 1.0),
@@ -1358,88 +1469,104 @@ fn build_cathedral_cistern(plan: &MegaStructurePlan, anchor: Vec3) -> BuildingGe
         base + Vec3::new(0.0, 0.19, 0.0),
         Vec3::new(plan.width_m - 2.0, 0.06, plan.length_m - 2.0),
         basin_bed,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     // Thick monolithic north & west subterranean diaphragm walls with earth-cut poché rim + wet band.
     cut.surface_box(
         base + Vec3::new(0.0, hall_h * 0.5, -(half_z - 0.9)),
         Vec3::new(plan.width_m, hall_h, 1.8),
         conc_raw,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     cut.surface_box(
         base + Vec3::new(0.0, 1.15, -(half_z - 1.82)),
         Vec3::new(plan.width_m - 2.0, 1.9, 0.14),
         conc_wet,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     cut.surface_box(
         base + Vec3::new(-(half_x - 0.9), hall_h * 0.5, 0.0),
         Vec3::new(1.8, hall_h, plan.length_m),
         conc_raw,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     cut.surface_box(
         base + Vec3::new(-(half_x - 1.82), 1.15, 0.0),
         Vec3::new(0.14, 1.9, plan.length_m - 2.0),
         conc_wet,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     // Top partial park-turf strip perched right above the dark earth-cut section collar for underground read!
     cut.surface_box(
         base + Vec3::new(0.0, hall_h + 0.45, -(half_z - 0.9)),
         Vec3::new(plan.width_m + 0.8, 0.9, 2.4),
         poche,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     cut.surface_box(
         base + Vec3::new(0.0, hall_h + 1.02, -(half_z - 0.9)),
         Vec3::new(plan.width_m + 0.8, 0.28, 2.2),
         turf,
-     Surface::Grass,);
+        Surface::Grass,
+    );
     cut.surface_box(
         base + Vec3::new(-(half_x - 0.9), hall_h + 0.45, 0.0),
         Vec3::new(2.4, 0.9, plan.length_m + 0.8),
         poche,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     cut.surface_box(
         base + Vec3::new(-(half_x - 0.9), hall_h + 1.02, 0.0),
         Vec3::new(2.2, 0.28, plan.length_m + 0.8),
         turf,
-     Surface::Grass,);
+        Surface::Grass,
+    );
     // Massive north bulkhead flood intake surge-shaft sluice portal (`x = 0`).
     cut.surface_box(
         base + Vec3::new(0.0, 5.4, -(half_z - 2.15)),
         Vec3::new(10.8, 10.4, 1.1),
         conc_dark,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     cut.surface_box(
         base + Vec3::new(0.0, 5.1, -(half_z - 2.55)),
         Vec3::new(8.2, 9.2, 0.55),
         poche,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     for gx in [-2.6_f32, 0.0, 2.6] {
         cut.surface_box(
             base + Vec3::new(gx, 5.1, -(half_z - 2.88)),
             Vec3::new(0.32, 9.0, 0.26),
             iron,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
     }
     // Foreground south & east sliced basin retention curb collar.
     cut.surface_box(
         base + Vec3::new(0.0, 0.68, half_z - 0.65),
         Vec3::new(plan.width_m, 1.25, 1.3),
         conc_raw,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     cut.surface_box(
         base + Vec3::new(half_x - 0.65, 0.68, 0.0),
         Vec3::new(1.3, 1.25, plan.length_m),
         conc_raw,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     cut.surface_box(
         base + Vec3::new(0.0, 1.38, half_z - 0.65),
         Vec3::new(plan.width_m + 0.2, 0.22, 1.48),
         poche,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     cut.surface_box(
         base + Vec3::new(half_x - 0.65, 1.38, 0.0),
         Vec3::new(1.48, 0.22, plan.length_m + 0.2),
         poche,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
 
     // 5 × 3 = 15 towering monolithic battered raw-concrete rectangular pillars (`2.6 × 5.2 m`).
     for (ci, &px) in [-24.0_f32, -12.0, 0.0, 12.0, 24.0].iter().enumerate() {
@@ -1450,17 +1577,20 @@ fn build_cathedral_cistern(plan: &MegaStructurePlan, anchor: Vec3) -> BuildingGe
                 base + Vec3::new(px, 0.72, pz),
                 Vec3::new(3.25, 1.25, 5.85),
                 conc_wet,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             cut.surface_box(
                 base + Vec3::new(px, 1.55, pz),
                 Vec3::new(2.72, 0.85, 5.32),
                 conc_wet,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             cut.surface_box(
                 base + Vec3::new(px, ph * 0.5, pz),
                 Vec3::new(2.60, ph, 5.20),
                 conc_light,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             // Horizontal poured-concrete formwork tie-seam rings every 3.0 m.
             let mut sy = 3.2_f32;
             while sy < ph - 0.8 {
@@ -1468,7 +1598,8 @@ fn build_cathedral_cistern(plan: &MegaStructurePlan, anchor: Vec3) -> BuildingGe
                     base + Vec3::new(px, sy, pz),
                     Vec3::new(2.68, 0.11, 5.28),
                     conc_seam,
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
                 sy += 3.0;
             }
             if ri < 2 {
@@ -1477,21 +1608,24 @@ fn build_cathedral_cistern(plan: &MegaStructurePlan, anchor: Vec3) -> BuildingGe
                     base + Vec3::new(px, ph - 0.72, pz),
                     Vec3::new(3.85, 1.45, 6.45),
                     conc_raw,
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
                 // Warm amber-sodium industrial floodlight sconce mounted at y = 9.2 m.
                 if (ci + ri).is_multiple_of(2) {
                     cut.surface_box(
                         base + Vec3::new(px + 1.38, 9.2, pz),
                         Vec3::new(0.28, 0.48, 1.25),
                         sodium,
-                     Surface::Concrete,);
+                        Surface::Concrete,
+                    );
                 }
             } else {
                 cut.surface_box(
                     base + Vec3::new(px, ph + 0.12, pz),
                     Vec3::new(2.74, 0.24, 5.34),
                     poche,
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
             }
         }
     }
@@ -1501,36 +1635,42 @@ fn build_cathedral_cistern(plan: &MegaStructurePlan, anchor: Vec3) -> BuildingGe
             base + Vec3::new(px, hall_h - 0.35, -14.5),
             Vec3::new(1.65, 1.65, 11.2),
             conc_dark,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
     cut.surface_box(
         base + Vec3::new(0.0, hall_h - 0.35, -11.5),
         Vec3::new(plan.width_m - 2.4, 1.65, 1.95),
         conc_dark,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
 
     // Dry west entry concrete maintenance apron + suspended galvanized steel inspection catwalk (`y = 7.2 m`).
     cut.surface_box(
         base + Vec3::new(-31.8, 0.56, 0.0),
         Vec3::new(6.8, 0.92, plan.length_m - 4.0),
         conc_raw,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     let cw_y = 7.2_f32;
     cut.surface_box(
         base + Vec3::new(-6.0, cw_y, -15.8),
         Vec3::new(56.0, 0.28, 2.35),
         steel,
-     Surface::Sheet,);
+        Surface::Sheet,
+    );
     cut.surface_box(
         base + Vec3::new(-6.0, cw_y + 1.02, -14.68),
         Vec3::new(56.0, 0.08, 0.08),
         steel,
-     Surface::Sheet,);
+        Surface::Sheet,
+    );
     cut.surface_box(
         base + Vec3::new(-6.0, cw_y + 0.54, -14.68),
         Vec3::new(56.0, 0.06, 0.06),
         steel,
-     Surface::Sheet,);
+        Surface::Sheet,
+    );
     // Steel access stair climbing from west maintenance apron up to the inspection catwalk.
     let s0 = base + Vec3::new(-31.2, 1.05, -2.5);
     let s1 = base + Vec3::new(-31.2, cw_y + 0.1, -14.6);

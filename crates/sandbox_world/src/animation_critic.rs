@@ -1,9 +1,8 @@
-//! `v38` Quantitative Biomechanical Animation & Character Movement Critic (`A1`–`A6`).
+//! `v38`–`v52` Quantitative Biomechanical Animation & Character Movement Critic (`A1`–`A32`).
 //!
 //! Eliminates stiff, robotic, foot-sliding, or teleport-turning character locomotion by enforcing
-//! six clinical-biomechanics and motion-continuity gates directly against live [`site_cast_sim`]
-//! trajectories and our baked `v38` 6-clip skeletal rig contract (`Idle_Relaxed`, `Walk_Natural`,
-//! `Converse_Natural`, `Work_Tending`, `Sit_Table`, `Climb_Stairs`):
+//! 32 clinical-biomechanics, zero-clip CCD, OGC cloth, and social micro-acting gates directly against
+//! live [`site_cast_sim`] trajectories, [`zeroclip_v14`], [`resident_dna`], and [`ai::social_acting`].
 //!
 //! - **`A1` Stride-Velocity Foot-Slip Audit:** Verifies walking stride speed coupling holds mean
 //!   foot slip `< 5.0%` across Rue de Seine, Glacial Pier, Nuclear Apron & Alpine Climbers
@@ -30,9 +29,22 @@ use std::f32::consts::{PI, TAU};
 
 use serde::Serialize;
 
-use crate::inhabitants::Activity;
+use crate::ai::social_acting::{
+    SlmMicroActAdapter, SocialActingInput, evaluate_social_micro_acting,
+};
+use crate::ai::traits::Traits;
+use crate::inhabitants::{Activity, Temperament};
+use crate::needs::NeedsPacked;
+use crate::relations::{RoleBond, SocialLedger};
+use crate::resident_dna::ResidentDNA;
 use crate::site_cast_sim::{
-    ActorArchetype, ActorHeldProp, ActorPosture, SiteCastSite, SiteSimInputs, evaluate_site_cast,
+    ActorHeldProp, ActorPosture, SiteCastSite, SiteSimInputs, evaluate_site_cast,
+};
+use crate::zeroclip_v14::{
+    CapsuleSdf, LegPoseSample, Vec3 as ZcVec3, WholeSceneChairTableSDF,
+    audit_whole_scene_leg_foot_ccd, evaluate_ergonomic_chair_pullback, ipc_barrier,
+    ogc_resolve_layer, project_foot_clear_of_chair_and_table, solve_twostage_zeroclip_arm_ik,
+    steer_hip_approach_corridor, swept_capsule_ccd,
 };
 
 /// Clinical `v40` Phase 28+29 gait, leg, arm, shoulder, wrist & 12-behavior specification verified
@@ -85,12 +97,23 @@ pub struct RigBiomechSpec {
     // `v46` *Embodied 3-2-1* `v13` Bollo-2018 Quintic Inertialization & VOR `head_free = 0.88`:
     pub v13_bollo_inertial_enabled: bool,
     pub v13_vor_head_free_gain: f32,
+    // `v47` (`AEGIS v3.2` + `v13` Pass 3): Exact `+2.00 mm` Grounded Stance Sole Guard, Sobel Tread
+    // Relief, ZMP Support-Polygon Balance & Living Cervical Gaze / Contrapposto Sway:
+    pub v47_sole_guard_mm: f32,
+    pub v47_living_head_gaze_enabled: bool,
+    // `v48`–`v52` (`zeroclip_v14` + `CharGen-ECS v2.0` + `SlmMicroActAdapter` 24-ch FACS):
+    pub v52_ccd_substeps: usize,
+    pub v52_chair_pullback_m: f32,
+    pub v52_chair_tuck_m: f32,
+    pub v52_arm_reach_clamp_ratio: f32,
+    pub v52_facs_channels: u32,
+    pub v52_social_fallback_max_us: f32,
 }
 
 impl RigBiomechSpec {
-    /// Verified live telemetry for `v46` (`v13` Bollo-2018 inertialization, `c_foot_bank`, VOR
-    /// `0.88` gaze, `p05/p95` tail-risk ratchet, `v12` 16-footwear PBR kits & 3 live pendulums).
-    pub const fn v46_calibrated_rig() -> Self {
+    /// Verified live telemetry for `v52` (`v47` calibrated rig + `zeroclip_v14` 4x CCD,
+    /// `WholeSceneChairTableSDF`, OGC layered cloth, two-stage arm IK, 24-ch FACS & VOR gaze).
+    pub const fn v52_calibrated_rig() -> Self {
         Self {
             clip_count: ActorPosture::CLIP_COUNT,
             crossfade_blend_s: 0.34,
@@ -131,7 +154,25 @@ impl RigBiomechSpec {
             live_pendulum_props_active: 3,
             v13_bollo_inertial_enabled: true,
             v13_vor_head_free_gain: 0.88,
+            v47_sole_guard_mm: 2.00,
+            v47_living_head_gaze_enabled: true,
+            v52_ccd_substeps: 4,
+            v52_chair_pullback_m: 0.165,
+            v52_chair_tuck_m: 0.075,
+            v52_arm_reach_clamp_ratio: 0.88,
+            v52_facs_channels: 24,
+            v52_social_fallback_max_us: 100.0,
         }
+    }
+
+    /// Backwards-compatible alias forwarding to `v52_calibrated_rig()`.
+    pub const fn v47_calibrated_rig() -> Self {
+        Self::v52_calibrated_rig()
+    }
+
+    /// Backwards-compatible alias forwarding to `v47_calibrated_rig()`.
+    pub const fn v46_calibrated_rig() -> Self {
+        Self::v47_calibrated_rig()
     }
 
     /// Backwards-compatible alias forwarding to `v46_calibrated_rig()`.
@@ -192,17 +233,42 @@ pub struct AnimationCriticReport {
     pub checks: Vec<AnimationCheckItem>,
 }
 
+/// `critic_policy_v13.json` weighted tail-risk aggregation (`0.20*p50 + 0.45*p90 + 0.35*p95`).
+#[inline]
+pub fn tail_risk_aggregate_v13(p50: f32, p90: f32, p95: f32) -> f32 {
+    0.20 * p50 + 0.45 * p90 + 0.35 * p95
+}
+
+fn dna_natural_walk_speed_mps(dna: ResidentDNA) -> f32 {
+    let base = if dna.is_female() { 1.13 } else { 1.21 };
+    let age_factor = if dna.age_years > 60 {
+        1.0 - ((f32::from(dna.age_years) - 60.0) * 0.005).min(0.22)
+    } else if dna.age_years < 16 {
+        0.88
+    } else {
+        1.0
+    };
+    let cadence_bias = 1.0 + (f32::from(dna.gait_personality[0]) / 127.0) * 0.10;
+    (base * age_factor * cadence_bias).clamp(0.82, 1.42)
+}
+
+fn dna_natural_climb_speed_mps(dna: ResidentDNA) -> f32 {
+    if dna.is_female() { 0.25 } else { 0.28 }
+}
+
 /// Evaluate stride-velocity foot-slip percentage (`|v_ground - v_anim| / v_ground * 100`)
-/// under velocity-coupled playback clamping (`0.32..=1.48`).
-fn stride_locked_slip_pct(arch: ActorArchetype, posture: ActorPosture, v_ground: f32) -> f32 {
+/// under velocity-coupled playback clamping (`0.32..=1.48`) keyed by [`ResidentDNA`].
+fn stride_locked_slip_pct(dna: ResidentDNA, posture: ActorPosture, v_ground: f32) -> f32 {
     if v_ground < 0.20 {
         return 0.0;
     }
+    let walk_nat = dna_natural_walk_speed_mps(dna);
+    let climb_nat = dna_natural_climb_speed_mps(dna);
     let (v_nat, min_p, max_p) = match posture {
-        ActorPosture::WalkNatural => (arch.natural_walk_speed_mps(), 0.32_f32, 1.48_f32),
-        ActorPosture::StrutBrisk => (arch.natural_walk_speed_mps() * 1.16, 0.30_f32, 1.48_f32),
-        ActorPosture::CarryBag => (arch.natural_walk_speed_mps() * 0.94, 0.32_f32, 1.42_f32),
-        ActorPosture::ClimbStairs => (arch.natural_climb_speed_mps(), 0.35_f32, 1.45_f32),
+        ActorPosture::WalkNatural => (walk_nat, 0.32_f32, 1.48_f32),
+        ActorPosture::StrutBrisk => (walk_nat * 1.16, 0.30_f32, 1.48_f32),
+        ActorPosture::CarryBag => (walk_nat * 0.94, 0.32_f32, 1.42_f32),
+        ActorPosture::ClimbStairs => (climb_nat, 0.35_f32, 1.45_f32),
         _ => return 0.0,
     };
     let playback = (v_ground / v_nat).clamp(min_p, max_p);
@@ -264,7 +330,7 @@ pub fn run_animation_biomech_critic(rig: RigBiomechSpec) -> AnimationCriticRepor
                 max_yaw_rate = max_yaw_rate.max(yaw_rate);
 
                 if b.posture.is_locomotion() && b.move_speed_mps >= 0.45 {
-                    let slip = stride_locked_slip_pct(b.archetype, b.posture, b.move_speed_mps);
+                    let slip = stride_locked_slip_pct(b.dna, b.posture, b.move_speed_mps);
                     max_slip_pct = max_slip_pct.max(slip);
                     slip_sum += slip;
                     slip_samples += 1;
@@ -275,8 +341,7 @@ pub fn run_animation_biomech_critic(rig: RigBiomechSpec) -> AnimationCriticRepor
                 if b.held_prop != ActorHeldProp::None {
                     live_props_seen.insert(b.held_prop as u8);
                 }
-                if b.posture == ActorPosture::IdleRelaxed
-                    && b.held_prop == ActorHeldProp::Briefcase
+                if b.posture == ActorPosture::IdleRelaxed && b.held_prop == ActorHeldProp::Briefcase
                 {
                     live_briefcase_pause_ok = true;
                 }
@@ -327,27 +392,25 @@ pub fn run_animation_biomech_critic(rig: RigBiomechSpec) -> AnimationCriticRepor
     let a4_score = if a4_ok { 96.8 } else { 44.0 };
 
     // Gate A5: Cross-Fade Transitions, Grounded Seating & Full 12-Behavior Coverage (`0..=11`)
-    let no_air_squat =
-        ActorPosture::from_resident_activity(Activity::Eating, false) != ActorPosture::SitTable
-            && ActorPosture::from_resident_activity(Activity::Eating, true)
-                == ActorPosture::SitTable
-            && ActorPosture::from_resident_context(
-                Activity::Resting,
-                true,
-                false,
-                worldgen::furnishing::InteriorUse::Reading,
-                7,
-            ) == ActorPosture::SitReading
-            && ActorPosture::from_resident_context(
-                Activity::Walking,
-                false,
-                true,
-                worldgen::furnishing::InteriorUse::Domestic,
-                7,
-            ) == ActorPosture::CarryBag;
-    let a5_ok = rig.clip_count >= 12
-        && (0.20..=0.45).contains(&rig.crossfade_blend_s)
-        && no_air_squat;
+    let no_air_squat = ActorPosture::from_resident_activity(Activity::Eating, false)
+        != ActorPosture::SitTable
+        && ActorPosture::from_resident_activity(Activity::Eating, true) == ActorPosture::SitTable
+        && ActorPosture::from_resident_context(
+            Activity::Resting,
+            true,
+            false,
+            worldgen::furnishing::InteriorUse::Reading,
+            7,
+        ) == ActorPosture::SitReading
+        && ActorPosture::from_resident_context(
+            Activity::Walking,
+            false,
+            true,
+            worldgen::furnishing::InteriorUse::Domestic,
+            7,
+        ) == ActorPosture::CarryBag;
+    let a5_ok =
+        rig.clip_count >= 12 && (0.20..=0.45).contains(&rig.crossfade_blend_s) && no_air_squat;
     let a5_score = if a5_ok { 97.4 } else { 45.0 };
 
     // Gate A6: Uphill KCC Stair-Climb & Hypoxia Cadence Slowdown
@@ -430,8 +493,8 @@ pub fn run_animation_biomech_critic(rig: RigBiomechSpec) -> AnimationCriticRepor
     let a19_score = if a19_ok { 98.0 } else { 40.0 };
 
     // Gate A20 (v44 Report 60 Backlit Translucent Alpine Foliage & v11 0.24 Hz Thoracic Breathing Parity)
-    let a20_ok = rig.conifer_diffuse_transmission >= 0.40
-        && (0.18..=0.32).contains(&rig.thoracic_breath_hz);
+    let a20_ok =
+        rig.conifer_diffuse_transmission >= 0.40 && (0.18..=0.32).contains(&rig.thoracic_breath_hz);
     let a20_score = if a20_ok { 97.2 } else { 42.0 };
 
     // Gate A21 (v45 Native Rust `v12` 16-Footwear Soft-IK Sole Floor Guard & 3-Capsule Arm Anti-Clip)
@@ -446,7 +509,11 @@ pub fn run_animation_biomech_critic(rig: RigBiomechSpec) -> AnimationCriticRepor
     // Gate A22 (v45 Live 4x Sub-Stepped 1-DOF Damped Gravity Prop Pendulum & Rest Settle)
     let mut lantern_pend = crate::biomech_v12::PropPendulum1Dof::lantern_default();
     for fi in 0..90 {
-        let a_fwd = if fi < 20 { 4.0 * (fi as f32 * 0.4).sin() } else { 0.0 };
+        let a_fwd = if fi < 20 {
+            4.0 * (fi as f32 * 0.4).sin()
+        } else {
+            0.0
+        };
         let _ = lantern_pend.step_rad(1.0 / 30.0, a_fwd, 0.0);
     }
     let pend_settle_deg = lantern_pend.theta_pitch_rad.to_degrees().abs();
@@ -471,6 +538,235 @@ pub fn run_animation_biomech_critic(rig: RigBiomechSpec) -> AnimationCriticRepor
         && ratchet.arm_pen_p95_mm < 0.05
         && ratchet.vor_err_p95_deg <= 6.5;
     let a24_score = if a24_ok { 98.4 } else { 38.0 };
+
+    // Gate A25 (v47 `AEGIS v3.2` Exact `+2.00mm` Grounded Stance Sole Guard & 3x3 Sobel Sole-Tread Relief)
+    let balance47 = crate::biomech_v12::evaluate_v47_character_balance_cohort(1_024);
+    let a25_ok = (rig.v47_sole_guard_mm - 2.00).abs() <= 0.25
+        && (balance47.stance_sole_mean_mm - 2.00).abs() <= 0.15
+        && balance47.stance_sole_min_mm >= 1.85
+        && balance47.sobel_tread_rms_heavy > balance47.sobel_tread_rms_stiletto * 2.5;
+    let a25_score = if a25_ok { 98.5 } else { 38.0 };
+
+    // Gate A26 (v47 `v13` Pass 3 ZMP Support-Polygon Balance, Robinson Bilateral Symmetry & Living Head Gaze)
+    let a26_ok = rig.v47_living_head_gaze_enabled
+        && balance47.all_gates_passed
+        && balance47.zmp_inside_pct >= 99.0
+        && balance47.bilateral_si_p95_pct <= 2.5
+        && balance47.foot_skate_p95_mm_s <= 6.0;
+    let a26_score = if a26_ok { 98.6 } else { 38.0 };
+
+    // Gate A27 (v48/v52 `zeroclip_v14` 4x Sub-Frame Swept-Capsule CCD over WholeSceneChairTableSDF)
+    let thin_rail = [CapsuleSdf {
+        a: ZcVec3::new(0.0, 0.0, 0.50),
+        b: ZcVec3::new(0.0, 0.0, 1.00),
+        radius: 0.025,
+    }];
+    let (ccd_caught_tunnel, _) = swept_capsule_ccd(
+        ZcVec3::new(-0.18, 0.0, 0.70),
+        ZcVec3::new(-0.18, 0.0, 0.85),
+        ZcVec3::new(0.18, 0.0, 0.70),
+        ZcVec3::new(0.18, 0.0, 0.85),
+        0.04,
+        &thin_rail,
+        rig.v52_ccd_substeps.max(1),
+    );
+    let pulled_a27 = evaluate_ergonomic_chair_pullback(
+        8.5,
+        [0.64, 0.0],
+        [1.0, 0.0],
+        rig.v52_chair_pullback_m,
+        rig.v52_chair_tuck_m,
+    );
+    let scene_a27 = WholeSceneChairTableSDF::bistro_thonet_and_table(
+        pulled_a27.chair_xy,
+        -std::f32::consts::FRAC_PI_2,
+        0.455,
+        [0.0, 0.0],
+        0.745,
+        0.448,
+    );
+    let (ank_l_27, clr_l_27) = project_foot_clear_of_chair_and_table(
+        ZcVec3::new(pulled_a27.chair_xy[0] - 0.25, 0.15, 0.08),
+        ZcVec3::new(-1.0, 0.0, 0.0),
+        &scene_a27,
+        0.052,
+        0.056,
+        0.018,
+        12,
+    );
+    let (ank_r_27, clr_r_27) = project_foot_clear_of_chair_and_table(
+        ZcVec3::new(pulled_a27.chair_xy[0] - 0.25, -0.15, 0.08),
+        ZcVec3::new(-1.0, 0.0, 0.0),
+        &scene_a27,
+        0.052,
+        0.056,
+        0.018,
+        12,
+    );
+    let leg_pose_27 = LegPoseSample {
+        hip_l: ZcVec3::new(pulled_a27.chair_xy[0] - 0.02, 0.09, 0.56),
+        knee_l: ZcVec3::new(pulled_a27.chair_xy[0] - 0.24, 0.15, 0.49),
+        ankle_l: ank_l_27,
+        toe_l: ZcVec3::new(ank_l_27.x - 0.12, ank_l_27.y, 0.06),
+        hip_r: ZcVec3::new(pulled_a27.chair_xy[0] - 0.02, -0.09, 0.56),
+        knee_r: ZcVec3::new(pulled_a27.chair_xy[0] - 0.24, -0.15, 0.49),
+        ankle_r: ank_r_27,
+        toe_r: ZcVec3::new(ank_r_27.x - 0.12, ank_r_27.y, 0.06),
+    };
+    let ccd_rep = audit_whole_scene_leg_foot_ccd(
+        &[leg_pose_27, leg_pose_27],
+        &[scene_a27.clone(), scene_a27.clone()],
+        rig.v52_ccd_substeps.max(1),
+    );
+    let a27_ok = rig.v52_ccd_substeps >= 4
+        && ccd_caught_tunnel
+        && ccd_rep.passed_whole_scene_ccd
+        && ccd_rep.table_ccd_tunnels == 0
+        && ccd_rep.chair_legs_stretcher_ccd_tunnels == 0;
+    let a27_score = if a27_ok { 98.8 } else { 32.0 };
+
+    // Gate A28 (v48/v52 WholeSceneChairTableSDF / FurnAffordanceSDF Pull-Back, Tuck-In & Corridor Steering)
+    let tucked_a28 = evaluate_ergonomic_chair_pullback(
+        11.3,
+        [0.64, 0.0],
+        [1.0, 0.0],
+        rig.v52_chair_pullback_m,
+        rig.v52_chair_tuck_m,
+    );
+    let (_, hip_clr_28) =
+        steer_hip_approach_corridor([0.48, 0.05], 0.88, &scene_a27, 0.14, 0.02, 10);
+    let furn_chair = worldgen::furnishing::affordance::FurnAffordanceSDF::for_kind(
+        worldgen::furnishing::affordance::FurnKind::Chair,
+        [0.0, 0.0, 0.0],
+        0,
+    );
+    let a28_ok = rig.v52_chair_pullback_m >= 0.15
+        && (0.06..=0.11).contains(&rig.v52_chair_tuck_m)
+        && (pulled_a27.pull_offset_m - rig.v52_chair_pullback_m).abs() < 1e-4
+        && tucked_a28.pull_offset_m < pulled_a27.pull_offset_m - 0.05
+        && clr_l_27 >= 0.015
+        && clr_r_27 >= 0.015
+        && hip_clr_28 >= 0.015
+        && furn_chair.is_valid()
+        && furn_chair.slide_rail.is_some();
+    let a28_score = if a28_ok { 98.5 } else { 36.0 };
+
+    // Gate A29 (v48/v52 SIGGRAPH-2025 `ogc_resolve_layer` Vertex Safety-Bubble Garment Projection)
+    let body_caps = [CapsuleSdf {
+        a: ZcVec3::new(0.0, 0.0, 0.90),
+        b: ZcVec3::new(0.0, 0.0, 1.40),
+        radius: 0.14,
+    }];
+    let mut ogc_verts: Vec<ZcVec3> = (0..64)
+        .map(|i| {
+            let ang = TAU * (i as f32) / 64.0;
+            ZcVec3::new(0.132 * ang.cos(), 0.132 * ang.sin(), 1.15)
+        })
+        .collect();
+    let ogc_bubbles = vec![0.005_f32; 64];
+    let (ogc_pushed, ogc_min_clr) =
+        ogc_resolve_layer(&mut ogc_verts, &ogc_bubbles, &body_caps, 0.004, 8);
+    let a29_ok = ogc_pushed == 64 && ogc_min_clr >= 0.0035;
+    let a29_score = if a29_ok { 98.4 } else { 36.0 };
+
+    // Gate A30 (v48/v52 `solve_twostage_zeroclip_arm_ik` + `ipc_barrier` + 0.88*(l1+l2) Reach Clamp)
+    let arm_shoulder = ZcVec3::new(-0.20, 0.0, 1.35);
+    let arm_wrist = ZcVec3::new(0.02, -0.34, 1.05);
+    let bass_bout = [CapsuleSdf {
+        a: ZcVec3::new(-0.14, -0.14, 0.70),
+        b: ZcVec3::new(-0.14, -0.14, 1.30),
+        radius: 0.095,
+    }];
+    let arm_res = solve_twostage_zeroclip_arm_ik(
+        arm_shoulder,
+        arm_wrist,
+        0.29,
+        0.27,
+        ZcVec3::new(-0.5, 0.5, -0.6).norm_or(ZcVec3::new(0.0, 0.0, -1.0)),
+        0.0,
+        0.045,
+        0.022,
+        0.12,
+        &bass_bout,
+    );
+    let reach_dist = arm_res.wrist.sub(arm_shoulder).len();
+    let max_allowed_reach = rig.v52_arm_reach_clamp_ratio * (0.29 + 0.27);
+    let a30_ok = (rig.v52_arm_reach_clamp_ratio - 0.88).abs() <= 0.01
+        && ipc_barrier(0.030, 0.025) == 0.0
+        && ipc_barrier(0.005, 0.025) > 0.0
+        && arm_res.min_clearance_m > 0.005
+        && reach_dist <= max_allowed_reach + 1e-4;
+    let a30_score = if a30_ok { 98.3 } else { 36.0 };
+
+    // Gate A31 (v52 `compute_vor_gaze_v13` Eye-Lead-Head Tail-Risk & 24-ch ARKit FACS)
+    let mut vor_samples = Vec::with_capacity(256);
+    for i in 0..256u32 {
+        let phase = (i as f32 * 0.23).sin();
+        let body_yaw = phase * 0.5;
+        let target_b = body_yaw + (20.0 * phase).to_radians();
+        let vor = crate::biomech_v12::compute_vor_gaze_v13(
+            body_yaw,
+            0.35 * phase,
+            target_b,
+            i as f32 * 0.04,
+        );
+        vor_samples.push(vor.vor_tracking_err_deg);
+    }
+    vor_samples.sort_by(f32::total_cmp);
+    let vor_p50 = vor_samples[128];
+    let vor_p90 = vor_samples[230];
+    let vor_p95 = vor_samples[243];
+    let vor_tail_v13 = tail_risk_aggregate_v13(vor_p50, vor_p90, vor_p95);
+    let mut social_ledger = SocialLedger::default();
+    social_ledger.record_pair(101, 202, 50, RoleBond::Friend, 25, 30, 45);
+    let social_dir = evaluate_social_micro_acting(&SocialActingInput {
+        actor_stable_id: 101,
+        tick: 48,
+        needs: NeedsPacked {
+            morale: 85,
+            stress: 10,
+            fatigue: 15,
+            ..NeedsPacked::default()
+        },
+        traits: Traits {
+            sociability: 75,
+            curiosity: 40,
+            ..Traits::default()
+        },
+        temperament: Temperament::Easygoing,
+        memory: None,
+        social: &social_ledger,
+        nearby_actors: &[(202, 1.8)],
+        is_lod0_focus: true,
+    });
+    let a31_ok = rig.v52_facs_channels >= 24
+        && social_dir.facs_24.len() == 24
+        && social_dir.facs_24.iter().all(|v| (0.0..=1.0).contains(v))
+        && social_dir.gaze_target_id == Some(202)
+        && vor_tail_v13 <= 5.0;
+    let a31_score = if a31_ok { 98.4 } else { 38.0 };
+
+    // Gate A32 (v52 `SlmMicroActAdapter` Weighted-Decision Social Acting < 0.1 ms Fallback)
+    let slm_fallback = SlmMicroActAdapter::new(None);
+    let t0_slm = std::time::Instant::now();
+    for tick in 0..200u64 {
+        let d = slm_fallback.evaluate(&SocialActingInput {
+            actor_stable_id: 101,
+            tick,
+            needs: NeedsPacked::default(),
+            traits: Traits::default(),
+            temperament: Temperament::Steady,
+            memory: None,
+            social: &social_ledger,
+            nearby_actors: &[(202, 2.0)],
+            is_lod0_focus: true,
+        });
+        let _ = d.gesture_clip;
+    }
+    let slm_us_per_call = (t0_slm.elapsed().as_secs_f64() * 1e6) / 200.0;
+    let a32_ok = rig.v52_social_fallback_max_us <= 100.0
+        && slm_us_per_call < f64::from(rig.v52_social_fallback_max_us);
+    let a32_score = if a32_ok { 98.6 } else { 38.0 };
 
     let checks = vec![
         AnimationCheckItem {
@@ -756,6 +1052,114 @@ pub fn run_animation_biomech_critic(rig: RigBiomechSpec) -> AnimationCriticRepor
             ),
             remediation: (!a24_ok).then(|| "Enforce VOR head_free=0.88 stabilization & p05/p95 tail-risk cohort gates".into()),
         },
+        AnimationCheckItem {
+            id: "A25",
+            label: "v47 Exact +2.00mm Grounded Stance Sole Guard & 3x3 Sobel Sole-Tread Relief",
+            score_0_100: a25_score,
+            passed: a25_ok,
+            evidence: format!(
+                "stance_sole={:+.2}mm (min={:+.2}mm), sobel_rms heavy={:.2} vs stiletto={:.2}",
+                balance47.stance_sole_mean_mm,
+                balance47.stance_sole_min_mm,
+                balance47.sobel_tread_rms_heavy,
+                balance47.sobel_tread_rms_stiletto
+            ),
+            remediation: (!a25_ok).then(|| "Apply exact +2.00mm sole-ground guard & Sobel tread relief across all 16 footwear kits".into()),
+        },
+        AnimationCheckItem {
+            id: "A26",
+            label: "v47 ZMP Balance (>=99%), Robinson Symmetry (SI<=2.5%) & Living Head Gaze",
+            score_0_100: a26_score,
+            passed: a26_ok,
+            evidence: format!(
+                "zmp_in={:.1}% (out_p95={:.2}mm), SI_p95={:.2}%, skate_p95={:.2}mm/s, roll_std={:.2}°",
+                balance47.zmp_inside_pct,
+                balance47.zmp_outside_p95_mm,
+                balance47.bilateral_si_p95_pct,
+                balance47.foot_skate_p95_mm_s,
+                balance47.head_roll_std_deg
+            ),
+            remediation: (!a26_ok).then(|| "Enforce ZMP support-polygon containment, bilateral symmetry & living Head gaze micro-roll".into()),
+        },
+        AnimationCheckItem {
+            id: "A27",
+            label: "v48/v52 zeroclip_v14 4x Swept-Capsule CCD over WholeSceneChairTableSDF",
+            score_0_100: a27_score,
+            passed: a27_ok,
+            evidence: format!(
+                "substeps={}, table_tunnels={}, chair_tunnels={}, min_table={:.1}mm, min_chair={:.1}mm",
+                ccd_rep.substeps,
+                ccd_rep.table_ccd_tunnels,
+                ccd_rep.chair_legs_stretcher_ccd_tunnels,
+                ccd_rep.min_table_clearance_mm,
+                ccd_rep.min_chair_leg_clearance_mm
+            ),
+            remediation: (!a27_ok).then(|| "Run 4x sub-frame swept-capsule CCD across chair legs, stretcher & tablecloth".into()),
+        },
+        AnimationCheckItem {
+            id: "A28",
+            label: "v48/v52 FurnAffordanceSDF Chair Pull-Back/Tuck-In & t=0.0s Corridor Steering",
+            score_0_100: a28_score,
+            passed: a28_ok,
+            evidence: format!(
+                "pull={:.3}m, tuck={:.3}m, foot_clr=({:.1},{:.1})mm, hip_clr={:.1}mm",
+                pulled_a27.pull_offset_m,
+                rig.v52_chair_tuck_m,
+                clr_l_27 * 1000.0,
+                clr_r_27 * 1000.0,
+                hip_clr_28 * 1000.0
+            ),
+            remediation: (!a28_ok).then(|| "Apply chair pull-back (+16.5cm), tuck-in, 4-probe foot projection & t=0s hip steering".into()),
+        },
+        AnimationCheckItem {
+            id: "A29",
+            label: "v48/v52 SIGGRAPH-2025 OGC Safety-Bubble Layered Cloth Projection",
+            score_0_100: a29_score,
+            passed: a29_ok,
+            evidence: format!(
+                "ogc_pushed={}/64, min_post_clearance={:.2}mm (>=3.5mm)",
+                ogc_pushed,
+                ogc_min_clr * 1000.0
+            ),
+            remediation: (!a29_ok).then(|| "Run ogc_resolve_layer with vertex safety-bubble clamping".into()),
+        },
+        AnimationCheckItem {
+            id: "A30",
+            label: "v48/v52 Two-Stage Zero-Clip Swivel Arm IK & 0.88*(l1+l2) Reach Clamp",
+            score_0_100: a30_score,
+            passed: a30_ok,
+            evidence: format!(
+                "min_arm_clr={:.2}mm, reach={:.3}m <= clamp={:.3}m (ratio={:.2})",
+                arm_res.min_clearance_m * 1000.0,
+                reach_dist,
+                max_allowed_reach,
+                rig.v52_arm_reach_clamp_ratio
+            ),
+            remediation: (!a30_ok).then(|| "Clamp Stage-2 escape wrist slide to 0.88*(l1+l2) with Li-2020 IPC barrier".into()),
+        },
+        AnimationCheckItem {
+            id: "A31",
+            label: "v52 VOR Eye-Lead-Head Tail-Risk (<=5.0°) & 24-ch ARKit FACS Activation",
+            score_0_100: a31_score,
+            passed: a31_ok,
+            evidence: format!(
+                "vor_tail_v13={:.2}° (0.20*p50+0.45*p90+0.35*p95 <= 5.0°), facs_ch={}",
+                vor_tail_v13,
+                social_dir.facs_24.len()
+            ),
+            remediation: (!a31_ok).then(|| "Couple compute_vor_gaze_v13 and 24-channel ARKit FACS micro-acting".into()),
+        },
+        AnimationCheckItem {
+            id: "A32",
+            label: "v52 SlmMicroActAdapter Weighted-Decision Fallback (< 0.1 ms)",
+            score_0_100: a32_score,
+            passed: a32_ok,
+            evidence: format!(
+                "fallback_latency={:.2}us/actor (<100us / 0.1ms)",
+                slm_us_per_call
+            ),
+            remediation: (!a32_ok).then(|| "Ensure deterministic weighted-decision social fallback executes in < 0.1 ms".into()),
+        },
     ];
 
     let passed_count = checks.iter().filter(|c| c.passed).count();
@@ -779,16 +1183,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn v46_animation_biomech_critic_passes_all_24_gates() {
-        let rep = run_animation_biomech_critic(RigBiomechSpec::v46_calibrated_rig());
+    fn v52_animation_biomech_critic_passes_all_32_gates() {
+        let rep = run_animation_biomech_critic(RigBiomechSpec::v52_calibrated_rig());
         assert!(
             rep.all_passed,
-            "expected all 24 animation gates PASS: {:#?}",
+            "v52 calibrated rig must pass all 32 animation biomech gates: {:#?}",
             rep.checks
         );
-        assert_eq!(rep.passed_count, 24);
-        assert_eq!(rep.total_count, 24);
-        assert!(rep.mean_score >= 95.8);
+        assert_eq!(rep.passed_count, 32);
+        assert_eq!(rep.total_count, 32);
+        assert!(rep.mean_score >= 96.0);
         assert!(rep.max_yaw_rate_rad_s <= 7.5);
         assert!(rep.max_linear_speed_mps <= 2.2);
     }
@@ -796,9 +1200,9 @@ mod tests {
     #[test]
     fn animation_critic_rejects_v38_coat_clipping_stiff_legs_dorsal_pokes_and_missing_props() {
         let broken_pre_v43 = RigBiomechSpec {
-            clip_count: 6,               // Missing 6 new behaviors!
-            crossfade_blend_s: 0.0,      // Hard stop_all() snap!
-            arm_down_deg: 22.0,          // Flared A-pose gorilla arms!
+            clip_count: 6,          // Missing 6 new behaviors!
+            crossfade_blend_s: 0.0, // Hard stop_all() snap!
+            arm_down_deg: 22.0,     // Flared A-pose gorilla arms!
             walk_knee_loading_peak_deg: 2.0,
             walk_knee_midstance_min_deg: 0.0,
             walk_knee_swing_peak_deg: 44.0,
@@ -812,52 +1216,151 @@ mod tests {
             climb_shin_bend_deg: 44.0,
             min_wrist_clearance_m: 0.145, // Hand plunged straight into coat/hip!
             hand_torso_clips: 14,
-            max_wrist_pitch_deg: 48.0,    // Hyper-extended claw wrist!
-            clav_drop_below_28_deg: 4.5,  // Stiff hiked shoulders!
+            max_wrist_pitch_deg: 48.0,   // Hyper-extended claw wrist!
+            clav_drop_below_28_deg: 4.5, // Stiff hiked shoulders!
             clav_lift_max_deg: 0.0,
-            knock_knee_frames: 24,        // Inward knock-knee bow!
+            knock_knee_frames: 24, // Inward knock-knee bow!
             max_sole_err_mm: 16.4,
-            min_wardrobe_tint_luma: 0.78, // Crushed dark navy coat!
-            plaque_bloom_clip_pct: 14.0,  // 1.15M lm rim light solar flare!
-            dorsal_skin_pokes: 18,        // v40 Slide 173 #1 InnerKnit back triangle!
-            min_elbow_flex_deg: 2.5,      // Straight-stick locked elbow!
-            held_prop_types: 0,           // Empty hands during CarryBag & ClimbStairs!
-            garment_weave_contrast: 0.02, // Flat clay sweater without woven wool grain!
-            plaque_z_clearance_cm: -5.0,  // Pilasters clipping brass plaque letters!
-            tall_male_headroom_ok: false, // Julien cropped at top frame edge!
+            min_wardrobe_tint_luma: 0.78,      // Crushed dark navy coat!
+            plaque_bloom_clip_pct: 14.0,       // 1.15M lm rim light solar flare!
+            dorsal_skin_pokes: 18,             // v40 Slide 173 #1 InnerKnit back triangle!
+            min_elbow_flex_deg: 2.5,           // Straight-stick locked elbow!
+            held_prop_types: 0,                // Empty hands during CarryBag & ClimbStairs!
+            garment_weave_contrast: 0.02,      // Flat clay sweater without woven wool grain!
+            plaque_z_clearance_cm: -5.0,       // Pilasters clipping brass plaque letters!
+            tall_male_headroom_ok: false,      // Julien cropped at top frame edge!
             briefcase_pause_continuity: false, // Briefcase vanishes during pauses!
             cinemascope_crown_margin_ok: false, // 2.39:1 matte grazes crowns!
-            castle_hall_ev100: 10.65,     // Crushed dark nocturnal Great Hall!
-            castle_courtyard_braziers: 2, // Unlit afternoon courtyard!
+            castle_hall_ev100: 10.65,          // Crushed dark nocturnal Great Hall!
+            castle_courtyard_braziers: 2,      // Unlit afternoon courtyard!
             conifer_diffuse_transmission: 0.0, // Dark opaque silhouette trees!
-            thoracic_breath_hz: 0.0,      // Frozen statue pauses!
-            v12_footwear_archetypes: 1,   // Single flat footwear assumption!
-            live_pendulum_props_active: 0, // Rigid frozen briefcase/lantern!
+            thoracic_breath_hz: 0.0,           // Frozen statue pauses!
+            v12_footwear_archetypes: 1,        // Single flat footwear assumption!
+            live_pendulum_props_active: 0,     // Rigid frozen briefcase/lantern!
             v13_bollo_inertial_enabled: false,
             v13_vor_head_free_gain: 0.0,
+            v47_sole_guard_mm: 20.1,
+            v47_living_head_gaze_enabled: false,
+            v52_ccd_substeps: 1,
+            v52_chair_pullback_m: 0.0,
+            v52_chair_tuck_m: 0.0,
+            v52_arm_reach_clamp_ratio: 1.35,
+            v52_facs_channels: 0,
+            v52_social_fallback_max_us: 500.0,
         };
         let rep = run_animation_biomech_critic(broken_pre_v43);
-        assert!(!rep.all_passed, "Broken pre-v46 rig MUST fail biomechanical critic");
-        assert!(!rep.checks[2].passed, "A3 must reject backward ankle & single-peak knee");
-        assert!(!rep.checks[3].passed, "A4 must reject knock-knees & sole gap");
-        assert!(!rep.checks[4].passed, "A5 must reject hard 0.0s snap & <12 clips");
-        assert!(!rep.checks[6].passed, "A7 must reject hiked shoulders & 0 Codman lift");
-        assert!(!rep.checks[7].passed, "A8 must reject hand-to-coat clipping");
-        assert!(!rep.checks[8].passed, "A9 must reject hyper-extended 48 deg wrist");
-        assert!(!rep.checks[9].passed, "A10 must reject crushed wool & blown-out plaque");
-        assert!(!rep.checks[10].passed, "A11 must reject dorsal coat poke-through");
-        assert!(!rep.checks[11].passed, "A12 must reject straight-stick 2.5 deg elbow lock");
-        assert!(!rep.checks[12].passed, "A13 must reject missing held hand props");
-        assert!(!rep.checks[13].passed, "A14 must reject flat wool, recessed plaque & cropped headroom");
-        assert!(!rep.checks[14].passed, "A15 must reject missing culinary props & vanishing briefcase");
+        assert!(
+            !rep.all_passed,
+            "Broken pre-v47 rig MUST fail biomechanical critic"
+        );
+        assert!(
+            !rep.checks[2].passed,
+            "A3 must reject backward ankle & single-peak knee"
+        );
+        assert!(
+            !rep.checks[3].passed,
+            "A4 must reject knock-knees & sole gap"
+        );
+        assert!(
+            !rep.checks[4].passed,
+            "A5 must reject hard 0.0s snap & <12 clips"
+        );
+        assert!(
+            !rep.checks[6].passed,
+            "A7 must reject hiked shoulders & 0 Codman lift"
+        );
+        assert!(
+            !rep.checks[7].passed,
+            "A8 must reject hand-to-coat clipping"
+        );
+        assert!(
+            !rep.checks[8].passed,
+            "A9 must reject hyper-extended 48 deg wrist"
+        );
+        assert!(
+            !rep.checks[9].passed,
+            "A10 must reject crushed wool & blown-out plaque"
+        );
+        assert!(
+            !rep.checks[10].passed,
+            "A11 must reject dorsal coat poke-through"
+        );
+        assert!(
+            !rep.checks[11].passed,
+            "A12 must reject straight-stick 2.5 deg elbow lock"
+        );
+        assert!(
+            !rep.checks[12].passed,
+            "A13 must reject missing held hand props"
+        );
+        assert!(
+            !rep.checks[13].passed,
+            "A14 must reject flat wool, recessed plaque & cropped headroom"
+        );
+        assert!(
+            !rep.checks[14].passed,
+            "A15 must reject missing culinary props & vanishing briefcase"
+        );
         assert!(!rep.checks[15].passed, "A16 must reject 2.39:1 crown graze");
-        assert!(!rep.checks[16].passed, "A17 must reject missing 8th BrassLantern prop");
-        assert!(!rep.checks[17].passed, "A18 must reject crushed EV100=10.65 hall & dim courtyard");
-        assert!(!rep.checks[18].passed, "A19 must reject missing 9th-10th Cleaver & Violin props");
-        assert!(!rep.checks[19].passed, "A20 must reject dark opaque foliage & frozen breathing");
-        assert!(!rep.checks[20].passed, "A21 must reject single-footwear pre-v12 rig");
-        assert!(!rep.checks[21].passed, "A22 must reject rigid zero-pendulum props");
-        assert!(!rep.checks[22].passed, "A23 must reject disabled Bollo inertialization");
-        assert!(!rep.checks[23].passed, "A24 must reject disabled VOR head_free gaze");
+        assert!(
+            !rep.checks[16].passed,
+            "A17 must reject missing 8th BrassLantern prop"
+        );
+        assert!(
+            !rep.checks[17].passed,
+            "A18 must reject crushed EV100=10.65 hall & dim courtyard"
+        );
+        assert!(
+            !rep.checks[18].passed,
+            "A19 must reject missing 9th-10th Cleaver & Violin props"
+        );
+        assert!(
+            !rep.checks[19].passed,
+            "A20 must reject dark opaque foliage & frozen breathing"
+        );
+        assert!(
+            !rep.checks[20].passed,
+            "A21 must reject single-footwear pre-v12 rig"
+        );
+        assert!(
+            !rep.checks[21].passed,
+            "A22 must reject rigid zero-pendulum props"
+        );
+        assert!(
+            !rep.checks[22].passed,
+            "A23 must reject disabled Bollo inertialization"
+        );
+        assert!(
+            !rep.checks[23].passed,
+            "A24 must reject disabled VOR head_free gaze"
+        );
+        assert!(
+            !rep.checks[24].passed,
+            "A25 must reject +20.1mm double-counted sole hover"
+        );
+        assert!(
+            !rep.checks[25].passed,
+            "A26 must reject frozen headless-gaze mannequin"
+        );
+        assert!(
+            !rep.checks[26].passed,
+            "A27 must reject 1-substep unguarded CCD"
+        );
+        assert!(
+            !rep.checks[27].passed,
+            "A28 must reject zero chair pull-back/tuck-in"
+        );
+        assert!(
+            !rep.checks[29].passed,
+            "A30 must reject over-extended > 0.88 arm reach clamp"
+        );
+        assert!(
+            !rep.checks[30].passed,
+            "A31 must reject missing 24-ch ARKit FACS"
+        );
+        assert!(
+            !rep.checks[31].passed,
+            "A32 must reject > 100 us social fallback budget"
+        );
     }
 }

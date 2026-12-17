@@ -157,9 +157,21 @@ pub(super) fn build_glacier_cellar_scene(
         for col in 0..4 {
             let cx = -4.5 + col as f32 * 1.12;
             let (tone, surf, sz) = match (tier + col) % 3 {
-                0 => (cheese_gold, Surface::UpperLimewash, Vec3::new(0.42, 0.22, 0.42)),
-                1 => (color([0.96, 0.78, 0.80], 1.0), Surface::FacadeGlass, Vec3::new(0.32, 0.34, 0.28)), // Pink melt-lotus salt crystal
-                _ => (color([0.84, 0.92, 0.88], 1.0), Surface::Terrazzo, Vec3::new(0.28, 0.38, 0.28)),    // 100-yr snow-tea urn
+                0 => (
+                    cheese_gold,
+                    Surface::UpperLimewash,
+                    Vec3::new(0.42, 0.22, 0.42),
+                ),
+                1 => (
+                    color([0.96, 0.78, 0.80], 1.0),
+                    Surface::FacadeGlass,
+                    Vec3::new(0.32, 0.34, 0.28),
+                ), // Pink melt-lotus salt crystal
+                _ => (
+                    color([0.84, 0.92, 0.88], 1.0),
+                    Surface::Terrazzo,
+                    Vec3::new(0.28, 0.38, 0.28),
+                ), // 100-yr snow-tea urn
             };
             batch.surface_box(Vec3::new(cx, sy + 0.04 + sz.y * 0.5, -3.65), sz, tone, surf);
         }
@@ -288,18 +300,46 @@ pub(super) fn build_glacier_cellar_scene(
     );
 
     // 7. SOUTH-EAST WARM OIL-LANTERN TASTING NOOK (Warm Amber vs Glacial Cyan Contrast!)
-    add_glb(&mut batch, "kits/models/home-activity-rug-madder-kilim.glb", Vec3::new(2.75, 0.03, 1.95), 0.0, 1.35);
-    add_glb(&mut batch, "kits/models/home-activity-trestle-table.glb", Vec3::new(2.75, 0.02, 1.95), 0.0, 1.0);
+    add_glb(
+        &mut batch,
+        "kits/models/home-activity-rug-madder-kilim.glb",
+        Vec3::new(2.75, 0.03, 1.95),
+        0.0,
+        1.35,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/home-activity-trestle-table.glb",
+        Vec3::new(2.75, 0.02, 1.95),
+        0.0,
+        1.0,
+    );
     for &(cx, cz, yaw) in &[
         (2.35_f32, 1.15_f32, 0.0_f32),
         (3.15, 1.15, 0.0),
         (2.35, 2.75, PI),
         (3.15, 2.75, PI),
     ] {
-        add_glb(&mut batch, "kits/models/home-activity-dining-chair.glb", Vec3::new(cx, 0.02, cz), yaw, 0.96);
+        add_glb(
+            &mut batch,
+            "kits/models/home-activity-dining-chair.glb",
+            Vec3::new(cx, 0.02, cz),
+            yaw,
+            0.96,
+        );
     }
-    add_glb(&mut batch, "kits/models/service-carafe.glb", Vec3::new(2.75, 0.78, 1.95), 0.4, 1.0);
-    bulbs.box_at(Vec3::new(2.35, 0.94, 1.95), Vec3::new(0.14, 0.18, 0.14), lantern_glow);
+    add_glb(
+        &mut batch,
+        "kits/models/service-carafe.glb",
+        Vec3::new(2.75, 0.78, 1.95),
+        0.4,
+        1.0,
+    );
+    bulbs.box_at(
+        Vec3::new(2.35, 0.94, 1.95),
+        Vec3::new(0.14, 0.18, 0.14),
+        lantern_glow,
+    );
 
     // Cool glacial uplights on north ice wall + warm amber pool over central lantern & tasting nook (`v44`)!
     lights.push((Vec3::new(-2.80, 2.80, -2.55), 500_000.0, [0.62, 0.86, 1.0]));
@@ -366,8 +406,15 @@ pub(super) fn build_basalt_hearth_scene(
         Surface::TowerDressedStone,
     );
     // Stepped basalt monolith pilasters along north wall
-    for (idx, cx) in [-5.1_f32, -3.5, -1.9, -0.3, 1.3, 2.9, 4.5].iter().enumerate() {
-        let h_col = if archviz { ceil_h - 0.12 } else { 2.45 + (idx % 3) as f32 * 0.45 };
+    for (idx, cx) in [-5.1_f32, -3.5, -1.9, -0.3, 1.3, 2.9, 4.5]
+        .iter()
+        .enumerate()
+    {
+        let h_col = if archviz {
+            ceil_h - 0.12
+        } else {
+            2.45 + (idx % 3) as f32 * 0.45
+        };
         batch.surface_box(
             Vec3::new(*cx, h_col * 0.5, -hz + 0.30),
             Vec3::new(0.46, h_col, 0.36),
@@ -444,7 +491,12 @@ pub(super) fn build_basalt_hearth_scene(
         broth_gold,
     );
     // Forged Iron Gantry Legs + Hand-Tinned Copper Steam Condensation Hood Overhead!
-    for &(gx, gz) in &[(-1.45_f32, -1.50_f32), (0.75, -1.50), (-1.45, 0.70), (0.75, 0.70)] {
+    for &(gx, gz) in &[
+        (-1.45_f32, -1.50_f32),
+        (0.75, -1.50),
+        (-1.45, 0.70),
+        (0.75, 0.70),
+    ] {
         batch.surface_box(
             Vec3::new(gx, 1.48, gz),
             Vec3::new(0.12, 2.55, 0.12),
@@ -476,7 +528,11 @@ pub(super) fn build_basalt_hearth_scene(
             pumice_warm,
             Surface::TowerDressedStone,
         );
-        let surf = if i < 2 { Surface::PoolWater } else { Surface::UpperLimewash };
+        let surf = if i < 2 {
+            Surface::PoolWater
+        } else {
+            Surface::UpperLimewash
+        };
         batch.surface_box(
             Vec3::new(-4.15, py + 0.03, pz),
             Vec3::new(2.15, 0.05, 0.96),
@@ -537,15 +593,47 @@ pub(super) fn build_basalt_hearth_scene(
     }
 
     // 6. SOUTH-EAST GEOTHERMAL TASTING TABLE & EXTRACTION LOG
-    add_glb(&mut batch, "kits/models/home-activity-trestle-table.glb", Vec3::new(3.10, 0.02, 1.85), 0.0, 1.0);
-    for &(cx, cz, yaw) in &[(2.70_f32, 1.05_f32, 0.0_f32), (3.50, 1.05, 0.0), (2.70, 2.65, PI), (3.50, 2.65, PI)] {
-        add_glb(&mut batch, "kits/models/home-activity-dining-chair.glb", Vec3::new(cx, 0.02, cz), yaw, 0.96);
+    add_glb(
+        &mut batch,
+        "kits/models/home-activity-trestle-table.glb",
+        Vec3::new(3.10, 0.02, 1.85),
+        0.0,
+        1.0,
+    );
+    for &(cx, cz, yaw) in &[
+        (2.70_f32, 1.05_f32, 0.0_f32),
+        (3.50, 1.05, 0.0),
+        (2.70, 2.65, PI),
+        (3.50, 2.65, PI),
+    ] {
+        add_glb(
+            &mut batch,
+            "kits/models/home-activity-dining-chair.glb",
+            Vec3::new(cx, 0.02, cz),
+            yaw,
+            0.96,
+        );
     }
     for bx in [2.75_f32, 3.45] {
-        batch.surface_box(Vec3::new(bx, 0.80, 1.85), Vec3::new(0.26, 0.10, 0.26), basalt, Surface::Slate);
-        bulbs.box_at(Vec3::new(bx, 0.86, 1.85), Vec3::new(0.17, 0.03, 0.17), broth_gold);
+        batch.surface_box(
+            Vec3::new(bx, 0.80, 1.85),
+            Vec3::new(0.26, 0.10, 0.26),
+            basalt,
+            Surface::Slate,
+        );
+        bulbs.box_at(
+            Vec3::new(bx, 0.86, 1.85),
+            Vec3::new(0.17, 0.03, 0.17),
+            broth_gold,
+        );
     }
-    add_glb(&mut batch, "kits/models/service-carafe.glb", Vec3::new(3.10, 0.78, 1.85), 0.2, 1.0);
+    add_glb(
+        &mut batch,
+        "kits/models/service-carafe.glb",
+        Vec3::new(3.10, 0.78, 1.85),
+        0.2,
+        1.0,
+    );
     batch.add_sign(DiegeticSign::new(
         Vec3::new(-5.60, 2.25, 1.55),
         Quat::from_rotation_y(FRAC_PI_2),
@@ -703,8 +791,16 @@ pub(super) fn build_viceroy_vault_scene(
     // 3 Backlit Velvet Reliquary Pedestals (300Y Saffron Mother, Imperial Soy Amphora, Meteoric Folio)
     let relic_specs = [
         (-2.15_f32, saffron_gold, Vec3::new(0.36, 0.52, 0.36)),
-        (0.0, color([0.24, 0.14, 0.10], 1.0), Vec3::new(0.42, 0.58, 0.42)),
-        (2.15, color([0.78, 0.84, 0.90], 1.0), Vec3::new(0.52, 0.16, 0.38)),
+        (
+            0.0,
+            color([0.24, 0.14, 0.10], 1.0),
+            Vec3::new(0.42, 0.58, 0.42),
+        ),
+        (
+            2.15,
+            color([0.78, 0.84, 0.90], 1.0),
+            Vec3::new(0.52, 0.16, 0.38),
+        ),
     ];
     for (rx, tone, sz) in relic_specs {
         batch.surface_box(
@@ -732,7 +828,9 @@ pub(super) fn build_viceroy_vault_scene(
         );
     }
     // High-security gilded brass & iron vault grille bars flanking the swung-open center vault door!
-    for bx in [-3.40_f32, -2.95, -2.50, -2.05, -1.60, 1.60, 2.05, 2.50, 2.95, 3.40] {
+    for bx in [
+        -3.40_f32, -2.95, -2.50, -2.05, -1.60, 1.60, 2.05, 2.50, 2.95, 3.40,
+    ] {
         batch.surface_box(
             Vec3::new(bx, 1.72, -2.35),
             Vec3::new(0.06, 3.16, 0.06),
@@ -813,11 +911,35 @@ pub(super) fn build_viceroy_vault_scene(
         (0.75, 2.35, PI),
         (1.85, 2.35, PI),
     ] {
-        add_glb(&mut batch, "kits/models/home-activity-dining-chair.glb", Vec3::new(cx, 0.02, cz), yaw, 1.0);
+        add_glb(
+            &mut batch,
+            "kits/models/home-activity-dining-chair.glb",
+            Vec3::new(cx, 0.02, cz),
+            yaw,
+            1.0,
+        );
     }
-    add_glb(&mut batch, "kits/models/service-carafe.glb", Vec3::new(-0.55, 0.88, 1.55), 0.2, 1.0);
-    add_glb(&mut batch, "kits/models/home-activity-bookcase.glb", Vec3::new(-5.25, 0.02, 0.85), FRAC_PI_2, 1.12);
-    add_glb(&mut batch, "kits/models/home-activity-bookcase.glb", Vec3::new(-5.25, 0.02, -1.45), FRAC_PI_2, 1.12);
+    add_glb(
+        &mut batch,
+        "kits/models/service-carafe.glb",
+        Vec3::new(-0.55, 0.88, 1.55),
+        0.2,
+        1.0,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/home-activity-bookcase.glb",
+        Vec3::new(-5.25, 0.02, 0.85),
+        FRAC_PI_2,
+        1.12,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/home-activity-bookcase.glb",
+        Vec3::new(-5.25, 0.02, -1.45),
+        FRAC_PI_2,
+        1.12,
+    );
 
     batch.add_sign(DiegeticSign::new(
         Vec3::new(-5.60, 2.55, 2.35),
@@ -1009,7 +1131,13 @@ pub(super) fn build_atelier_emporium_scene(
             let sx = bay_x0 + in_bay as f32 * 0.66;
             let (glb, scl) = FORMA_SHELF_GLBS[(tier * 5 + col) % 5];
             let yaw = ((col * 17 + tier * 31) % 7) as f32 * 0.06 - 0.18;
-            add_forma_sku(&mut batch, glb, Vec3::new(sx, shelf_y + 0.03, -3.66), yaw, scl);
+            add_forma_sku(
+                &mut batch,
+                glb,
+                Vec3::new(sx, shelf_y + 0.03, -3.66),
+                yaw,
+                scl,
+            );
         }
     }
     // Crown Emporium Directory Plaque (`IlluminatedCellar`, proud at z = -3.64)
@@ -1110,11 +1238,29 @@ pub(super) fn build_atelier_emporium_scene(
             );
         }
     }
-    add_glb(&mut batch, "kits/models/houseplant-bonsai.glb", Vec3::new(4.85, 0.02, 2.35), 0.4, 1.2);
-    add_glb(&mut batch, "kits/models/houseplant-evergreen.glb", Vec3::new(-4.95, 0.02, 3.05), 0.1, 1.15);
+    add_glb(
+        &mut batch,
+        "kits/models/houseplant-bonsai.glb",
+        Vec3::new(4.85, 0.02, 2.35),
+        0.4,
+        1.2,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/houseplant-evergreen.glb",
+        Vec3::new(-4.95, 0.02, 3.05),
+        0.1,
+        1.15,
+    );
 
     // 6. SOUTH-CENTRAL PROUSTIAN TEA, MADELEINE & HERO FORMA STILL-LIFE TABLE!
-    add_glb(&mut batch, "kits/models/home-activity-rug-madder-kilim.glb", Vec3::new(0.45, 0.03, 1.15), 0.0, 1.55);
+    add_glb(
+        &mut batch,
+        "kits/models/home-activity-rug-madder-kilim.glb",
+        Vec3::new(0.45, 0.03, 1.15),
+        0.0,
+        1.55,
+    );
     batch.surface_box(
         Vec3::new(0.45, 0.42, 1.15),
         Vec3::new(3.25, 0.84, 1.38),
@@ -1128,13 +1274,55 @@ pub(super) fn build_atelier_emporium_scene(
         Surface::UpperLimewash,
     );
     // Live Hero `Report 42` Forma/Sculta Macro Still Life right on the Atelier table!
-    add_forma_sku(&mut batch, "kits/models/sku_archetypes/cast_iron_skillet.glb", Vec3::new(-0.62, 0.88, 1.15), 0.35, 1.35);
-    add_forma_sku(&mut batch, "kits/models/sku_archetypes/wine_bottle.glb", Vec3::new(-0.02, 0.88, 1.05), 0.15, 1.48);
-    add_forma_sku(&mut batch, "kits/models/sku_archetypes/whisky_decanter.glb", Vec3::new(0.42, 0.88, 1.18), -0.10, 1.48);
-    add_forma_sku(&mut batch, "kits/models/sku_archetypes/coffee_tin.glb", Vec3::new(0.86, 0.88, 1.08), 0.05, 1.70);
-    add_forma_sku(&mut batch, "kits/models/sku_archetypes/spice_jar.glb", Vec3::new(1.24, 0.88, 1.24), -0.20, 1.75);
-    add_forma_sku(&mut batch, "kits/models/sku_archetypes/retail_box_book.glb", Vec3::new(1.62, 0.88, 1.06), -0.30, 1.60);
-    add_glb(&mut batch, "kits/models/service-carafe.glb", Vec3::new(0.18, 0.88, 1.42), 0.2, 1.0);
+    add_forma_sku(
+        &mut batch,
+        "kits/models/sku_archetypes/cast_iron_skillet.glb",
+        Vec3::new(-0.62, 0.88, 1.15),
+        0.35,
+        1.35,
+    );
+    add_forma_sku(
+        &mut batch,
+        "kits/models/sku_archetypes/wine_bottle.glb",
+        Vec3::new(-0.02, 0.88, 1.05),
+        0.15,
+        1.48,
+    );
+    add_forma_sku(
+        &mut batch,
+        "kits/models/sku_archetypes/whisky_decanter.glb",
+        Vec3::new(0.42, 0.88, 1.18),
+        -0.10,
+        1.48,
+    );
+    add_forma_sku(
+        &mut batch,
+        "kits/models/sku_archetypes/coffee_tin.glb",
+        Vec3::new(0.86, 0.88, 1.08),
+        0.05,
+        1.70,
+    );
+    add_forma_sku(
+        &mut batch,
+        "kits/models/sku_archetypes/spice_jar.glb",
+        Vec3::new(1.24, 0.88, 1.24),
+        -0.20,
+        1.75,
+    );
+    add_forma_sku(
+        &mut batch,
+        "kits/models/sku_archetypes/retail_box_book.glb",
+        Vec3::new(1.62, 0.88, 1.06),
+        -0.30,
+        1.60,
+    );
+    add_glb(
+        &mut batch,
+        "kits/models/service-carafe.glb",
+        Vec3::new(0.18, 0.88, 1.42),
+        0.2,
+        1.0,
+    );
 
     for &(cx, cz, yaw) in &[
         (-0.55_f32, 0.12_f32, 0.0_f32),
@@ -1144,7 +1332,13 @@ pub(super) fn build_atelier_emporium_scene(
         (0.45, 2.22, PI),
         (1.45, 2.22, PI),
     ] {
-        add_glb(&mut batch, "kits/models/home-activity-dining-chair.glb", Vec3::new(cx, 0.02, cz), yaw, 0.98);
+        add_glb(
+            &mut batch,
+            "kits/models/home-activity-dining-chair.glb",
+            Vec3::new(cx, 0.02, cz),
+            yaw,
+            0.98,
+        );
     }
 
     // Warm sunlit gallery & shelf lighting (`v44`–`v46` balanced museum fill + SW reading-corner bounce: zero shadow crush!)

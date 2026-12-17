@@ -53,29 +53,39 @@ impl HydrologyModel {
     pub(crate) fn build(
         seed: u64,
         eastern_lake: Option<&Lake>,
-        runoff_at: impl Fn(Point) -> u16,
+        runoff_at: impl Fn(Point) -> u16 + Sync,
     ) -> Self {
+        use rayon::prelude::*;
         let count = HYDRO_COLS * HYDRO_ROWS;
-        let mut raw_cm = vec![0i32; count];
-        let mut local_runoff = vec![0.0f32; count];
-        let mut is_outlet = vec![false; count];
-
-        for r in 0..HYDRO_ROWS {
-            for c in 0..HYDRO_COLS {
-                let idx = r * HYDRO_COLS + c;
-                let pt = cell_center(c, r);
-                raw_cm[idx] = raw_dem_cm(seed, pt);
-                let rf = f32::from(runoff_at(pt).clamp(200, 900)) / 1000.0;
-                local_runoff[idx] = rf;
-                if c == 0
-                    || r == 0
-                    || c + 1 == HYDRO_COLS
-                    || r + 1 == HYDRO_ROWS
-                    || eastern_lake.is_some_and(|lake| lake.contains(pt))
-                {
-                    is_outlet[idx] = true;
+        let row_init: Vec<(Vec<i32>, Vec<f32>, Vec<bool>)> = (0..HYDRO_ROWS)
+            .into_par_iter()
+            .map(|r| {
+                let mut raw_row = vec![0i32; HYDRO_COLS];
+                let mut rf_row = vec![0.0f32; HYDRO_COLS];
+                let mut out_row = vec![false; HYDRO_COLS];
+                for c in 0..HYDRO_COLS {
+                    let pt = cell_center(c, r);
+                    raw_row[c] = raw_dem_cm(seed, pt);
+                    rf_row[c] = f32::from(runoff_at(pt).clamp(200, 900)) / 1000.0;
+                    if c == 0
+                        || r == 0
+                        || c + 1 == HYDRO_COLS
+                        || r + 1 == HYDRO_ROWS
+                        || eastern_lake.is_some_and(|lake| lake.contains(pt))
+                    {
+                        out_row[c] = true;
+                    }
                 }
-            }
+                (raw_row, rf_row, out_row)
+            })
+            .collect();
+        let mut raw_cm = Vec::with_capacity(count);
+        let mut local_runoff = Vec::with_capacity(count);
+        let mut is_outlet = Vec::with_capacity(count);
+        for (raw_row, rf_row, out_row) in row_init {
+            raw_cm.extend_from_slice(&raw_row);
+            local_runoff.extend_from_slice(&rf_row);
+            is_outlet.extend_from_slice(&out_row);
         }
 
         // Step 1: Priority-Flood depression filling (Barnes et al. 2014).
@@ -482,21 +492,28 @@ impl HydrologyModel {
         // Smooth water-table relaxation (4 Jacobi passes) for continuous groundwater slope.
         let mut scratch = water_table_cm.clone();
         for _ in 0..4 {
-            for r in 1..HYDRO_ROWS - 1 {
-                for c in 1..HYDRO_COLS - 1 {
-                    let idx = r * HYDRO_COLS + c;
-                    if strahler[idx] > 0 || is_outlet[idx] {
-                        scratch[idx] = water_table_cm[idx];
-                        continue;
+            scratch
+                .par_chunks_mut(HYDRO_COLS)
+                .enumerate()
+                .for_each(|(r, dst_row)| {
+                    if r == 0 || r + 1 == HYDRO_ROWS {
+                        return;
                     }
-                    let avg = (water_table_cm[idx - 1]
-                        + water_table_cm[idx + 1]
-                        + water_table_cm[idx - HYDRO_COLS]
-                        + water_table_cm[idx + HYDRO_COLS])
-                        / 4;
-                    scratch[idx] = ((water_table_cm[idx] + avg) / 2).min(raw_cm[idx] - 120);
-                }
-            }
+                    for (c, dst_cell) in dst_row.iter_mut().enumerate().take(HYDRO_COLS - 1).skip(1)
+                    {
+                        let idx = r * HYDRO_COLS + c;
+                        if strahler[idx] > 0 || is_outlet[idx] {
+                            *dst_cell = water_table_cm[idx];
+                            continue;
+                        }
+                        let avg = (water_table_cm[idx - 1]
+                            + water_table_cm[idx + 1]
+                            + water_table_cm[idx - HYDRO_COLS]
+                            + water_table_cm[idx + HYDRO_COLS])
+                            / 4;
+                        *dst_cell = ((water_table_cm[idx] + avg) / 2).min(raw_cm[idx] - 120);
+                    }
+                });
             std::mem::swap(&mut water_table_cm, &mut scratch);
         }
 

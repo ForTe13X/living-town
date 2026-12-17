@@ -465,6 +465,7 @@ fn surroundings(world: &Sandbox) -> Value {
 fn record(
     mut obs: ResMut<Observation>,
     exp: Res<Expedition>,
+    dx12_compat: Option<Res<crate::assembly_view::quality::Dx12ForwardCompat>>,
     walk: Option<Res<walk::Walk>>,
     itinerary: Option<Res<route::Itinerary>>,
     routine: Option<Res<daily_showcase::RoutineShowcase>>,
@@ -475,7 +476,12 @@ fn record(
     mut exit: MessageWriter<AppExit>,
 ) {
     if !obs.render_ready {
-        if obs.started.elapsed().unwrap_or_default() > Duration::from_secs(90) {
+        let ready_timeout = if dx12_compat.as_deref().is_some_and(|c| c.0) {
+            Duration::from_secs(180)
+        } else {
+            Duration::from_secs(90)
+        };
+        if obs.started.elapsed().unwrap_or_default() > ready_timeout {
             eprintln!("Timed out waiting for a rendered scene before starting the observation");
             exit.write(AppExit::error());
             return;

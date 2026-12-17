@@ -1,6 +1,6 @@
 //! Native grocery handling poses in the signed worker root, facing local -Z.
-use super::{Commands, Entity, Mesh, Mesh3d, MeshMaterial3d, Transform, ViewAssets, inhabited};
-use bevy::prelude::{Assets, ChildOf, Component, Handle, Quat, Query, StandardMaterial, Vec3, Visibility};
+use super::{Commands, Entity, Mesh, Transform, ViewAssets, inhabited};
+use bevy::prelude::{Assets, ChildOf, Component, Quat, Query, Vec3, Visibility};
 use std::f32::consts::{PI, TAU};
 
 const HANDLE_X: f32 = 0.209;
@@ -145,15 +145,18 @@ impl Clerk {
 
     pub(in crate::assembly_view) fn attach_for_pooled(
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
-        assets: &ViewAssets,
-        pool: &mut inhabited::CharacterAssetPool,
+        _meshes: &mut Assets<Mesh>,
+        _assets: &ViewAssets,
+        _pool: &mut inhabited::CharacterAssetPool,
         parent: Entity,
         appearance: u64,
         use_: worldgen::furnishing::InteriorUse,
     ) -> Self {
-        let handles = pool.get_or_build_porter_parts(appearance, use_, meshes);
-        let clerk = Self::attach_with_handles(commands, assets, parent, handles);
+        // `CharGen-ECS v2.0` (`v48+`): never spawn procedural `LegacyClerkBody` capsule meshes!
+        // Spawn transform-only joint/root anchors tagged with `LegacyClerkBody` so external
+        // transit/grocery/market motion systems keep working and `CharacterCastPlugin` upgrades
+        // every nearby figure onto CC0 `ResidentDNA` modular rigs (`0` capsule meshes rendered).
+        let clerk = Self::attach_anchors(commands, parent);
         commands.entity(clerk.body).insert(LegacyClerkBody {
             appearance,
             interior_use: use_,
@@ -161,42 +164,15 @@ impl Clerk {
         clerk
     }
 
-    fn attach_with_handles(
-        commands: &mut Commands,
-        assets: &ViewAssets,
-        parent: Entity,
-        parts: inhabited::skin::PorterMeshHandles,
-    ) -> Self {
-        let cloth = assets
-            .live
-            .as_ref()
-            .map_or(&assets.material, |live| &live.linen);
-        let mut limb = |root, mesh: Handle<Mesh>, material: &Handle<StandardMaterial>| {
+    fn attach_anchors(commands: &mut Commands, parent: Entity) -> Self {
+        let mut anchor = |root| {
             commands
-                .spawn((
-                    ChildOf(root),
-                    Mesh3d(mesh),
-                    MeshMaterial3d(material.clone()),
-                    Transform::IDENTITY,
-                    Visibility::Inherited,
-                ))
+                .spawn((ChildOf(root), Transform::IDENTITY, Visibility::Hidden))
                 .id()
         };
-        let body = limb(parent, parts.torso, cloth);
-        limb(body, parts.trim, &assets.material);
-        limb(body, parts.head, &assets.material);
-        let arms = std::array::from_fn(|_| {
-            [
-                limb(body, parts.sleeve.clone(), cloth),
-                limb(body, parts.forearm.clone(), &assets.material),
-            ]
-        });
-        let legs = std::array::from_fn(|_| {
-            [
-                limb(body, parts.thigh.clone(), cloth),
-                limb(body, parts.shin.clone(), &assets.material),
-            ]
-        });
+        let body = anchor(parent);
+        let arms = std::array::from_fn(|_| [anchor(body), anchor(body)]);
+        let legs = std::array::from_fn(|_| [anchor(body), anchor(body)]);
         Self { body, arms, legs }
     }
 

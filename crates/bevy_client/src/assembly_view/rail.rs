@@ -404,7 +404,8 @@ fn tunnel_section(
             Vec3::new(2.34, 0.13, 0.29),
             turn,
             color([0.45, 0.48, 0.47], 0.94),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         for side in [-1., 1.] {
             let rail = at + right * side * ((TRACK_GAUGE + RAIL_HEAD_WIDTH) * 0.5);
             trim.surface_oriented_box(
@@ -412,13 +413,15 @@ fn tunnel_section(
                 Vec3::new(RAIL_HEAD_WIDTH, 0.027, 1.002),
                 turn,
                 color([0.58, 0.64, 0.63], 1.),
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             trim.surface_oriented_box(
                 rail + Vec3::Y * 0.152,
                 Vec3::new(0.041, 0.068, 1.002),
                 turn,
                 color([0.32, 0.31, 0.30], 1.),
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             let tall = (right.x * eye[0] as f32 + right.z * eye[1] as f32) * side < 0.;
             let height = if tall { 3.58 } else { 0.46 };
             let wall = at + right * side * 1.55;
@@ -433,14 +436,16 @@ fn tunnel_section(
                 Vec3::new(0.18, 0.036, 1.001),
                 turn,
                 color([0.19, 0.24, 0.23], 1.),
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             if tall {
                 trim.surface_oriented_box(
                     wall + Vec3::Y * 2.66 - right * side * 0.108,
                     Vec3::new(0.04, 0.064, 1.001),
                     turn,
                     color([0.26, 0.30, 0.29], 1.),
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
             }
             if tall && segment % 6 == 3 {
                 let lamp = wall + Vec3::Y * 2.44 - right * side * 0.145;
@@ -449,7 +454,8 @@ fn tunnel_section(
                     Vec3::new(0.085, 0.11, 0.48),
                     turn,
                     color([0.96, 0.83, 0.63], 1.),
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
                 commands.spawn((
                     PointLight {
                         color: Color::srgb(1., 0.88, 0.71),
@@ -476,14 +482,16 @@ fn tunnel_section(
                 Vec3::new(0.20, 0.045, 1.37),
                 turn,
                 color([0.87, 0.73, 0.26], 1.),
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             for sign in [-1., 1.] {
                 trim.surface_oriented_box(
                     at + forward * sign * 0.37,
                     Vec3::new(0.46, 0.005, 0.067),
                     turn,
                     color([0.94, 0.92, 0.76], 1.),
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
             }
         }
     }

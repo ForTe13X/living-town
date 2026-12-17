@@ -1595,23 +1595,27 @@ fn spawn_shop_merchandising(
                 Vec3::new(0.0, 0.007, 0.0),
                 Vec3::new(1.76, 0.012, 2.36),
                 color(rug_border, 1.0),
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             b.surface_box(
                 Vec3::new(0.0, 0.011, 0.0),
                 Vec3::new(1.52, 0.010, 2.12),
                 color(rug_trim, 1.0),
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             b.surface_box(
                 Vec3::new(0.0, 0.014, 0.0),
                 Vec3::new(1.36, 0.010, 1.94),
                 color(rug_main, 1.0),
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             for z in [-1.22_f32, 1.22] {
                 b.surface_box(
                     Vec3::new(0.0, 0.006, z),
                     Vec3::new(1.62, 0.008, 0.08),
                     color(rug_trim, 0.95),
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
             }
             b.spawn(cmd, meshes, assets, e);
             items.push((anchor, e));
@@ -1773,29 +1777,34 @@ fn spawn_shop_merchandising(
             Vec3::new(-0.24, top_y + 0.07, -0.18),
             Vec3::new(0.24, 0.14, 0.20),
             color([0.24, 0.25, 0.27], 1.0),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         b.surface_box(
             Vec3::new(-0.24, top_y + 0.16, -0.20),
             Vec3::new(0.20, 0.08, 0.12),
             color([0.74, 0.60, 0.30], 1.0),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         // Stacked display books beside register.
         b.surface_box(
             Vec3::new(0.24, top_y + 0.022, 0.16),
             Vec3::new(0.22, 0.044, 0.16),
             color(rug_main, 1.0),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         b.surface_box(
             Vec3::new(0.23, top_y + 0.062, 0.15),
             Vec3::new(0.19, 0.036, 0.14),
             color(rug_border, 1.0),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         // Brass stem lamp base.
         b.surface_box(
             Vec3::new(0.26, top_y + 0.11, -0.20),
             Vec3::new(0.05, 0.22, 0.05),
             color([0.76, 0.62, 0.32], 1.0),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         b.spawn(cmd, meshes, assets, e);
         // Glowing warm lamp shade + soft warm interior pool.
         let mut shade = Batch::default();
@@ -1803,7 +1812,8 @@ fn spawn_shop_merchandising(
             Vec3::new(0.26, top_y + 0.26, -0.20),
             Vec3::new(0.16, 0.12, 0.16),
             color([1.0, 0.92, 0.72], 1.0),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         cmd.spawn((
             Mesh3d(meshes.add(shade.into_mesh())),
             MeshMaterial3d(assets.lamp_bulb.clone()),

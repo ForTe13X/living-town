@@ -86,15 +86,21 @@ pub(crate) fn spawn_vfx_cluster(
             0.35,
         ),
     };
-    let mesh = meshes.add(Sphere::new(base_scale).mesh().ico(1).unwrap_or_else(|_| {
-        Mesh::from(Cuboid::from_length(base_scale * 1.4))
-    }));
+    let mesh = meshes.add(
+        Sphere::new(base_scale)
+            .mesh()
+            .ico(1)
+            .unwrap_or_else(|_| Mesh::from(Cuboid::from_length(base_scale * 1.4))),
+    );
     let mat = materials.add(StandardMaterial {
         base_color,
         emissive,
         perceptual_roughness: roughness,
         alpha_mode: AlphaMode::Blend,
-        unlit: matches!(kind, AmbientVfxKind::SunbeamMote | AmbientVfxKind::FrostCrystal),
+        unlit: matches!(
+            kind,
+            AmbientVfxKind::SunbeamMote | AmbientVfxKind::FrostCrystal
+        ),
         ..default()
     });
 

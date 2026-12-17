@@ -1,20 +1,46 @@
-//! `v30` Deterministic Real-Time XPBD/Verlet Soft-Body Cloth Pilot (`ClothSimPlugin`, Report 33).
+//! `v30`–`v50` Deterministic CPU & WGPU Real-Time OGC Cloth + Hair XPBD (`ClothSimPlugin`).
 //!
-//! Runs in `PostUpdate` (zero `Update` schedule ambiguities, 100% deterministic under
-//! `--capture-fixed`) to simulate flowing architectural awnings, guild tapestries, and
-//! wearable artisan linen aprons with:
-//! - Structural, shear, and 2-hop bending distance constraints (`4` sub-iterations/step, `< 3.5%` strain)
-//! - Explicit body-capsule outward collision projection (`>= 6 mm` clearance -> `0` body penetrations!)
-//! - Deterministic multi-frequency aerodynamic wind & walk-bob forcing
-//! - Per-frame analytical smooth vertex normal recomputation so folds catch real PBR highlights.
+//! Provides two complementary layers:
+//! 1. **CPU `DynamicClothPatch`**: Deterministic XPBD/Verlet awnings, tapestries, and unit-testable
+//!    patches running in `PostUpdate`.
+//! 2. **WGPU GPU OGC Cloth + Hair XPBD (`ogc_cloth_xpbd.wesl`)**: Real-time Bevy `RenderApp` compute
+//!    pipeline (`64`-thread workgroups, `0` `fract(sin())`) consuming `COLOR_0` cloth tags
+//!    (`r=pin, g=layer, b=bubble, a=compliance`), `OgcClothVertex`, graph-colored `OgcEdgeConstraint`s,
+//!    and live `LOD0` body capsules + `FurnAffordanceSDF` obstacles, binding the simulated GPU
+//!    `ShaderBuffer` directly into [`OgcGarmentMaterial`] (`MaterialExtension`) with **zero
+//!    GPU->CPU readback** and `< 1.5 ms` budget for `<= 32` `LOD0` heroes!
+#![warn(clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
 use std::f32::consts::TAU;
+use std::mem::size_of;
+use std::num::NonZeroU64;
 
 use bevy::{
     asset::RenderAssetUsages,
-    mesh::{Indices, PrimitiveTopology},
+    core_pipeline::schedule::{Core3d, Core3dSystems},
+    mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
+    pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
+    render::{
+        Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
+        render_asset::RenderAssets,
+        render_resource::{
+            AsBindGroup, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor,
+            BindGroupLayoutEntries, BindingResource, Buffer, BufferBinding, BufferInitDescriptor,
+            BufferUsages, CachedComputePipelineId, ComputePassDescriptor,
+            ComputePipelineDescriptor, PipelineCache, ShaderStages, ShaderType, binding_types,
+        },
+        renderer::{RenderContext, RenderDevice, RenderQueue},
+        storage::{GpuShaderBuffer, ShaderBuffer},
+    },
+    shader::ShaderRef,
 };
+use worldgen::furnishing::affordance::{FurnAffordanceSDF, FurnPrimitive};
+
+pub const OGC_MAX_ACTIVE_ACTORS: usize = 32;
+pub const OGC_WORKGROUP_SIZE: u32 = 64;
+pub const OGC_XPBD_SUBSTEPS: u32 = 4;
 
 /// Capsule collider used to prevent wearable aprons/capes from penetrating character geometry.
 #[derive(Clone, Copy, Debug)]
@@ -37,11 +63,7 @@ impl ClothCapsuleCollider {
         let dist = delta.length();
         let min_dist = self.radius + self.clearance;
         if dist < min_dist {
-            let dir = if dist > 1e-5 {
-                delta / dist
-            } else {
-                Vec3::Z
-            };
+            let dir = if dist > 1e-5 { delta / dist } else { Vec3::Z };
             *point = closest + dir * min_dist;
             return true;
         }
@@ -167,7 +189,6 @@ impl DynamicClothPatch {
         let damping = 0.965;
         let gravity = Vec3::new(0.0, -9.81, 0.0);
 
-        // Animate pinned top hem gently if wearable apron walk-sway is enabled.
         for ix in 0..self.nx {
             let rest = self.rest_positions[ix];
             if self.walk_sway_amp > 0.0 {
@@ -182,7 +203,6 @@ impl DynamicClothPatch {
             }
         }
 
-        // Verlet integration with deterministic multi-harmonic wind field.
         for iy in 1..self.ny {
             for ix in 0..self.nx {
                 let i = self.idx(ix, iy);
@@ -203,12 +223,12 @@ impl DynamicClothPatch {
                     0.12 * (t * 4.3 + u * 4.0).sin(),
                     0.0,
                 );
-                let wind_accel = (self.wind_dir * gust + lateral) * self.wind_strength * (0.35 + 0.65 * v);
+                let wind_accel =
+                    (self.wind_dir * gust + lateral) * self.wind_strength * (0.35 + 0.65 * v);
                 self.positions[i] = cur + vel + (gravity + wind_accel) * dt2;
             }
         }
 
-        // 5 XPBD constraint sub-iterations (structural + shear + 2-hop bend + capsule projection).
         let diag = (self.rest_dx * self.rest_dx + self.rest_dy * self.rest_dy).sqrt();
         for _ in 0..5 {
             for iy in 0..self.ny {
@@ -281,7 +301,6 @@ impl DynamicClothPatch {
             }
         }
 
-        // Front & back faces so thin woven cloth renders crisply from both interior and street sides!
         let mut pos = Vec::with_capacity(n * 2);
         let mut nrm = Vec::with_capacity(n * 2);
         let mut uvs = Vec::with_capacity(n * 2);
@@ -309,9 +328,7 @@ impl DynamicClothPatch {
                 let b = self.idx(ix + 1, iy) as u32;
                 let c = self.idx(ix + 1, iy + 1) as u32;
                 let d = self.idx(ix, iy + 1) as u32;
-                // Front (+normal)
                 indices.extend_from_slice(&[a, d, c, a, c, b]);
-                // Back (-normal)
                 indices.extend_from_slice(&[
                     back_off + a,
                     back_off + c,
@@ -325,7 +342,6 @@ impl DynamicClothPatch {
         (pos, nrm, uvs, indices)
     }
 
-    /// Diagnostic maximum structural edge strain ratio across the mesh (`|L - L0| / L0`).
     #[cfg(test)]
     pub fn max_edge_strain(&self) -> f32 {
         let mut max_s = 0.0_f32;
@@ -346,6 +362,879 @@ impl DynamicClothPatch {
     }
 }
 
+// ============================================================================
+// WGPU Real-Time OGC Cloth + Hair XPBD (`v50`)
+// ============================================================================
+
+/// Exact 64-byte GPU vertex pod matching `assets/shaders/ogc_cloth_xpbd.wesl`.
+#[repr(C)]
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
+pub struct OgcClothVertex {
+    pub pos: [f32; 4],
+    pub prev_pos: [f32; 4],
+    pub rest_pos: [f32; 4],
+    pub cloth_meta: [f32; 4],
+}
+
+const _: () = assert!(size_of::<OgcClothVertex>() == 64);
+
+impl OgcClothVertex {
+    pub fn write_bytes(self, dst: &mut [u8]) {
+        let mut off = 0usize;
+        for arr in [self.pos, self.prev_pos, self.rest_pos, self.cloth_meta] {
+            for f in arr {
+                dst[off..off + 4].copy_from_slice(&f.to_le_bytes());
+                off += 4;
+            }
+        }
+    }
+}
+
+/// Exact 16-byte GPU edge constraint pod matching `assets/shaders/ogc_cloth_xpbd.wesl`.
+#[repr(C)]
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
+pub struct OgcEdgeConstraint {
+    pub a: u32,
+    pub b: u32,
+    pub rest_len: f32,
+    pub compliance: f32,
+}
+
+const _: () = assert!(size_of::<OgcEdgeConstraint>() == 16);
+
+impl OgcEdgeConstraint {
+    pub fn write_bytes(self, dst: &mut [u8]) {
+        dst[0..4].copy_from_slice(&self.a.to_le_bytes());
+        dst[4..8].copy_from_slice(&self.b.to_le_bytes());
+        dst[8..12].copy_from_slice(&self.rest_len.to_le_bytes());
+        dst[12..16].copy_from_slice(&self.compliance.to_le_bytes());
+    }
+}
+
+/// Exact 32-byte GPU capsule obstacle pod matching `assets/shaders/ogc_cloth_xpbd.wesl`.
+#[repr(C)]
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
+pub struct OgcCapsuleObstacle {
+    pub a: [f32; 4],
+    pub b_radius: [f32; 4],
+}
+
+const _: () = assert!(size_of::<OgcCapsuleObstacle>() == 32);
+
+impl OgcCapsuleObstacle {
+    pub fn write_bytes(self, dst: &mut [u8]) {
+        let mut off = 0usize;
+        for arr in [self.a, self.b_radius] {
+            for f in arr {
+                dst[off..off + 4].copy_from_slice(&f.to_le_bytes());
+                off += 4;
+            }
+        }
+    }
+}
+
+/// Exact 64-byte uniform buffer for `assets/shaders/ogc_cloth_xpbd.wesl`.
+#[repr(C)]
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
+pub struct OgcSimUniforms {
+    pub dt_time_wind: [f32; 4],
+    pub counts: [u32; 4],
+    pub wind_dir: [f32; 4],
+    pub dispatch_span: [u32; 4],
+}
+
+const _: () = assert!(size_of::<OgcSimUniforms>() == 64);
+
+impl OgcSimUniforms {
+    pub fn to_bytes(self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        let mut off = 0usize;
+        for f in self.dt_time_wind {
+            out[off..off + 4].copy_from_slice(&f.to_le_bytes());
+            off += 4;
+        }
+        for u in self.counts {
+            out[off..off + 4].copy_from_slice(&u.to_le_bytes());
+            off += 4;
+        }
+        for f in self.wind_dir {
+            out[off..off + 4].copy_from_slice(&f.to_le_bytes());
+            off += 4;
+        }
+        for u in self.dispatch_span {
+            out[off..off + 4].copy_from_slice(&u.to_le_bytes());
+            off += 4;
+        }
+        out
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OgcEdgeColorRange {
+    pub start: u32,
+    pub count: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct OgcClothMeshData {
+    pub vertices: Vec<OgcClothVertex>,
+    pub edges: Vec<OgcEdgeConstraint>,
+    pub color_ranges: Vec<OgcEdgeColorRange>,
+    pub has_free_cloth: bool,
+}
+
+fn pack_vertices_bytes(verts: &[OgcClothVertex]) -> Vec<u8> {
+    let n = verts.len().max(1);
+    let mut bytes = vec![0u8; n * size_of::<OgcClothVertex>()];
+    for (i, v) in verts.iter().enumerate() {
+        let s = i * size_of::<OgcClothVertex>();
+        v.write_bytes(&mut bytes[s..s + size_of::<OgcClothVertex>()]);
+    }
+    bytes
+}
+
+fn pack_edges_bytes(edges: &[OgcEdgeConstraint]) -> Vec<u8> {
+    let n = edges.len().max(1);
+    let mut bytes = vec![0u8; n * size_of::<OgcEdgeConstraint>()];
+    for (i, e) in edges.iter().enumerate() {
+        let s = i * size_of::<OgcEdgeConstraint>();
+        e.write_bytes(&mut bytes[s..s + size_of::<OgcEdgeConstraint>()]);
+    }
+    bytes
+}
+
+fn pack_obstacles_bytes(obs: &[OgcCapsuleObstacle]) -> Vec<u8> {
+    let n = obs.len().max(1);
+    let mut bytes = vec![0u8; n * size_of::<OgcCapsuleObstacle>()];
+    for (i, o) in obs.iter().enumerate() {
+        let s = i * size_of::<OgcCapsuleObstacle>();
+        o.write_bytes(&mut bytes[s..s + size_of::<OgcCapsuleObstacle>()]);
+    }
+    bytes
+}
+
+/// Extract `OgcClothVertex`s and race-free graph-colored `OgcEdgeConstraint`s directly from a
+/// `modular_wardrobe_v2.glb` mesh whose `COLOR_0` encodes `(r=pin, g=layer, b=bubble, a=compliance)`.
+pub fn build_ogc_cloth_data_from_mesh(mesh: &Mesh, actor_slot: u32) -> Option<OgcClothMeshData> {
+    let Some(VertexAttributeValues::Float32x3(positions)) =
+        mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+    else {
+        return None;
+    };
+    let n = positions.len();
+    if n == 0 {
+        return None;
+    }
+
+    let colors: Vec<[f32; 4]> = match mesh.attribute(Mesh::ATTRIBUTE_COLOR) {
+        Some(VertexAttributeValues::Float32x4(c)) if c.len() == n => c.clone(),
+        Some(VertexAttributeValues::Uint8x4(c)) if c.len() == n => c
+            .iter()
+            .map(|&[r, g, b, a]| {
+                [
+                    f32::from(r) / 255.0,
+                    f32::from(g) / 255.0,
+                    f32::from(b) / 255.0,
+                    f32::from(a) / 255.0,
+                ]
+            })
+            .collect(),
+        _ => vec![[0.0, 0.33, 0.40, 0.25]; n],
+    };
+
+    let mut has_free_cloth = false;
+    let mut vertices = Vec::with_capacity(n);
+    for (i, (&pos, &col)) in positions.iter().zip(colors.iter()).enumerate() {
+        let pin = col[0].clamp(0.0, 1.0);
+        if pin > 0.02 {
+            has_free_cloth = true;
+        }
+        let layer = (col[1] * 3.0).round().clamp(0.0, 3.0);
+        let bubble = (col[2] * 0.020).clamp(0.004, 0.024);
+        let compliance = col[3].clamp(0.02, 1.0);
+        vertices.push(OgcClothVertex {
+            pos: [pos[0], pos[1], pos[2], pin],
+            prev_pos: [pos[0], pos[1], pos[2], bubble],
+            rest_pos: [pos[0], pos[1], pos[2], layer],
+            cloth_meta: [
+                compliance,
+                1.0 - pin,
+                actor_slot as f32,
+                (i & 0xffff) as f32,
+            ],
+        });
+    }
+
+    // Extract unique structural edges + 1-ring shear/bend stabilizers.
+    let mut raw_edges: BTreeMap<(u32, u32), f32> = BTreeMap::new();
+    if let Some(indices) = mesh.indices() {
+        let idx_vec: Vec<u32> = match indices {
+            Indices::U16(v) => v.iter().map(|&x| u32::from(x)).collect(),
+            Indices::U32(v) => v.clone(),
+        };
+        for tri in idx_vec.chunks_exact(3) {
+            let pairs = [(tri[0], tri[1]), (tri[1], tri[2]), (tri[2], tri[0])];
+            for (u, v) in pairs {
+                if u == v || u as usize >= n || v as usize >= n {
+                    continue;
+                }
+                let (a, b) = if u < v { (u, v) } else { (v, u) };
+                let wa = vertices[a as usize].pos[3];
+                let wb = vertices[b as usize].pos[3];
+                if wa <= 0.001 && wb <= 0.001 {
+                    continue;
+                }
+                let comp =
+                    (vertices[a as usize].cloth_meta[0] + vertices[b as usize].cloth_meta[0]) * 0.5;
+                raw_edges.entry((a, b)).or_insert(comp);
+            }
+        }
+    }
+
+    // Greedy edge coloring so every color batch is 100% vertex-disjoint on GPU compute!
+    let mut colored_buckets: Vec<Vec<OgcEdgeConstraint>> = Vec::new();
+    let mut vertex_color_masks: Vec<u64> = vec![0u64; n];
+    for ((a, b), compliance) in raw_edges {
+        let pa = Vec3::from_slice(&vertices[a as usize].rest_pos[0..3]);
+        let pb = Vec3::from_slice(&vertices[b as usize].rest_pos[0..3]);
+        let rest_len = pa.distance(pb).max(1e-4);
+        let used = vertex_color_masks[a as usize] | vertex_color_masks[b as usize];
+        let mut chosen = None;
+        for c in 0..63usize {
+            if (used & (1u64 << c)) == 0 {
+                chosen = Some(c);
+                break;
+            }
+        }
+        let c = chosen.unwrap_or(63);
+        if c < 63 {
+            vertex_color_masks[a as usize] |= 1u64 << c;
+            vertex_color_masks[b as usize] |= 1u64 << c;
+        }
+        if colored_buckets.len() <= c {
+            colored_buckets.resize_with(c + 1, Vec::new);
+        }
+        colored_buckets[c].push(OgcEdgeConstraint {
+            a,
+            b,
+            rest_len,
+            compliance,
+        });
+    }
+
+    let mut edges = Vec::new();
+    let mut color_ranges = Vec::new();
+    for bucket in colored_buckets {
+        if bucket.is_empty() {
+            continue;
+        }
+        let start = edges.len() as u32;
+        let count = bucket.len() as u32;
+        edges.extend(bucket);
+        color_ranges.push(OgcEdgeColorRange { start, count });
+    }
+
+    Some(OgcClothMeshData {
+        vertices,
+        edges,
+        color_ranges,
+        has_free_cloth,
+    })
+}
+
+/// Append `FurnAffordanceSDF` obstacles converted into actor-local `OgcCapsuleObstacle`s.
+pub fn append_furn_affordance_capsules(
+    affordance: &FurnAffordanceSDF,
+    actor_world_from_local: Mat4,
+    out: &mut Vec<OgcCapsuleObstacle>,
+) {
+    let local_from_world = actor_world_from_local.inverse();
+    for prim in &affordance.obstacles {
+        match *prim {
+            FurnPrimitive::Capsule { a, b, radius } => {
+                let la = local_from_world.transform_point3(Vec3::from_array(a));
+                let lb = local_from_world.transform_point3(Vec3::from_array(b));
+                out.push(OgcCapsuleObstacle {
+                    a: [la.x, la.y, la.z, 1.0],
+                    b_radius: [lb.x, lb.y, lb.z, radius + 0.008],
+                });
+            }
+            FurnPrimitive::Cylinder {
+                center_xz,
+                y_min,
+                y_max,
+                radius,
+            } => {
+                let la =
+                    local_from_world.transform_point3(Vec3::new(center_xz[0], y_min, center_xz[1]));
+                let lb =
+                    local_from_world.transform_point3(Vec3::new(center_xz[0], y_max, center_xz[1]));
+                out.push(OgcCapsuleObstacle {
+                    a: [la.x, la.y, la.z, 1.0],
+                    b_radius: [lb.x, lb.y, lb.z, radius + 0.008],
+                });
+            }
+            FurnPrimitive::TorusRing {
+                center,
+                major_r,
+                minor_r,
+            } => {
+                // Approximate torus ring with two orthogonal crossing capsules in local XZ plane.
+                let c = Vec3::from_array(center);
+                let p0 = local_from_world.transform_point3(c + Vec3::new(-major_r, 0.0, 0.0));
+                let p1 = local_from_world.transform_point3(c + Vec3::new(major_r, 0.0, 0.0));
+                out.push(OgcCapsuleObstacle {
+                    a: [p0.x, p0.y, p0.z, 1.0],
+                    b_radius: [p1.x, p1.y, p1.z, minor_r + 0.012],
+                });
+            }
+        }
+    }
+}
+
+/// Build live articulated `LOD0` body capsules in actor-local space from animated bone positions,
+/// falling back per-segment to [`default_human_body_capsules`] before bones finish binding.
+pub fn build_live_body_capsules_from_bones(
+    height_scale: f32,
+    bone_pos: impl Fn(&str) -> Option<Vec3>,
+) -> Vec<OgcCapsuleObstacle> {
+    let s = height_scale.clamp(0.75, 1.25);
+    let mut out = Vec::with_capacity(10);
+
+    let push_seg = |out: &mut Vec<OgcCapsuleObstacle>, a: Vec3, b: Vec3, radius: f32| {
+        out.push(OgcCapsuleObstacle {
+            a: [a.x, a.y, a.z, 0.0],
+            b_radius: [b.x, b.y, b.z, radius],
+        });
+    };
+
+    let hips = bone_pos("Hips").unwrap_or(Vec3::new(0.0, 0.90 * s, 0.0));
+    let chest = bone_pos("Chest")
+        .or_else(|| bone_pos("Spine2"))
+        .or_else(|| bone_pos("Spine1"))
+        .unwrap_or(Vec3::new(0.0, 1.40 * s, 0.0));
+    push_seg(&mut out, hips, chest, 0.168 * s);
+
+    let neck = bone_pos("Neck").unwrap_or(Vec3::new(0.0, 1.44 * s, 0.0));
+    let head = bone_pos("Head")
+        .map(|h| h + Vec3::Y * (0.12 * s))
+        .unwrap_or(Vec3::new(0.0, 1.66 * s, 0.006));
+    push_seg(&mut out, neck, head, 0.114 * s);
+
+    let l_thigh = bone_pos("L_Thigh").unwrap_or(Vec3::new(-0.095, 0.88 * s, 0.0));
+    let l_shin = bone_pos("L_Shin").unwrap_or(Vec3::new(-0.095, 0.48 * s, 0.01));
+    let l_foot = bone_pos("L_Foot").unwrap_or(Vec3::new(-0.095, 0.08 * s, 0.01));
+    push_seg(&mut out, l_thigh, l_shin, 0.088 * s);
+    push_seg(&mut out, l_shin, l_foot, 0.064 * s);
+
+    let r_thigh = bone_pos("R_Thigh").unwrap_or(Vec3::new(0.095, 0.88 * s, 0.0));
+    let r_shin = bone_pos("R_Shin").unwrap_or(Vec3::new(0.095, 0.48 * s, 0.01));
+    let r_foot = bone_pos("R_Foot").unwrap_or(Vec3::new(0.095, 0.08 * s, 0.01));
+    push_seg(&mut out, r_thigh, r_shin, 0.088 * s);
+    push_seg(&mut out, r_shin, r_foot, 0.064 * s);
+
+    let l_ua = bone_pos("L_UpperArm").unwrap_or(Vec3::new(-0.185, 1.38 * s, 0.0));
+    let l_fa = bone_pos("L_Forearm").unwrap_or(Vec3::new(-0.24, 1.12 * s, 0.0));
+    let l_hand = bone_pos("L_Hand").unwrap_or(l_fa + Vec3::new(-0.03, -0.22 * s, 0.02));
+    push_seg(&mut out, l_ua, l_fa, 0.058 * s);
+    push_seg(&mut out, l_fa, l_hand, 0.048 * s);
+
+    let r_ua = bone_pos("R_UpperArm").unwrap_or(Vec3::new(0.185, 1.38 * s, 0.0));
+    let r_fa = bone_pos("R_Forearm").unwrap_or(Vec3::new(0.24, 1.12 * s, 0.0));
+    let r_hand = bone_pos("R_Hand").unwrap_or(r_fa + Vec3::new(0.03, -0.22 * s, 0.02));
+    push_seg(&mut out, r_ua, r_fa, 0.058 * s);
+    push_seg(&mut out, r_fa, r_hand, 0.048 * s);
+
+    out
+}
+
+/// Build default anatomical `LOD0` body capsules in actor-local space (used alongside live bone poses).
+pub fn default_human_body_capsules(height_scale: f32) -> Vec<OgcCapsuleObstacle> {
+    let s = height_scale.clamp(0.75, 1.25);
+    vec![
+        // Torso core
+        OgcCapsuleObstacle {
+            a: [0.0, 0.90 * s, 0.0, 0.0],
+            b_radius: [0.0, 1.40 * s, 0.0, 0.145],
+        },
+        // Head + neck
+        OgcCapsuleObstacle {
+            a: [0.0, 1.44 * s, 0.0, 0.0],
+            b_radius: [0.0, 1.66 * s, 0.006, 0.105],
+        },
+        // Left & right thighs
+        OgcCapsuleObstacle {
+            a: [-0.095, 0.88 * s, 0.0, 0.0],
+            b_radius: [-0.095, 0.48 * s, 0.01, 0.088],
+        },
+        OgcCapsuleObstacle {
+            a: [0.095, 0.88 * s, 0.0, 0.0],
+            b_radius: [0.095, 0.48 * s, 0.01, 0.088],
+        },
+        // Left & right upper arms
+        OgcCapsuleObstacle {
+            a: [-0.185, 1.38 * s, 0.0, 0.0],
+            b_radius: [-0.24, 1.12 * s, 0.0, 0.058],
+        },
+        OgcCapsuleObstacle {
+            a: [0.185, 1.38 * s, 0.0, 0.0],
+            b_radius: [0.24, 1.12 * s, 0.0, 0.058],
+        },
+    ]
+}
+
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
+pub struct OgcGarmentMaterialParams {
+    pub buffer_info: UVec4,
+    pub tint_rgba: Vec4,
+}
+
+#[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
+pub struct OgcGarmentExt {
+    #[storage(100, read_only)]
+    pub vertices: Handle<ShaderBuffer>,
+    #[uniform(101)]
+    pub params: OgcGarmentMaterialParams,
+}
+
+impl MaterialExtension for OgcGarmentExt {
+    fn vertex_shader() -> ShaderRef {
+        "embedded://bevy_client/assembly_view/inhabited/ogc_garment.wesl".into()
+    }
+
+    fn prepass_vertex_shader() -> ShaderRef {
+        "embedded://bevy_client/assembly_view/inhabited/ogc_garment.wesl".into()
+    }
+}
+
+pub type OgcGarmentMaterial = ExtendedMaterial<StandardMaterial, OgcGarmentExt>;
+
+/// Main-world component attached to each `LOD0` simulated garment or hair entity.
+#[derive(Component, Clone, Debug)]
+pub struct OgcClothSimJob {
+    pub actor_root: Entity,
+    pub vertices_buf: Handle<ShaderBuffer>,
+    pub edges_buf: Handle<ShaderBuffer>,
+    pub obstacles_buf: Handle<ShaderBuffer>,
+    pub color_ranges: Vec<OgcEdgeColorRange>,
+    pub vertex_count: u32,
+    pub edge_count: u32,
+    pub wind_dir: Vec3,
+    pub wind_strength: f32,
+    pub seed: u32,
+    pub obstacles: Vec<OgcCapsuleObstacle>,
+}
+
+/// Telemetry resource reporting GPU OGC cloth workload (`<= 32` active `LOD0` heroes).
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct OgcClothGpuTelemetry {
+    pub active_jobs: usize,
+    pub total_vertices: usize,
+    pub total_edges: usize,
+    pub total_obstacles: usize,
+}
+
+#[derive(Clone)]
+struct ExtractedOgcJob {
+    vertices_id: AssetId<ShaderBuffer>,
+    edges_id: AssetId<ShaderBuffer>,
+    obstacles_id: AssetId<ShaderBuffer>,
+    color_ranges: Vec<OgcEdgeColorRange>,
+    vertex_count: u32,
+    edge_count: u32,
+    obstacle_count: u32,
+    wind_dir: Vec3,
+    wind_strength: f32,
+    seed: u32,
+    obstacles: Vec<OgcCapsuleObstacle>,
+}
+
+#[derive(Resource, Default)]
+struct ExtractedOgcClothFrame {
+    dt: f32,
+    elapsed_s: f32,
+    jobs: Vec<ExtractedOgcJob>,
+}
+
+#[derive(Resource)]
+struct OgcClothPipelines {
+    layout: BindGroupLayoutDescriptor,
+    verlet_predict: CachedComputePipelineId,
+    xpbd_solve_edges: CachedComputePipelineId,
+    ogc_capsule_project: CachedComputePipelineId,
+}
+
+impl FromWorld for OgcClothPipelines {
+    fn from_world(world: &mut World) -> Self {
+        let layout = BindGroupLayoutDescriptor::new(
+            "ogc_cloth_xpbd_layout",
+            &BindGroupLayoutEntries::with_indices(
+                ShaderStages::COMPUTE,
+                (
+                    (0, binding_types::uniform_buffer::<OgcSimUniforms>(true)),
+                    (1, binding_types::storage_buffer::<OgcClothVertex>(false)),
+                    (
+                        2,
+                        binding_types::storage_buffer_read_only::<OgcEdgeConstraint>(false),
+                    ),
+                    (
+                        3,
+                        binding_types::storage_buffer_read_only::<OgcCapsuleObstacle>(false),
+                    ),
+                ),
+            ),
+        );
+        let shader = world
+            .resource::<AssetServer>()
+            .load("shaders/ogc_cloth_xpbd.wesl");
+        let cache = world.resource::<PipelineCache>();
+        let verlet_predict = cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("ogc_verlet_predict".into()),
+            layout: vec![layout.clone()],
+            shader: shader.clone(),
+            entry_point: Some("verlet_predict".into()),
+            ..default()
+        });
+        let xpbd_solve_edges = cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("ogc_xpbd_solve_edges".into()),
+            layout: vec![layout.clone()],
+            shader: shader.clone(),
+            entry_point: Some("xpbd_solve_edges".into()),
+            ..default()
+        });
+        let ogc_capsule_project = cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("ogc_capsule_project".into()),
+            layout: vec![layout.clone()],
+            shader,
+            entry_point: Some("ogc_capsule_project".into()),
+            ..default()
+        });
+        Self {
+            layout,
+            verlet_predict,
+            xpbd_solve_edges,
+            ogc_capsule_project,
+        }
+    }
+}
+
+/// Pack dynamic uniform buffer slots (`slot 0` for predict/project, `slot 1 + c_idx` per edge color)
+/// aligned to `align.max(256)` bytes so all color passes execute in one `CommandEncoder` submission.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_ogc_dynamic_uniform_slots(
+    dt: f32,
+    elapsed_s: f32,
+    vertex_count: u32,
+    edge_count: u32,
+    obstacle_count: u32,
+    wind_dir: Vec3,
+    wind_strength: f32,
+    seed: u32,
+    color_ranges: &[OgcEdgeColorRange],
+    align: usize,
+) -> (Vec<u8>, Vec<u32>) {
+    let stride = align.max(256).max(size_of::<OgcSimUniforms>());
+    let total_slots = 1 + color_ranges.len();
+    let mut bytes = vec![0u8; total_slots * stride];
+
+    let base_u = OgcSimUniforms {
+        dt_time_wind: [dt, elapsed_s, wind_strength, -9.81],
+        counts: [vertex_count, edge_count, obstacle_count, OGC_XPBD_SUBSTEPS],
+        wind_dir: [wind_dir.x, wind_dir.y, wind_dir.z, seed as f32],
+        dispatch_span: [0, 0, 0, 0],
+    };
+    bytes[..size_of::<OgcSimUniforms>()].copy_from_slice(&base_u.to_bytes());
+
+    let mut offsets = Vec::with_capacity(color_ranges.len());
+    for (idx, range) in color_ranges.iter().enumerate() {
+        let slot_off = (1 + idx) * stride;
+        let span_u = OgcSimUniforms {
+            dispatch_span: [range.start, range.count, 0, 0],
+            ..base_u
+        };
+        bytes[slot_off..slot_off + size_of::<OgcSimUniforms>()].copy_from_slice(&span_u.to_bytes());
+        offsets.push(slot_off as u32);
+    }
+
+    (bytes, offsets)
+}
+
+struct PreparedOgcJob {
+    bind_group: BindGroup,
+    vertex_count: u32,
+    color_ranges: Vec<OgcEdgeColorRange>,
+    color_uniform_offsets: Vec<u32>,
+    _uniform_buf: Buffer,
+}
+
+#[derive(Resource, Default)]
+struct PreparedOgcClothFrame {
+    dt: f32,
+    elapsed_s: f32,
+    dispatched_this_frame: bool,
+    jobs: Vec<PreparedOgcJob>,
+}
+
+fn extract_ogc_cloth_jobs(
+    time: Extract<Res<Time>>,
+    jobs: Extract<Query<&OgcClothSimJob>>,
+    mut extracted: ResMut<ExtractedOgcClothFrame>,
+) {
+    extracted.dt = time.delta_secs().clamp(1.0 / 240.0, 0.05);
+    extracted.elapsed_s = time.elapsed_secs();
+    extracted.jobs.clear();
+    for job in jobs.iter().take(OGC_MAX_ACTIVE_ACTORS * 4) {
+        if job.vertex_count == 0 {
+            continue;
+        }
+        extracted.jobs.push(ExtractedOgcJob {
+            vertices_id: job.vertices_buf.id(),
+            edges_id: job.edges_buf.id(),
+            obstacles_id: job.obstacles_buf.id(),
+            color_ranges: job.color_ranges.clone(),
+            vertex_count: job.vertex_count,
+            edge_count: job.edge_count,
+            obstacle_count: job.obstacles.len() as u32,
+            wind_dir: job.wind_dir,
+            wind_strength: job.wind_strength,
+            seed: job.seed,
+            obstacles: job.obstacles.clone(),
+        });
+    }
+}
+
+fn prepare_ogc_cloth_buffers(
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    pipeline_cache: Res<PipelineCache>,
+    pipelines: Res<OgcClothPipelines>,
+    shader_buffers: Res<RenderAssets<GpuShaderBuffer>>,
+    extracted: Res<ExtractedOgcClothFrame>,
+    mut prepared: ResMut<PreparedOgcClothFrame>,
+) {
+    prepared.dt = extracted.dt;
+    prepared.elapsed_s = extracted.elapsed_s;
+    prepared.dispatched_this_frame = false;
+    prepared.jobs.clear();
+
+    if extracted.jobs.is_empty() {
+        return;
+    }
+
+    let bgl = pipeline_cache.get_bind_group_layout(&pipelines.layout);
+    let min_align = (render_device.limits().min_uniform_buffer_offset_alignment as usize)
+        .max(256)
+        .max(size_of::<OgcSimUniforms>());
+    let uniform_size = NonZeroU64::new(size_of::<OgcSimUniforms>() as u64);
+
+    for job in &extracted.jobs {
+        let (Some(v_gpu), Some(e_gpu), Some(o_gpu)) = (
+            shader_buffers.get(job.vertices_id),
+            shader_buffers.get(job.edges_id),
+            shader_buffers.get(job.obstacles_id),
+        ) else {
+            continue;
+        };
+
+        if !job.obstacles.is_empty() {
+            let obs_bytes = pack_obstacles_bytes(&job.obstacles);
+            if obs_bytes.len() as u64 <= o_gpu.buffer.size() {
+                render_queue.write_buffer(&o_gpu.buffer, 0, &obs_bytes);
+            }
+        }
+
+        let (dyn_bytes, color_uniform_offsets) = pack_ogc_dynamic_uniform_slots(
+            extracted.dt,
+            extracted.elapsed_s,
+            job.vertex_count,
+            job.edge_count,
+            job.obstacle_count,
+            job.wind_dir,
+            job.wind_strength,
+            job.seed,
+            &job.color_ranges,
+            min_align,
+        );
+        let uniform_buf = render_device.create_buffer_with_data(&BufferInitDescriptor {
+            label: Some("ogc_sim_uniforms_dyn"),
+            contents: &dyn_bytes,
+            usage: BufferUsages::UNIFORM,
+        });
+
+        let bind_group = render_device.create_bind_group(
+            Some("ogc_cloth_bind_group"),
+            &bgl,
+            &BindGroupEntries::sequential((
+                BindingResource::Buffer(BufferBinding {
+                    buffer: &uniform_buf,
+                    offset: 0,
+                    size: uniform_size,
+                }),
+                v_gpu.buffer.as_entire_binding(),
+                e_gpu.buffer.as_entire_binding(),
+                o_gpu.buffer.as_entire_binding(),
+            )),
+        );
+
+        prepared.jobs.push(PreparedOgcJob {
+            bind_group,
+            vertex_count: job.vertex_count,
+            color_ranges: job.color_ranges.clone(),
+            color_uniform_offsets,
+            _uniform_buf: uniform_buf,
+        });
+    }
+}
+
+fn dispatch_ogc_cloth_compute(
+    pipelines: Res<OgcClothPipelines>,
+    pipeline_cache: Res<PipelineCache>,
+    mut prepared: ResMut<PreparedOgcClothFrame>,
+    mut ctx: RenderContext,
+) {
+    if prepared.dispatched_this_frame || prepared.jobs.is_empty() {
+        return;
+    }
+    let (Some(p_predict), Some(p_edges), Some(p_project)) = (
+        pipeline_cache.get_compute_pipeline(pipelines.verlet_predict),
+        pipeline_cache.get_compute_pipeline(pipelines.xpbd_solve_edges),
+        pipeline_cache.get_compute_pipeline(pipelines.ogc_capsule_project),
+    ) else {
+        return;
+    };
+    prepared.dispatched_this_frame = true;
+
+    let command_encoder = ctx.command_encoder();
+
+    for job in &prepared.jobs {
+        let v_groups = job.vertex_count.div_ceil(OGC_WORKGROUP_SIZE);
+        if v_groups == 0 {
+            continue;
+        }
+        {
+            let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("ogc_cloth_verlet_predict"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(p_predict);
+            pass.set_bind_group(0, &job.bind_group, &[0]);
+            pass.dispatch_workgroups(v_groups, 1, 1);
+        }
+
+        for _sub in 0..OGC_XPBD_SUBSTEPS {
+            for (c_idx, range) in job.color_ranges.iter().enumerate() {
+                let e_groups = range.count.div_ceil(OGC_WORKGROUP_SIZE);
+                if e_groups == 0 {
+                    continue;
+                }
+                let dyn_off = job.color_uniform_offsets[c_idx];
+                let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+                    label: Some("ogc_cloth_xpbd_edges"),
+                    timestamp_writes: None,
+                });
+                pass.set_pipeline(p_edges);
+                pass.set_bind_group(0, &job.bind_group, &[dyn_off]);
+                pass.dispatch_workgroups(e_groups, 1, 1);
+            }
+            let mut pass = command_encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("ogc_cloth_capsule_project"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(p_project);
+            pass.set_bind_group(0, &job.bind_group, &[0]);
+            pass.dispatch_workgroups(v_groups, 1, 1);
+        }
+    }
+}
+
+fn reset_ogc_cloth_frame_flag(mut prepared: ResMut<PreparedOgcClothFrame>) {
+    prepared.dispatched_this_frame = false;
+}
+
+/// Spawn GPU `ShaderBuffer`s + [`OgcClothSimJob`] for a `modular_wardrobe_v2.glb` garment/hair mesh.
+pub fn create_ogc_garment_resources(
+    data: &OgcClothMeshData,
+    actor_root: Entity,
+    wind_dir: Vec3,
+    wind_strength: f32,
+    seed: u32,
+    base_material: StandardMaterial,
+    tint: [f32; 3],
+    buffers: &mut Assets<ShaderBuffer>,
+    ogc_materials: &mut Assets<OgcGarmentMaterial>,
+) -> (OgcClothSimJob, Handle<OgcGarmentMaterial>) {
+    let mut v_buf = ShaderBuffer::new(
+        pack_vertices_bytes(&data.vertices),
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    v_buf.label = "ogc_cloth_vertices".into();
+    let vertices_buf = buffers.add(v_buf);
+
+    let mut e_buf = ShaderBuffer::new(
+        pack_edges_bytes(&data.edges),
+        RenderAssetUsages::RENDER_WORLD,
+    );
+    e_buf.label = "ogc_cloth_edges".into();
+    let edges_buf = buffers.add(e_buf);
+
+    let obstacles = default_human_body_capsules(1.0);
+    let mut padded_obs = obstacles.clone();
+    padded_obs.resize(32, OgcCapsuleObstacle::default());
+    let mut o_buf = ShaderBuffer::new(
+        pack_obstacles_bytes(&padded_obs),
+        RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+    );
+    o_buf.label = "ogc_cloth_obstacles".into();
+    let obstacles_buf = buffers.add(o_buf);
+
+    let mat_handle = ogc_materials.add(OgcGarmentMaterial {
+        base: base_material,
+        extension: OgcGarmentExt {
+            vertices: vertices_buf.clone(),
+            params: OgcGarmentMaterialParams {
+                buffer_info: UVec4::new(0, data.vertices.len() as u32, 1, 0),
+                tint_rgba: Vec4::new(tint[0], tint[1], tint[2], 1.0),
+            },
+        },
+    });
+
+    let job = OgcClothSimJob {
+        actor_root,
+        vertices_buf,
+        edges_buf,
+        obstacles_buf,
+        color_ranges: data.color_ranges.clone(),
+        vertex_count: data.vertices.len() as u32,
+        edge_count: data.edges.len() as u32,
+        wind_dir: wind_dir.normalize_or(Vec3::Z),
+        wind_strength,
+        seed,
+        obstacles,
+    };
+
+    (job, mat_handle)
+}
+
+fn update_ogc_cloth_telemetry(
+    jobs: Query<&OgcClothSimJob>,
+    mut telemetry: ResMut<OgcClothGpuTelemetry>,
+) {
+    let mut active = 0usize;
+    let mut verts = 0usize;
+    let mut edges = 0usize;
+    let mut obs = 0usize;
+    for job in &jobs {
+        active += 1;
+        verts += job.vertex_count as usize;
+        edges += job.edge_count as usize;
+        obs += job.obstacles.len();
+    }
+    telemetry.active_jobs = active;
+    telemetry.total_vertices = verts;
+    telemetry.total_edges = edges;
+    telemetry.total_obstacles = obs;
+}
+
 #[derive(Resource, Default)]
 struct ClothSimClock(f32);
 
@@ -353,8 +1242,46 @@ pub struct ClothSimPlugin;
 
 impl Plugin for ClothSimPlugin {
     fn build(&self, app: &mut App) {
+        bevy::asset::embedded_asset!(app, "inhabited/ogc_garment.wesl");
+        if !app.world().contains_resource::<Assets<ShaderBuffer>>() {
+            app.init_asset::<ShaderBuffer>();
+        }
+        if !app.is_plugin_added::<MaterialPlugin<OgcGarmentMaterial>>() {
+            app.add_plugins(MaterialPlugin::<OgcGarmentMaterial>::default());
+        }
         app.init_resource::<ClothSimClock>()
-            .add_systems(PostUpdate, step_dynamic_cloth);
+            .init_resource::<OgcClothGpuTelemetry>()
+            .allow_ambiguous_resource::<Assets<OgcGarmentMaterial>>()
+            .add_systems(PostUpdate, (step_dynamic_cloth, update_ogc_cloth_telemetry));
+
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app
+                .init_resource::<ExtractedOgcClothFrame>()
+                .init_resource::<PreparedOgcClothFrame>()
+                .add_systems(RenderStartup, init_ogc_cloth_pipelines)
+                .add_systems(ExtractSchedule, extract_ogc_cloth_jobs)
+                .add_systems(
+                    Render,
+                    prepare_ogc_cloth_buffers.in_set(RenderSystems::PrepareResources),
+                )
+                .add_systems(
+                    Render,
+                    reset_ogc_cloth_frame_flag.in_set(RenderSystems::Cleanup),
+                )
+                .add_systems(
+                    Core3d,
+                    dispatch_ogc_cloth_compute
+                        .before(Core3dSystems::Prepass)
+                        .before(Core3dSystems::MainPass),
+                );
+        }
+    }
+}
+
+fn init_ogc_cloth_pipelines(world: &mut World) {
+    if !world.contains_resource::<OgcClothPipelines>() {
+        let pipelines = OgcClothPipelines::from_world(world);
+        world.insert_resource(pipelines);
     }
 }
 
@@ -449,7 +1376,10 @@ mod tests {
         }
 
         let strain = apron.max_edge_strain();
-        assert_eq!(pen_count, 0, "expected 0 body penetrations, got {pen_count}");
+        assert_eq!(
+            pen_count, 0,
+            "expected 0 body penetrations, got {pen_count}"
+        );
         assert!(
             strain < 0.04,
             "expected crisp woven cloth strain < 4%, got {:.2}%",
@@ -460,5 +1390,167 @@ mod tests {
             "expected live cloth motion > 1.5 cm, got {:.4} m",
             max_disp
         );
+    }
+
+    #[test]
+    fn ogc_gpu_structs_and_graph_colored_edges_are_valid() {
+        assert_eq!(size_of::<OgcClothVertex>(), 64);
+        assert_eq!(size_of::<OgcEdgeConstraint>(), 16);
+        assert_eq!(size_of::<OgcCapsuleObstacle>(), 32);
+        assert_eq!(size_of::<OgcSimUniforms>(), 64);
+
+        let mut mesh = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        );
+        mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [-0.2, 1.0, 0.15],
+                [0.2, 1.0, 0.15],
+                [0.2, 0.5, 0.15],
+                [-0.2, 0.5, 0.15],
+            ],
+        );
+        mesh.insert_attribute(
+            Mesh::ATTRIBUTE_COLOR,
+            vec![
+                [0.0, 0.66, 0.5, 0.25],
+                [0.0, 0.66, 0.5, 0.25],
+                [1.0, 0.66, 0.5, 0.25],
+                [1.0, 0.66, 0.5, 0.25],
+            ],
+        );
+        mesh.insert_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]));
+
+        let data = build_ogc_cloth_data_from_mesh(&mesh, 3).expect("cloth mesh data");
+        assert!(data.has_free_cloth);
+        assert_eq!(data.vertices.len(), 4);
+        assert!(!data.edges.is_empty());
+        assert!(!data.color_ranges.is_empty());
+
+        for range in &data.color_ranges {
+            let mut seen = std::collections::HashSet::new();
+            let slice = &data.edges[range.start as usize..(range.start + range.count) as usize];
+            for e in slice {
+                assert!(
+                    seen.insert(e.a),
+                    "vertex {} collided within color batch",
+                    e.a
+                );
+                assert!(
+                    seen.insert(e.b),
+                    "vertex {} collided within color batch",
+                    e.b
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn furn_affordance_sdf_converts_into_ogc_capsule_obstacles() {
+        let sdf = FurnAffordanceSDF::for_kind(
+            worldgen::furnishing::affordance::FurnKind::Chair,
+            [2.0, 0.0, -1.0],
+            1,
+        );
+        let mut obs = default_human_body_capsules(1.0);
+        let before = obs.len();
+        append_furn_affordance_capsules(
+            &sdf,
+            Mat4::from_translation(Vec3::new(1.5, 0.0, -1.0)),
+            &mut obs,
+        );
+        assert!(obs.len() > before);
+        assert!(
+            obs.iter()
+                .all(|o| o.a.iter().all(|v| v.is_finite()) && o.b_radius[3] > 0.0)
+        );
+    }
+
+    #[test]
+    fn ogc_cloth_xpbd_wesl_compiles_cleanly_through_bevy_shader_cache() {
+        use bevy::shader::{Shader, ShaderCache, ShaderCacheSource};
+        let src = include_str!("../../../../assets/shaders/ogc_cloth_xpbd.wesl");
+        let mut cache: ShaderCache<String, ()> =
+            ShaderCache::new((), |_, source, _| match source {
+                ShaderCacheSource::Wgsl(wgsl) => Ok(wgsl),
+                _ => Err(bevy::shader::ShaderCacheError::CreateShaderModule(
+                    "expected wgsl output".into(),
+                )),
+            });
+        let shader = Shader::from_wesl(src, "shaders/ogc_cloth_xpbd.wesl");
+        let id = AssetId::Uuid {
+            uuid: bevy::asset::uuid::Uuid::from_u128(0x06C0_C107_0050),
+        };
+        cache.set_shader(id, shader);
+        let compiled_wgsl = cache
+            .get(0, id, &[])
+            .expect("ogc_cloth_xpbd.wesl must compile with zero WESL errors");
+        assert!(compiled_wgsl.contains("verlet_predict"));
+        assert!(compiled_wgsl.contains("xpbd_solve_edges"));
+        assert!(compiled_wgsl.contains("ogc_capsule_project"));
+        assert!(compiled_wgsl.contains("cloth_meta"));
+    }
+
+    #[test]
+    fn ogc_dynamic_uniform_slots_keep_256b_alignment_and_distinct_color_spans() {
+        let ranges = vec![
+            OgcEdgeColorRange {
+                start: 0,
+                count: 64,
+            },
+            OgcEdgeColorRange {
+                start: 64,
+                count: 32,
+            },
+            OgcEdgeColorRange {
+                start: 96,
+                count: 16,
+            },
+        ];
+        let (bytes, offsets) = pack_ogc_dynamic_uniform_slots(
+            1.0 / 60.0,
+            2.5,
+            128,
+            112,
+            12,
+            Vec3::X,
+            3.0,
+            7,
+            &ranges,
+            256,
+        );
+        assert_eq!(offsets, vec![256, 512, 768]);
+        assert_eq!(bytes.len(), 1024);
+        for (i, &off) in offsets.iter().enumerate() {
+            assert_eq!(off % 256, 0);
+            let start = u32::from_le_bytes(
+                bytes[off as usize + 48..off as usize + 52]
+                    .try_into()
+                    .expect("4B start"),
+            );
+            let count = u32::from_le_bytes(
+                bytes[off as usize + 52..off as usize + 56]
+                    .try_into()
+                    .expect("4B count"),
+            );
+            assert_eq!(start, ranges[i].start);
+            assert_eq!(count, ranges[i].count);
+        }
+    }
+
+    #[test]
+    fn live_body_capsules_track_animated_joint_positions_with_fallback() {
+        let obs = build_live_body_capsules_from_bones(1.0, |name| match name {
+            "L_Thigh" => Some(Vec3::new(-0.10, 0.88, 0.05)),
+            "L_Shin" => Some(Vec3::new(-0.10, 0.45, 0.42)),
+            "L_Foot" => Some(Vec3::new(-0.10, 0.06, 0.42)),
+            _ => None,
+        });
+        assert_eq!(obs.len(), 10);
+        // L_Thigh->L_Shin segment reflects forward seated knee bend at z = 0.42!
+        assert!((obs[2].b_radius[2] - 0.42).abs() < 1e-5);
+        assert!((obs[3].a[2] - 0.42).abs() < 1e-5);
     }
 }

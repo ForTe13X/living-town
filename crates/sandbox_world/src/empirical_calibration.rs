@@ -450,7 +450,8 @@ impl EmpiricalSurveyPriors {
 
         // Zero-inflated right-skewed log-normal caffeine consumption matching NHANES 85% / 168 mg.
         let u_caff = standard_normal_cdf(z_corr[6]);
-        let abstainer_cutoff = (1.0 - self.nhanes_ipip_priors.caffeine_consumers_pct).clamp(0.05, 0.5);
+        let abstainer_cutoff =
+            (1.0 - self.nhanes_ipip_priors.caffeine_consumers_pct).clamp(0.05, 0.5);
         let habitual_caffeine_mg = if u_caff < abstainer_cutoff {
             0.0
         } else {
@@ -491,11 +492,14 @@ impl EmpiricalSurveyPriors {
         wd_raw[0] = 0.55 * wd_raw[0] + 0.45 * sleep_need_hours;
         we_raw[0] = 0.55 * we_raw[0] + 0.45 * (sleep_need_hours + 0.85);
 
-        let weekday_budget = AtusDayBudget::from_array(project_bounded_simplex(wd_raw, 24.0, lo, hi));
-        let weekend_budget = AtusDayBudget::from_array(project_bounded_simplex(we_raw, 24.0, lo, hi));
+        let weekday_budget =
+            AtusDayBudget::from_array(project_bounded_simplex(wd_raw, 24.0, lo, hi));
+        let weekend_budget =
+            AtusDayBudget::from_array(project_bounded_simplex(we_raw, 24.0, lo, hi));
 
         // CEX/FoodAPS income & housing conditioned on quintile + urbanicity.
-        let q = &self.cex_foodaps_by_quintile[income_quintile.min(self.cex_foodaps_by_quintile.len() - 1)];
+        let q = &self.cex_foodaps_by_quintile
+            [income_quintile.min(self.cex_foodaps_by_quintile.len() - 1)];
         let (urb_inc_mult, urb_house_delta, urb_away_delta) = match urbanicity {
             UrbanicityTier::MetroCore => (1.08_f32, 0.03_f32, 0.055_f32),
             UrbanicityTier::Suburban => (1.05, 0.0, 0.005),
@@ -571,7 +575,10 @@ mod tests {
         let (h1, a1) = priors.weekly_food_budget_cents(0);
         let (h5, a5) = priors.weekly_food_budget_cents(4);
         assert!(h1 > 0 && a1 > 0);
-        assert!(a5 > a1 * 4, "Q5 weekly dining-out ({a5}) should greatly exceed Q1 ({a1})");
+        assert!(
+            a5 > a1 * 4,
+            "Q5 weekly dining-out ({a5}) should greatly exceed Q1 ({a1})"
+        );
         assert!(h5 > h1);
 
         // Sample 1000 deterministic Illinois households and verify full 1..=5 size coverage
@@ -622,19 +629,37 @@ mod tests {
         }
 
         // Exact individual 24.000 h conservation across all 4,000 residents!
-        assert!(max_24h_err < 1e-4, "max 24h simplex violation={max_24h_err}");
+        assert!(
+            max_24h_err < 1e-4,
+            "max 24h simplex violation={max_24h_err}"
+        );
         // Copula correlation fidelity on key IPIP-NEO pairs
         let r_cn = pearson_r(&c_v, &n_v);
         let r_eo = pearson_r(&e_v, &o_v);
         let r_ac = pearson_r(&a_v, &c_v);
-        assert!(r_cn < -0.24, "Expected negative r(C,N) ~ -0.34, got {r_cn:.3}");
-        assert!(r_eo > 0.14, "Expected positive r(E,O) ~ +0.24, got {r_eo:.3}");
-        assert!(r_ac > 0.17, "Expected positive r(A,C) ~ +0.27, got {r_ac:.3}");
+        assert!(
+            r_cn < -0.24,
+            "Expected negative r(C,N) ~ -0.34, got {r_cn:.3}"
+        );
+        assert!(
+            r_eo > 0.14,
+            "Expected positive r(E,O) ~ +0.24, got {r_eo:.3}"
+        );
+        assert!(
+            r_ac > 0.17,
+            "Expected positive r(A,C) ~ +0.27, got {r_ac:.3}"
+        );
         // Zero-inflated NHANES caffeine distribution
         let abst_pct = abstainers as f32 / n as f32;
         let cons_mean = caff_sum / caff_consumers.max(1) as f32;
-        assert!((0.10..=0.22).contains(&abst_pct), "abstainer share={abst_pct:.3}");
-        assert!((130.0..=210.0).contains(&cons_mean), "consumer mean mg={cons_mean:.1}");
+        assert!(
+            (0.10..=0.22).contains(&abst_pct),
+            "abstainer share={abst_pct:.3}"
+        );
+        assert!(
+            (130.0..=210.0).contains(&cons_mean),
+            "consumer mean mg={cons_mean:.1}"
+        );
         // Full 5D urbanicity & employment coverage
         assert!(emp_counts.iter().all(|&c| c > 700));
         assert!(urb_counts.iter().all(|&c| c > 600));

@@ -124,8 +124,8 @@ fn shannon_bits(counts: &[usize]) -> f32 {
 /// Pure scoring & gating kernel for `CP-1`..`CP-8` (verified by negative car-sprawl failure test!).
 pub fn score_city_planner_telemetry(t: CityPlannerTelemetry) -> CityPlannerCriticReport {
     // CP-1: Alonso-Muth-Mills Bid-Rent & Duany Transect T1-T6 Height Parity
-    let bid_monotonic = t.bid_rent_cbd > t.bid_rent_suburb + 0.15
-        && t.bid_rent_suburb > t.bid_rent_rural + 0.08;
+    let bid_monotonic =
+        t.bid_rent_cbd > t.bid_rent_suburb + 0.15 && t.bid_rent_suburb > t.bid_rent_rural + 0.08;
     let cp1_pass = bid_monotonic
         && t.p7_city_checkup_passed
         && t.metro_storey_max >= 4
@@ -136,7 +136,7 @@ pub fn score_city_planner_telemetry(t: CityPlannerTelemetry) -> CityPlannerCriti
         + (f32::from(t.metro_storey_max).clamp(1.0, 8.0) / 8.0) * 18.0
         + (t.metro_storey_std.clamp(0.0, 1.8) / 1.8) * 14.0
         + if t.party_faces_culled > 0 { 10.0 } else { 0.0 })
-        .clamp(0.0, 100.0);
+    .clamp(0.0, 100.0);
 
     // CP-2: Jane Jacobs / Geoff Boeing Street Orientation Entropy & Frontage
     // Boeing (2019) bounded urban networks average >= 2.05 degree (pure tree sprawl < 1.85).
@@ -162,8 +162,12 @@ pub fn score_city_planner_telemetry(t: CityPlannerTelemetry) -> CityPlannerCriti
         + if t.central_parks >= 1 { 18.0 } else { 0.0 }
         + if t.civic_squares >= 1 { 16.0 } else { 0.0 }
         + (t.embedded_venue_slots.min(6) as f32 / 6.0) * 14.0
-        + if t.rue_de_seine_tod_complete { 18.0 } else { 0.0 })
-        .clamp(0.0, 100.0);
+        + if t.rue_de_seine_tod_complete {
+            18.0
+        } else {
+            0.0
+        })
+    .clamp(0.0, 100.0);
 
     // CP-4: Mixed Land-Use, Space Syntax & Multi-Center Fabric
     let mixed_res_ok = (0.20..=0.88).contains(&t.residential_core_share);
@@ -182,13 +186,17 @@ pub fn score_city_planner_telemetry(t: CityPlannerTelemetry) -> CityPlannerCriti
         && t.megaregion_spatial_violations == 0;
     let cp5_score = (if zipf_ok { 28.0 } else { 6.0 }
         + (t.gravity_chord_links.min(24) as f32 / 24.0) * 20.0
-        + if t.small_town_tier7_zero_crowding { 24.0 } else { 0.0 }
+        + if t.small_town_tier7_zero_crowding {
+            24.0
+        } else {
+            0.0
+        }
         + if t.megaregion_spatial_violations == 0 {
             28.0
         } else {
             (18.0 - t.megaregion_spatial_violations as f32 * 9.0).max(0.0)
         })
-        .clamp(0.0, 100.0);
+    .clamp(0.0, 100.0);
 
     // CP-6: Active Mobility, Freight Filtering & Life-Safety Egress
     let cp6_pass = t.bike_lane_share >= 0.05
@@ -197,16 +205,28 @@ pub fn score_city_planner_telemetry(t: CityPlannerTelemetry) -> CityPlannerCriti
         && t.sgsa_stadium_evac_min <= 8.0;
     let cp6_score = ((t.bike_lane_share.clamp(0.0, 0.35) / 0.35) * 24.0
         + (t.freight_filtered_share.clamp(0.0, 0.85) / 0.85) * 24.0
-        + if t.nfpa130_metro_evac_min <= 4.0 { 26.0 } else { 5.0 }
-        + if t.sgsa_stadium_evac_min <= 8.0 { 26.0 } else { 5.0 })
-        .clamp(0.0, 100.0);
+        + if t.nfpa130_metro_evac_min <= 4.0 {
+            26.0
+        } else {
+            5.0
+        }
+        + if t.sgsa_stadium_evac_min <= 8.0 {
+            26.0
+        } else {
+            5.0
+        })
+    .clamp(0.0, 100.0);
 
     // CP-7: Ecological Green-Blue Infrastructure, Littoral Setbacks & Adaptive Reuse
     let cp7_pass = t.central_parks >= 1
         && t.alpine_littoral_setback_ok
         && (t.waterfront_capped_buildings > 0 || t.adaptive_reuse_or_brownfield > 0);
     let cp7_score = (if t.central_parks >= 1 { 32.0 } else { 0.0 }
-        + if t.alpine_littoral_setback_ok { 34.0 } else { 0.0 }
+        + if t.alpine_littoral_setback_ok {
+            34.0
+        } else {
+            0.0
+        }
         + (t.waterfront_capped_buildings.min(8) as f32 / 8.0) * 16.0
         + (t.adaptive_reuse_or_brownfield.min(6) as f32 / 6.0) * 18.0)
         .clamp(0.0, 100.0);
@@ -227,7 +247,11 @@ pub fn score_city_planner_telemetry(t: CityPlannerTelemetry) -> CityPlannerCriti
         && t.multi_tier_frontage_pct >= 98.0;
     let cp9_score = ((t.settlement_tiers_verified.min(4) as f32 / 4.0) * 28.0
         + ((0.65 - t.max_tier_boeing_phi).clamp(0.0, 0.55) / 0.55) * 26.0
-        + if t.tier_hierarchy_monotonic { 24.0 } else { 0.0 }
+        + if t.tier_hierarchy_monotonic {
+            24.0
+        } else {
+            0.0
+        }
         + (t.multi_tier_frontage_pct.clamp(0.0, 100.0) / 100.0) * 22.0)
         .clamp(0.0, 100.0);
 
@@ -527,7 +551,11 @@ pub fn run_city_planner_critic(seed: u64) -> CityPlannerCriticReport {
             let tp = NonGridTownPlan::build_planned(seed, &atlas, s, &[], true);
             tier_counts[ti + 1] = tp.buildings.len();
             max_tier_phi = max_tier_phi.max(tp.metrics.boeing_phi as f32);
-            for p in tp.parcels.iter().filter(|p| p.use_kind != ParcelUse::PocketPark) {
+            for p in tp
+                .parcels
+                .iter()
+                .filter(|p| p.use_kind != ParcelUse::PocketPark)
+            {
                 tier_frontage_tot += 1;
                 if p.frontage_m >= 6.0 && p.area_m2 > 0.0 {
                     tier_frontage_ok += 1;
@@ -579,7 +607,8 @@ pub fn run_city_planner_critic(seed: u64) -> CityPlannerCriticReport {
         nfpa130_metro_evac_min: metro_evac.clearance_minutes,
         sgsa_stadium_evac_min: stad_evac.clearance_minutes,
         waterfront_capped_buildings: checkup.waterfront_capped_buildings,
-        adaptive_reuse_or_brownfield: checkup.adaptive_reuse_buildings + checkup.reclaimed_brownfields,
+        adaptive_reuse_or_brownfield: checkup.adaptive_reuse_buildings
+            + checkup.reclaimed_brownfields,
         alpine_littoral_setback_ok: pilgrimage.lake_limnology_ok,
         distinct_typologies: typo_counts.len(),
         typology_entropy_bits,
@@ -606,7 +635,11 @@ mod tests {
                 "seed={seed} failed City Planner Critic: {rep:#?}"
             );
             assert_eq!(rep.passed_count, 9);
-            assert!(rep.mean_score >= 82.0, "seed={seed} mean={:.1}", rep.mean_score);
+            assert!(
+                rep.mean_score >= 82.0,
+                "seed={seed} mean={:.1}",
+                rep.mean_score
+            );
         }
     }
 

@@ -77,8 +77,7 @@ impl ItemSkuId {
     /// Full 64-family combinatorial address space (`64 * 32 * 32 * 8 * 16 * 8 = 67,108,864`).
     pub const TOTAL_ADDRESSABLE_SKUS: u64 = 64 * 32 * 32 * 8 * 16 * 8;
     /// Non-aliasing canonical SKUs backed by explicit entries in `HS_FAMILIES`.
-    pub const CANONICAL_ADDRESSABLE_SKUS: u64 =
-        (HS_FAMILIES.len() as u64) * 32 * 32 * 8 * 16 * 8;
+    pub const CANONICAL_ADDRESSABLE_SKUS: u64 = (HS_FAMILIES.len() as u64) * 32 * 32 * 8 * 16 * 8;
 
     /// Pack 6 orthogonal real-world item dimensions into a deterministic `ItemSkuId`.
     pub const fn pack(
@@ -541,25 +540,63 @@ pub const HS_FAMILIES: &[HsCommodityFamily] = &[
 ];
 
 const VARIETAL_LABELS: [&str; 16] = [
-    "Heritage", "Reserve", "Organic", "Dry-Aged", "Heirloom", "Single-Origin", "Smoked", "Artisan",
-    "Alpine", "Wild-Foraged", "Cold-Pressed", "Hand-Forged", "Kiln-Cured", "Small-Batch", "Prime", "Estate",
+    "Heritage",
+    "Reserve",
+    "Organic",
+    "Dry-Aged",
+    "Heirloom",
+    "Single-Origin",
+    "Smoked",
+    "Artisan",
+    "Alpine",
+    "Wild-Foraged",
+    "Cold-Pressed",
+    "Hand-Forged",
+    "Kiln-Cured",
+    "Small-Batch",
+    "Prime",
+    "Estate",
 ];
 
 const TERROIR_LABELS: [&str; 16] = [
-    "Illinois Heartland", "Cordillera Alpine", "Lakefront Valley", "Prairie Creek",
-    "Islay Coast", "Piedmont Hills", "Cote d'Or", "Yirgacheffe Highland",
-    "Sicily Etna", "Hokkaido North", "Kyoto Uji", "Kentucky Bluegrass",
-    "Oaxaca Sierra", "Brittany Coast", "Black Forest", "Pacific Northwest",
+    "Illinois Heartland",
+    "Cordillera Alpine",
+    "Lakefront Valley",
+    "Prairie Creek",
+    "Islay Coast",
+    "Piedmont Hills",
+    "Cote d'Or",
+    "Yirgacheffe Highland",
+    "Sicily Etna",
+    "Hokkaido North",
+    "Kyoto Uji",
+    "Kentucky Bluegrass",
+    "Oaxaca Sierra",
+    "Brittany Coast",
+    "Black Forest",
+    "Pacific Northwest",
 ];
 
 const CRAFT_LABELS: [&str; 8] = [
-    "Bulk Commodity", "Standard Grade", "Choice Select", "House Craft",
-    "Artisan Reserve", "Chef's Selection", "Grand Cru", "Bespoke Masterwork",
+    "Bulk Commodity",
+    "Standard Grade",
+    "Choice Select",
+    "House Craft",
+    "Artisan Reserve",
+    "Chef's Selection",
+    "Grand Cru",
+    "Bespoke Masterwork",
 ];
 
 const PACK_LABELS: [&str; 8] = [
-    "Single Unit", "250g Tin", "750ml Bottle", "Half-Dozen Box",
-    "Family Pack", "Kitchen 6th-Pan Case", "Wholesale Crate", "Cold-Chain Pallet",
+    "Single Unit",
+    "250g Tin",
+    "750ml Bottle",
+    "Half-Dozen Box",
+    "Family Pack",
+    "Kitchen 6th-Pan Case",
+    "Wholesale Crate",
+    "Cold-Chain Pallet",
 ];
 
 /// Procedural O(1) decoded specification for any of the 67,108,864 unique `ItemSkuId`s.
@@ -739,7 +776,11 @@ mod tests {
 
         let mut hs_set = BTreeSet::new();
         for f in HS_FAMILIES {
-            assert!(hs_set.insert(f.hs_code_6), "duplicate HS code {}", f.hs_code_6);
+            assert!(
+                hs_set.insert(f.hs_code_6),
+                "duplicate HS code {}",
+                f.hs_code_6
+            );
         }
         for bom in REGIONAL_BOM_RECIPES {
             assert!((bom.output_family as usize) < HS_FAMILIES.len());

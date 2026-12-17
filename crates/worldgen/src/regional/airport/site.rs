@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use crate::{
     Point, Terrain,
-    region::{LandUse, RegionAtlas, Settlement, SettlementKind},
+    region::{RegionAtlas, Settlement, SettlementKind},
 };
 
 use super::{
@@ -51,7 +51,7 @@ pub(super) fn fit(world: &RegionalWorld) -> Vec<AirportTerminal> {
             })
             .collect();
         let mut terminal = None;
-        for batch in eligible.chunks(32) {
+        for batch in eligible.chunks(128) {
             terminal = batch.par_iter().find_map_first(|frontage| {
                 let fit = SiteFit::at(world, *frontage, tier)?;
                 if accepted
@@ -100,6 +100,7 @@ fn closest(point: Point, cities: &Centres) -> Option<(i32, u32)> {
 }
 
 fn frontages(atlas: &RegionAtlas) -> Vec<Frontage> {
+    use rayon::prelude::*;
     let mut cities = Centres::new();
     for &site in atlas
         .settlements()
@@ -108,26 +109,32 @@ fn frontages(atlas: &RegionAtlas) -> Vec<Frontage> {
     {
         cities.entry(bin(site.center)).or_default().push(site);
     }
-    let mut result = Vec::new();
-    for edge in atlas.county_segments() {
-        let dx = edge.to.x - edge.from.x;
-        let dy = edge.to.y - edge.from.y;
-        let across = if dx.abs() >= dy.abs() { [0, 1] } else { [1, 0] };
-        for quarter in [2, 1, 3] {
-            let county = Point::new(
-                edge.from.x + dx * quarter / 4,
-                edge.from.y + dy * quarter / 4,
-            );
-            if let Some((gap, municipality)) = closest(county, &cities) {
-                result.extend([across, across.map(|axis| -axis)].map(|inward| Frontage {
-                    county,
-                    inward,
-                    municipality,
-                    gap,
-                }));
+    let edges: Vec<_> = atlas.county_segments().collect();
+    let per_edge: Vec<Vec<Frontage>> = edges
+        .into_par_iter()
+        .map(|edge| {
+            let mut local = Vec::new();
+            let dx = edge.to.x - edge.from.x;
+            let dy = edge.to.y - edge.from.y;
+            let across = if dx.abs() >= dy.abs() { [0, 1] } else { [1, 0] };
+            for quarter in [2, 1, 3] {
+                let county = Point::new(
+                    edge.from.x + dx * quarter / 4,
+                    edge.from.y + dy * quarter / 4,
+                );
+                if let Some((gap, municipality)) = closest(county, &cities) {
+                    local.extend([across, across.map(|axis| -axis)].map(|inward| Frontage {
+                        county,
+                        inward,
+                        municipality,
+                        gap,
+                    }));
+                }
             }
-        }
-    }
+            local
+        })
+        .collect();
+    let mut result: Vec<Frontage> = per_edge.into_iter().flatten().collect();
     result.sort_unstable_by_key(|site| (site.gap, site.county, site.inward, site.municipality));
     result.dedup_by_key(|site| (site.county, site.inward));
     result
@@ -190,13 +197,25 @@ impl SiteFit {
             end: frame.at(length / 2 - 1, runway_axis),
             width_metres: width,
         };
-        // Reject wet or occupied candidates before walking all reserved cells at metre resolution.
+        // Reject wet, occupied, or over-relief candidates before walking all reserved cells at metre resolution.
+        let mut coarse_field = (u16::MAX, 0u16);
+        let mut coarse_runway = (u16::MAX, 0u16);
         for x in (reserve.0..=reserve.1).step_by(24).chain([reserve.1]) {
+            let in_runway_x = (-length / 2..length / 2).contains(&x);
             for z in (RESERVED_DEPTH.0..=reserved_depth_hi)
                 .step_by(24)
                 .chain([reserved_depth_hi])
             {
-                pasture(world.atlas(), frame.at(x, z))?;
+                let h = pasture(world.atlas(), frame.at(x, z))?;
+                coarse_field = (coarse_field.0.min(h), coarse_field.1.max(h));
+                if in_runway_x && (strip.0..=strip.1).contains(&z) {
+                    coarse_runway = (coarse_runway.0.min(h), coarse_runway.1.max(h));
+                }
+                if coarse_field.1 - coarse_field.0 > AIRFIELD_RELIEF
+                    || coarse_runway.1.saturating_sub(coarse_runway.0) > RUNWAY_RELIEF
+                {
+                    return None;
+                }
             }
         }
         let half = tier.half_width_for(real_buildings);
@@ -317,13 +336,7 @@ impl SiteFit {
 }
 
 fn pasture(atlas: &RegionAtlas, point: Point) -> Option<u16> {
-    let ground = atlas.sample(point)?;
-    (ground.road.is_none()
-        && ground.settlement.is_none()
-        && matches!(ground.land_use, LandUse::Cropland | LandUse::Pasture)
-        && atlas.is_dry_ground(point)
-        && !atlas.county_road(point))
-    .then_some(ground.elevation_m)
+    atlas.sample_pasture_elevation(point)
 }
 
 fn unobstructed(world: &RegionalWorld, point: Point) -> bool {
@@ -360,25 +373,82 @@ fn clear_field(
     depth_hi: i32,
 ) -> bool {
     use rayon::prelude::*;
-    let mut field = (u16::MAX, 0u16);
-    let mut runway = (u16::MAX, 0u16);
-    for x in across.0..=across.1 {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Quick 8 m stride pre-filter on both relief and obstruction (strict subset of full grid -> 100% bit-exact).
+    let mut mid_field = (u16::MAX, 0u16);
+    let mut mid_runway = (u16::MAX, 0u16);
+    for x in (across.0..=across.1).step_by(8) {
         let in_runway_x = (-length / 2..length / 2).contains(&x);
-        for z in RESERVED_DEPTH.0..=depth_hi {
+        for z in (RESERVED_DEPTH.0..=depth_hi).step_by(8) {
             let point = frame.at(x, z);
             let Some(height) = pasture(world.atlas(), point) else {
                 return false;
             };
-            field = (field.0.min(height), field.1.max(height));
+            mid_field = (mid_field.0.min(height), mid_field.1.max(height));
             if in_runway_x && (strip.0..=strip.1).contains(&z) {
-                runway = (runway.0.min(height), runway.1.max(height));
+                mid_runway = (mid_runway.0.min(height), mid_runway.1.max(height));
             }
-            if field.1 - field.0 > AIRFIELD_RELIEF
-                || runway.1.saturating_sub(runway.0) > RUNWAY_RELIEF
+            if mid_field.1 - mid_field.0 > AIRFIELD_RELIEF
+                || mid_runway.1.saturating_sub(mid_runway.0) > RUNWAY_RELIEF
+                || !unobstructed(world, point)
             {
                 return false;
             }
         }
+    }
+
+    let cancelled = AtomicBool::new(false);
+    let ranges: Option<((u16, u16), (u16, u16))> = (across.0..=across.1)
+        .into_par_iter()
+        .map(|x| {
+            if cancelled.load(Ordering::Relaxed) {
+                return None;
+            }
+            let in_runway_x = (-length / 2..length / 2).contains(&x);
+            let mut field = (u16::MAX, 0u16);
+            let mut runway = (u16::MAX, 0u16);
+            for z in RESERVED_DEPTH.0..=depth_hi {
+                let point = frame.at(x, z);
+                let Some(height) = pasture(world.atlas(), point) else {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return None;
+                };
+                field = (field.0.min(height), field.1.max(height));
+                if in_runway_x && (strip.0..=strip.1).contains(&z) {
+                    runway = (runway.0.min(height), runway.1.max(height));
+                }
+                if field.1 - field.0 > AIRFIELD_RELIEF
+                    || runway.1.saturating_sub(runway.0) > RUNWAY_RELIEF
+                {
+                    cancelled.store(true, Ordering::Relaxed);
+                    return None;
+                }
+            }
+            Some((field, runway))
+        })
+        .try_reduce(
+            || ((u16::MAX, 0u16), (u16::MAX, 0u16)),
+            |(f1, r1), (f2, r2)| {
+                let f = (f1.0.min(f2.0), f1.1.max(f2.1));
+                let r = (r1.0.min(r2.0), r1.1.max(r2.1));
+                if f.1.saturating_sub(f.0) > AIRFIELD_RELIEF
+                    || r.1.saturating_sub(r.0) > RUNWAY_RELIEF
+                {
+                    cancelled.store(true, Ordering::Relaxed);
+                    None
+                } else {
+                    Some((f, r))
+                }
+            },
+        );
+    let Some((field, runway)) = ranges else {
+        return false;
+    };
+    if field.1.saturating_sub(field.0) > AIRFIELD_RELIEF
+        || runway.1.saturating_sub(runway.0) > RUNWAY_RELIEF
+    {
+        return false;
     }
     (across.0..=across.1)
         .into_par_iter()

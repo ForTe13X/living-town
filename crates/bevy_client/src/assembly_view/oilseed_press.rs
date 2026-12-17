@@ -68,7 +68,8 @@ pub(super) fn tile(
                         Vec3::new(0.06, 0.005, 0.98),
                         frame.rotation,
                         colour,
-                     Surface::Siding,);
+                        Surface::Siding,
+                    );
                 }
             }
         }
@@ -307,7 +308,8 @@ impl WallFace {
             Vec3::new(1., 0.052, 0.050),
             rotation,
             frame,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         if !window {
             return;
         }
@@ -317,7 +319,8 @@ impl WallFace {
                 Vec3::new(0.036, 1.07, 0.054),
                 rotation,
                 frame,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
         }
         for (height, depth) in [(1.77, 0.13), (2.30, 0.041), (2.82, 0.058)] {
             mesh.surface_oriented_box(
@@ -325,7 +328,8 @@ impl WallFace {
                 Vec3::new(0.80, 0.043, depth),
                 rotation,
                 frame,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
         }
     }
 
@@ -347,21 +351,24 @@ impl WallFace {
                 Vec3::new(0.084, tall, 0.18),
                 turn,
                 dark,
-             Surface::Siding,);
+                Surface::Siding,
+            );
         }
         mesh.surface_oriented_box(
             self.at(0., 0.011) - self.normal * 0.14,
             Vec3::new(0.84, 0.022, 0.36),
             turn,
             dark,
-         Surface::Siding,);
+            Surface::Siding,
+        );
         if !cutaway {
             mesh.surface_oriented_box(
                 self.at(0., ENTRY_HEAD - 0.08) - self.normal * 0.09,
                 Vec3::new(0.84, 0.16, 0.18),
                 turn,
                 dark,
-             Surface::Siding,);
+                Surface::Siding,
+            );
         }
         let hinge = self.base + self.normal * 0.44 - turn * Vec3::X * 0.405;
         let leaf = turn * Quat::from_rotation_y(if open { FRAC_PI_2 } else { 0. });
@@ -371,7 +378,8 @@ impl WallFace {
             Vec3::new(0.81, h, 0.057),
             leaf,
             steel,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         if !cutaway {
             for z in [-1., 1.] {
                 mesh.surface_oriented_box(
@@ -379,13 +387,15 @@ impl WallFace {
                     Vec3::new(0.096, 0.038, 0.047),
                     leaf,
                     dark,
-                 Surface::Siding,);
+                    Surface::Siding,
+                );
                 mesh.surface_oriented_box(
                     hinge + leaf * Vec3::new(0.405, 0.17, z * 0.031),
                     Vec3::new(0.746, 0.20, 0.011),
                     leaf,
                     color([0.63, 0.64, 0.56], 1.),
-                 Surface::Siding,);
+                    Surface::Siding,
+                );
             }
         }
     }
@@ -474,13 +484,19 @@ pub(super) fn attach(
                 },
                 1.,
             );
-            cut.surface_box(base + Vec3::Y * (h * 0.5), Vec3::new(1., h, 1.), wall, Surface::UpperLimewash);
+            cut.surface_box(
+                base + Vec3::Y * (h * 0.5),
+                Vec3::new(1., h, 1.),
+                wall,
+                Surface::UpperLimewash,
+            );
             if !exterior {
                 cut.surface_box(
                     base + Vec3::Y * (h - 0.06),
                     Vec3::new(1.005, 0.11, 1.005),
                     color([0.35, 0.43, 0.37], 1.),
-                 Surface::Siding,);
+                    Surface::Siding,
+                );
             }
         }
     }

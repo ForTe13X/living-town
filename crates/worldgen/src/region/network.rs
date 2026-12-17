@@ -195,8 +195,9 @@ pub(super) fn roads(seed: u64, settlements: &[Settlement], lakes: &[Lake]) -> Ve
 
 /// P3.5 least-cost slope/water A* trunk routing over a precomputed 1.5km DEM & water grid.
 pub(super) fn roads_v2(atlas: &RegionAtlas, settlements: &[Settlement]) -> Vec<RoadLink> {
+    use rayon::prelude::*;
     let (grid_h, grid_water) = atlas.astar_cell_cost_grid();
-    let mut links = Vec::new();
+    let mut link_pairs = Vec::new();
     let mut existing_pairs = BTreeSet::new();
     for (index, &site) in settlements.iter().enumerate().skip(1) {
         let &parent = settlements[..index]
@@ -208,7 +209,7 @@ pub(super) fn roads_v2(atlas: &RegionAtlas, settlements: &[Settlement]) -> Vec<R
                 )
             })
             .expect("the network has an earlier site");
-        links.push(align_astar(atlas.seed, &grid_h, &grid_water, site, parent));
+        link_pairs.push((site, parent));
         existing_pairs.insert(pair(site, parent));
     }
 
@@ -222,16 +223,14 @@ pub(super) fn roads_v2(atlas: &RegionAtlas, settlements: &[Settlement]) -> Vec<R
             .filter(|site| site.id != hub.id && !existing_pairs.contains(&pair(hub, *site)))
             .min_by_key(|site| (distance_squared(hub.center, site.center), site.id));
         if let Some(alternative) = alternative {
-            links.push(align_astar(
-                atlas.seed,
-                &grid_h,
-                &grid_water,
-                hub,
-                alternative,
-            ));
+            link_pairs.push((hub, alternative));
             existing_pairs.insert(pair(hub, alternative));
         }
     }
+    let mut links: Vec<RoadLink> = link_pairs
+        .into_par_iter()
+        .map(|(a, b)| align_astar(atlas.seed, &grid_h, &grid_water, a, b))
+        .collect();
     for link in &mut links {
         for lake in &atlas.lakes {
             lake.constrain_road(&mut link.points);

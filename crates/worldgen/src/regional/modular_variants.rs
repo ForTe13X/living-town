@@ -1523,10 +1523,22 @@ fn build_variant_site(
     // Keep arrival centered inside the unobstructed entrance aisle (2-3 m inward from true door).
     let inset = if is_open_air { 2 } else { 3 };
     let spawn_point = match facing {
-        0 => Point::new(door.x.clamp(min.x + 1, max.x - 2), (max.y - inset).max(min.y + 1)),
-        1 => Point::new((min.x + inset).min(max.x - 2), door.y.clamp(min.y + 1, max.y - 2)),
-        2 => Point::new(door.x.clamp(min.x + 1, max.x - 2), (min.y + inset).min(max.y - 2)),
-        _ => Point::new((max.x - inset).max(min.x + 1), door.y.clamp(min.y + 1, max.y - 2)),
+        0 => Point::new(
+            door.x.clamp(min.x + 1, max.x - 2),
+            (max.y - inset).max(min.y + 1),
+        ),
+        1 => Point::new(
+            (min.x + inset).min(max.x - 2),
+            door.y.clamp(min.y + 1, max.y - 2),
+        ),
+        2 => Point::new(
+            door.x.clamp(min.x + 1, max.x - 2),
+            (min.y + inset).min(max.y - 2),
+        ),
+        _ => Point::new(
+            (max.x - inset).max(min.x + 1),
+            door.y.clamp(min.y + 1, max.y - 2),
+        ),
     };
     let mut tiles = Vec::with_capacity((w * d) as usize);
     let mut room_tiles = Vec::with_capacity((w * d) as usize);
@@ -1986,7 +1998,11 @@ mod tests {
             .join("../../assets/worldgen/extension_packs_v28");
         let reg = VariantRegistry::load_with_extension_dirs(&[pack_root.as_path()])
             .expect("world_gastronomy_v28 pack must deserialize and validate cleanly");
-        assert!(reg.packs().iter().any(|p| p.pack_id == "world.gastronomy_culture_v28"));
+        assert!(
+            reg.packs()
+                .iter()
+                .any(|p| p.pack_id == "world.gastronomy_culture_v28")
+        );
         for tid in [
             "cafe.micro_roastery",
             "nightlife.vinyl_listening_lounge",

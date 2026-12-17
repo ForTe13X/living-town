@@ -15,6 +15,7 @@ fn decode_one_second_at_both_native_frame_rates() {
         let path = scratch.join(format!("survival-lab-movie-{stamp}-{fps}.mp4"));
         let clock = path.with_extension("json");
         let (mut movie, output) = MovieCapture::start(&path, 16, 16, true, rate).unwrap();
+        movie.has_live_frame = true;
         let sound = Sound::new(Cue::Open, None);
         let onset_slot = u64::from(fps / 3);
         let slots: Vec<_> = (0..u64::from(fps)).collect();
@@ -84,11 +85,46 @@ fn decode_one_second_at_both_native_frame_rates() {
             .collect();
         assert_eq!(values.len(), fps as usize);
         assert!(values.windows(2).all(|pair| pair[0] < pair[1]));
-        let audio = decode(&["-map", "0:a:0", "-f", "s16le"]);
-        let mut expected = vec![0i16; RATE as usize];
+        let mut audio_probe_cmd = Command::new("ffprobe");
+        audio_probe_cmd
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "a:0",
+                "-show_entries",
+                "stream=sample_rate,channels,channel_layout",
+                "-of",
+                "json",
+            ])
+            .arg(&path);
+        let (ap_status, ap_stdout, ap_stderr) =
+            ProcessGuard::run_capture("ffprobe", &mut audio_probe_cmd, Duration::from_secs(30))
+                .unwrap();
+        assert!(
+            ap_status.success(),
+            "ffprobe audio failed ({ap_status}): {}",
+            String::from_utf8_lossy(&ap_stderr)
+        );
+        let a_streams: serde_json::Value = serde_json::from_slice(&ap_stdout).unwrap();
+        let a_stream = &a_streams["streams"][0];
+        assert_eq!(a_stream["sample_rate"], "48000");
+        assert_eq!(a_stream["channels"], 2);
+        assert_eq!(a_stream["channel_layout"], "stereo");
+
+        let audio = decode(&["-map", "0:a:0", "-f", "s16le", "-ac", "2", "-ar", "48000"]);
+        let ceiling = 10_f32.powf(-0.6 / 20.0);
+        let mut expected = vec![0i16; RATE as usize * 2];
         let waveform = sound.samples();
         let onset = RATE as usize / 3;
-        expected[onset..onset + waveform.len()].copy_from_slice(waveform);
+        for (i, &sample) in waveform.iter().enumerate() {
+            let v = f32::from(sample) / 32768.0 * std::f32::consts::FRAC_1_SQRT_2;
+            let lim = (v * 1.05_f32).tanh() * ceiling;
+            let out_i16 = (lim * 32767.0).round().clamp(-32766.0, 32766.0) as i16;
+            let frame_idx = onset + i;
+            expected[frame_idx * 2] = out_i16;
+            expected[frame_idx * 2 + 1] = out_i16;
+        }
         assert_eq!(
             audio,
             expected
@@ -97,8 +133,8 @@ fn decode_one_second_at_both_native_frame_rates() {
                 .collect::<Vec<_>>()
         );
         eprintln!(
-            "{fps} distinct decoded frames, {} exact PCM samples, first cue at {onset}",
-            audio.len() / 2
+            "{fps} distinct decoded frames, {} exact 48 kHz stereo PCM frames, first cue at {onset}",
+            audio.len() / 4
         );
         fs::remove_file(path).unwrap();
         fs::remove_file(clock).unwrap();

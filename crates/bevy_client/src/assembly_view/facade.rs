@@ -2568,7 +2568,8 @@ pub(super) fn wall_tile(
         base + Vec3::Y * height * 0.5,
         Vec3::new(1.0, height, 1.0),
         color(style.color, 1.0),
-     Surface::ResidentialLimestone,);
+        Surface::ResidentialLimestone,
+    );
     if lod == Lod::Far {
         return;
     }
@@ -2586,7 +2587,8 @@ pub(super) fn wall_tile(
                 Vec3::new(width, height, thickness),
                 rotation,
                 shade,
-             Surface::ResidentialLimestone,);
+                Surface::ResidentialLimestone,
+            );
         };
         panel(0.0, 0.1, -0.507, 1.0, 0.19, 0.022, frame);
         panel(0.0, height - 0.04, -0.511, 1.0, 0.10, 0.033, frame);
@@ -2667,7 +2669,8 @@ impl Entry<'_> {
                 Vec3::new(0.11, height, jamb_depth),
                 rotation,
                 frame,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
             // Protruding interior/exterior architrave casing trim flanking each jamb.
             let trim_x = x + x.signum() * 0.022;
             batch.surface_oriented_box(
@@ -2675,14 +2678,16 @@ impl Entry<'_> {
                 Vec3::new(0.062, height, jamb_depth + 0.032),
                 rotation,
                 casing,
-             Surface::ResidentialLimestone,);
+                Surface::ResidentialLimestone,
+            );
             if height <= 1.45 {
                 batch.surface_oriented_box(
                     base + rotation * Vec3::new(x, height + 0.022, recess),
                     Vec3::new(0.128, 0.044, jamb_depth + 0.038),
                     rotation,
                     cut_cap,
-                 Surface::ResidentialLimestone,);
+                    Surface::ResidentialLimestone,
+                );
             }
         }
         // Jamb-depth door sill bar replacing the oversized 0.84 x 0.84 m flat threshold square.
@@ -2691,7 +2696,8 @@ impl Entry<'_> {
             Vec3::new(0.82, 0.018, jamb_depth + 0.028),
             rotation,
             color(self.door.accent, 0.68),
-         Surface::Oak,);
+            Surface::Oak,
+        );
         // Only cap full-height portals with an overhead lintel; sliced cutaway doorways stay open
         // above with clean waist-height jambs and a slender hinged leaf panel.
         if height > 1.45 {
@@ -2700,13 +2706,15 @@ impl Entry<'_> {
                 Vec3::new(0.83, 0.16, jamb_depth),
                 rotation,
                 frame,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
             batch.surface_oriented_box(
                 base + rotation * Vec3::new(0.0, height - 0.036, recess),
                 Vec3::new(0.99, 0.072, jamb_depth + 0.036),
                 rotation,
                 casing,
-             Surface::ResidentialLimestone,);
+                Surface::ResidentialLimestone,
+            );
         }
 
         let leaf_height = if height > 1.45 {
@@ -2731,14 +2739,16 @@ impl Entry<'_> {
             Vec3::new(0.78, leaf_height, thickness),
             leaf_rotation,
             skin,
-         Surface::ResidentialLimestone,);
+            Surface::ResidentialLimestone,
+        );
         if height <= 1.45 {
             batch.surface_oriented_box(
                 hinge + leaf_rotation * Vec3::new(0.39, leaf_height + 0.016, 0.0),
                 Vec3::new(0.785, 0.032, thickness + 0.010),
                 leaf_rotation,
                 cut_cap,
-             Surface::ResidentialLimestone,);
+                Surface::ResidentialLimestone,
+            );
         }
         if lod != Lod::Far {
             let paint = [
@@ -2748,7 +2758,13 @@ impl Entry<'_> {
                 1.,
             ];
             let block = |b: &mut Batch, p: Vec3, size, t| {
-                b.surface_oriented_box(hinge + leaf_rotation * p, size, leaf_rotation, t, Surface::ResidentialLimestone)
+                b.surface_oriented_box(
+                    hinge + leaf_rotation * p,
+                    size,
+                    leaf_rotation,
+                    t,
+                    Surface::ResidentialLimestone,
+                )
             };
             if self.exterior && height > 1.0 {
                 let face = -(thickness * 0.5 + 0.007);
@@ -2847,17 +2863,24 @@ pub(super) fn supply(batch: &mut Batch, base: Vec3, style: &Style, lod: Lod) {
     let size = Vec3::from_array(style.size);
     let body = color(style.color, 1.0);
     let trim = color(style.accent, 1.15);
-    batch.surface_box(base + Vec3::Y * (size.y * 0.5), size, body, Surface::ResidentialLimestone);
+    batch.surface_box(
+        base + Vec3::Y * (size.y * 0.5),
+        size,
+        body,
+        Surface::ResidentialLimestone,
+    );
     if lod != Lod::Far {
         batch.surface_box(
             base + Vec3::Y * (size.y * 0.94),
             Vec3::new(size.x * 1.06, size.y * 0.18, size.z * 1.06),
             trim,
-         Surface::ResidentialLimestone,);
+            Surface::ResidentialLimestone,
+        );
         batch.surface_box(
             base + Vec3::new(0.0, size.y * 0.64, size.z * 0.52),
             Vec3::new(size.x * 0.20, size.y * 0.27, 0.04),
             trim,
-         Surface::ResidentialLimestone,);
+            Surface::ResidentialLimestone,
+        );
     }
 }

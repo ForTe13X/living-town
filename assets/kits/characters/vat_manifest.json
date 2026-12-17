@@ -10,13 +10,13 @@
   "mesh_file": "humanoid_lod1.glb",
   "billboard_file": "billboard_impostor.ktx2",
   "bbox_min": [
-    -0.373114,
-    -0.085124,
+    -0.35901,
+    -0.009,
     -0.783877
   ],
   "bbox_max": [
-    0.342184,
-    1.73279,
+    0.326666,
+    1.722781,
     0.93946
   ],
   "joint_names": [
@@ -67,7 +67,9 @@
       "start_row": 0,
       "frame_count": 32,
       "fps": 24.0,
-      "looping": true
+      "looping": true,
+      "natural_speed_mps": 0.0,
+      "zero_limp": true
     },
     {
       "id": 1,
@@ -75,7 +77,9 @@
       "start_row": 32,
       "frame_count": 32,
       "fps": 30.0,
-      "looping": true
+      "looping": true,
+      "natural_speed_mps": 1.2,
+      "zero_limp": true
     },
     {
       "id": 2,
@@ -83,7 +87,9 @@
       "start_row": 64,
       "frame_count": 24,
       "fps": 36.0,
-      "looping": true
+      "looping": true,
+      "natural_speed_mps": 2.65,
+      "zero_limp": true
     },
     {
       "id": 3,
@@ -91,7 +97,9 @@
       "start_row": 88,
       "frame_count": 24,
       "fps": 24.0,
-      "looping": false
+      "looping": false,
+      "natural_speed_mps": 0.0,
+      "zero_limp": true
     },
     {
       "id": 4,
@@ -99,7 +107,9 @@
       "start_row": 112,
       "frame_count": 32,
       "fps": 30.0,
-      "looping": true
+      "looping": true,
+      "natural_speed_mps": 0.0,
+      "zero_limp": true
     },
     {
       "id": 5,
@@ -107,7 +117,9 @@
       "start_row": 144,
       "frame_count": 32,
       "fps": 30.0,
-      "looping": true
+      "looping": true,
+      "natural_speed_mps": 1.05,
+      "zero_limp": true
     },
     {
       "id": 6,
@@ -115,7 +127,9 @@
       "start_row": 176,
       "frame_count": 32,
       "fps": 24.0,
-      "looping": true
+      "looping": true,
+      "natural_speed_mps": 0.0,
+      "zero_limp": true
     },
     {
       "id": 7,
@@ -123,7 +137,9 @@
       "start_row": 208,
       "frame_count": 28,
       "fps": 24.0,
-      "looping": false
+      "looping": false,
+      "natural_speed_mps": 0.0,
+      "zero_limp": true
     },
     {
       "id": 8,
@@ -131,7 +147,9 @@
       "start_row": 236,
       "frame_count": 32,
       "fps": 24.0,
-      "looping": true
+      "looping": true,
+      "natural_speed_mps": 0.0,
+      "zero_limp": true
     },
     {
       "id": 9,
@@ -139,7 +157,9 @@
       "start_row": 268,
       "frame_count": 24,
       "fps": 16.0,
-      "looping": true
+      "looping": true,
+      "natural_speed_mps": 0.0,
+      "zero_limp": true
     },
     {
       "id": 10,
@@ -147,7 +167,9 @@
       "start_row": 292,
       "frame_count": 32,
       "fps": 24.0,
-      "looping": true
+      "looping": true,
+      "natural_speed_mps": 0.78,
+      "zero_limp": true
     },
     {
       "id": 11,
@@ -155,7 +177,9 @@
       "start_row": 324,
       "frame_count": 32,
       "fps": 30.0,
-      "looping": true
+      "looping": true,
+      "natural_speed_mps": 1.8,
+      "zero_limp": true
     },
     {
       "id": 12,
@@ -163,7 +187,9 @@
       "start_row": 356,
       "frame_count": 32,
       "fps": 24.0,
-      "looping": true
+      "looping": true,
+      "natural_speed_mps": 0.0,
+      "zero_limp": true
     },
     {
       "id": 13,
@@ -171,7 +197,9 @@
       "start_row": 388,
       "frame_count": 32,
       "fps": 24.0,
-      "looping": true
+      "looping": true,
+      "natural_speed_mps": 0.0,
+      "zero_limp": true
     },
     {
       "id": 14,
@@ -179,7 +207,9 @@
       "start_row": 420,
       "frame_count": 32,
       "fps": 24.0,
-      "looping": true
+      "looping": true,
+      "natural_speed_mps": 0.0,
+      "zero_limp": true
     },
     {
       "id": 15,
@@ -187,7 +217,9 @@
       "start_row": 452,
       "frame_count": 36,
       "fps": 30.0,
-      "looping": true
+      "looping": true,
+      "natural_speed_mps": 0.9,
+      "zero_limp": true
     }
   ]
 }

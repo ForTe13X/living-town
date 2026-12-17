@@ -1007,6 +1007,8 @@ pub struct RegionalWorld {
     rural_parcels: RuralParcelsPass,
     utilities: UtilitiesPass,
     transit_hooks: OnceLock<transit_hooks::TransitHooksCache>,
+    block_v2_ground: block_cache::BlockCache<crate::district::BlockV2GroundInfo>,
+    site_oracle: crate::site_oracle::SiteOracleReport,
 }
 
 /// Reusable scratch buffer for unified `RegionalWorld::tile(p)` / `chunk(c)` resolution.
@@ -1219,10 +1221,24 @@ impl RegionalWorld {
                 !sample.water && sample.settlement.is_some_and(|site| site.id == anchor.id)
             })
         })?;
-        let county_joins = stitched
-            .as_ref()
-            .filter(|_| version >= COUNTY_REGION_GENERATOR_VERSION)
-            .map(|roads| CountyJoins::new(&atlas, roads, version));
+        let (county_joins, county_bridges) = rayon::join(
+            || {
+                stitched
+                    .as_ref()
+                    .filter(|_| version >= COUNTY_REGION_GENERATOR_VERSION)
+                    .map(|roads| CountyJoins::new(&atlas, roads, version))
+            },
+            || {
+                if features.pcg_v2 {
+                    bridges::BridgeIndex::from_county_segments(
+                        atlas.rivers(),
+                        atlas.county_segments(),
+                    )
+                } else {
+                    bridges::BridgeIndex::default()
+                }
+            },
+        );
         let farmsteads = (version >= WORKSHOP_REGION_GENERATOR_VERSION).then(|| {
             FarmsteadAtlas::new(
                 &atlas,
@@ -1236,11 +1252,6 @@ impl RegionalWorld {
             )
         });
         let specs = WorldgenSpecs::load_embedded().ok()?;
-        let county_bridges = if features.pcg_v2 {
-            bridges::BridgeIndex::from_county_segments(atlas.rivers(), atlas.county_segments())
-        } else {
-            bridges::BridgeIndex::default()
-        };
         let mut world = Self {
             seed,
             version,
@@ -1328,6 +1339,8 @@ impl RegionalWorld {
             rural_parcels: RuralParcelsPass::new(seed, features.pcg_v2),
             utilities: UtilitiesPass::default(),
             transit_hooks: OnceLock::new(),
+            block_v2_ground: Default::default(),
+            site_oracle: crate::site_oracle::SiteOracleReport::pending(seed, version),
         };
         if since_epoch(version, DOWNTOWN_REGION_GENERATOR_VERSION) {
             world.downtown_landmarks = world.plan_downtown_landmarks(anchor);
@@ -1388,16 +1401,18 @@ impl RegionalWorld {
             world.fit_hospitals();
         }
         if since_epoch(version, ROOM_FITOUT_REGION_GENERATOR_VERSION) {
+            use rayon::prelude::*;
             world.fit_neighborhood_shops();
             world.furnished_houses = Some(block_cache::HousePlans::default());
-            for plan in world
+            let mut plans: Vec<&mut BuildingPlan> = world
                 .tracts
                 .fitted_plans_mut()
                 .chain(world.urban.fitted_plans_mut())
-            {
+                .collect();
+            plans.par_iter_mut().for_each(|plan| {
                 crate::furnishing::room_fit::furnish(seed, plan, true, false);
                 crate::furnishing::seating::furnish(seed, version, plan);
-            }
+            });
         }
         if since_epoch(version, PUBLIC_VENUE_REGION_GENERATOR_VERSION) {
             world.fit_public_venues();
@@ -1455,13 +1470,15 @@ impl RegionalWorld {
             commercial.enable_staff_access();
         }
         if since_epoch(version, DOMESTIC_ROOM_REGION_GENERATOR_VERSION) {
-            for plan in world
+            use rayon::prelude::*;
+            let mut plans: Vec<&mut BuildingPlan> = world
                 .tracts
                 .fitted_plans_mut()
                 .chain(world.urban.fitted_plans_mut())
-            {
+                .collect();
+            plans.par_iter_mut().for_each(|plan| {
                 crate::furnishing::domestic::fit(seed, version, plan);
-            }
+            });
         }
         if since_epoch(version, CIVIC_PLANTING_REGION_GENERATOR_VERSION) {
             world.civic.fit_grounds(seed, version);
@@ -1498,13 +1515,15 @@ impl RegionalWorld {
         }
         // Final plans include the established frontage annexes and fixture contacts.
         if since_epoch(version, DOMESTIC_BEDROOM_PROGRAM_REGION_GENERATOR_VERSION) {
-            for plan in world
+            use rayon::prelude::*;
+            let mut plans: Vec<&mut BuildingPlan> = world
                 .tracts
                 .fitted_plans_mut()
                 .chain(world.urban.fitted_plans_mut())
-            {
+                .collect();
+            plans.par_iter_mut().for_each(|plan| {
                 crate::furnishing::domestic::fit_bedrooms(seed, version, plan);
-            }
+            });
             world.highstreet.fit_bedrooms(seed, version);
             world.fringe.fit_bedrooms(seed, version);
         }
@@ -1769,6 +1788,8 @@ impl RegionalWorld {
                 });
             }
         }
+        world.site_oracle = crate::site_oracle::compile_and_validate_regional(&world);
+        world.site_oracle.validate().ok()?;
         Some(world)
     }
 
@@ -2342,10 +2363,39 @@ impl RegionalWorld {
         self.resolve_unfitted_corner_tile(point, &mut scratch)
     }
 
+    /// Bit-exact fast path when the caller already verified `studio_at_envelope(point).is_none()`
+    /// and `projected_site_tile(point, sample.elevation_m).is_none()`.
+    pub(super) fn unfitted_base_tile_with_sample(
+        &self,
+        point: Point,
+        sample: RegionSample,
+    ) -> Tile {
+        let mut scratch = TileScratch::for_point();
+        let lot = sample
+            .settlement
+            .and_then(|anchor| self.resolve_lot_at(point, anchor, &mut scratch));
+        let tile = self.finished_district_tile(point, sample, lot);
+        if self.features.pcg_v2 {
+            self.rural_parcels
+                .apply_to_natural_tile_with_sample(&self.atlas, point, sample, tile)
+        } else {
+            tile
+        }
+    }
+
     fn resolve_unfitted_corner_tile(&self, point: Point, scratch: &mut TileScratch<'_>) -> Tile {
         let Some(sample) = self.atlas.sample(point) else {
             return outside();
         };
+        self.resolve_unfitted_corner_tile_with_sample(point, sample, scratch)
+    }
+
+    fn resolve_unfitted_corner_tile_with_sample(
+        &self,
+        point: Point,
+        sample: RegionSample,
+        scratch: &mut TileScratch<'_>,
+    ) -> Tile {
         if let Some(studios) = &scratch.studios {
             if let Some(tile) = studios
                 .iter()
@@ -2372,10 +2422,24 @@ impl RegionalWorld {
         let tile = self.finished_district_tile(point, sample, lot);
         if self.features.pcg_v2 {
             self.rural_parcels
-                .apply_to_natural_tile(&self.atlas, point, tile)
+                .apply_to_natural_tile_with_sample(&self.atlas, point, sample, tile)
         } else {
             tile
         }
+    }
+
+    #[inline]
+    fn block_v2_ground_info(
+        &self,
+        district: District,
+        anchor: Settlement,
+        block: Block,
+    ) -> crate::district::BlockV2GroundInfo {
+        self.block_v2_ground
+            .fit((anchor.id, block.key), || {
+                Some(district.block_v2_ground_info(block, |p| self.atlas.base_height_cm(p)))
+            })
+            .expect("block_v2_ground_info is always Some")
     }
 
     fn resolve_lot_at(
@@ -2387,7 +2451,8 @@ impl RegionalWorld {
         let district = self.district(anchor);
         let block = district.block_at(point);
         let ground = if self.features.pcg_v2 {
-            district.ground_v2(block, point, |p| self.atlas.base_height_cm(p))
+            let info = self.block_v2_ground_info(district, anchor, block);
+            district.ground_v2_with_info(block, point, info)
         } else {
             district.ground(block, point)
         };
@@ -2733,13 +2798,11 @@ impl RegionalWorld {
         let block_v2 = self
             .features
             .pcg_v2
-            .then(|| district.block_v2_features(block, |p| self.atlas.base_height_cm(p)));
+            .then(|| self.block_v2_ground_info(district, anchor, block));
         self.frontage_lots_and_services(district, block, anchor, min, max)
             .filter(|lot| !self.highstreet.is_host(lot.door))
             .filter(move |lot| {
-                block_v2
-                    .as_ref()
-                    .is_none_or(|f| district.lot_clear_of_v2_streets(block, *lot, f))
+                block_v2.is_none_or(|info| district.lot_clear_of_v2_streets_info(block, *lot, info))
             })
             .map(move |lot| {
                 staff
@@ -3601,6 +3664,32 @@ impl RegionalWorld {
         self.megaprojects.in_chunk(coord)
     }
 
+    pub fn site_oracle(&self) -> &crate::site_oracle::SiteOracleReport {
+        &self.site_oracle
+    }
+
+    pub fn settled_slope_props_in_chunk(
+        &self,
+        coord: ChunkCoord,
+    ) -> Vec<&crate::site_oracle::SettledSlopeSite> {
+        self.site_oracle
+            .slope_sites
+            .iter()
+            .filter(|s| s.chunk == coord)
+            .collect()
+    }
+
+    pub fn settled_crates_in_chunk(
+        &self,
+        coord: ChunkCoord,
+    ) -> Vec<&crate::site_oracle::SettledCrateDisplay> {
+        self.site_oracle
+            .crate_displays
+            .iter()
+            .filter(|c| c.chunk == coord)
+            .collect()
+    }
+
     pub fn nts_micro_units(&self) -> &[NtsMicroUnit] {
         self.nts_micro.units()
     }
@@ -3912,12 +4001,12 @@ impl RegionalWorld {
             Terrain::Water
         } else if let Some(anchor) = sample.settlement {
             let district = self.district(anchor);
+            let block = district.block_at(point);
             let ground = if self.features.pcg_v2 {
-                district.ground_v2(district.block_at(point), point, |p| {
-                    self.atlas.base_height_cm(p)
-                })
+                let info = self.block_v2_ground_info(district, anchor, block);
+                district.ground_v2_with_info(block, point, info)
             } else {
-                district.ground(district.block_at(point), point)
+                district.ground(block, point)
             };
             match ground {
                 Ground::Street => Terrain::Road,
@@ -4075,6 +4164,7 @@ mod tests {
             .expect("1-thread rayon pool");
         let w1 = pool_1.install(|| RegionalWorld::new(42).expect("1-thread world"));
         let h1 = sample_world_blake3(&w1);
+        let so1 = w1.site_oracle().blake3_digest;
         drop(w1);
 
         let wn = RegionalWorld::new(42).expect("N-thread world");
@@ -4084,6 +4174,7 @@ mod tests {
         );
         let hn = sample_world_blake3(&wn);
         assert_eq!(h1, hn);
+        assert_eq!(so1, wn.site_oracle().blake3_digest);
     }
 
     #[test]
@@ -4314,5 +4405,19 @@ mod tests {
                 assert!(w.building_id_at(p).is_none(), "building at {p:?}");
             }
         }
+    }
+
+    #[test]
+    fn v49_parallel_v300_cold_determinism_matches_bit_exact_baseline() {
+        let w = RegionalWorld::new_v2(42).expect("cold v300 world");
+        let h = sample_world_blake3(&w);
+        let so = w.site_oracle().blake3_digest;
+        let county = w.atlas().county_road_summary();
+        let hex = |b: &[u8; 32]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+        assert_eq!(county.segments, 112_107);
+        assert_eq!(county.centerline_metres, 168_160_060);
+        assert_eq!(w.venues_v2().len(), 64);
+        assert_eq!(&hex(&h)[..16], "cd14cf426b279e96");
+        assert_eq!(&hex(&so)[..16], "1007ad17aca863d2");
     }
 }

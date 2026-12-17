@@ -357,7 +357,11 @@ mod tests {
     fn valid_double_pincer_assemblage_passes_all_eight_axioms() {
         let verdict = verify_ontological_event(&valid_feast_event());
         assert_eq!(verdict.axioms_checked, 8);
-        assert!(verdict.is_valid(), "unexpected violations: {:?}", verdict.violations);
+        assert!(
+            verdict.is_valid(),
+            "unexpected violations: {:?}",
+            verdict.violations
+        );
     }
 
     #[test]
@@ -374,13 +378,45 @@ mod tests {
 
         let verdict = verify_ontological_event(&bad);
         assert_eq!(verdict.violations.len(), 8);
-        assert!(verdict.violations.contains(&OntologicalAxiom::A01MassAndBudgetConservation));
-        assert!(verdict.violations.contains(&OntologicalAxiom::A02SpatialColocation));
-        assert!(verdict.violations.contains(&OntologicalAxiom::A03InstitutionalAuthorization));
-        assert!(verdict.violations.contains(&OntologicalAxiom::A04TemporalIcatusPartition));
-        assert!(verdict.violations.contains(&OntologicalAxiom::A05AffordanceCommonsenseMatch));
-        assert!(verdict.violations.contains(&OntologicalAxiom::A06DoublePincerCoherence));
-        assert!(verdict.violations.contains(&OntologicalAxiom::A07CausalMemoryMonotonicity));
-        assert!(verdict.violations.contains(&OntologicalAxiom::A08PhysiologicalBoundedness));
+        assert!(
+            verdict
+                .violations
+                .contains(&OntologicalAxiom::A01MassAndBudgetConservation)
+        );
+        assert!(
+            verdict
+                .violations
+                .contains(&OntologicalAxiom::A02SpatialColocation)
+        );
+        assert!(
+            verdict
+                .violations
+                .contains(&OntologicalAxiom::A03InstitutionalAuthorization)
+        );
+        assert!(
+            verdict
+                .violations
+                .contains(&OntologicalAxiom::A04TemporalIcatusPartition)
+        );
+        assert!(
+            verdict
+                .violations
+                .contains(&OntologicalAxiom::A05AffordanceCommonsenseMatch)
+        );
+        assert!(
+            verdict
+                .violations
+                .contains(&OntologicalAxiom::A06DoublePincerCoherence)
+        );
+        assert!(
+            verdict
+                .violations
+                .contains(&OntologicalAxiom::A07CausalMemoryMonotonicity)
+        );
+        assert!(
+            verdict
+                .violations
+                .contains(&OntologicalAxiom::A08PhysiologicalBoundedness)
+        );
     }
 }

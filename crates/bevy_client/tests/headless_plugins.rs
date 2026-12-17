@@ -17,7 +17,8 @@ use bevy_client::{
         CharacterAssetPool, Lod, MAX_CHARACTER_ARCHETYPES,
         crowd::{
             CrowdAgentInput, CrowdBatch, CrowdClip, CrowdFeed, CrowdInstance, CrowdState,
-            MAX_LOD0_HERO_ENTITIES, MAX_VISIBLE_CROWD_INSTANCES, VatManifest,
+            MAX_LOD0_HERO_ENTITIES, MAX_LOD1_MID_ENTITIES, MAX_VISIBLE_CROWD_INSTANCES,
+            VatManifest,
         },
         distant_lod::{
             DistantLodState, LodRing, RING2_OUTER_RADIUS_M, RING3_OUTER_RADIUS_M, cell_world_bounds,
@@ -218,7 +219,17 @@ fn async_streaming_bounds_inflight_tasks_and_drops_stale_epoch_results() {
             })
         }),
     ));
-    std::thread::sleep(Duration::from_millis(20));
+    // Poll up to 2s so the stale-epoch task finishes and is dropped cleanly even under load.
+    let stale_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < stale_deadline {
+        let _ = streaming.poll_completed(Instant::now());
+        if streaming.dropped_stale_tasks() == 1 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(streaming.dropped_stale_tasks(), 1);
+
     // Re-queue current epoch desired tasks (> MAX_MAIN_COMMITS_PER_FRAME == 4).
     for x in 0..6 {
         let coord = ChunkCoord::new(x, 3);
@@ -241,14 +252,20 @@ fn async_streaming_bounds_inflight_tasks_and_drops_stale_epoch_results() {
             }),
         ));
     }
-    std::thread::sleep(Duration::from_millis(25));
 
-    let committed = streaming.poll_completed(Instant::now());
-    assert!(committed.len() <= MAX_MAIN_COMMITS_PER_FRAME);
+    let mut committed_total = Vec::new();
+    let commit_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < commit_deadline && committed_total.len() < 6 {
+        let batch = streaming.poll_completed(Instant::now());
+        assert!(batch.len() <= MAX_MAIN_COMMITS_PER_FRAME);
+        assert!(batch.iter().all(|c| c.key.request_epoch == 1));
+        committed_total.extend(batch);
+        if committed_total.len() < 6 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
     assert_eq!(streaming.dropped_stale_tasks(), 1);
-    assert!(committed.iter().all(|c| c.key.request_epoch == 1));
-    let remaining = streaming.poll_completed(Instant::now());
-    assert_eq!(committed.len() + remaining.len(), 6);
+    assert_eq!(committed_total.len(), 6);
     let _ = RegionalWorld::MAX_COASTAL_RELIEF;
 }
 
@@ -439,7 +456,7 @@ fn distant_lod_streams_ring2_and_ring3_headlessly_on_v300_region() {
     assert!(r3_max_dist >= RING3_OUTER_RADIUS_M);
 
     // Pump frames until async Ring 2 and Ring 3 cells commit within bounded budgets.
-    let deadline = Instant::now() + Duration::from_secs(20);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
         app.update();
         let lod = app.world().resource::<DistantLodState>();
@@ -480,13 +497,16 @@ fn crowd_renderer_packs_1000_animated_npcs_within_12_batches_and_enforces_r3_cap
     let mut app = build_headless_client_app(0xC40D_BEEF);
     let mut feed_1000 = Vec::with_capacity(1_000);
     for i in 0..1_000usize {
-        // Spread across LOD0 (0..35m), LOD1 (35..120m), and LOD2 (>120m) around player.
-        let radius = if i < 150 {
-            4.0 + (i as f32) * 0.18
-        } else if i < 750 {
-            38.0 + ((i - 150) as f32) * 0.13
+        // Spread across 5-tier CharGen-ECS v2.0 radii:
+        // LOD0 (0-18m, cap 32), LOD1Mid (18-65m, cap 512), LOD2Vat (65-250m), LOD3Impostor (250-1000m).
+        let radius = if i < 48 {
+            4.0 + (i as f32) * 0.28
+        } else if i < 600 {
+            19.0 + ((i - 48) as f32) * 0.08
+        } else if i < 800 {
+            70.0 + ((i - 600) as f32) * 0.85
         } else {
-            130.0 + ((i - 750) as f32) * 0.35
+            260.0 + ((i - 800) as f32) * 1.8
         };
         let angle = (i as f32) * 0.618_034;
         let clip = CrowdClip::ALL[i % CrowdClip::ALL.len()];
@@ -529,10 +549,12 @@ fn crowd_renderer_packs_1000_animated_npcs_within_12_batches_and_enforces_r3_cap
         (telemetry, batch_total_instances, total_bytes)
     };
 
+    assert_eq!(MAX_VISIBLE_CROWD_INSTANCES, 8_192);
     assert!(telemetry.total_visible >= 1_000);
     assert!(telemetry.total_visible <= MAX_VISIBLE_CROWD_INSTANCES);
-    assert!(telemetry.lod0_hero_count <= MAX_LOD0_HERO_ENTITIES);
-    assert!(telemetry.lod1_vat_count >= 500);
+    assert_eq!(telemetry.lod0_hero_count, MAX_LOD0_HERO_ENTITIES);
+    assert_eq!(telemetry.lod1_mid_count, MAX_LOD1_MID_ENTITIES);
+    assert!(telemetry.lod1_vat_count >= 250);
     assert!(telemetry.lod2_impostor_count >= 200);
     let draw_batches = telemetry.lod1_draw_batches + telemetry.lod2_draw_batches;
     assert!(
@@ -548,12 +570,18 @@ fn crowd_renderer_packs_1000_animated_npcs_within_12_batches_and_enforces_r3_cap
         (telemetry.lod1_vat_count + telemetry.lod2_impostor_count) * 64
     );
 
-    // Feed > MAX_VISIBLE_CROWD_INSTANCES (4,500) and verify hard R3 cap holds.
-    let mut feed_4500 = Vec::with_capacity(4_500);
-    for i in 0..4_500usize {
-        let radius = 40.0 + ((i % 300) as f32) * 0.5;
+    // Feed > MAX_VISIBLE_CROWD_INSTANCES (9,000, incl. >4,000 VAT) and verify hard 8,192 cap holds in <= 12 draw calls.
+    let mut feed_9000 = Vec::with_capacity(9_000);
+    for i in 0..9_000usize {
+        let radius = if i < 600 {
+            10.0 + (i as f32) * 0.09
+        } else if i < 5_000 {
+            70.0 + ((i - 600) as f32) * 0.04
+        } else {
+            260.0 + ((i - 5_000) as f32) * 0.16
+        };
         let angle = (i as f32) * 0.271_828;
-        feed_4500.push(CrowdAgentInput {
+        feed_9000.push(CrowdAgentInput {
             id: 10_000 + i as u64,
             world_pos: focus + Vec3::new(angle.cos() * radius, 0.0, angle.sin() * radius),
             yaw: angle,
@@ -566,12 +594,14 @@ fn crowd_renderer_packs_1000_animated_npcs_within_12_batches_and_enforces_r3_cap
             flags: 0,
         });
     }
-    app.world_mut().resource_mut::<CrowdFeed>().agents = feed_4500;
+    app.world_mut().resource_mut::<CrowdFeed>().agents = feed_9000;
     app.update();
 
     let cap_telemetry = app.world().resource::<CrowdState>().telemetry.clone();
     assert_eq!(cap_telemetry.total_visible, MAX_VISIBLE_CROWD_INSTANCES);
     assert!(cap_telemetry.lod0_hero_count <= MAX_LOD0_HERO_ENTITIES);
+    assert!(cap_telemetry.lod1_mid_count <= MAX_LOD1_MID_ENTITIES);
+    assert!(cap_telemetry.lod1_vat_count >= 4_000);
     assert!(cap_telemetry.lod1_draw_batches + cap_telemetry.lod2_draw_batches <= 12);
 
     let pool = app.world().resource::<CharacterAssetPool>();

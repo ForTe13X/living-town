@@ -212,7 +212,8 @@ fn beam(m: &mut Batch, a: Vec3, b: Vec3, w: f32, h: f32, t: Tint) {
             Vec3::new(w, h, line.length()),
             Quat::from_rotation_arc(Vec3::Z, line.normalize()),
             t,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
 }
 
@@ -281,9 +282,19 @@ fn guard(m: &mut Batch, center: Vec3, tangent: Vec3, f: Finish) {
         (0.307, 0.026),
     ] {
         let at = center + tangent * x;
-        m.surface_box(at + Vec3::Y * 0.479, Vec3::new(w, 0.958, w), f.paint, Surface::Concrete);
+        m.surface_box(
+            at + Vec3::Y * 0.479,
+            Vec3::new(w, 0.958, w),
+            f.paint,
+            Surface::Concrete,
+        );
         if w > 0.04 {
-            m.surface_box(at + Vec3::Y * 0.024, Vec3::new(0.084, 0.04, 0.084), f.steel, Surface::Sheet);
+            m.surface_box(
+                at + Vec3::Y * 0.024,
+                Vec3::new(0.084, 0.04, 0.084),
+                f.steel,
+                Surface::Sheet,
+            );
         }
     }
 }
@@ -330,19 +341,22 @@ fn flight(
             Vec3::new(0.977 * tread_scale, 0.066, 0.257),
             rot,
             f.slab,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         mesh.surface_oriented_box(
             at - dir * 0.106 + Vec3::Y * 0.004,
             Vec3::new(0.963 * tread_scale, 0.010, 0.027),
             rot,
             f.trim,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         mesh.surface_oriented_box(
             at + dir * 0.098 - Vec3::Y * 0.091,
             Vec3::new(0.929 * tread_scale, 0.101, 0.039),
             rot,
             f.steel,
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
     }
     let half_span = 0.475 * tread_scale;
     for k in [-1., 1.] {
@@ -384,7 +398,12 @@ fn flight(
         for i in 0..=10 {
             let post = a.lerp(b, i as f32 * 0.1);
             let w = if i % 5 == 0 { 0.049 } else { 0.029 };
-            mesh.surface_box(post + Vec3::Y * 0.457, Vec3::new(w, 0.938, w), f.paint, Surface::Concrete);
+            mesh.surface_box(
+                post + Vec3::Y * 0.457,
+                Vec3::new(w, 0.938, w),
+                f.paint,
+                Surface::Concrete,
+            );
         }
     }
 }
@@ -445,17 +464,24 @@ pub(super) fn draw(
         }
         let mut post = Batch::default();
         let at = ground(p) - origin;
-        post.surface_box(at + Vec3::Y * 0.098, Vec3::new(0.254, 0.154, 0.254), f.slab, Surface::Concrete);
+        post.surface_box(
+            at + Vec3::Y * 0.098,
+            Vec3::new(0.254, 0.154, 0.254),
+            f.slab,
+            Surface::Concrete,
+        );
         post.surface_box(
             at + Vec3::Y * (top() * 0.5),
             Vec3::new(0.126, top() - 0.1, 0.126),
             f.paint,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         post.surface_box(
             at + Vec3::Y * (top() - 0.169),
             Vec3::new(0.229, 0.146, 0.229),
             f.trim,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         chunk.attach(post, None, &[p], Part::Deck);
     }
     // Bind paired stair flights to their combined footprint union so both lanes hide atomically.
@@ -496,7 +522,8 @@ pub(super) fn draw(
             at - Vec3::Y * 0.080,
             Vec3::new(1., 0.160, 1.),
             shade(f.slab, 0.76),
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
         finishes::surface(&mut deck, p, at, &parcel.site, g, f);
         if let Some(c) = g.deck_chairs.iter().find(|c| c.point == p) {
             finishes::chair(&mut deck, at + Vec3::Y * 0.020, c.facing, f);
@@ -516,7 +543,12 @@ pub(super) fn draw(
                 ChildOf(root),
             ));
         }
-        deck.surface_box(at - Vec3::Y * 0.168, Vec3::new(0.965, 0.027, 0.965), f.trim, Surface::Concrete);
+        deck.surface_box(
+            at - Vec3::Y * 0.168,
+            Vec3::new(0.965, 0.027, 0.965),
+            f.trim,
+            Surface::Concrete,
+        );
         for edge in &g.rails {
             let other = if edge.a == p {
                 edge.b

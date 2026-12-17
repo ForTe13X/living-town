@@ -194,14 +194,16 @@ fn louvers(batch: &mut Batch, site: &FeedMill, vol: FeedVolume, point: Point, ba
             Vec3::new(0.82, 0.72, 0.09),
             turn,
             color([0.18, 0.23, 0.24], 1.),
-         Surface::Siding,);
+            Surface::Siding,
+        );
         for index in -3..=3 {
             batch.surface_oriented_box(
                 front + normal * 0.06 + Vec3::Y * index as f32 * 0.087,
                 Vec3::new(0.727, 0.031, 0.066),
                 turn,
                 color([0.37, 0.41, 0.41], 1.),
-             Surface::Siding,);
+                Surface::Siding,
+            );
         }
     }
 }
@@ -236,25 +238,29 @@ fn service_wall(
         Vec3::new(0.74, 2.16, 0.86),
         rotation,
         trim,
-     Surface::Siding,);
+        Surface::Siding,
+    );
     batch.surface_oriented_box(
         base - outer * 0.442 + Vec3::Y * 1.32,
         Vec3::new(0.38, 0.54, 0.065),
         rotation,
         color([0.234, 0.32, 0.31], 1.),
-     Surface::Siding,);
+        Surface::Siding,
+    );
     batch.surface_oriented_box(
         base - outer * 0.49 + Vec3::Y * 1.35,
         Vec3::new(0.16, 0.18, 0.03),
         rotation,
         color([0.70, 0.59, 0.32], 1.),
-     Surface::Siding,);
+        Surface::Siding,
+    );
     batch.surface_oriented_box(
         base - outer * 0.46 + Vec3::Y * 1.86,
         Vec3::new(0.61, 0.12, 0.17),
         rotation,
         color([0.57, 0.59, 0.51], 1.),
-     Surface::Siding,);
+        Surface::Siding,
+    );
     commands.spawn((
         PointLight {
             color: Color::srgb(0.93, 0.96, 0.89),
@@ -291,28 +297,32 @@ fn entry(batch: &mut Batch, site: &FeedMill, point: Point, base: Vec3, open: boo
             Vec3::new(0.062, 2.34, 0.12),
             pose,
             trim,
-         Surface::Siding,);
+            Surface::Siding,
+        );
     }
     batch.surface_oriented_box(
         center + Vec3::Y * 2.33,
         Vec3::new(1.0, 0.09, 0.13),
         pose,
         trim,
-     Surface::Siding,);
+        Surface::Siding,
+    );
     if !open {
         batch.surface_oriented_box(
             center + Vec3::Y * 1.14,
             Vec3::new(0.859, 2.28, 0.043),
             pose,
             color(steel, 1.),
-         Surface::Sheet,);
+            Surface::Sheet,
+        );
         for level in 2..=14 {
             batch.surface_oriented_box(
                 center + normal * 0.028 + Vec3::Y * level as f32 * 0.15,
                 Vec3::new(0.846, 0.011, 0.018),
                 pose,
                 color(steel, 0.79),
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
         }
     }
 }
@@ -353,9 +363,19 @@ pub(super) fn attach(
                 walls(&mut siding, site, vol, point, offset, false);
                 louvers(&mut base_trim, site, vol, point, base);
                 let concrete = color([0.46, 0.46, 0.41], 1.);
-                cutaway.surface_box(base + Vec3::Y * 0.19, Vec3::new(1., 0.38, 1.), concrete, Surface::Concrete);
+                cutaway.surface_box(
+                    base + Vec3::Y * 0.19,
+                    Vec3::new(1., 0.38, 1.),
+                    concrete,
+                    Surface::Concrete,
+                );
                 service_wall(commands, &mut cutaway, site, point, base, interior);
-                base_trim.surface_box(base + Vec3::Y * 0.16, Vec3::new(1., 0.32, 1.), concrete, Surface::Concrete);
+                base_trim.surface_box(
+                    base + Vec3::Y * 0.16,
+                    Vec3::new(1., 0.32, 1.),
+                    concrete,
+                    Surface::Concrete,
+                );
             }
             Some(FeedTile::Door) => {
                 walls(&mut siding, site, vol, point, offset, true);
@@ -403,7 +423,8 @@ pub(super) fn attach(
                 outlet - Vec3::Y * 0.74,
                 Vec3::new(0.136, 1.64, 0.136),
                 color([0.34, 0.39, 0.38], 1.),
-             Surface::Siding,);
+                Surface::Siding,
+            );
             if let Some(inlet) = previous {
                 let vector: Vec3 = outlet - inlet;
                 cutaway.surface_oriented_box(
@@ -411,7 +432,8 @@ pub(super) fn attach(
                     Vec3::new(vector.length(), 0.19, 0.27),
                     Quat::from_rotation_arc(Vec3::X, vector.normalize()),
                     color([0.40, 0.45, 0.44], 1.),
-                 Surface::Siding,);
+                    Surface::Siding,
+                );
             }
             commands.spawn((
                 StageLight {
@@ -476,7 +498,8 @@ pub(super) fn attach(
                         Vec3::new(0.74, 0.11, 0.12),
                         facing,
                         color([0.39, 0.29, 0.19], 1.),
-                     Surface::Siding,);
+                        Surface::Siding,
+                    );
                 }
                 continue;
             }

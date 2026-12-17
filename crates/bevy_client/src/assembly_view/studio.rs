@@ -100,26 +100,35 @@ impl StudioRoof {
                 Vec3::new(1.0, 0.34, 0.12),
                 turn,
                 color([0.57, 0.50, 0.42], 1.0),
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             mesh.surface_oriented_box(
                 deck + turn * Vec3::new(0.0, 0.35, -0.44),
                 Vec3::new(1.0, 0.06, 0.17),
                 turn,
                 metal,
-             Surface::Sheet,);
+                Surface::Sheet,
+            );
         }
         if !head && self.vents.contains(&point) {
             mesh.surface_box(
                 deck + Vec3::Y * 0.065,
                 Vec3::new(0.60, 0.13, 0.57),
                 color(paint, 0.76),
-             Surface::Concrete,);
-            mesh.surface_box(deck + Vec3::Y * 0.28, Vec3::new(0.38, 0.40, 0.34), metal, Surface::Sheet);
+                Surface::Concrete,
+            );
+            mesh.surface_box(
+                deck + Vec3::Y * 0.28,
+                Vec3::new(0.38, 0.40, 0.34),
+                metal,
+                Surface::Sheet,
+            );
             mesh.surface_box(
                 deck + Vec3::Y * 0.51,
                 Vec3::new(0.52, 0.09, 0.48),
                 color([0.46, 0.53, 0.51], 1.0),
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
     }
 }
@@ -216,7 +225,8 @@ impl StudioSkin {
                     Vec3::new(w, h, d),
                     face.rotation,
                     tint,
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
             };
             for x in [-0.456, 0.456] {
                 part(batch, x, 1.06, -0.47, 0.088, 2.12, 0.13);
@@ -242,13 +252,15 @@ impl StudioSkin {
                 Vec3::new(0.80, 2.07, 0.06),
                 rotation,
                 self.sash,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             batch.surface_oriented_box(
                 hinge + rotation * Vec3::new(0.40, 1.46, -0.034),
                 Vec3::new(0.64, 0.84, 0.035),
                 rotation,
                 self.glass,
-             Surface::FacadeGlass,);
+                Surface::FacadeGlass,
+            );
             return;
         }
         face.wall(batch, bottom, bottom + height, wall);
@@ -280,7 +292,13 @@ impl StudioSkin {
 
     pub(super) fn entrance(&self, batch: &mut Batch, face: &FacadeFace, height: f32) {
         let element = |batch: &mut Batch, at: Vec3, size, tint| {
-            batch.surface_oriented_box(face.base + face.rotation * at, size, face.rotation, tint, Surface::Concrete);
+            batch.surface_oriented_box(
+                face.base + face.rotation * at,
+                size,
+                face.rotation,
+                tint,
+                Surface::Concrete,
+            );
         };
         element(
             batch,

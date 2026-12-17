@@ -268,7 +268,8 @@ fn block(m: &mut Batch, face: &FacadeFace, c: [f32; 3], size: [f32; 3], paint: T
         Vec3::from_array(size),
         face.rotation,
         paint,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
 }
 
 pub(super) fn shell(
@@ -506,7 +507,8 @@ fn entrance(m: &mut Batch, f: &FacadeFace, p: &Finishes, open: bool, h: f32) {
             Vec3::from_array(s),
             rot,
             t,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
 }
 fn marquee(m: &mut Batch, f: &FacadeFace, p: &Finishes) {

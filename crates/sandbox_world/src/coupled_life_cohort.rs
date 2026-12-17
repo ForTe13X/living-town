@@ -37,13 +37,83 @@ struct CompactCandidate {
 }
 
 const COMPACT_CANDIDATES: [CompactCandidate; ASSEMBLAGE_COUNT] = [
-    CompactCandidate { kind: 0, sensory: 0.70, camp: 0.15, matter: 0.95, prestige: 0.25, spinoza_joy:  0.82, cost_usd: 14.0, needs_healthy: false, alcohol_tenths: 0  },
-    CompactCandidate { kind: 1, sensory: 0.72, camp: 0.10, matter: 0.15, prestige: 0.10, spinoza_joy:  0.65, cost_usd: 22.0, needs_healthy: false, alcohol_tenths: 0  },
-    CompactCandidate { kind: 2, sensory: 0.35, camp: 0.20, matter: 0.10, prestige: 0.95, spinoza_joy: -0.05, cost_usd: 75.0, needs_healthy: true,  alcohol_tenths: 22 },
-    CompactCandidate { kind: 3, sensory: 0.55, camp: 0.20, matter: 0.85, prestige: 0.10, spinoza_joy:  0.78, cost_usd:  8.0, needs_healthy: true,  alcohol_tenths: 0  },
-    CompactCandidate { kind: 4, sensory: 0.10, camp: 0.10, matter: 0.05, prestige: 0.45, spinoza_joy: -0.45, cost_usd: 18.0, needs_healthy: false, alcohol_tenths: 16 },
-    CompactCandidate { kind: 5, sensory: 0.94, camp: 0.96, matter: 0.45, prestige: 0.30, spinoza_joy:  0.70, cost_usd: 42.0, needs_healthy: true,  alcohol_tenths: 14 },
-    CompactCandidate { kind: 6, sensory: 0.78, camp: 0.22, matter: 0.38, prestige: 0.20, spinoza_joy:  0.86, cost_usd: 32.0, needs_healthy: false, alcohol_tenths: 10 },
+    CompactCandidate {
+        kind: 0,
+        sensory: 0.70,
+        camp: 0.15,
+        matter: 0.95,
+        prestige: 0.25,
+        spinoza_joy: 0.82,
+        cost_usd: 14.0,
+        needs_healthy: false,
+        alcohol_tenths: 0,
+    },
+    CompactCandidate {
+        kind: 1,
+        sensory: 0.72,
+        camp: 0.10,
+        matter: 0.15,
+        prestige: 0.10,
+        spinoza_joy: 0.65,
+        cost_usd: 22.0,
+        needs_healthy: false,
+        alcohol_tenths: 0,
+    },
+    CompactCandidate {
+        kind: 2,
+        sensory: 0.35,
+        camp: 0.20,
+        matter: 0.10,
+        prestige: 0.95,
+        spinoza_joy: -0.05,
+        cost_usd: 75.0,
+        needs_healthy: true,
+        alcohol_tenths: 22,
+    },
+    CompactCandidate {
+        kind: 3,
+        sensory: 0.55,
+        camp: 0.20,
+        matter: 0.85,
+        prestige: 0.10,
+        spinoza_joy: 0.78,
+        cost_usd: 8.0,
+        needs_healthy: true,
+        alcohol_tenths: 0,
+    },
+    CompactCandidate {
+        kind: 4,
+        sensory: 0.10,
+        camp: 0.10,
+        matter: 0.05,
+        prestige: 0.45,
+        spinoza_joy: -0.45,
+        cost_usd: 18.0,
+        needs_healthy: false,
+        alcohol_tenths: 16,
+    },
+    CompactCandidate {
+        kind: 5,
+        sensory: 0.94,
+        camp: 0.96,
+        matter: 0.45,
+        prestige: 0.30,
+        spinoza_joy: 0.70,
+        cost_usd: 42.0,
+        needs_healthy: true,
+        alcohol_tenths: 14,
+    },
+    CompactCandidate {
+        kind: 6,
+        sensory: 0.78,
+        camp: 0.22,
+        matter: 0.38,
+        prestige: 0.20,
+        spinoza_joy: 0.86,
+        cost_usd: 32.0,
+        needs_healthy: false,
+        alcohol_tenths: 10,
+    },
 ];
 
 /// Zero-heap fixed-size POD resident state (`<= 320 B` per resident -> `~5.96 GB` at `20M` scale!)
@@ -222,13 +292,25 @@ impl CompactLifeAgent {
         for i in 0..n {
             if self.mem_cone[i].cue_idx == cue_idx && self.mem_cone[i].affect_kind == affect_kind {
                 if sal >= self.mem_cone[i].salience_u8 {
-                    self.mem_cone[i] = MemoryConeSlot { day, cue_idx, affect_kind, salience_u8: sal, _pad: [0; 3] };
+                    self.mem_cone[i] = MemoryConeSlot {
+                        day,
+                        cue_idx,
+                        affect_kind,
+                        salience_u8: sal,
+                        _pad: [0; 3],
+                    };
                 }
                 return;
             }
         }
         if n < 8 {
-            self.mem_cone[n] = MemoryConeSlot { day, cue_idx, affect_kind, salience_u8: sal, _pad: [0; 3] };
+            self.mem_cone[n] = MemoryConeSlot {
+                day,
+                cue_idx,
+                affect_kind,
+                salience_u8: sal,
+                _pad: [0; 3],
+            };
             self.mem_count += 1;
         } else {
             let mut min_i = 0usize;
@@ -240,7 +322,13 @@ impl CompactLifeAgent {
                 }
             }
             if sal > min_s {
-                self.mem_cone[min_i] = MemoryConeSlot { day, cue_idx, affect_kind, salience_u8: sal, _pad: [0; 3] };
+                self.mem_cone[min_i] = MemoryConeSlot {
+                    day,
+                    cue_idx,
+                    affect_kind,
+                    salience_u8: sal,
+                    _pad: [0; 3],
+                };
             }
         }
     }
@@ -267,7 +355,11 @@ impl CompactLifeAgent {
         let r1 = fast_rand_01(&mut self.rng_state);
         let r2 = fast_rand_01(&mut self.rng_state);
 
-        let base_work = if is_weekend { self.we_work_h } else { self.wd_work_h };
+        let base_work = if is_weekend {
+            self.we_work_h
+        } else {
+            self.wd_work_h
+        };
         let work_h = if self.sick_days > 0 { 0.0 } else { base_work };
         let work_stress = if self.emp_idx == 1 {
             0.55 + if is_weekend { 0.15 } else { 0.0 }
@@ -312,7 +404,11 @@ impl CompactLifeAgent {
                 -0.65 * self.objet_a_restless_01
             } else {
                 c.prestige * self.big_other_01 * (1.25 - 0.30 * self.conatus_01)
-                    + if c.matter > 0.6 { 0.32 * self.objet_a_restless_01 } else { 0.0 }
+                    + if c.matter > 0.6 {
+                        0.32 * self.objet_a_restless_01
+                    } else {
+                        0.0
+                    }
             };
 
             let bergson_mem = self.memory_resonance(k);
@@ -398,7 +494,10 @@ impl CompactLifeAgent {
         if raw_best != best_k {
             self.veto_redirects = self.veto_redirects.saturating_add(1);
         }
-        if self.prev_kind as usize == best_k && self.last_kind as usize != best_k && self.prev_kind != 255 {
+        if self.prev_kind as usize == best_k
+            && self.last_kind as usize != best_k
+            && self.prev_kind != 255
+        {
             self.ping_pong_events = self.ping_pong_events.saturating_add(1);
         }
         self.prev_kind = self.last_kind;
@@ -427,9 +526,9 @@ impl CompactLifeAgent {
             0 => {
                 self.id_frustration_01 = (self.id_frustration_01 - 0.28).max(0.05);
                 self.conatus_01 = (self.conatus_01 + 0.022).min(0.98);
-                self.skill_mastery =
-                    (self.skill_mastery + 0.22 * ((100.0 - self.skill_mastery) / 100.0).max(0.12))
-                        .min(100.0);
+                self.skill_mastery = (self.skill_mastery
+                    + 0.22 * ((100.0 - self.skill_mastery) / 100.0).max(0.12))
+                .min(100.0);
                 if day.is_multiple_of(21) {
                     self.objet_a_attained_mask = 0;
                 }
@@ -450,9 +549,9 @@ impl CompactLifeAgent {
             3 => {
                 self.defeat_shock_01 = (self.defeat_shock_01 - 0.38).max(0.0);
                 self.conatus_01 = (self.conatus_01 + 0.040).min(0.98);
-                self.skill_mastery =
-                    (self.skill_mastery + 0.32 * ((100.0 - self.skill_mastery) / 100.0).max(0.12))
-                        .min(100.0);
+                self.skill_mastery = (self.skill_mastery
+                    + 0.32 * ((100.0 - self.skill_mastery) / 100.0).max(0.12))
+                .min(100.0);
                 self.push_memory_dedup(day, 3, 0, 0.90);
             }
             4 => {
@@ -489,15 +588,19 @@ impl CompactLifeAgent {
         self.conatus_01 = (self.conatus_01 + drag).clamp(0.10, 0.98);
 
         // Layer 1-4 Biology, Tolerance-Adjusted Sleep, Immunity & Finance
-        let sleep_h = if is_weekend { self.we_sleep_h } else { self.wd_sleep_h }
-            + if best_k == 1 { 0.45 } else { 0.0 };
+        let sleep_h = if is_weekend {
+            self.we_sleep_h
+        } else {
+            self.wd_sleep_h
+        } + if best_k == 1 { 0.45 } else { 0.0 };
         let evening_caff = if self.emp_idx == 1 {
             self.caffeine_base_mg * 0.45
         } else {
             self.caffeine_base_mg * 0.15
         };
         let alc_t = COMPACT_CANDIDATES[best_k].alcohol_tenths;
-        let sleep_eff = DeepCharacterState::sleep_efficiency_with_tolerance(evening_caff, 55.0, alc_t);
+        let sleep_eff =
+            DeepCharacterState::sleep_efficiency_with_tolerance(evening_caff, 55.0, alc_t);
         let eff_sleep = sleep_h * sleep_eff;
         self.sleep_debt_h = (self.sleep_debt_h + (self.sleep_need_h - eff_sleep)).clamp(0.0, 22.0);
         let peak_bac = (alc_t as u32 * 24) / 10;
@@ -535,8 +638,16 @@ impl CompactLifeAgent {
         } else {
             0.0
         };
-        let rent_due = if day.is_multiple_of(7) { self.weekly_rent_usd } else { 0.0 };
-        let shock_thrift = if market.import_price_index > 1.10 { 0.78 } else { 1.0 };
+        let rent_due = if day.is_multiple_of(7) {
+            self.weekly_rent_usd
+        } else {
+            0.0
+        };
+        let shock_thrift = if market.import_price_index > 1.10 {
+            0.78
+        } else {
+            1.0
+        };
         let base_food = (10.0 + (self.inc_q as f32) * 5.0) * market.food_price_index * shock_thrift;
         let leisure_spend =
             COMPACT_CANDIDATES[best_k].cost_usd * 0.32 * market.food_price_index * shock_thrift;
@@ -553,8 +664,16 @@ impl CompactLifeAgent {
         } + self.financial_stress_01 * 0.011;
         let leisure_h = if is_weekend { 6.5 } else { 2.8 };
         let burnout_heal = leisure_h * 0.015
-            + if best_k == 1 { 0.055 + (1.0 - self.e) * 0.020 } else { 0.0 }
-            + if eff_sleep >= self.sleep_need_h - 0.2 { 0.022 } else { 0.0 };
+            + if best_k == 1 {
+                0.055 + (1.0 - self.e) * 0.020
+            } else {
+                0.0
+            }
+            + if eff_sleep >= self.sleep_need_h - 0.2 {
+                0.022
+            } else {
+                0.0
+            };
         self.burnout_01 = (self.burnout_01 + burnout_push - burnout_heal).clamp(0.0, 1.0);
         if self.burnout_01 >= 0.52 || self.defeat_shock_01 >= 0.55 {
             self.had_crisis = true;
@@ -674,7 +793,8 @@ impl CoupledCohortEngine {
             // Feed aggregate consumer thrift back into next day's regional market demand!
             if !self.agents.is_empty() {
                 let mean_thrift = (thrift_sum / self.agents.len() as f64) as f32;
-                self.supply.set_external_demand_scale(0.85 + 0.15 * mean_thrift);
+                self.supply
+                    .set_external_demand_scale(0.85 + 0.15 * mean_thrift);
             }
         }
     }
@@ -708,7 +828,11 @@ impl CoupledCohortEngine {
             ping_tot += a.ping_pong_events as u64;
             veto_tot += a.veto_redirects as u64;
 
-            if a.had_crisis && a.amor_fati_count >= 12 && a.conatus_01 >= 0.72 && a.skill_mastery >= 65.0 {
+            if a.had_crisis
+                && a.amor_fati_count >= 12
+                && a.conatus_01 >= 0.72
+                && a.skill_mastery >= 65.0
+            {
                 sages += 1;
             }
             if a.had_crisis && a.ressentiment_count >= 5 && a.conatus_01 <= 0.45 {
@@ -725,7 +849,10 @@ impl CoupledCohortEngine {
         let mut assemblage_pcts = [0.0_f32; ASSEMBLAGE_COUNT];
         let mut driver_pcts = [0.0_f32; 7];
         let mut entropy = 0.0_f64;
-        for (pct_slot, &cnt) in assemblage_pcts.iter_mut().zip(self.assemblage_counts.iter()) {
+        for (pct_slot, &cnt) in assemblage_pcts
+            .iter_mut()
+            .zip(self.assemblage_counts.iter())
+        {
             let p = cnt as f64 / total_steps;
             *pct_slot = (p * 100.0) as f32;
             if p > 1e-12 {
@@ -789,18 +916,37 @@ mod tests {
         let rep = engine.build_report();
 
         // 1. Report 36 x 37: No sleep-debt runaway or chronic flu epidemic!
-        assert!(rep.mean_sleep_debt_h < 4.5, "sleep debt={:.2}h", rep.mean_sleep_debt_h);
+        assert!(
+            rep.mean_sleep_debt_h < 4.5,
+            "sleep debt={:.2}h",
+            rep.mean_sleep_debt_h
+        );
         assert!(rep.active_flu_pct < 8.5, "flu={:.1}%", rep.active_flu_pct);
 
         // 2. Report 39: Zero apperception lock, rich Shannon entropy, low ping-pong, ZERO extinctions!
-        assert!(rep.apperception_lock_pct < 1.0, "app_lock={:.1}%", rep.apperception_lock_pct);
-        assert!(rep.shannon_entropy_bits >= 2.20, "entropy={:.3}", rep.shannon_entropy_bits);
-        assert!(rep.ping_pong_rate_pct < 15.0, "pingpong={:.1}%", rep.ping_pong_rate_pct);
+        assert!(
+            rep.apperception_lock_pct < 1.0,
+            "app_lock={:.1}%",
+            rep.apperception_lock_pct
+        );
+        assert!(
+            rep.shannon_entropy_bits >= 2.20,
+            "entropy={:.3}",
+            rep.shannon_entropy_bits
+        );
+        assert!(
+            rep.ping_pong_rate_pct < 15.0,
+            "pingpong={:.1}%",
+            rep.ping_pong_rate_pct
+        );
         for (idx, &pct) in rep.assemblage_pcts.iter().enumerate() {
             assert!(pct > 0.4, "Assemblage {idx} went near-extinct ({pct:.3}%)!");
         }
         for (idx, &pct) in rep.driver_pcts.iter().enumerate() {
-            assert!(pct > 0.3, "Philosophical driver {idx} went near-extinct ({pct:.3}%)!");
+            assert!(
+                pct > 0.3,
+                "Philosophical driver {idx} went near-extinct ({pct:.3}%)!"
+            );
         }
 
         // 3. Report 38 x 39: Authentic Conatus stratification + un-railroaded emergent archetypes!

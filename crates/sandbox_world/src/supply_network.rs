@@ -129,25 +129,75 @@ struct TrackedMarketDef {
 
 const DEFAULT_TRACKED_BASKET: &[TrackedMarketDef] = &[
     // 0: Illinois Dry-Aged Beef (Domestic Primary)
-    TrackedMarketDef { sku: ItemSkuId::pack(0, 3, 0, 5, 5, 6), base_demand: 42.0, substitute_idx: None, is_food_basket: true },
+    TrackedMarketDef {
+        sku: ItemSkuId::pack(0, 3, 0, 5, 5, 6),
+        base_demand: 42.0,
+        substitute_idx: None,
+        is_food_basket: true,
+    },
     // 1: Illinois Heritage Milling Wheat (Domestic Primary)
-    TrackedMarketDef { sku: ItemSkuId::pack(6, 0, 0, 3, 6, 6), base_demand: 90.0, substitute_idx: None, is_food_basket: true },
+    TrackedMarketDef {
+        sku: ItemSkuId::pack(6, 0, 0, 3, 6, 6),
+        base_demand: 90.0,
+        substitute_idx: None,
+        is_food_basket: true,
+    },
     // 2: Alpine Cultured Butter & Cheese (Domestic BoM: Beef/Dairy herd)
-    TrackedMarketDef { sku: ItemSkuId::pack(2, 8, 1, 5, 4, 6), base_demand: 54.0, substitute_idx: None, is_food_basket: true },
+    TrackedMarketDef {
+        sku: ItemSkuId::pack(2, 8, 1, 5, 4, 6),
+        base_demand: 54.0,
+        substitute_idx: None,
+        is_food_basket: true,
+    },
     // 3: Artisan Brioche & Bakery (Domestic BoM: Wheat + Butter)
-    TrackedMarketDef { sku: ItemSkuId::pack(8, 7, 0, 4, 4, 6), base_demand: 75.0, substitute_idx: None, is_food_basket: true },
+    TrackedMarketDef {
+        sku: ItemSkuId::pack(8, 7, 0, 4, 4, 6),
+        base_demand: 75.0,
+        substitute_idx: None,
+        is_food_basket: true,
+    },
     // 4: Alpine Orchard Honeycrisp Apples (Domestic Primary)
-    TrackedMarketDef { sku: ItemSkuId::pack(3, 4, 1, 4, 5, 6), base_demand: 65.0, substitute_idx: None, is_food_basket: true },
+    TrackedMarketDef {
+        sku: ItemSkuId::pack(3, 4, 1, 4, 5, 6),
+        base_demand: 65.0,
+        substitute_idx: None,
+        is_food_basket: true,
+    },
     // 5: Alpine Kiln-Dried Oak Timber (Domestic Primary)
-    TrackedMarketDef { sku: ItemSkuId::pack(11, 8, 1, 4, 6, 6), base_demand: 36.0, substitute_idx: None, is_food_basket: false },
+    TrackedMarketDef {
+        sku: ItemSkuId::pack(11, 8, 1, 4, 6, 6),
+        base_demand: 36.0,
+        substitute_idx: None,
+        is_food_basket: false,
+    },
     // 6: Ethiopian Yirgacheffe Coffee (12d Maritime Import -> sub Orchard Cider/Tea)
-    TrackedMarketDef { sku: ItemSkuId::pack(5, 5, 7, 5, 1, 6), base_demand: 48.0, substitute_idx: Some(4), is_food_basket: true },
+    TrackedMarketDef {
+        sku: ItemSkuId::pack(5, 5, 7, 5, 1, 6),
+        base_demand: 48.0,
+        substitute_idx: Some(4),
+        is_food_basket: true,
+    },
     // 7: Piedmont Barolo Riserva (12d Maritime Import -> sub Domestic Cider/Spirits)
-    TrackedMarketDef { sku: ItemSkuId::pack(9, 15, 5, 6, 2, 4), base_demand: 26.0, substitute_idx: Some(4), is_food_basket: true },
+    TrackedMarketDef {
+        sku: ItemSkuId::pack(9, 15, 5, 6, 2, 4),
+        base_demand: 26.0,
+        substitute_idx: Some(4),
+        is_food_basket: true,
+    },
     // 8: Sicilian Blood Orange (2d Air Cargo Import -> sub Domestic Orchard Fruit)
-    TrackedMarketDef { sku: ItemSkuId::pack(4, 4, 8, 5, 5, 6), base_demand: 30.0, substitute_idx: Some(4), is_food_basket: true },
+    TrackedMarketDef {
+        sku: ItemSkuId::pack(4, 4, 8, 5, 5, 6),
+        base_demand: 30.0,
+        substitute_idx: Some(4),
+        is_food_basket: true,
+    },
     // 9: Hokkaido Precision Microprocessor IC (2d Air Cargo Import)
-    TrackedMarketDef { sku: ItemSkuId::pack(16, 14, 9, 6, 0, 7), base_demand: 22.0, substitute_idx: None, is_food_basket: false },
+    TrackedMarketDef {
+        sku: ItemSkuId::pack(16, 14, 9, 6, 0, 7),
+        base_demand: 22.0,
+        substitute_idx: None,
+        is_food_basket: false,
+    },
 ];
 
 /// Reusable stateful regional open-economy engine combining:
@@ -269,10 +319,7 @@ impl RegionalSupplyEngine {
                 for &(in_fam, units_per_batch) in recipe.inputs {
                     // Normalize recipe batch of 8 finished units into per-unit physical input ratio.
                     let per_unit = (units_per_batch as f32) / 8.0;
-                    if let Some(in_idx) = self
-                        .defs
-                        .iter()
-                        .position(|m| m.sku.hs_family() == in_fam)
+                    if let Some(in_idx) = self.defs.iter().position(|m| m.sku.hs_family() == in_fam)
                     {
                         upstream_bom_demand[in_idx] += eff_dem * per_unit;
                     }
@@ -293,8 +340,8 @@ impl RegionalSupplyEngine {
                     let target_buf = total_dem * 4.5;
                     // Elastic supply response prevents unbounded warehouse explosion while supporting exports.
                     let gap = target_buf - self.inv[idx];
-                    let prod = (total_dem * 1.16 + 0.35 * gap)
-                        .clamp(total_dem * 0.55, total_dem * 1.65);
+                    let prod =
+                        (total_dem * 1.16 + 0.35 * gap).clamp(total_dem * 0.55, total_dem * 1.65);
                     self.inv[idx] += prod;
                     self.dom_units[idx] += prod;
 
@@ -309,8 +356,8 @@ impl RegionalSupplyEngine {
                 SourcingMode::DomesticManufactured => {
                     let total_dem = eff_dem + upstream_bom;
                     let target_buf = total_dem * 3.5;
-                    let desired_prod =
-                        (total_dem + 0.45 * (target_buf - self.inv[idx])).clamp(0.0, total_dem * 1.55);
+                    let desired_prod = (total_dem + 0.45 * (target_buf - self.inv[idx]))
+                        .clamp(0.0, total_dem * 1.55);
 
                     // Strict Mass-Conserving BoM: compute max physically buildable units and DEDUCT inputs!
                     let mut actual_prod = desired_prod;
@@ -321,12 +368,11 @@ impl RegionalSupplyEngine {
                     {
                         for &(in_fam, units_per_batch) in recipe.inputs {
                             let per_unit = (units_per_batch as f32) / 8.0;
-                            if let Some(in_idx) = self
-                                .defs
-                                .iter()
-                                .position(|m| m.sku.hs_family() == in_fam)
+                            if let Some(in_idx) =
+                                self.defs.iter().position(|m| m.sku.hs_family() == in_fam)
                             {
-                                actual_prod = actual_prod.min(self.inv[in_idx] / per_unit.max(1e-4));
+                                actual_prod =
+                                    actual_prod.min(self.inv[in_idx] / per_unit.max(1e-4));
                                 bom_links.push((in_idx, per_unit));
                             }
                         }
@@ -566,7 +612,12 @@ impl SparseSkuMarketBook {
     }
 
     /// Register or overwrite an active SKU in the sparse book (canonical families only!).
-    pub fn upsert_sku(&mut self, sku: ItemSkuId, initial_inventory: f32, daily_demand: f32) -> bool {
+    pub fn upsert_sku(
+        &mut self,
+        sku: ItemSkuId,
+        initial_inventory: f32,
+        daily_demand: f32,
+    ) -> bool {
         if !sku.is_canonical_family() {
             return false;
         }
@@ -677,7 +728,8 @@ mod tests {
             baseline.peak_import_price_index
         );
         assert!(
-            shocked.domestic_substitution_shift_pct > baseline.domestic_substitution_shift_pct + 2.0,
+            shocked.domestic_substitution_shift_pct
+                > baseline.domestic_substitution_shift_pct + 2.0,
             "Rational buyers must substitute toward domestic orchard goods during port shock ({:.1}% vs {:.1}%)",
             shocked.domestic_substitution_shift_pct,
             baseline.domestic_substitution_shift_pct
@@ -716,7 +768,10 @@ mod tests {
             coffee_max < 550.0,
             "Base-stock must prevent 12d maritime bullwhip overshoot (got max={coffee_max:.1})"
         );
-        assert!(cv_c < 0.35, "Coffee inventory CV must stay calm (< 0.35), got {cv_c:.3}");
+        assert!(
+            cv_c < 0.35,
+            "Coffee inventory CV must stay calm (< 0.35), got {cv_c:.3}"
+        );
         // Non-exported Brioche stays steady around 3-5 days cover (~260 units), NOT 3,848 stale loaves!
         let brioche_d365 = engine.inventory_of(3);
         assert!(

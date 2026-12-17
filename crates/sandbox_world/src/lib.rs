@@ -1,8 +1,16 @@
 //! Streaming, exploration, and sparse state for a procedurally generated world.
+#![allow(deprecated)]
 
+pub mod acoustics_3d;
 pub mod actions;
 pub mod agents;
 pub mod ai;
+pub use ai::social_acting::{
+    MicroActingDirective, SlmMicroActAdapter, SocialActingInput, evaluate_social_micro_acting,
+};
+mod airport;
+mod airport_coach_service;
+mod airport_link;
 pub mod alpine_pilgrimage;
 pub mod animation_critic;
 pub mod anthropological_critic;
@@ -11,9 +19,6 @@ pub mod axiomatic_ontology;
 pub mod biomech_v12;
 pub mod city_planner_critic;
 pub mod frontier_critic_engine;
-mod airport;
-mod airport_coach_service;
-mod airport_link;
 pub use airport::{AirportAction, AirportContactKind, AirportTrip, AirportTripPhase};
 pub use airport_coach_service::AirportCoachRide;
 pub use airport_link::{AirportLinkRide, AirportLinkTraveler, AirportLinkTravelerActivity};
@@ -26,6 +31,7 @@ pub mod clock;
 pub mod commonsense;
 pub mod community;
 pub mod compat_math;
+pub mod completion_metrics;
 mod habitat_cover;
 mod hall_discovery;
 pub mod home_activity;
@@ -60,6 +66,7 @@ pub mod dialogue;
 pub mod economy;
 pub mod empirical_calibration;
 pub mod fauna;
+pub mod gameplay_loop;
 pub mod gastronomy;
 pub mod households;
 pub mod houseplants;
@@ -79,6 +86,7 @@ pub mod postal;
 pub mod pottery;
 pub mod preserves_market;
 pub mod relations;
+pub mod resident_dna;
 mod save;
 mod save_binary;
 pub use save_binary::{BINARY_SAVE_MAGIC, LazyChunkBlock};
@@ -115,10 +123,11 @@ mod m3_tests;
 mod p0_tests;
 #[cfg(test)]
 mod tests;
+pub mod zeroclip_v14;
 
 pub use save::{SAVE_SCHEMA_VERSION, SaveError};
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 pub use worldgen::WORLD_LIMIT;
 use worldgen::{
     BuildingKind, BuildingPlan, CHUNK_SIZE, Chunk, ChunkCoord, CivicSite, Feature, FringeSite,
@@ -302,6 +311,7 @@ pub struct Sandbox {
     /// `non_grid_towns == false`.
     pub(crate) pinned_legacy_building: Option<Point>,
     pub(crate) ontology: ontology::OntologyState,
+    pub(crate) gameplay_loop: gameplay_loop::GameplayLoopState,
 }
 
 pub enum WorldSource {
@@ -658,6 +668,7 @@ impl Sandbox {
             inspect_vehicle_cutaway: None,
             pinned_legacy_building: None,
             ontology: ontology::OntologyState::default(),
+            gameplay_loop: gameplay_loop::GameplayLoopState::default(),
         }
     }
 
@@ -2061,14 +2072,57 @@ impl Sandbox {
             }
         }
         pending.sort_unstable();
+        const SYNC_CHUNK_GUARD: Duration = Duration::from_micros(500);
         for (_, _, coord) in pending.into_iter().take(budget) {
-            if !delta.loaded.is_empty() && deadline.is_some_and(|limit| Instant::now() >= limit) {
+            if deadline.is_some_and(|limit| {
+                limit.saturating_duration_since(Instant::now()) < SYNC_CHUNK_GUARD
+            }) {
                 break;
             }
             self.resident.insert(coord, self.generator.chunk(coord));
             delta.loaded.push(coord);
         }
         delta
+    }
+
+    /// True if the chunk at `coord` is already cached in `self.resident`.
+    pub fn has_resident_chunk(&self, coord: ChunkCoord) -> bool {
+        self.resident.contains_key(&coord)
+    }
+
+    /// Return missing in-bounds chunk coordinates within `radius` of `center`,
+    /// ordered nearest-first so off-thread workers can generate them without
+    /// blocking the main frame.
+    pub fn missing_resident_chunks_around(
+        &self,
+        center: ChunkCoord,
+        radius: i32,
+    ) -> Vec<ChunkCoord> {
+        if radius < 0 {
+            return Vec::new();
+        }
+        let mut missing = Vec::new();
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                let coord = ChunkCoord::new(center.x + dx, center.y + dy);
+                if self.generator.contains_chunk(coord.origin())
+                    && !self.resident.contains_key(&coord)
+                {
+                    let ring = dx.abs().max(dy.abs());
+                    let manhattan = dx.abs() + dy.abs();
+                    missing.push((ring, manhattan, coord));
+                }
+            }
+        }
+        missing.sort_unstable_by_key(|&(ring, manhattan, coord)| (ring, manhattan, coord));
+        missing.into_iter().map(|(_, _, coord)| coord).collect()
+    }
+
+    /// Commit an asynchronously generated `Chunk` into `self.resident` if in-bounds.
+    pub fn insert_resident_chunk(&mut self, coord: ChunkCoord, chunk: Chunk) {
+        if self.generator.contains_chunk(coord.origin()) {
+            self.resident.entry(coord).or_insert(chunk);
+        }
     }
 
     pub fn cached_interior_count(&self) -> usize {
@@ -2706,4 +2760,37 @@ fn intersects_world(chunk_origin: Point) -> bool {
         && chunk_origin.y <= WORLD_LIMIT
         && chunk_origin.x + CHUNK_SIZE > -WORLD_LIMIT
         && chunk_origin.y + CHUNK_SIZE > -WORLD_LIMIT
+}
+
+#[cfg(test)]
+mod resident_stream_tests {
+    use super::*;
+
+    #[test]
+    fn async_resident_chunk_helpers_and_tight_deadline_guard() {
+        let mut world = Sandbox::new(731);
+        let center = world.player().chunk();
+        let missing = world.missing_resident_chunks_around(center, 1);
+        assert_eq!(missing.len(), 9);
+        assert_eq!(missing[0], center);
+        assert!(!world.has_resident_chunk(center));
+
+        // A tight (< 500 us) deadline skips synchronous chunk generation so main thread stays < 0.8 ms.
+        let tight = Instant::now() + Duration::from_micros(250);
+        let skipped = world.update_stream_ahead(1, None, Some(tight));
+        assert!(skipped.loaded.is_empty());
+        assert!(!world.has_resident_chunk(center));
+
+        // Off-thread chunk build + fast main-thread commit.
+        let built = world.generator.chunk(center);
+        world.insert_resident_chunk(center, built);
+        assert!(world.has_resident_chunk(center));
+        let remaining = world.missing_resident_chunks_around(center, 1);
+        assert_eq!(remaining.len(), 8);
+        assert!(!remaining.contains(&center));
+
+        // Deterministic None deadline still loads synchronously as before.
+        let loaded = world.update_stream_ahead(2, None, None);
+        assert_eq!(loaded.loaded.len(), 2);
+    }
 }

@@ -23,7 +23,7 @@ from bake_vat import (
     JOINT_NAMES,
     JOINT_PARENTS,
     VK_FORMAT_R8G8B8A8_SNORM,
-    VK_FORMAT_R16G16B16A16_UNORM,
+    VK_FORMAT_R16G16B16A16_SFLOAT,
     bake_vat_assets,
     build_canonical_humanoid,
     encode_octahedral,
@@ -190,18 +190,20 @@ class BakeVatTest(unittest.TestCase):
 
             # Check vat_pos.ktx2
             pos_img = read_ktx2(out_dir / "vat_pos.ktx2")
-            self.assertEqual(pos_img.vk_format, VK_FORMAT_R16G16B16A16_UNORM)
+            self.assertEqual(pos_img.vk_format, VK_FORMAT_R16G16B16A16_SFLOAT)
             self.assertEqual(pos_img.type_size, 2)
             self.assertEqual(pos_img.width, v_count)
             self.assertEqual(pos_img.height, total_frames)
             self.assertEqual(pos_img.supercompression, SUPERCOMPRESSION_ZSTD)
             self.assertEqual(pos_img.level_count, max(v_count, total_frames).bit_length())
-            pos_mip0 = np.frombuffer(pos_img.levels_raw[0], dtype="<u2").reshape(total_frames, v_count, 4)
-            self.assertTrue(np.all(pos_mip0[..., 3] == 65535))
+            for ch in range(4):
+                self.assertEqual(pos_img.dfd[28 + ch * 16 + 3] & 0xC0, 0xC0)
+            pos_mip0 = np.frombuffer(pos_img.levels_raw[0], dtype="<f2").reshape(total_frames, v_count, 4)
+            self.assertTrue(np.all(pos_mip0[..., 3] == np.float16(1.0)))
             # Check motion differs across clips (e.g., Idle vs Sleep vs Run)
-            idle_row = pos_mip0[0, :, :3].astype(np.float32) / 65535.0
+            idle_row = pos_mip0[0, :, :3].astype(np.float32)
             sleep_clip = manifest["clips"][9]
-            sleep_row = pos_mip0[sleep_clip["start_row"], :, :3].astype(np.float32) / 65535.0
+            sleep_row = pos_mip0[sleep_clip["start_row"], :, :3].astype(np.float32)
             self.assertGreater(float(np.abs(idle_row - sleep_row).mean()), 0.10)
 
             # Check vat_nrm.ktx2
@@ -329,6 +331,35 @@ class BakeVatTest(unittest.TestCase):
             "resolve_instance_tint",
         ):
             self.assertIn(token, text)
+
+    def test_v13_zero_limp_bilateral_symmetry_and_sole_ground_guard(self) -> None:
+        from bake_vat import _pose_frame, _solve_fk_skin
+
+        mesh = build_canonical_humanoid()
+        # Verify bilateral anti-phase symmetry (SI < 2.5%) on Walk, Run, Carry
+        for clip_name, n_frames in (("Walk", 32), ("Run", 24), ("Carry", 32)):
+            l_hips = []
+            r_hips = []
+            for f in range(n_frames):
+                _, rot = _pose_frame(clip_name, f, n_frames)
+                l_hips.append(float(rot[13, 0]))
+                r_hips.append(float(rot[16, 0]))
+            l_amp = max(l_hips) - min(l_hips)
+            r_amp = max(r_hips) - min(r_hips)
+            si_pct = abs(l_amp - r_amp) / (0.5 * (l_amp + r_amp)) * 100.0
+            self.assertLess(si_pct, 2.5, f"{clip_name} symmetry index {si_pct:.2f}% >= 2.5%")
+
+        # Verify checked-in vat_pos.ktx2 maintains >= 0.0 m floor clearance across all 488 frames
+        char_dir = REPO_ROOT / "assets" / "kits" / "characters"
+        manifest = json.loads((char_dir / "vat_manifest.json").read_text(encoding="utf-8"))
+        pos_img = read_ktx2(char_dir / "vat_pos.ktx2")
+        pos_mip0 = np.frombuffer(pos_img.levels_raw[0], dtype="<f2").reshape(
+            manifest["total_frames"], manifest["vertex_count"], 4
+        )
+        bmin_y = manifest["bbox_min"][1]
+        bmax_y = manifest["bbox_max"][1]
+        decoded_y = bmin_y + pos_mip0[..., 1].astype(np.float32) * (bmax_y - bmin_y)
+        self.assertGreaterEqual(float(decoded_y.min()), -0.002, "VAT floor penetration detected")
 
 
 if __name__ == "__main__":

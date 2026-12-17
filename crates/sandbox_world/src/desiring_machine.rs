@@ -107,7 +107,9 @@ impl DesiringClosedLoopState {
         let sal = (salience_01.clamp(0.0, 1.0) * 255.0) as u8;
         let n = self.memory_count as usize;
         for i in 0..n {
-            if self.memory_cone[i].cue_idx == cue_idx && self.memory_cone[i].affect_kind == affect_kind {
+            if self.memory_cone[i].cue_idx == cue_idx
+                && self.memory_cone[i].affect_kind == affect_kind
+            {
                 if sal >= self.memory_cone[i].salience_u8 {
                     self.memory_cone[i] = MemoryConeSlot {
                         day,
@@ -300,7 +302,10 @@ impl DesiringPsyche {
             id_frustration_01: (0.20 + n * 0.25).clamp(0.05, 0.95),
             superego_pressure_01: (0.25 + c * 0.40).clamp(0.10, 0.95),
             sublimation_capacity_01: (0.25 + 0.45 * c + 0.30 * o).clamp(0.15, 0.95),
-            big_other_sensitivity_01: (0.20 + 0.42 * e + 0.28 * n + 0.08 * (profile.income_quintile as f32 / 4.0))
+            big_other_sensitivity_01: (0.20
+                + 0.42 * e
+                + 0.28 * n
+                + 0.08 * (profile.income_quintile as f32 / 4.0))
                 .clamp(0.10, 0.95),
             objet_a_restlessness_01: (0.35 + 0.45 * o + 0.15 * n).clamp(0.20, 0.95),
             conatus_01: (0.50 + 0.25 * c + 0.15 * o - 0.20 * n).clamp(0.25, 0.92),
@@ -308,7 +313,12 @@ impl DesiringPsyche {
             amor_fati_01: (0.20 + 0.45 * o + 0.35 * c - 0.35 * n).clamp(0.08, 0.96),
             ressentiment_01: (0.12 + 0.58 * n + 0.25 * (1.0 - a) - 0.22 * o).clamp(0.05, 0.96),
             recent_defeat_shock_01: 0.0,
-            panoptic_fatigue_01: 0.18 + if profile.employment.index() == 1 { 0.18 } else { 0.0 },
+            panoptic_fatigue_01: 0.18
+                + if profile.employment.index() == 1 {
+                    0.18
+                } else {
+                    0.0
+                },
             care_of_self_affinity_01: (0.25 + 0.45 * (1.0 - e) + 0.25 * a).clamp(0.15, 0.95),
             petites_perceptions_acc: 0.20,
             apperception_threshold: 0.75,
@@ -327,7 +337,12 @@ impl DesiringPsyche {
     }
 
     /// Leibnizian micro-perception intake + Lockean empirical association update.
-    pub fn absorb_micro_perception(&mut self, cue: &'static str, intensity: f32, learned_valence: f32) {
+    pub fn absorb_micro_perception(
+        &mut self,
+        cue: &'static str,
+        intensity: f32,
+        learned_valence: f32,
+    ) {
         self.petites_perceptions_acc = (self.petites_perceptions_acc + intensity.max(0.0)).min(2.0);
         let entry = self.empirical_associations.entry(cue).or_insert(0.0);
         *entry = (*entry * 0.6 + learned_valence * 0.4).clamp(-1.0, 1.0);
@@ -397,9 +412,8 @@ pub fn evaluate_desiring_function(
         } else {
             0.0
         };
-        let derrida_drift = -(cand.recent_repetitions as f32)
-            * 0.16
-            * psyche.differance_novelty_drive_01;
+        let derrida_drift =
+            -(cand.recent_repetitions as f32) * 0.16 * psyche.differance_novelty_drive_01;
 
         // 3. Freud (Sublimation) + Foucault (Panoptic fatigue -> Care of the Self).
         let freud_sublimation = match cand.kind {
@@ -450,7 +464,11 @@ pub fn evaluate_desiring_function(
             AssemblageKind::CareOfTheSelfRest => (
                 "LeisureActivity",
                 ActionClass::Leisure,
-                SpaceTraits(SpaceTraits::ENCLOSED_INDOOR | SpaceTraits::POOL_SPA | SpaceTraits::SEAT_SUPPORT),
+                SpaceTraits(
+                    SpaceTraits::ENCLOSED_INDOOR
+                        | SpaceTraits::POOL_SPA
+                        | SpaceTraits::SEAT_SUPPORT,
+                ),
             ),
             _ => (
                 "LeisureActivity",
@@ -557,11 +575,14 @@ pub fn evaluate_desiring_grounded(
             }
         };
 
-        let attained = cand.already_attained_trophy || (loop_state.objet_a_attained_mask & (1u8 << k)) != 0;
+        let attained =
+            cand.already_attained_trophy || (loop_state.objet_a_attained_mask & (1u8 << k)) != 0;
         let lacan_score = if attained {
             -0.65 * psyche.objet_a_restlessness_01
         } else if mode == DesiringScoringMode::DriveDominantFusion {
-            cand.big_other_prestige_01 * psyche.big_other_sensitivity_01 * (1.25 - 0.30 * psyche.conatus_01)
+            cand.big_other_prestige_01
+                * psyche.big_other_sensitivity_01
+                * (1.25 - 0.30 * psyche.conatus_01)
                 + if cand.matter_shaping_01 > 0.6 {
                     0.32 * psyche.objet_a_restlessness_01
                 } else {
@@ -577,7 +598,11 @@ pub fn evaluate_desiring_grounded(
         };
 
         let cone_res = loop_state.memory_resonance(k as u8);
-        let tag_res = if cand.sensory_cue == psyche.memory_resonance_tag { 0.36 } else { 0.0 };
+        let tag_res = if cand.sensory_cue == psyche.memory_resonance_tag {
+            0.36
+        } else {
+            0.0
+        };
         let bergson_mem = cone_res.max(tag_res);
 
         let derrida_drift = if mode == DesiringScoringMode::DriveDominantFusion {
@@ -588,7 +613,11 @@ pub fn evaluate_desiring_grounded(
 
         let freud_sublimation = match cand.kind {
             AssemblageKind::MatterShapingCraft | AssemblageKind::SensoryCampImmersion => {
-                let w = if mode == DesiringScoringMode::DriveDominantFusion { 1.35 } else { 0.88 };
+                let w = if mode == DesiringScoringMode::DriveDominantFusion {
+                    1.35
+                } else {
+                    0.88
+                };
                 psyche.id_frustration_01 * psyche.sublimation_capacity_01 * w
             }
             _ => 0.0,
@@ -674,7 +703,9 @@ pub fn evaluate_desiring_grounded(
                 "LeisureActivity",
                 ActionClass::Leisure,
                 SpaceTraits(
-                    SpaceTraits::ENCLOSED_INDOOR | SpaceTraits::POOL_SPA | SpaceTraits::SEAT_SUPPORT,
+                    SpaceTraits::ENCLOSED_INDOOR
+                        | SpaceTraits::POOL_SPA
+                        | SpaceTraits::SEAT_SUPPORT,
                 ),
             ),
             _ => (
@@ -1007,7 +1038,8 @@ mod tests {
     }
 
     #[test]
-    fn grounded_drive_dominant_mode_vetoes_unaffordable_or_sick_actions_and_discharges_apperception() {
+    fn grounded_drive_dominant_mode_vetoes_unaffordable_or_sick_actions_and_discharges_apperception()
+     {
         let mut cands = standard_candidates();
         cands[0].already_attained_trophy = false; // Gala unattained -> high Big Other lure!
         cands.push(DesiringCandidate {
@@ -1050,13 +1082,31 @@ mod tests {
             .iter()
             .find(|r| r.candidate_id == "hollow_prestige_gala")
             .expect("gala");
-        assert!(!gala_rank.commonsense_valid, "Broke/sick resident must not attend $75 gala");
+        assert!(
+            !gala_rank.commonsense_valid,
+            "Broke/sick resident must not attend $75 gala"
+        );
         assert!(out.rankings[0].commonsense_valid, "Winner must be grounded");
 
         // Conjunctive synthesis discharges Leibniz apperception below threshold!
-        let chosen_cand = cands.iter().find(|c| c.id == out.chosen_id).expect("chosen");
-        apply_conjunctive_synthesis(&mut psyche, &mut loop_state, chosen_cand, 1, 0.35, 0.20, 0.10, 0.30);
-        assert!(!psyche.crossed_apperception(), "Apperception must discharge after consummation");
+        let chosen_cand = cands
+            .iter()
+            .find(|c| c.id == out.chosen_id)
+            .expect("chosen");
+        apply_conjunctive_synthesis(
+            &mut psyche,
+            &mut loop_state,
+            chosen_cand,
+            1,
+            0.35,
+            0.20,
+            0.10,
+            0.30,
+        );
+        assert!(
+            !psyche.crossed_apperception(),
+            "Apperception must discharge after consummation"
+        );
     }
 
     #[test]

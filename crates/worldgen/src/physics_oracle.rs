@@ -95,10 +95,23 @@ pub struct AssemblyBvh {
     nodes: Vec<BvhNode>,
 }
 
-fn union_aabb(a_min: [f32; 3], a_max: [f32; 3], b_min: [f32; 3], b_max: [f32; 3]) -> ([f32; 3], [f32; 3]) {
+fn union_aabb(
+    a_min: [f32; 3],
+    a_max: [f32; 3],
+    b_min: [f32; 3],
+    b_max: [f32; 3],
+) -> ([f32; 3], [f32; 3]) {
     (
-        [a_min[0].min(b_min[0]), a_min[1].min(b_min[1]), a_min[2].min(b_min[2])],
-        [a_max[0].max(b_max[0]), a_max[1].max(b_max[1]), a_max[2].max(b_max[2])],
+        [
+            a_min[0].min(b_min[0]),
+            a_min[1].min(b_min[1]),
+            a_min[2].min(b_min[2]),
+        ],
+        [
+            a_max[0].max(b_max[0]),
+            a_max[1].max(b_max[1]),
+            a_max[2].max(b_max[2]),
+        ],
     )
 }
 
@@ -189,7 +202,11 @@ impl AssemblyBvh {
             return node_idx;
         }
 
-        let ext = [c_max[0] - c_min[0], c_max[1] - c_min[1], c_max[2] - c_min[2]];
+        let ext = [
+            c_max[0] - c_min[0],
+            c_max[1] - c_min[1],
+            c_max[2] - c_min[2],
+        ];
         let axis = if ext[0] >= ext[1] && ext[0] >= ext[2] {
             0
         } else if ext[1] >= ext[2] {
@@ -274,9 +291,21 @@ impl AssemblyBvh {
             return None;
         }
         let inv_dir = [
-            if dir[0].abs() > 1e-8 { 1.0 / dir[0] } else { 1e12 },
-            if dir[1].abs() > 1e-8 { 1.0 / dir[1] } else { 1e12 },
-            if dir[2].abs() > 1e-8 { 1.0 / dir[2] } else { 1e12 },
+            if dir[0].abs() > 1e-8 {
+                1.0 / dir[0]
+            } else {
+                1e12
+            },
+            if dir[1].abs() > 1e-8 {
+                1.0 / dir[1]
+            } else {
+                1e12
+            },
+            if dir[2].abs() > 1e-8 {
+                1.0 / dir[2]
+            } else {
+                1e12
+            },
         ];
         let mut best_t = max_t;
         let mut best: Option<RayHit> = None;
@@ -331,23 +360,94 @@ pub struct StructuralTrussVerdict {
     pub member_count: usize,
 }
 
-#[derive(Clone, Copy)]
-struct TrussNode {
-    x: f64,
-    y: f64,
-    fix_x: bool,
-    fix_y: bool,
-    fx: f64,
-    fy: f64,
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct TrussNode {
+    pub x: f64,
+    pub y: f64,
+    pub fix_x: bool,
+    pub fix_y: bool,
+    pub fx: f64,
+    pub fy: f64,
 }
 
-#[derive(Clone, Copy)]
-struct TrussMember {
-    a: usize,
-    b: usize,
-    area_m2: f64,
-    youngs_pa: f64,
-    yield_pa: f64,
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct TrussMember {
+    pub a: usize,
+    pub b: usize,
+    pub area_m2: f64,
+    pub youngs_pa: f64,
+    pub yield_pa: f64,
+}
+
+/// Reusable 2D Direct Stiffness Method (DSM) structural truss builder and solver.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct DirectStiffnessTruss {
+    nodes: Vec<TrussNode>,
+    members: Vec<TrussMember>,
+}
+
+impl DirectStiffnessTruss {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn from_parts(nodes: Vec<TrussNode>, members: Vec<TrussMember>) -> Self {
+        Self { nodes, members }
+    }
+
+    pub fn add_node(
+        &mut self,
+        x: f64,
+        y: f64,
+        fix_x: bool,
+        fix_y: bool,
+        fx: f64,
+        fy: f64,
+    ) -> usize {
+        let idx = self.nodes.len();
+        self.nodes.push(TrussNode {
+            x,
+            y,
+            fix_x,
+            fix_y,
+            fx,
+            fy,
+        });
+        idx
+    }
+
+    pub fn add_member(&mut self, a: usize, b: usize, area_m2: f64, youngs_pa: f64, yield_pa: f64) {
+        self.members.push(TrussMember {
+            a,
+            b,
+            area_m2,
+            youngs_pa,
+            yield_pa,
+        });
+    }
+
+    pub fn node_count(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn member_count(&self) -> usize {
+        self.members.len()
+    }
+
+    pub fn solve(
+        &self,
+        name: &'static str,
+        limit_deflection_mm: f64,
+        min_fos: f64,
+    ) -> StructuralTrussVerdict {
+        solve_truss(
+            name,
+            &self.nodes,
+            &self.members,
+            limit_deflection_mm,
+            min_fos,
+        )
+    }
 }
 
 fn solve_linear_system(mut a: Vec<Vec<f64>>, mut b: Vec<f64>) -> Option<Vec<f64>> {
@@ -410,6 +510,17 @@ fn solve_truss(
     }
 
     for m in members {
+        if m.a >= nodes.len() || m.b >= nodes.len() {
+            return StructuralTrussVerdict {
+                structure_name: name,
+                passed: false,
+                max_deflection_mm: 99_999.0,
+                max_stress_ratio: 99.0,
+                factor_of_safety: 0.0,
+                limit_deflection_mm,
+                member_count: members.len(),
+            };
+        }
         let dx = nodes[m.b].x - nodes[m.a].x;
         let dy = nodes[m.b].y - nodes[m.a].y;
         let len = (dx * dx + dy * dy).sqrt().max(1e-6);
@@ -475,6 +586,17 @@ fn solve_truss(
 
     let mut max_ratio = 0.0_f64;
     for m in members {
+        if m.a >= nodes.len() || m.b >= nodes.len() {
+            return StructuralTrussVerdict {
+                structure_name: name,
+                passed: false,
+                max_deflection_mm: 99_999.0,
+                max_stress_ratio: 99.0,
+                factor_of_safety: 0.0,
+                limit_deflection_mm,
+                member_count: members.len(),
+            };
+        }
         let dx = nodes[m.b].x - nodes[m.a].x;
         let dy = nodes[m.b].y - nodes[m.a].y;
         let len = (dx * dx + dy * dy).sqrt().max(1e-6);
@@ -486,7 +608,11 @@ fn solve_truss(
     }
 
     let max_deflection_mm = max_disp_m * 1_000.0;
-    let factor_of_safety = if max_ratio > 1e-9 { 1.0 / max_ratio } else { 99.0 };
+    let factor_of_safety = if max_ratio > 1e-9 {
+        1.0 / max_ratio
+    } else {
+        99.0
+    };
     let passed = max_deflection_mm <= limit_deflection_mm && factor_of_safety >= min_fos;
     StructuralTrussVerdict {
         structure_name: name,
@@ -512,49 +638,224 @@ pub fn verify_alpine_sia261_snow_roof_truss(king_post_braced: bool) -> Structura
     if !king_post_braced {
         // Unbraced slender collarless rafters over 6.8m snow load -> high mid-rafter sag/thrust!
         let nodes = [
-            TrussNode { x: 0.0, y: 0.0, fix_x: true, fix_y: true, fx: 0.0, fy: 0.0 },
-            TrussNode { x: 1.7, y: 1.64, fix_x: false, fix_y: false, fx: 0.0, fy: -q_snow_n * 0.34 },
-            TrussNode { x: 3.4, y: 3.28, fix_x: false, fix_y: false, fx: 0.0, fy: -q_snow_n * 0.32 },
-            TrussNode { x: 5.1, y: 1.64, fix_x: false, fix_y: false, fx: 0.0, fy: -q_snow_n * 0.34 },
-            TrussNode { x: 6.8, y: 0.0, fix_x: false, fix_y: true, fx: 0.0, fy: 0.0 },
+            TrussNode {
+                x: 0.0,
+                y: 0.0,
+                fix_x: true,
+                fix_y: true,
+                fx: 0.0,
+                fy: 0.0,
+            },
+            TrussNode {
+                x: 1.7,
+                y: 1.64,
+                fix_x: false,
+                fix_y: false,
+                fx: 0.0,
+                fy: -q_snow_n * 0.34,
+            },
+            TrussNode {
+                x: 3.4,
+                y: 3.28,
+                fix_x: false,
+                fix_y: false,
+                fx: 0.0,
+                fy: -q_snow_n * 0.32,
+            },
+            TrussNode {
+                x: 5.1,
+                y: 1.64,
+                fix_x: false,
+                fix_y: false,
+                fx: 0.0,
+                fy: -q_snow_n * 0.34,
+            },
+            TrussNode {
+                x: 6.8,
+                y: 0.0,
+                fix_x: false,
+                fix_y: true,
+                fx: 0.0,
+                fy: 0.0,
+            },
         ];
         let members = [
-            TrussMember { a: 0, b: 1, area_m2: area_rafter * 0.35, youngs_pa: e_wood, yield_pa: fy_wood },
-            TrussMember { a: 1, b: 2, area_m2: area_rafter * 0.35, youngs_pa: e_wood, yield_pa: fy_wood },
-            TrussMember { a: 2, b: 3, area_m2: area_rafter * 0.35, youngs_pa: e_wood, yield_pa: fy_wood },
-            TrussMember { a: 3, b: 4, area_m2: area_rafter * 0.35, youngs_pa: e_wood, yield_pa: fy_wood },
-            TrussMember { a: 0, b: 4, area_m2: area_tie * 0.20, youngs_pa: e_wood, yield_pa: fy_wood },
+            TrussMember {
+                a: 0,
+                b: 1,
+                area_m2: area_rafter * 0.35,
+                youngs_pa: e_wood,
+                yield_pa: fy_wood,
+            },
+            TrussMember {
+                a: 1,
+                b: 2,
+                area_m2: area_rafter * 0.35,
+                youngs_pa: e_wood,
+                yield_pa: fy_wood,
+            },
+            TrussMember {
+                a: 2,
+                b: 3,
+                area_m2: area_rafter * 0.35,
+                youngs_pa: e_wood,
+                yield_pa: fy_wood,
+            },
+            TrussMember {
+                a: 3,
+                b: 4,
+                area_m2: area_rafter * 0.35,
+                youngs_pa: e_wood,
+                yield_pa: fy_wood,
+            },
+            TrussMember {
+                a: 0,
+                b: 4,
+                area_m2: area_tie * 0.20,
+                youngs_pa: e_wood,
+                yield_pa: fy_wood,
+            },
             // Very weak lateral collar (simulating unbraced mid-span rafter flexibility)
-            TrussMember { a: 1, b: 3, area_m2: 0.0005, youngs_pa: e_wood, yield_pa: fy_wood },
+            TrussMember {
+                a: 1,
+                b: 3,
+                area_m2: 0.0005,
+                youngs_pa: e_wood,
+                yield_pa: fy_wood,
+            },
         ];
         return solve_truss("Alpine SIA-261 Unbraced Roof", &nodes, &members, 18.0, 2.0);
     }
 
     // Hardened King-Post + Diagonal Strut Alpine Timber Truss (passes SIA 261 with FoS > 3.0!)
     let nodes = [
-        TrussNode { x: 0.0, y: 0.0, fix_x: true, fix_y: true, fx: 0.0, fy: 0.0 },
-        TrussNode { x: 1.7, y: 1.64, fix_x: false, fix_y: false, fx: 0.0, fy: -q_snow_n * 0.30 },
-        TrussNode { x: 3.4, y: 3.28, fix_x: false, fix_y: false, fx: 0.0, fy: -q_snow_n * 0.40 },
-        TrussNode { x: 5.1, y: 1.64, fix_x: false, fix_y: false, fx: 0.0, fy: -q_snow_n * 0.30 },
-        TrussNode { x: 6.8, y: 0.0, fix_x: false, fix_y: true, fx: 0.0, fy: 0.0 },
-        TrussNode { x: 3.4, y: 0.0, fix_x: false, fix_y: false, fx: 0.0, fy: -6_000.0 },
+        TrussNode {
+            x: 0.0,
+            y: 0.0,
+            fix_x: true,
+            fix_y: true,
+            fx: 0.0,
+            fy: 0.0,
+        },
+        TrussNode {
+            x: 1.7,
+            y: 1.64,
+            fix_x: false,
+            fix_y: false,
+            fx: 0.0,
+            fy: -q_snow_n * 0.30,
+        },
+        TrussNode {
+            x: 3.4,
+            y: 3.28,
+            fix_x: false,
+            fix_y: false,
+            fx: 0.0,
+            fy: -q_snow_n * 0.40,
+        },
+        TrussNode {
+            x: 5.1,
+            y: 1.64,
+            fix_x: false,
+            fix_y: false,
+            fx: 0.0,
+            fy: -q_snow_n * 0.30,
+        },
+        TrussNode {
+            x: 6.8,
+            y: 0.0,
+            fix_x: false,
+            fix_y: true,
+            fx: 0.0,
+            fy: 0.0,
+        },
+        TrussNode {
+            x: 3.4,
+            y: 0.0,
+            fix_x: false,
+            fix_y: false,
+            fx: 0.0,
+            fy: -6_000.0,
+        },
     ];
     let members = [
-        TrussMember { a: 0, b: 1, area_m2: area_rafter, youngs_pa: e_wood, yield_pa: fy_wood },
-        TrussMember { a: 1, b: 2, area_m2: area_rafter, youngs_pa: e_wood, yield_pa: fy_wood },
-        TrussMember { a: 2, b: 3, area_m2: area_rafter, youngs_pa: e_wood, yield_pa: fy_wood },
-        TrussMember { a: 3, b: 4, area_m2: area_rafter, youngs_pa: e_wood, yield_pa: fy_wood },
-        TrussMember { a: 0, b: 5, area_m2: area_tie, youngs_pa: e_wood, yield_pa: fy_wood },
-        TrussMember { a: 5, b: 4, area_m2: area_tie, youngs_pa: e_wood, yield_pa: fy_wood },
-        TrussMember { a: 5, b: 2, area_m2: area_strut, youngs_pa: e_wood, yield_pa: fy_wood },
-        TrussMember { a: 5, b: 1, area_m2: area_strut, youngs_pa: e_wood, yield_pa: fy_wood },
-        TrussMember { a: 5, b: 3, area_m2: area_strut, youngs_pa: e_wood, yield_pa: fy_wood },
+        TrussMember {
+            a: 0,
+            b: 1,
+            area_m2: area_rafter,
+            youngs_pa: e_wood,
+            yield_pa: fy_wood,
+        },
+        TrussMember {
+            a: 1,
+            b: 2,
+            area_m2: area_rafter,
+            youngs_pa: e_wood,
+            yield_pa: fy_wood,
+        },
+        TrussMember {
+            a: 2,
+            b: 3,
+            area_m2: area_rafter,
+            youngs_pa: e_wood,
+            yield_pa: fy_wood,
+        },
+        TrussMember {
+            a: 3,
+            b: 4,
+            area_m2: area_rafter,
+            youngs_pa: e_wood,
+            yield_pa: fy_wood,
+        },
+        TrussMember {
+            a: 0,
+            b: 5,
+            area_m2: area_tie,
+            youngs_pa: e_wood,
+            yield_pa: fy_wood,
+        },
+        TrussMember {
+            a: 5,
+            b: 4,
+            area_m2: area_tie,
+            youngs_pa: e_wood,
+            yield_pa: fy_wood,
+        },
+        TrussMember {
+            a: 5,
+            b: 2,
+            area_m2: area_strut,
+            youngs_pa: e_wood,
+            yield_pa: fy_wood,
+        },
+        TrussMember {
+            a: 5,
+            b: 1,
+            area_m2: area_strut,
+            youngs_pa: e_wood,
+            yield_pa: fy_wood,
+        },
+        TrussMember {
+            a: 5,
+            b: 3,
+            area_m2: area_strut,
+            youngs_pa: e_wood,
+            yield_pa: fy_wood,
+        },
     ];
-    solve_truss("Alpine SIA-261 King-Post Roof Truss", &nodes, &members, 18.0, 2.0)
+    solve_truss(
+        "Alpine SIA-261 King-Post Roof Truss",
+        &nodes,
+        &members,
+        18.0,
+        2.0,
+    )
 }
 
 /// Compile-time Long-Span Steel Toroid Cantilever Verifier (Report 53/54 Jewel Changi eave gate!).
-pub fn verify_megastructure_cantilever_toroid(mega_columns_installed: bool) -> StructuralTrussVerdict {
+pub fn verify_megastructure_cantilever_toroid(
+    mega_columns_installed: bool,
+) -> StructuralTrussVerdict {
     // 36 m radial glazed steel diagrid roof bay (`r = 8 m -> 44 m`, S355 steel, 4 bays × 9 m)
     let e_steel = 210.0e9_f64;
     let fy_steel = 355.0e6_f64;
@@ -565,47 +866,220 @@ pub fn verify_megastructure_cantilever_toroid(mega_columns_installed: bool) -> S
 
     let mut nodes = vec![
         // Inner oculus ring support (r = 8 m, height 34..37 m)
-        TrussNode { x: 8.0, y: 34.0, fix_x: true, fix_y: true, fx: 0.0, fy: 0.0 },
-        TrussNode { x: 8.0, y: 37.2, fix_x: true, fix_y: true, fx: 0.0, fy: 0.0 },
+        TrussNode {
+            x: 8.0,
+            y: 34.0,
+            fix_x: true,
+            fix_y: true,
+            fx: 0.0,
+            fy: 0.0,
+        },
+        TrussNode {
+            x: 8.0,
+            y: 37.2,
+            fix_x: true,
+            fix_y: true,
+            fx: 0.0,
+            fy: 0.0,
+        },
         // Bay 1 (r = 17 m)
-        TrussNode { x: 17.0, y: 31.6, fix_x: false, fix_y: false, fx: 0.0, fy: load_node },
-        TrussNode { x: 17.0, y: 34.6, fix_x: false, fix_y: false, fx: 0.0, fy: 0.0 },
+        TrussNode {
+            x: 17.0,
+            y: 31.6,
+            fix_x: false,
+            fix_y: false,
+            fx: 0.0,
+            fy: load_node,
+        },
+        TrussNode {
+            x: 17.0,
+            y: 34.6,
+            fix_x: false,
+            fix_y: false,
+            fx: 0.0,
+            fy: 0.0,
+        },
         // Bay 2 (r = 26 m)
-        TrussNode { x: 26.0, y: 28.8, fix_x: false, fix_y: false, fx: 0.0, fy: load_node },
-        TrussNode { x: 26.0, y: 31.5, fix_x: false, fix_y: false, fx: 0.0, fy: 0.0 },
+        TrussNode {
+            x: 26.0,
+            y: 28.8,
+            fix_x: false,
+            fix_y: false,
+            fx: 0.0,
+            fy: load_node,
+        },
+        TrussNode {
+            x: 26.0,
+            y: 31.5,
+            fix_x: false,
+            fix_y: false,
+            fx: 0.0,
+            fy: 0.0,
+        },
         // Bay 3 (r = 35 m)
-        TrussNode { x: 35.0, y: 25.5, fix_x: false, fix_y: false, fx: 0.0, fy: load_node },
-        TrussNode { x: 35.0, y: 28.0, fix_x: false, fix_y: false, fx: 0.0, fy: 0.0 },
+        TrussNode {
+            x: 35.0,
+            y: 25.5,
+            fix_x: false,
+            fix_y: false,
+            fx: 0.0,
+            fy: load_node,
+        },
+        TrussNode {
+            x: 35.0,
+            y: 28.0,
+            fix_x: false,
+            fix_y: false,
+            fx: 0.0,
+            fy: 0.0,
+        },
         // Perimeter Eave (r = 44 m)
-        TrussNode { x: 44.0, y: 22.0, fix_x: false, fix_y: false, fx: 0.0, fy: load_node * 0.8 },
-        TrussNode { x: 44.0, y: 24.0, fix_x: false, fix_y: false, fx: 0.0, fy: 0.0 },
+        TrussNode {
+            x: 44.0,
+            y: 22.0,
+            fix_x: false,
+            fix_y: false,
+            fx: 0.0,
+            fy: load_node * 0.8,
+        },
+        TrussNode {
+            x: 44.0,
+            y: 24.0,
+            fix_x: false,
+            fix_y: false,
+            fx: 0.0,
+            fy: 0.0,
+        },
     ];
     let mut members = vec![
         // Bottom chords
-        TrussMember { a: 0, b: 2, area_m2: a_chord, youngs_pa: e_steel, yield_pa: fy_steel },
-        TrussMember { a: 2, b: 4, area_m2: a_chord, youngs_pa: e_steel, yield_pa: fy_steel },
-        TrussMember { a: 4, b: 6, area_m2: a_chord, youngs_pa: e_steel, yield_pa: fy_steel },
-        TrussMember { a: 6, b: 8, area_m2: a_chord, youngs_pa: e_steel, yield_pa: fy_steel },
+        TrussMember {
+            a: 0,
+            b: 2,
+            area_m2: a_chord,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
+        TrussMember {
+            a: 2,
+            b: 4,
+            area_m2: a_chord,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
+        TrussMember {
+            a: 4,
+            b: 6,
+            area_m2: a_chord,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
+        TrussMember {
+            a: 6,
+            b: 8,
+            area_m2: a_chord,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
         // Top chords
-        TrussMember { a: 1, b: 3, area_m2: a_chord, youngs_pa: e_steel, yield_pa: fy_steel },
-        TrussMember { a: 3, b: 5, area_m2: a_chord, youngs_pa: e_steel, yield_pa: fy_steel },
-        TrussMember { a: 5, b: 7, area_m2: a_chord, youngs_pa: e_steel, yield_pa: fy_steel },
-        TrussMember { a: 7, b: 9, area_m2: a_chord, youngs_pa: e_steel, yield_pa: fy_steel },
+        TrussMember {
+            a: 1,
+            b: 3,
+            area_m2: a_chord,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
+        TrussMember {
+            a: 3,
+            b: 5,
+            area_m2: a_chord,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
+        TrussMember {
+            a: 5,
+            b: 7,
+            area_m2: a_chord,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
+        TrussMember {
+            a: 7,
+            b: 9,
+            area_m2: a_chord,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
         // Verticals & Warren diagonals
-        TrussMember { a: 2, b: 3, area_m2: a_web, youngs_pa: e_steel, yield_pa: fy_steel },
-        TrussMember { a: 4, b: 5, area_m2: a_web, youngs_pa: e_steel, yield_pa: fy_steel },
-        TrussMember { a: 6, b: 7, area_m2: a_web, youngs_pa: e_steel, yield_pa: fy_steel },
-        TrussMember { a: 8, b: 9, area_m2: a_web, youngs_pa: e_steel, yield_pa: fy_steel },
-        TrussMember { a: 0, b: 3, area_m2: a_web, youngs_pa: e_steel, yield_pa: fy_steel },
-        TrussMember { a: 2, b: 5, area_m2: a_web, youngs_pa: e_steel, yield_pa: fy_steel },
-        TrussMember { a: 4, b: 7, area_m2: a_web, youngs_pa: e_steel, yield_pa: fy_steel },
-        TrussMember { a: 6, b: 9, area_m2: a_web, youngs_pa: e_steel, yield_pa: fy_steel },
+        TrussMember {
+            a: 2,
+            b: 3,
+            area_m2: a_web,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
+        TrussMember {
+            a: 4,
+            b: 5,
+            area_m2: a_web,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
+        TrussMember {
+            a: 6,
+            b: 7,
+            area_m2: a_web,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
+        TrussMember {
+            a: 8,
+            b: 9,
+            area_m2: a_web,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
+        TrussMember {
+            a: 0,
+            b: 3,
+            area_m2: a_web,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
+        TrussMember {
+            a: 2,
+            b: 5,
+            area_m2: a_web,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
+        TrussMember {
+            a: 4,
+            b: 7,
+            area_m2: a_web,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
+        TrussMember {
+            a: 6,
+            b: 9,
+            area_m2: a_web,
+            youngs_pa: e_steel,
+            yield_pa: fy_steel,
+        },
     ];
 
     if mega_columns_installed {
         // Hardened perimeter steel tree-column foundation at r = 44 m (eliminates floating eave!)
         let col_base = nodes.len();
-        nodes.push(TrussNode { x: 44.0, y: 0.0, fix_x: true, fix_y: true, fx: 0.0, fy: 0.0 });
+        nodes.push(TrussNode {
+            x: 44.0,
+            y: 0.0,
+            fix_x: true,
+            fix_y: true,
+            fx: 0.0,
+            fy: 0.0,
+        });
         members.push(TrussMember {
             a: col_base,
             b: 8,
@@ -620,9 +1094,21 @@ pub fn verify_megastructure_cantilever_toroid(mega_columns_installed: bool) -> S
             youngs_pa: e_steel,
             yield_pa: fy_steel,
         });
-        solve_truss("Megastructure Toroid (14 Perimeter Mega-Columns)", &nodes, &members, 120.0, 1.45)
+        solve_truss(
+            "Megastructure Toroid (14 Perimeter Mega-Columns)",
+            &nodes,
+            &members,
+            120.0,
+            1.45,
+        )
     } else {
-        solve_truss("Megastructure Toroid (Unsupported Floating Eave)", &nodes, &members, 120.0, 1.45)
+        solve_truss(
+            "Megastructure Toroid (Unsupported Floating Eave)",
+            &nodes,
+            &members,
+            120.0,
+            1.45,
+        )
     }
 }
 
@@ -633,7 +1119,9 @@ pub fn verify_megastructure_cantilever_toroid(mega_columns_installed: bool) -> S
 ///   clerestory walls (`> 38 mm` lateral sway, exceeding mortar tensile/serviceability limits -> FAIL).
 /// - With twin exterior limestone flying buttresses (`true`), outward arch thrust channels straight
 ///   into grounded rock piers (`< 8 mm` deflection, `FoS >= 2.5` -> PASS).
-pub fn verify_peak_castle_buttress_arch(flying_buttresses_installed: bool) -> StructuralTrussVerdict {
+pub fn verify_peak_castle_buttress_arch(
+    flying_buttresses_installed: bool,
+) -> StructuralTrussVerdict {
     let e_stone = 26.0e9_f64;
     let fy_masonry = 14.0e6_f64; // Dressed alpine limestone masonry working compressive/arch limit
     let a_pier = 0.85_f64;
@@ -642,44 +1130,165 @@ pub fn verify_peak_castle_buttress_arch(flying_buttresses_installed: bool) -> St
 
     let mut nodes = vec![
         // 0: West nave pier bedrock foundation
-        TrussNode { x: 0.0, y: 0.0, fix_x: true, fix_y: true, fx: 0.0, fy: 0.0 },
+        TrussNode {
+            x: 0.0,
+            y: 0.0,
+            fix_x: true,
+            fix_y: true,
+            fx: 0.0,
+            fy: 0.0,
+        },
         // 1: East nave pier bedrock foundation
-        TrussNode { x: 14.0, y: 0.0, fix_x: true, fix_y: true, fx: 0.0, fy: 0.0 },
+        TrussNode {
+            x: 14.0,
+            y: 0.0,
+            fix_x: true,
+            fix_y: true,
+            fx: 0.0,
+            fy: 0.0,
+        },
         // 2: West clerestory springline (y = 11 m) — carries lateral wind + vault outward thrust
-        TrussNode { x: 0.0, y: 11.0, fix_x: false, fix_y: false, fx: 85_000.0, fy: -140_000.0 },
+        TrussNode {
+            x: 0.0,
+            y: 11.0,
+            fix_x: false,
+            fix_y: false,
+            fx: 85_000.0,
+            fy: -140_000.0,
+        },
         // 3: East clerestory springline (y = 11 m)
-        TrussNode { x: 14.0, y: 11.0, fix_x: false, fix_y: false, fx: 45_000.0, fy: -140_000.0 },
+        TrussNode {
+            x: 14.0,
+            y: 11.0,
+            fix_x: false,
+            fix_y: false,
+            fx: 45_000.0,
+            fy: -140_000.0,
+        },
         // 4: Pointed Gothic vault apex keystone (x = 7 m, y = 17.5 m)
-        TrussNode { x: 7.0, y: 17.5, fix_x: false, fix_y: false, fx: 30_000.0, fy: -280_000.0 },
+        TrussNode {
+            x: 7.0,
+            y: 17.5,
+            fix_x: false,
+            fix_y: false,
+            fx: 30_000.0,
+            fy: -280_000.0,
+        },
     ];
     let mut members = vec![
         // Twin vertical nave walls/piers
-        TrussMember { a: 0, b: 2, area_m2: a_pier, youngs_pa: e_stone, yield_pa: fy_masonry },
-        TrussMember { a: 1, b: 3, area_m2: a_pier, youngs_pa: e_stone, yield_pa: fy_masonry },
+        TrussMember {
+            a: 0,
+            b: 2,
+            area_m2: a_pier,
+            youngs_pa: e_stone,
+            yield_pa: fy_masonry,
+        },
+        TrussMember {
+            a: 1,
+            b: 3,
+            area_m2: a_pier,
+            youngs_pa: e_stone,
+            yield_pa: fy_masonry,
+        },
         // Pointed Gothic limestone vault ribs
-        TrussMember { a: 2, b: 4, area_m2: a_rib, youngs_pa: e_stone, yield_pa: fy_masonry },
-        TrussMember { a: 3, b: 4, area_m2: a_rib, youngs_pa: e_stone, yield_pa: fy_masonry },
+        TrussMember {
+            a: 2,
+            b: 4,
+            area_m2: a_rib,
+            youngs_pa: e_stone,
+            yield_pa: fy_masonry,
+        },
+        TrussMember {
+            a: 3,
+            b: 4,
+            area_m2: a_rib,
+            youngs_pa: e_stone,
+            yield_pa: fy_masonry,
+        },
     ];
 
     if flying_buttresses_installed {
         // Exterior west & east buttress pier foundations (`x = -4.5 m` and `x = +18.5 m`)
         let w_base = nodes.len();
-        nodes.push(TrussNode { x: -4.5, y: 0.0, fix_x: true, fix_y: true, fx: 0.0, fy: 0.0 });
+        nodes.push(TrussNode {
+            x: -4.5,
+            y: 0.0,
+            fix_x: true,
+            fix_y: true,
+            fx: 0.0,
+            fy: 0.0,
+        });
         let e_base = nodes.len();
-        nodes.push(TrussNode { x: 18.5, y: 0.0, fix_x: true, fix_y: true, fx: 0.0, fy: 0.0 });
+        nodes.push(TrussNode {
+            x: 18.5,
+            y: 0.0,
+            fix_x: true,
+            fix_y: true,
+            fx: 0.0,
+            fy: 0.0,
+        });
         // Flying buttress arches channeling thrust straight to bedrock
-        members.push(TrussMember { a: w_base, b: 2, area_m2: a_flyer, youngs_pa: e_stone, yield_pa: fy_masonry });
-        members.push(TrussMember { a: e_base, b: 3, area_m2: a_flyer, youngs_pa: e_stone, yield_pa: fy_masonry });
+        members.push(TrussMember {
+            a: w_base,
+            b: 2,
+            area_m2: a_flyer,
+            youngs_pa: e_stone,
+            yield_pa: fy_masonry,
+        });
+        members.push(TrussMember {
+            a: e_base,
+            b: 3,
+            area_m2: a_flyer,
+            youngs_pa: e_stone,
+            yield_pa: fy_masonry,
+        });
         // Upper flyer bracing haunch
-        members.push(TrussMember { a: w_base, b: 4, area_m2: a_flyer * 0.55, youngs_pa: e_stone, yield_pa: fy_masonry });
-        members.push(TrussMember { a: e_base, b: 4, area_m2: a_flyer * 0.55, youngs_pa: e_stone, yield_pa: fy_masonry });
-        solve_truss("Peak Castle Gothic Rib-Vault (Flying Buttresses)", &nodes, &members, 12.0, 2.5)
+        members.push(TrussMember {
+            a: w_base,
+            b: 4,
+            area_m2: a_flyer * 0.55,
+            youngs_pa: e_stone,
+            yield_pa: fy_masonry,
+        });
+        members.push(TrussMember {
+            a: e_base,
+            b: 4,
+            area_m2: a_flyer * 0.55,
+            youngs_pa: e_stone,
+            yield_pa: fy_masonry,
+        });
+        solve_truss(
+            "Peak Castle Gothic Rib-Vault (Flying Buttresses)",
+            &nodes,
+            &members,
+            12.0,
+            2.5,
+        )
     } else {
         // Weak iron tie-rod only (no exterior buttresses) -> excessive lateral spread!
-        members.push(TrussMember { a: 2, b: 3, area_m2: 0.0012, youngs_pa: 210.0e9, yield_pa: 250.0e6 });
+        members.push(TrussMember {
+            a: 2,
+            b: 3,
+            area_m2: 0.0012,
+            youngs_pa: 210.0e9,
+            yield_pa: 250.0e6,
+        });
         // Slender flexural diagonal proxy representing unbraced wall sway stiffness
-        members.push(TrussMember { a: 0, b: 3, area_m2: 0.0004, youngs_pa: e_stone, yield_pa: fy_masonry });
-        solve_truss("Peak Castle Gothic Rib-Vault (Unbuttressed Clerestory)", &nodes, &members, 12.0, 2.5)
+        members.push(TrussMember {
+            a: 0,
+            b: 3,
+            area_m2: 0.0004,
+            youngs_pa: e_stone,
+            yield_pa: fy_masonry,
+        });
+        solve_truss(
+            "Peak Castle Gothic Rib-Vault (Unbuttressed Clerestory)",
+            &nodes,
+            &members,
+            12.0,
+            2.5,
+        )
     }
 }
 
@@ -712,13 +1321,18 @@ pub struct SettlingAudit {
     pub prop_count: usize,
     pub remaining_overlaps: usize,
     pub max_ground_clip_mm: f32,
+    pub max_ground_gap_mm: f32,
     pub mean_slope_tilt_deg: f32,
     pub determinism_hash64: u64,
 }
 
 fn vec3_normalize(v: [f32; 3]) -> [f32; 3] {
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if l < 1e-7 { [0.0, 1.0, 0.0] } else { [v[0] / l, v[1] / l, v[2] / l] }
+    if l < 1e-7 {
+        [0.0, 1.0, 0.0]
+    } else {
+        [v[0] / l, v[1] / l, v[2] / l]
+    }
 }
 
 fn quat_from_up_and_yaw(up: [f32; 3], yaw: f32) -> [f32; 4] {
@@ -795,7 +1409,10 @@ where
     let n = inputs.len();
     let mut pos: Vec<[f32; 3]> = inputs.iter().map(|i| i.pos).collect();
     let mut vel: Vec<[f32; 3]> = vec![[0.0; 3]; n];
-    let mut up_dir: Vec<[f32; 3]> = inputs.iter().map(|i| vec3_normalize(normal_fn(i.pos[0], i.pos[2]))).collect();
+    let mut up_dir: Vec<[f32; 3]> = inputs
+        .iter()
+        .map(|i| vec3_normalize(normal_fn(i.pos[0], i.pos[2])))
+        .collect();
     let yaws: Vec<f32> = inputs.iter().map(|i| i.yaw_rad).collect();
     let dt = 1.0 / 90.0_f32;
 
@@ -846,8 +1463,12 @@ where
         // 2. Pairwise contact separation (zero prop-on-prop interpenetration!)
         for i in 0..n {
             for j in (i + 1)..n {
-                let ra = (inputs[i].half_extents[0].powi(2) + inputs[i].half_extents[2].powi(2)).sqrt() * 0.82;
-                let rb = (inputs[j].half_extents[0].powi(2) + inputs[j].half_extents[2].powi(2)).sqrt() * 0.82;
+                let ra = (inputs[i].half_extents[0].powi(2) + inputs[i].half_extents[2].powi(2))
+                    .sqrt()
+                    * 0.82;
+                let rb = (inputs[j].half_extents[0].powi(2) + inputs[j].half_extents[2].powi(2))
+                    .sqrt()
+                    * 0.82;
                 let dx = pos[j][0] - pos[i][0];
                 let dy = pos[j][1] - pos[i][1];
                 let dz = pos[j][2] - pos[i][2];
@@ -869,14 +1490,15 @@ where
         }
     }
 
-    // Final exact 8-corner snap so max_ground_clip_mm <= 0.5 mm!
+    // Final exact 8-corner snap so both ground clip and floating gap are <= 0.5 mm!
     let mut poses = Vec::with_capacity(n);
     let mut max_clip_m = 0.0_f32;
+    let mut max_gap_m = 0.0_f32;
     let mut tilt_sum = 0.0_f32;
     for i in 0..n {
         let q = quat_from_up_and_yaw(up_dir[i], yaws[i]);
         let he = inputs[i].half_extents;
-        let mut pen_fix = 0.0_f32;
+        let mut pen_fix = f32::NEG_INFINITY;
         for sx in [-1.0_f32, 1.0] {
             for sy in [-1.0_f32, 1.0] {
                 for sz in [-1.0_f32, 1.0] {
@@ -889,16 +1511,26 @@ where
                 }
             }
         }
-        pos[i][1] += pen_fix;
-        // Re-verify residual clip after final snap
+        if pen_fix.is_finite() {
+            pos[i][1] += pen_fix;
+        }
+        // Re-verify residual clip and vertical ground gap after final snap
+        let mut min_clearance_m = f32::INFINITY;
         for sx in [-1.0_f32, 1.0] {
             for sy in [-1.0_f32, 1.0] {
                 for sz in [-1.0_f32, 1.0] {
                     let off = quat_rotate(q, [sx * he[0], sy * he[1], sz * he[2]]);
                     let g = height_fn(pos[i][0] + off[0], pos[i][2] + off[2]);
-                    max_clip_m = max_clip_m.max((g - (pos[i][1] + off[1])).max(0.0));
+                    let signed_clearance = (pos[i][1] + off[1]) - g;
+                    if signed_clearance < 0.0 {
+                        max_clip_m = max_clip_m.max(-signed_clearance);
+                    }
+                    min_clearance_m = min_clearance_m.min(signed_clearance);
                 }
             }
+        }
+        if min_clearance_m.is_finite() && min_clearance_m > 0.0 {
+            max_gap_m = max_gap_m.max(min_clearance_m);
         }
         let tilt = up_dir[i][1].clamp(-1.0, 1.0).acos().to_degrees();
         tilt_sum += tilt;
@@ -913,8 +1545,10 @@ where
     let mut overlaps = 0usize;
     for i in 0..n {
         for j in (i + 1)..n {
-            let ra = (inputs[i].half_extents[0].powi(2) + inputs[i].half_extents[2].powi(2)).sqrt() * 0.80;
-            let rb = (inputs[j].half_extents[0].powi(2) + inputs[j].half_extents[2].powi(2)).sqrt() * 0.80;
+            let ra = (inputs[i].half_extents[0].powi(2) + inputs[i].half_extents[2].powi(2)).sqrt()
+                * 0.80;
+            let rb = (inputs[j].half_extents[0].powi(2) + inputs[j].half_extents[2].powi(2)).sqrt()
+                * 0.80;
             let d = ((pos[j][0] - pos[i][0]).powi(2)
                 + (pos[j][1] - pos[i][1]).powi(2)
                 + (pos[j][2] - pos[i][2]).powi(2))
@@ -930,6 +1564,7 @@ where
         prop_count: n,
         remaining_overlaps: overlaps,
         max_ground_clip_mm: max_clip_m * 1_000.0,
+        max_ground_gap_mm: max_gap_m * 1_000.0,
         mean_slope_tilt_deg: if n > 0 { tilt_sum / n as f32 } else { 0.0 },
         determinism_hash64: hash,
     };
@@ -1039,6 +1674,25 @@ pub fn settle_crate_goods(
             slope_tilt_deg: tilt,
         });
     }
+    let mut max_gap_m = 0.0_f32;
+    for i in 0..n {
+        let bottom_y = pos[i][1] - inputs[i].half_extents[1];
+        let mut support_y = container_min[1];
+        for j in 0..n {
+            if i == j || pos[j][1] >= pos[i][1] {
+                continue;
+            }
+            let rx = inputs[i].half_extents[0] + inputs[j].half_extents[0];
+            let rz = inputs[i].half_extents[2] + inputs[j].half_extents[2];
+            if (pos[i][0] - pos[j][0]).abs() < rx + 0.005
+                && (pos[i][2] - pos[j][2]).abs() < rz + 0.005
+            {
+                support_y = support_y.max(pos[j][1] + inputs[j].half_extents[1]);
+            }
+        }
+        max_gap_m = max_gap_m.max((bottom_y - support_y).max(0.0));
+    }
+
     let hash = fnv1a_poses(&poses);
     (
         poses,
@@ -1046,6 +1700,7 @@ pub fn settle_crate_goods(
             prop_count: n,
             remaining_overlaps: 0,
             max_ground_clip_mm: 0.0,
+            max_ground_gap_mm: max_gap_m * 1_000.0,
             mean_slope_tilt_deg: if n > 0 { tilt_sum / n as f32 } else { 0.0 },
             determinism_hash64: hash,
         },
@@ -1081,19 +1736,31 @@ mod tests {
         let alp_fail = verify_alpine_sia261_snow_roof_truss(false);
         let alp_pass = verify_alpine_sia261_snow_roof_truss(true);
         assert!(!alp_fail.passed, "unbraced snow roof must fail SIA-261");
-        assert!(alp_pass.passed, "king-post snow roof must pass SIA-261: {alp_pass:?}");
+        assert!(
+            alp_pass.passed,
+            "king-post snow roof must pass SIA-261: {alp_pass:?}"
+        );
         assert!(alp_pass.factor_of_safety >= 2.0);
 
         let tor_fail = verify_megastructure_cantilever_toroid(false);
         let tor_pass = verify_megastructure_cantilever_toroid(true);
         assert!(!tor_fail.passed, "floating eave must fail load-path check");
-        assert!(tor_pass.passed, "14-mega-column toroid must pass: {tor_pass:?}");
+        assert!(
+            tor_pass.passed,
+            "14-mega-column toroid must pass: {tor_pass:?}"
+        );
         assert!(tor_pass.max_deflection_mm < tor_fail.max_deflection_mm * 0.15);
 
         let cas_fail = verify_peak_castle_buttress_arch(false);
         let cas_pass = verify_peak_castle_buttress_arch(true);
-        assert!(!cas_fail.passed, "unbuttressed Gothic vault must fail: {cas_fail:?}");
-        assert!(cas_pass.passed, "flying-buttress Gothic vault must pass: {cas_pass:?}");
+        assert!(
+            !cas_fail.passed,
+            "unbuttressed Gothic vault must fail: {cas_fail:?}"
+        );
+        assert!(
+            cas_pass.passed,
+            "flying-buttress Gothic vault must pass: {cas_pass:?}"
+        );
         assert!(cas_pass.max_deflection_mm < cas_fail.max_deflection_mm * 0.15);
     }
 
@@ -1124,8 +1791,30 @@ mod tests {
         assert_eq!(a1.determinism_hash64, a2.determinism_hash64);
         assert_eq!(p1, p2);
         assert_eq!(a1.remaining_overlaps, 0);
-        assert!(a1.max_ground_clip_mm < 1.0, "clip={}", a1.max_ground_clip_mm);
+        assert!(
+            a1.max_ground_clip_mm < 1.0,
+            "clip={}",
+            a1.max_ground_clip_mm
+        );
+        assert!(a1.max_ground_gap_mm <= 1.0, "gap={}", a1.max_ground_gap_mm);
         assert!(a1.mean_slope_tilt_deg > 18.0);
+
+        // Drop a high airborne prop (+10 m above slope) with minimal 30 steps and verify it snaps flush.
+        let airborne = [SettlingPropInput {
+            id: 99,
+            pos: [0.0, h_fn(0.0, 0.0) + 10.0, 0.0],
+            half_extents: [0.35, 0.25, 0.35],
+            yaw_rad: 0.0,
+            mass_kg: 100.0,
+        }];
+        let (dropped, drop_audit) = settle_slope_props(&airborne, h_fn, n_fn, 30);
+        assert!(
+            drop_audit.max_ground_gap_mm <= 1.0,
+            "airborne prop stayed floating: gap={} mm",
+            drop_audit.max_ground_gap_mm
+        );
+        assert!(drop_audit.max_ground_clip_mm < 1.0);
+        assert!((dropped[0].pos[1] - h_fn(0.0, 0.0)).abs() < 0.6);
     }
 
     #[test]
@@ -1143,7 +1832,8 @@ mod tests {
                 mass_kg: 0.45,
             })
             .collect();
-        let (poses, audit) = settle_crate_goods([-0.22, 0.02, -0.17], [0.22, 0.35, 0.17], &items, 60);
+        let (poses, audit) =
+            settle_crate_goods([-0.22, 0.02, -0.17], [0.22, 0.35, 0.17], &items, 60);
         assert_eq!(poses.len(), 12);
         assert!(audit.mean_slope_tilt_deg > 2.0);
         for p in &poses {

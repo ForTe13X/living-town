@@ -14,7 +14,6 @@ pub mod bank_service;
 pub mod character_cast;
 pub mod cinema_scope;
 pub mod city_block_indirect;
-pub mod life_sim_hud;
 pub mod clouds;
 pub mod construction;
 pub mod corrugated;
@@ -29,7 +28,9 @@ pub mod household_desk;
 pub mod houseplants;
 pub mod hud;
 pub mod journey_metrics;
+pub mod life_sim_hud;
 pub mod lighting_cycle;
+pub mod lisp_film;
 pub mod loading;
 #[cfg(feature = "demos")]
 pub mod lodging_path;
@@ -240,6 +241,11 @@ pub struct ExplorerMotionOverride {
     pub(crate) standing_offset: Vec3,
 }
 
+#[derive(Resource, Default, Clone, Debug)]
+pub struct SlmEndpointConfig {
+    pub url: Option<String>,
+}
+
 #[derive(Resource, Default, Clone, Copy, Debug)]
 pub struct LaunchVisuals {
     pub demo_active: bool,
@@ -439,11 +445,30 @@ impl Plugin for ClientPlugins {
 }
 
 /// Active primary 3D camera projection & framing mode.
+///
+/// Two-mode operating model:
+/// - [`CameraMode::Orthographic`] (**Default**): Original Project Zomboid-style isometric tactical
+///   gameplay view with foreground wall cutaways and crisp top-down legibility.
+/// - [`CameraMode::ArchVizPerspective`]: Two-point perspective dev, maintenance & showcase view
+///   with uncut walls, `F7` live telemetry/completion HUD, `F8` Steadicam follow-cam & `35mm` DoF.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum CameraMode {
     #[default]
     Orthographic,
     ArchVizPerspective,
+}
+
+impl CameraMode {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Orthographic => "ISO (PZ)",
+            Self::ArchVizPerspective => "ARCHVIZ (DEV)",
+        }
+    }
+
+    pub const fn is_isometric_default(self) -> bool {
+        matches!(self, Self::Orthographic)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1073,9 +1098,9 @@ pub fn archviz_camera_pose(expedition: &Expedition, cam_anchor: Vec3) -> Transfo
                                 .abs()
                                 .max((s.upper.point.y - pt.y).abs())
                                 <= 1)
-                        || s.treads.iter().any(|t| {
-                            (t.x - pt.x).abs().max((t.y - pt.y).abs()) <= 1
-                        })
+                        || s.treads
+                            .iter()
+                            .any(|t| (t.x - pt.x).abs().max((t.y - pt.y).abs()) <= 1)
                 })
         };
         // Gather walkable tiles in the player's room (or within 7 m of player on this floor).
@@ -1753,8 +1778,9 @@ impl StartSite {
             "peak-castle-hall" => return Some(Self::PeakCastleHall),
             "peak-castle-spa" => return Some(Self::PeakCastleSpa),
             "peak-castle-suite" => return Some(Self::PeakCastleSuite),
-            other if assembly_view::proc_interior::ProcInteriorPreset::from_visit_name(other)
-                .is_some() =>
+            other
+                if assembly_view::proc_interior::ProcInteriorPreset::from_visit_name(other)
+                    .is_some() =>
             {
                 return assembly_view::proc_interior::ProcInteriorPreset::from_visit_name(other)
                     .map(Self::ProcInterior);
@@ -1992,8 +2018,18 @@ impl StartSite {
                     true,
                     false,
                 )?;
-                let spawn_pt = region.first_third_place(kind)?.spawn_point;
-                Sandbox::from_region_at(region, spawn_pt)
+                let site = region.first_third_place(kind)?;
+                let spawn_pt = if kind == worldgen::regional::ThirdPlaceKind::TavernPub {
+                    let (wi, di) = kind.footprint_m();
+                    worldgen::Point::new(site.min.x + wi / 2, site.min.y + di + 6)
+                } else {
+                    site.spawn_point
+                };
+                if kind == worldgen::regional::ThirdPlaceKind::TavernPub {
+                    Sandbox::from_region_near_outdoor(region, spawn_pt, 12)
+                } else {
+                    Sandbox::from_region_at(region, spawn_pt)
+                }
             }
             Self::ModularVariant(slug) => {
                 let region = build_region_world_ext(
@@ -2103,7 +2139,7 @@ impl StartSite {
                 Some(world)
             }
             Self::Building(kind) => {
-                if (!pcg_v2 && !venues_v2 && !non_grid_towns) || kind == SiteKind::Outpost {
+                if kind == SiteKind::Outpost {
                     Sandbox::new_site_visit(seed, kind)
                 } else {
                     let region = build_region_world(seed, pcg_v2, venues_v2, non_grid_towns)?;
@@ -2637,6 +2673,11 @@ pub struct Options {
     pub port_shock: bool,
     pub cinema_scope: bool,
     pub cinema_rail_secs: Option<f32>,
+    pub cinema_35mm: bool,
+    pub film_spec: Option<PathBuf>,
+    pub dx12: bool,
+    pub adapter: Option<String>,
+    pub slm_url: Option<String>,
     pub hero_v2_clip: Option<usize>,
     pub overview: bool,
     pub exterior: bool,
@@ -2660,6 +2701,7 @@ pub struct Options {
     pub modular_variants: bool,
     pub macro_atlas_v2: bool,
     pub geology_v3: bool,
+    pub classic_atlas: bool,
     pub region_map: bool,
     pub map_zoom: u8,
     pub extension_dirs: Vec<PathBuf>,
@@ -2746,7 +2788,7 @@ pub struct Options {
 #[derive(Resource, Default, Clone)]
 pub(crate) struct CommonsenseTracePath(pub(crate) Option<PathBuf>);
 
-pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--pcg-v2] [--venues-v2] [--non-grid-towns] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|wetland] [--observe | --walkthrough SECONDS | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--kit coastal|survey|PATH] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
+pub const USAGE: &str = "Usage: sandbox [--region | --expedition] [--pcg-v2] [--venues-v2] [--non-grid-towns] [--crowd [N]] [--visit home|apartment|shop|grocery|workshop|gym|karaoke|restaurant|party-hall|bus-cutaway|train-cutaway|subway-cutaway|airplane-cutaway|car-cutaway|rv-cutaway|ferry-cutaway|grain-elevator|feed-mill|oilseed-works|construction-yard|carton-works|livestock-farm|public-market|market-receiving|factory|textile-mill|wood-products|food-processing|metalworking|civic|hotel|motel|hospital|airport|airport-link|airport-hall|airport-coach|subway-transfer|postal|library-print|hotel-laundry|dining-laundry|outpost|park|meadow|woodland|wetland] [--observe | --walkthrough SECONDS | --observe-route ITINERARY.json [--profile-route]] [--seed N] [--save PATH] [--resume | --market [--resume]] [--hide-hud] [--overview] [--capture DIR] [--record FILE.mp4 [--record-fps 15|30] [--capture-fixed]] [--cinema-35mm] [--film-spec PATH.lisp] [--dx12] [--adapter SUBSTR] [--slm-url URL] [--kit coastal|survey|PATH] [--fixture-tier base|detailed] [--present-mode fifo|mailbox|immediate] [--quality balanced|high|path-traced] [--allow-adapter-fallback]";
 
 impl Options {
     pub fn parse() -> Result<Self, String> {
@@ -2779,6 +2821,11 @@ impl Options {
             port_shock: false,
             cinema_scope: false,
             cinema_rail_secs: None,
+            cinema_35mm: false,
+            film_spec: None,
+            dx12: false,
+            adapter: None,
+            slm_url: None,
             hero_v2_clip: None,
             overview: false,
             exterior: false,
@@ -2802,6 +2849,7 @@ impl Options {
             modular_variants: false,
             macro_atlas_v2: false,
             geology_v3: false,
+            classic_atlas: false,
             region_map: false,
             map_zoom: 0,
             extension_dirs: Vec::new(),
@@ -3014,16 +3062,20 @@ impl Options {
                     }
                     options.camera_orbit = deg;
                 }
-                "--camera-mode" => {
-                    let raw = iter
-                        .next()
-                        .ok_or("--camera-mode expects ortho or archviz")?;
+                "--camera-mode" | "--view-mode" => {
+                    let raw = iter.next().ok_or(
+                        "--view-mode/--camera-mode expects iso|ortho or archviz|dev|showcase",
+                    )?;
                     options.camera_mode = match raw.to_ascii_lowercase().as_str() {
-                        "ortho" | "orthographic" => CameraMode::Orthographic,
-                        "archviz" | "perspective" | "realestate" => CameraMode::ArchVizPerspective,
+                        "iso" | "isometric" | "zomboid" | "pz" | "ortho" | "orthographic" => {
+                            CameraMode::Orthographic
+                        }
+                        "archviz" | "dev" | "showcase" | "perspective" | "realestate" => {
+                            CameraMode::ArchVizPerspective
+                        }
                         _ => {
                             return Err(format!(
-                                "Invalid --camera-mode {raw}; expected ortho or archviz"
+                                "Invalid --view-mode/--camera-mode {raw}; expected iso or archviz"
                             ));
                         }
                     };
@@ -3169,6 +3221,7 @@ impl Options {
                     options.geology_v3 = true;
                     options.pcg_v2 = true;
                 }
+                "--classic-atlas" => options.classic_atlas = true,
                 "--region-map" => options.region_map = true,
                 "--map-zoom" => {
                     let raw = iter.next().ok_or("--map-zoom requires 1, 2, 3, or 4")?;
@@ -3232,6 +3285,22 @@ impl Options {
                         .next()
                         .ok_or("--quality expects balanced, high, or path-traced")?;
                     options.quality = value.parse()?;
+                }
+                "--dx12" => options.dx12 = true,
+                "--adapter" => {
+                    let sub = iter.next().ok_or("--adapter requires a GPU substring")?;
+                    options.adapter = Some(sub);
+                }
+                "--cinema-35mm" => options.cinema_35mm = true,
+                "--film-spec" => {
+                    let path = iter
+                        .next()
+                        .ok_or("--film-spec requires a .lisp file path")?;
+                    options.film_spec = Some(PathBuf::from(path));
+                }
+                "--slm-url" => {
+                    let url = iter.next().ok_or("--slm-url requires a URL")?;
+                    options.slm_url = Some(url);
                 }
                 #[cfg(feature = "demos")]
                 _ => Self::parse_demo_arg(arg.as_str(), &mut iter, &mut options)?,
@@ -3476,6 +3545,28 @@ impl Options {
                 k != StartSite::Building(SiteKind::Outpost)
             })
         });
+        // `v47` (`EPIC-Z1-ATLAS`): promote fast unified v300 atlas (`pcg_v2 + venues_v2 +
+        // megaprojects`, with lazy on-demand Z3/Z4 `NonGridTownPlan` in `region_map_ui`) as default
+        // regional launch unless `--classic-atlas` (legacy frozen v215 baseline) is requested.
+        if options.region
+            && !options.classic_atlas
+            && starting_site.is_none()
+            && options.market.is_none()
+            && !options.resume
+            && !options.historical_capture()
+            && !options.pcg_v2
+            && !options.venues_v2
+            && !options.non_grid_towns
+            && !options.megaprojects
+            && !options.urban_planning
+            && !options.modular_variants
+            && !options.macro_atlas_v2
+            && !options.geology_v3
+        {
+            options.pcg_v2 = true;
+            options.venues_v2 = true;
+            options.megaprojects = true;
+        }
         if options.market.is_some() && !supplied_seed {
             options.seed = 42;
         }
@@ -3896,7 +3987,7 @@ fn build_region_world_full(
         && !macro_atlas_v2
         && !geology_v3
     {
-        return RegionalWorld::new(seed);
+        return RegionalWorld::load_or_build_cached(seed, REGION_GENERATOR_VERSION);
     }
     let version = if pcg_v2 && non_grid_towns {
         PCG_V3_REGION_GENERATOR_VERSION
@@ -3941,9 +4032,6 @@ fn start_region_with_options(
     venues_v2: bool,
     non_grid_towns: bool,
 ) -> Option<Sandbox> {
-    if !pcg_v2 && !venues_v2 && !non_grid_towns {
-        return Sandbox::new_region(seed);
-    }
     let region = build_region_world(seed, pcg_v2, venues_v2, non_grid_towns)?;
     let start = if non_grid_towns {
         region.non_grid_start_point()
@@ -4127,6 +4215,13 @@ pub fn run_sandbox(options: Options) -> AppExit {
         .unwrap_or_default()
         .join("assets");
     let asset_root = std::path::absolute(&asset_root).unwrap_or(asset_root);
+    let requested_adapter = options
+        .adapter
+        .clone()
+        .or_else(|| std::env::var("WGPU_ADAPTER_NAME").ok());
+    let dx12_forward = adapter::should_prefer_dx12(requested_adapter.as_deref(), options.dx12);
+    let wgpu_settings =
+        adapter::configure_wgpu_settings(requested_adapter.as_deref(), options.dx12);
     let plugins = DefaultPlugins.set(AssetPlugin {
         file_path: asset_root.to_string_lossy().into_owned(),
         ..default()
@@ -4134,12 +4229,20 @@ pub fn run_sandbox(options: Options) -> AppExit {
     let plugins = if options.capture_fixed {
         plugins
             .set(bevy::render::RenderPlugin {
+                render_creation: bevy::render::settings::RenderCreation::Automatic(Box::new(
+                    wgpu_settings,
+                )),
                 synchronous_pipeline_compilation: true,
                 ..default()
             })
             .disable::<bevy::render::pipelined_rendering::PipelinedRenderingPlugin>()
     } else {
-        plugins
+        plugins.set(bevy::render::RenderPlugin {
+            render_creation: bevy::render::settings::RenderCreation::Automatic(Box::new(
+                wgpu_settings,
+            )),
+            ..default()
+        })
     };
     #[cfg(feature = "demos")]
     let runner_hz = if options.drive_capture() {
@@ -4164,6 +4267,12 @@ pub fn run_sandbox(options: Options) -> AppExit {
             1.0 / runner_hz,
         )))
         .add_systems(PreStartup, setup_demo_target);
+        if let Some(render_app) = app.get_sub_app_mut(bevy::render::RenderApp) {
+            render_app.add_systems(
+                bevy::render::Render,
+                poll_offscreen_render_device.in_set(bevy::render::RenderSystems::Cleanup),
+            );
+        }
     } else {
         app.add_plugins(
             plugins.set(WindowPlugin {
@@ -4181,11 +4290,12 @@ pub fn run_sandbox(options: Options) -> AppExit {
 
     app.add_plugins(AdapterCheckPlugin {
         allow_fallback: options.allow_adapter_fallback,
-        ..default()
+        requested_adapter,
     });
 
     app.insert_resource(ClearColor(Color::srgb(0.035, 0.075, 0.075)))
         .insert_resource(options.quality)
+        .insert_resource(assembly_view::quality::Dx12ForwardCompat(dx12_forward))
         .insert_resource(ActiveKit(kit))
         .insert_resource(GlobalAmbientLight {
             color: Color::srgb(0.76, 0.86, 1.0),
@@ -4229,8 +4339,9 @@ pub fn run_sandbox(options: Options) -> AppExit {
         .record
         .as_ref()
         .map(|path| {
-            native_movie::MovieCapture::start(
+            native_movie::MovieCapture::start_with_capture_dir(
                 path,
+                Some(&options.capture),
                 CAPTURE_WIDTH,
                 CAPTURE_HEIGHT,
                 options.capture_fixed,
@@ -4384,6 +4495,14 @@ pub fn run_sandbox(options: Options) -> AppExit {
     app.insert_resource(cinema_scope::CinemaScopeLaunch {
         enabled: options.cinema_scope,
         rail_duration_s: options.cinema_rail_secs,
+        cinema_35mm: options.cinema_35mm,
+        film_spec: options.film_spec.clone(),
+    });
+    app.insert_resource(SlmEndpointConfig {
+        url: options
+            .slm_url
+            .clone()
+            .or_else(|| std::env::var("SURVIVAL_LAB_SLM_URL").ok()),
     });
     app.add_plugins(ClientPlugins {
         open_inventory,
@@ -5183,6 +5302,10 @@ fn setup_demo_target(
     expedition.capture_image = Some(target);
 }
 
+fn poll_offscreen_render_device(device: Res<bevy::render::renderer::RenderDevice>) {
+    let _ = device.poll(bevy::render::render_resource::PollType::Poll);
+}
+
 pub fn world_fxaa() -> Fxaa {
     Fxaa {
         edge_threshold: Sensitivity::Medium,
@@ -5213,8 +5336,10 @@ pub fn setup(
     expedition: Res<Expedition>,
     visuals: Option<Res<LaunchVisuals>>,
     quality: Option<Res<QualityTier>>,
+    dx12_compat: Option<Res<assembly_view::quality::Dx12ForwardCompat>>,
 ) {
     let quality = quality.as_deref().copied().unwrap_or_default();
+    let dx12_forward = dx12_compat.is_some_and(|c| c.0);
     let visuals = visuals.as_deref().copied().unwrap_or_default();
     let studio_camera = expedition.studio_camera_offset.is_some();
     let render_offset = ground(expedition.render_origin);
@@ -5277,6 +5402,7 @@ pub fn setup(
         quality,
         &mut scattering_mediums,
         studio_camera,
+        dx12_forward,
     );
     let sun = commands
         .spawn((
@@ -5478,10 +5604,10 @@ pub(crate) fn input(
             !expedition.force_exterior && !expedition.is_archviz();
         expedition.camera_snap = true;
         expedition.status = if expedition.is_archviz() {
-            "ArchViz real-estate two-point perspective camera active ([Q] rotate, [V] isometric)."
+            "Mode: ARCHVIZ (DEV/SHOWCASE) perspective active ([Q] orbit, [F7] HUD, [F8] follow, [V] return to ISO PZ)."
                 .into()
         } else {
-            "Isometric tactical camera active ([V] ArchViz perspective).".into()
+            "Mode: ISO (Project Zomboid) default tactical camera active ([V] switch to ArchViz Dev/Showcase).".into()
         };
     }
     if expedition.door_transfer.is_some() {
@@ -6780,13 +6906,12 @@ pub fn follow_explorer(
             } else {
                 (transform.translation + origin_shift).lerp(pose.translation, archviz_smooth)
             };
-            transform.rotation = if direct_pose
-                || transform.rotation.dot(pose.rotation).abs() >= 0.999999
-            {
-                pose.rotation
-            } else {
-                transform.rotation.slerp(pose.rotation, archviz_smooth)
-            };
+            transform.rotation =
+                if direct_pose || transform.rotation.dot(pose.rotation).abs() >= 0.999999 {
+                    pose.rotation
+                } else {
+                    transform.rotation.slerp(pose.rotation, archviz_smooth)
+                };
             let desired_fov = expedition.archviz_fov_deg.clamp(20.0, 90.0).to_radians();
             match &mut *projection {
                 Projection::Perspective(persp) => {
@@ -7013,6 +7138,14 @@ mod tests {
         let parse = |args: &str| Options::parse_args(args.split_whitespace().map(String::from));
         let default = parse("--seed 998877").unwrap();
         assert!(default.region && !default.historical_capture() && !default.overview);
+        assert!(
+            default.pcg_v2 && default.venues_v2 && default.megaprojects,
+            "v47 EPIC-Z1-ATLAS must promote unified v300 regional atlas (PCG v2 + Venues v2 + Megaprojects) by default"
+        );
+        let classic = parse("--seed 998877 --classic-atlas").unwrap();
+        assert!(
+            classic.region && classic.classic_atlas && !classic.pcg_v2 && !classic.megaprojects
+        );
         assert!(parse("--resume --observe --overview").unwrap().overview);
         let observed = parse("--resume --observe-route walk.json").unwrap();
         assert!(observed.observe && observed.offscreen_capture());
@@ -7119,16 +7252,16 @@ mod tests {
     #[test]
     fn shadow_cascade_bounds_cover_player_across_zoom_range() {
         let std = shadow_cascade_config(STANDARD_ZOOM);
-        assert_eq!(std.bounds.len(), 3);
+        assert_eq!(std.bounds.len(), 4);
         assert!((std.minimum_distance - 35.0).abs() < 1e-4);
-        assert!((std.bounds[0] - 82.0).abs() < 1e-4);
-        assert!((std.bounds[2] - 135.0).abs() < 1e-4);
+        assert!((std.bounds[0] - 82.88).abs() < 1e-3);
+        assert!((std.bounds[3] - 122.88).abs() < 1e-3);
 
         let player_distance = CAMERA_OFFSET.length();
         let cellar_distance = CELLAR_CAMERA_OFFSET.length();
         for zoom in [0.72, CLOSE_ZOOM, STANDARD_ZOOM, 1.75, OVERVIEW_ZOOM] {
             let cfg = shadow_cascade_config(zoom);
-            assert_eq!(cfg.bounds.len(), 3);
+            assert_eq!(cfg.bounds.len(), 4);
             assert!(
                 cfg.minimum_distance < cellar_distance && cellar_distance < cfg.bounds[0],
                 "zoom {zoom}: cellar ({cellar_distance}) outside cascade 0 [{}, {}]",
@@ -7141,7 +7274,12 @@ mod tests {
                 cfg.minimum_distance,
                 cfg.bounds[0]
             );
-            assert!(cfg.bounds[0] < cfg.bounds[1] && cfg.bounds[1] < cfg.bounds[2]);
+            assert!(
+                cfg.bounds[0] < cfg.bounds[1]
+                    && cfg.bounds[1] < cfg.bounds[2]
+                    && cfg.bounds[2] < cfg.bounds[3]
+            );
+            assert!(cfg.bounds[3] <= 340.0);
         }
 
         let now = std::time::Instant::now();
@@ -7260,5 +7398,41 @@ mod tests {
                 world.player()
             );
         }
+    }
+
+    #[test]
+    fn cli_parses_m4_dx12_adapter_cinema35mm_filmspec_slm_url() {
+        let opts = Options::parse_args(
+            [
+                "--dx12",
+                "--adapter",
+                "AMD Radeon(TM) 8060S Graphics",
+                "--cinema-35mm",
+                "--film-spec",
+                "local/bench/demo.lisp",
+                "--slm-url",
+                "http://127.0.0.1:8080/v1/chat/completions",
+                "--crowd",
+                "1200",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect("parse M4 CLI options");
+        assert!(opts.dx12);
+        assert_eq!(
+            opts.adapter.as_deref(),
+            Some("AMD Radeon(TM) 8060S Graphics")
+        );
+        assert!(opts.cinema_35mm);
+        assert_eq!(
+            opts.film_spec.as_deref(),
+            Some(std::path::Path::new("local/bench/demo.lisp"))
+        );
+        assert_eq!(
+            opts.slm_url.as_deref(),
+            Some("http://127.0.0.1:8080/v1/chat/completions")
+        );
+        assert_eq!(opts.crowd, Some(1200));
     }
 }

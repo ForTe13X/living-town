@@ -262,3 +262,267 @@ fn gate2_v215_seed_573114_bit_identity_bus_lane_offset_and_cache_isolation() {
     let _ = Point::new(0, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn gate2_furn_affordance_sdf_all_10_kinds_4_facings_and_seating_groups() {
+    use worldgen::furnishing::activity::ActivityRole;
+    use worldgen::furnishing::domestic::DomesticRole;
+    use worldgen::furnishing::seating::seating_groups;
+    use worldgen::{
+        FurnAffordanceSDF, FurnKind, MAX_FURN_OBSTACLES, PropRole, PropSlot, RoomKind,
+        affordance_for_activity_role, affordance_for_domestic_role, affordance_for_prop_slot,
+        affordance_for_transit_seat,
+    };
+
+    let all_kinds = [
+        FurnKind::Chair,
+        FurnKind::DiningChair,
+        FurnKind::Bench,
+        FurnKind::CafeTable,
+        FurnKind::Barstool,
+        FurnKind::Counter,
+        FurnKind::Desk,
+        FurnKind::Bed,
+        FurnKind::Piano,
+        FurnKind::TransitSeat,
+    ];
+    for kind in all_kinds {
+        for facing in [0u8, 1, 2, 3, 4, 7, 255] {
+            let sdf = FurnAffordanceSDF::for_kind(kind, [-123.5, 3.25, 456.75], facing);
+            assert_eq!(sdf.kind, kind);
+            assert!(!sdf.obstacles.is_empty(), "{kind:?} has 0 obstacles");
+            assert!(
+                sdf.obstacles.len() <= MAX_FURN_OBSTACLES,
+                "{kind:?} facing {facing}: obstacles {} > 8",
+                sdf.obstacles.len()
+            );
+            assert!(sdf.is_valid(), "{kind:?} facing {facing} invalid");
+            let shifted = sdf.clone().translated([10.0, -1.5, -20.0]);
+            assert!(shifted.is_valid());
+            assert_eq!(shifted.obstacles.len(), sdf.obstacles.len());
+            assert!((shifted.gaze_focus[0] - (sdf.gaze_focus[0] + 10.0)).abs() < 1e-5);
+        }
+    }
+
+    let rooms = [
+        RoomKind::Circulation,
+        RoomKind::Storage,
+        RoomKind::Workshop,
+        RoomKind::Rest,
+        RoomKind::Living,
+        RoomKind::Kitchen,
+        RoomKind::Bath,
+        RoomKind::Retail,
+        RoomKind::Reading,
+        RoomKind::Meeting,
+        RoomKind::Staff,
+        RoomKind::Service,
+        RoomKind::Reception,
+        RoomKind::Examination,
+        RoomKind::Nursing,
+        RoomKind::Ward,
+    ];
+    let roles = [
+        PropRole::Cot,
+        PropRole::Table,
+        PropRole::Chair,
+        PropRole::Shelf,
+        PropRole::Counter,
+        PropRole::Lamp,
+        PropRole::TextileMachine,
+        PropRole::WoodMachine,
+        PropRole::FoodMachine,
+        PropRole::MachineFrame,
+        PropRole::DepositBox,
+        PropRole::CinemaScreen,
+        PropRole::BedFoot,
+        PropRole::FilmProjector,
+        PropRole::PottedFicus,
+        PropRole::LitterBin,
+        PropRole::MetalMachine,
+    ];
+    for room in rooms {
+        for role in roles {
+            if let Some(sdf) = affordance_for_prop_slot(
+                PropSlot {
+                    point: Point::new(5, -9),
+                    role,
+                    facing: 3,
+                },
+                room,
+            ) {
+                assert!(sdf.obstacles.len() <= MAX_FURN_OBSTACLES);
+                assert!(sdf.is_valid());
+            }
+        }
+    }
+
+    for dom in [
+        DomesticRole::Vanity,
+        DomesticRole::Toilet,
+        DomesticRole::Tub,
+        DomesticRole::Shower,
+        DomesticRole::ShowerScreen,
+        DomesticRole::Bed,
+        DomesticRole::Nightstand,
+    ] {
+        if let Some(sdf) = affordance_for_domestic_role(dom, Point::new(-4, 12), 1) {
+            assert!(sdf.obstacles.len() <= MAX_FURN_OBSTACLES && sdf.is_valid());
+        }
+    }
+    for act in [
+        ActivityRole::ComputerDesk,
+        ActivityRole::LampDesk,
+        ActivityRole::FileCabinet,
+        ActivityRole::DeskChair,
+        ActivityRole::DiningTable,
+        ActivityRole::DiningChair,
+        ActivityRole::PianoLeft,
+        ActivityRole::PianoRight,
+        ActivityRole::Bookcase,
+    ] {
+        if let Some(sdf) = affordance_for_activity_role(act, Point::new(1, 2), 2) {
+            assert!(sdf.obstacles.len() <= MAX_FURN_OBSTACLES && sdf.is_valid());
+        }
+    }
+    for f in 0..4u8 {
+        let ts = affordance_for_transit_seat(Point::new(0, 0), f);
+        assert!(ts.obstacles.len() <= MAX_FURN_OBSTACLES && ts.is_valid());
+    }
+
+    let world = RegionalWorld::new_v2(573114).expect("v300 world");
+    let spawn_chunk = world.spawn().chunk();
+    let mut group_sdfs = 0usize;
+    for b in world.buildings_in_chunk(spawn_chunk) {
+        if let Some(storeys) = &b.resolved_storeys {
+            for f in &storeys.floors {
+                for g in seating_groups(world.seed(), world.version(), &b, f) {
+                    for sdf in g.affordance_sdf() {
+                        assert!(sdf.obstacles.len() <= MAX_FURN_OBSTACLES && sdf.is_valid());
+                        group_sdfs += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        group_sdfs > 0,
+        "expected real seating group affordances near spawn"
+    );
+}
+
+#[test]
+fn gate2_site_oracle_catches_synthetic_overlaps_weak_trusses_and_slope_defects() {
+    use worldgen::physics_oracle::{
+        AssemblyBvh, BvhPart, DirectStiffnessTruss, SettlingPropInput, settle_slope_props,
+    };
+    use worldgen::site_oracle::SettledSlopeSite;
+
+    // 1. Synthetic overlapping structural BVH parts (> 0.02 m)
+    let bvh = AssemblyBvh::build(vec![
+        BvhPart::from_center_size(1, "SpanA", [0.0, 2.0, 0.0], [4.0, 1.0, 4.0], 0b1),
+        BvhPart::from_center_size(2, "SpanB", [1.0, 2.0, 0.0], [4.0, 1.0, 4.0], 0b1),
+    ]);
+    let overlaps = bvh.find_overlaps(0.02);
+    assert_eq!(overlaps.len(), 1);
+
+    // 2. Synthetic weak truss with FoS < 1.45
+    let mut weak = DirectStiffnessTruss::new();
+    let n0 = weak.add_node(0.0, 0.0, true, true, 0.0, 0.0);
+    let n1 = weak.add_node(4.0, 0.0, false, true, 0.0, 0.0);
+    let n2 = weak.add_node(2.0, 1.5, false, false, 0.0, -250_000.0);
+    weak.add_member(n0, n1, 0.0004, 210.0e9, 250.0e6);
+    weak.add_member(n0, n2, 0.0004, 210.0e9, 250.0e6);
+    weak.add_member(n1, n2, 0.0004, 210.0e9, 250.0e6);
+    let weak_verdict = weak.solve("SyntheticWeakTruss", 20.0, 1.45);
+    assert!(!weak_verdict.passed);
+    assert!(weak_verdict.factor_of_safety < 1.45);
+
+    let world = RegionalWorld::new(573114).expect("v215 world");
+    let baseline = world.site_oracle();
+    assert!(baseline.validate().is_ok());
+
+    // 3a. SiteOracleReport::validate must reject synthetic overlap
+    let mut rep_overlap = baseline.clone();
+    rep_overlap.structural_overlaps = overlaps;
+    assert!(rep_overlap.validate().is_err());
+
+    // 3b. SiteOracleReport::validate must reject synthetic weak truss (FoS < 1.45)
+    let mut rep_truss = baseline.clone();
+    rep_truss.truss_verdicts.push(weak_verdict);
+    assert!(rep_truss.validate().is_err());
+
+    // 3c. SiteOracleReport::validate must reject synthetic clipping slope props (>= 2.0 mm)
+    let mut rep_clip = baseline.clone();
+    rep_clip.max_ground_clip_mm = 2.1;
+    assert!(rep_clip.validate().is_err());
+    let mut rep_site_clip = baseline.clone();
+    if let Some(first_site) = rep_site_clip.slope_sites.first_mut() {
+        first_site.audit.max_ground_clip_mm = 2.0;
+        assert!(rep_site_clip.validate().is_err());
+    }
+
+    // 4. Verify settle_slope_props grounds a +10.0 m airborne prop onto a tilted slope and
+    //    SiteOracleReport::validate rejects synthetic airborne gaps (> 2.0 mm).
+    let h_fn = |x: f32, z: f32| 0.25 * x - 0.15 * z;
+    let n_fn = |_x: f32, _z: f32| [-0.25_f32, 1.0, 0.15];
+    let he = [0.35_f32, 0.25, 0.35];
+    let floating_input = [SettlingPropInput {
+        id: 1,
+        pos: [0.0, h_fn(0.0, 0.0) + 10.0, 0.0],
+        half_extents: he,
+        yaw_rad: 0.0,
+        mass_kg: 100.0,
+    }];
+    let (settled_float, float_audit) = settle_slope_props(&floating_input, h_fn, n_fn, 30);
+    let q = settled_float[0].rot_xyzw;
+    let p = settled_float[0].pos;
+    let mut min_corner_clearance_mm = f32::INFINITY;
+    for sx in [-1.0_f32, 1.0] {
+        for sy in [-1.0_f32, 1.0] {
+            for sz in [-1.0_f32, 1.0] {
+                let v = [sx * he[0], sy * he[1], sz * he[2]];
+                let qv = [q[0], q[1], q[2]];
+                let tx = 2.0 * (qv[1] * v[2] - qv[2] * v[1]);
+                let ty = 2.0 * (qv[2] * v[0] - qv[0] * v[2]);
+                let tz = 2.0 * (qv[0] * v[1] - qv[1] * v[0]);
+                let rx = v[0] + q[3] * tx + (qv[1] * tz - qv[2] * ty);
+                let ry = v[1] + q[3] * ty + (qv[2] * tx - qv[0] * tz);
+                let rz = v[2] + q[3] * tz + (qv[0] * ty - qv[1] * tx);
+                let g = h_fn(p[0] + rx, p[2] + rz);
+                let clr_mm = (p[1] + ry - g) * 1_000.0;
+                min_corner_clearance_mm = min_corner_clearance_mm.min(clr_mm);
+            }
+        }
+    }
+    assert!(
+        min_corner_clearance_mm.abs() < 2.0,
+        "rotated-corner ground clearance must be < 2.0 mm, got {min_corner_clearance_mm:.3} mm"
+    );
+    assert!(
+        float_audit.max_ground_gap_mm < 2.0 && float_audit.max_ground_clip_mm < 2.0,
+        "settle_slope_props failed to ground +10m prop: {float_audit:?}"
+    );
+
+    let mut rep_gap = baseline.clone();
+    rep_gap.max_ground_gap_mm = 2.5;
+    assert!(
+        rep_gap.validate().is_err(),
+        "SiteOracleReport::validate must reject report max_ground_gap_mm > 2.0"
+    );
+
+    let mut rep_site_gap = baseline.clone();
+    let mut bad_audit = float_audit;
+    bad_audit.max_ground_gap_mm = 5.0;
+    rep_site_gap.slope_sites = vec![SettledSlopeSite {
+        site_label: "synthetic_floating_prop",
+        anchor: Point::new(0, 0),
+        chunk: ChunkCoord::new(0, 0),
+        poses: settled_float,
+        audit: bad_audit,
+    }];
+    assert!(
+        rep_site_gap.validate().is_err(),
+        "SiteOracleReport::validate must reject slope site max_ground_gap_mm > 2.0"
+    );
+}

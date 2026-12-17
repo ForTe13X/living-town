@@ -22,9 +22,7 @@ use sandbox_world::city_block_slice::{
     CompiledIndirectFrame, GpuFacadeInstancePod, HardwareStreamingProfile, InteriorLruCache,
     RealCityBlockSlice, evaluate_lod_transition,
 };
-use sandbox_world::supply_network::{
-    RegionalSupplyEngine, SupplyShockConfig, TradeGatewayKind,
-};
+use sandbox_world::supply_network::{RegionalSupplyEngine, SupplyShockConfig, TradeGatewayKind};
 
 /// Path to the matched ray-box interior parallax WGSL shader (Vertical Slice 1).
 pub const PARALLAX_INTERIOR_SHADER_ASSET_PATH: &str = "shaders/parallax_interior_vs1.wgsl";
@@ -192,7 +190,8 @@ impl CityBlockStreamingState {
             }
         }
         self.supply_engine = engine;
-        self.block.sync_konbini_shelves_from_supply(&self.supply_engine);
+        self.block
+            .sync_konbini_shelves_from_supply(&self.supply_engine);
         self.dirty = true;
     }
 
@@ -216,13 +215,8 @@ impl CityBlockStreamingState {
                 .get_or_synthesize(self.block.konbini_24h, true, true);
         }
 
-        self.indirect_frame = CompiledIndirectFrame::compile_dense_metro_vista(
-            self.profile,
-            50_000,
-            800,
-            24,
-            1_000,
-        );
+        self.indirect_frame =
+            CompiledIndirectFrame::compile_dense_metro_vista(self.profile, 50_000, 800, 24, 1_000);
         true
     }
 }

@@ -117,14 +117,17 @@ pub(super) struct SubwayAtlas {
 
 impl SubwayAtlas {
     pub(super) fn fit(world: &RegionalWorld) -> Self {
+        use rayon::prelude::*;
+        let lines: Vec<_> = world.bus_loops().collect();
+        let stations: Vec<SubwayStation> = lines
+            .into_par_iter()
+            .filter_map(|line| {
+                let district = world.urban_districts().iter().find(|d| d.id == line.id)?;
+                fit_station(world, district, line)
+            })
+            .collect();
         let mut atlas = Self::default();
-        for line in world.bus_loops() {
-            let Some(district) = world.urban_districts().iter().find(|d| d.id == line.id) else {
-                continue;
-            };
-            let Some(station) = fit_station(world, district, line) else {
-                continue;
-            };
+        for station in stations {
             atlas.insert(station);
         }
         if world.version >= super::SUBWAY_RAIL_REGION_GENERATOR_VERSION {

@@ -278,7 +278,10 @@ pub const fn lithology_from_id(id: u8) -> LithologyKind {
     }
 }
 
-pub const fn economic_base_from_transect(transect_zone: u8, biome: BiomeClimateKind) -> EconomicBase {
+pub const fn economic_base_from_transect(
+    transect_zone: u8,
+    biome: BiomeClimateKind,
+) -> EconomicBase {
     match (transect_zone, biome) {
         (5..=6, _) => EconomicBase::MetropolitanHub,
         (4, BiomeClimateKind::Coastal) => EconomicBase::RiverPort,
@@ -303,12 +306,7 @@ pub struct OccupantMember {
 }
 
 impl OccupantMember {
-    pub const fn new(
-        member_id: u8,
-        age: u8,
-        bracket: AgeBracket,
-        vocation: VocationKind,
-    ) -> Self {
+    pub const fn new(member_id: u8, age: u8, bracket: AgeBracket, vocation: VocationKind) -> Self {
         Self {
             member_id,
             age,
@@ -369,9 +367,7 @@ impl LocalAssemblageContext {
         let culture = match biome {
             BiomeClimateKind::Alpine => CultureAxis::AlpineFolk,
             BiomeClimateKind::Desert => CultureAxis::Mediterranean,
-            BiomeClimateKind::MetroUrban => {
-                CultureAxis::from_id(((h >> 16) % 6) as u8)
-            }
+            BiomeClimateKind::MetroUrban => CultureAxis::from_id(((h >> 16) % 6) as u8),
             BiomeClimateKind::Coastal => CultureAxis::Nordic,
             BiomeClimateKind::TemperateWet => CultureAxis::PostIndustrial,
             BiomeClimateKind::Suburban => CultureAxis::from_id(((h >> 20) % 6) as u8),
@@ -998,7 +994,12 @@ mod tests {
             culture: CultureAxis::AlpineFolk,
             ideology: IdeologyAxis::FrugalSteward,
             household_kind: HouseholdGroupKind::Solo,
-            members: vec![OccupantMember::new(0, 42, AgeBracket::Adult, VocationKind::Baker)],
+            members: vec![OccupantMember::new(
+                0,
+                42,
+                AgeBracket::Adult,
+                VocationKind::Baker,
+            )],
             grid_outage_mode: false,
         };
         let desert = LocalAssemblageContext {
@@ -1015,7 +1016,12 @@ mod tests {
             culture: CultureAxis::Mediterranean,
             ideology: IdeologyAxis::CivicCommunitarian,
             household_kind: HouseholdGroupKind::Couple,
-            members: vec![OccupantMember::new(0, 36, AgeBracket::Adult, VocationKind::Botanist)],
+            members: vec![OccupantMember::new(
+                0,
+                36,
+                AgeBracket::Adult,
+                VocationKind::Botanist,
+            )],
             grid_outage_mode: false,
         };
         let micro = LocalAssemblageContext {
@@ -1032,7 +1038,12 @@ mod tests {
             culture: CultureAxis::EastAsian,
             ideology: IdeologyAxis::AvantGarde,
             household_kind: HouseholdGroupKind::Solo,
-            members: vec![OccupantMember::new(0, 27, AgeBracket::Adult, VocationKind::Cellist)],
+            members: vec![OccupantMember::new(
+                0,
+                27,
+                AgeBracket::Adult,
+                VocationKind::Cellist,
+            )],
             grid_outage_mode: false,
         };
 
@@ -1047,6 +1058,10 @@ mod tests {
         let micro_comm = derive_street_deficit_commerce(&micro, 2, false, true);
         assert!(micro_comm.demanded_venues.contains(&"corner_bakery"));
         assert!(micro_comm.demanded_venues.contains(&"pocket_park"));
-        assert!(micro_comm.demanded_venues.contains(&"neighborhood_laundromat"));
+        assert!(
+            micro_comm
+                .demanded_venues
+                .contains(&"neighborhood_laundromat")
+        );
     }
 }

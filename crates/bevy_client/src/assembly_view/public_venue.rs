@@ -98,7 +98,8 @@ pub(super) fn fixture(
             Color::srgb_u8(rgb[0], rgb[1], rgb[2])
                 .to_linear()
                 .to_f32_array(),
-         Surface::Concrete,)
+            Surface::Concrete,
+        )
     };
     let walnut = [92, 63, 43];
     let brass = [182, 151, 93];

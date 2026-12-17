@@ -214,7 +214,12 @@ fn table(batch: &mut Batch, h: f32, side: bool) {
     let ferrule = color([0.53, 0.456, 0.315], 1.0);
     let w = if side { 0.71 } else { 0.867 };
     let d = if side { 0.638 } else { 0.585 };
-    batch.surface_box(Vec3::new(0., h - 0.026, 0.), Vec3::new(w, 0.052, d), edge, Surface::Concrete);
+    batch.surface_box(
+        Vec3::new(0., h - 0.026, 0.),
+        Vec3::new(w, 0.052, d),
+        edge,
+        Surface::Concrete,
+    );
     batch.surface_top(
         Vec3::new(0.0, h + 0.001, 0.),
         Vec2::new(w - 0.016, d - 0.016),
@@ -227,19 +232,22 @@ fn table(batch: &mut Batch, h: f32, side: bool) {
                 Vec3::new(x, (h - 0.06) * 0.5, z),
                 Vec3::new(0.055, h - 0.06, 0.055),
                 edge,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
             batch.surface_box(
                 Vec3::new(x, 0.020, z),
                 Vec3::new(0.061, 0.039, 0.061),
                 ferrule,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
     }
     batch.surface_box(
         Vec3::new(0., 0.118, 0.101),
         Vec3::new(w * 0.84, 0.042, 0.045),
         edge,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
 }
 
 fn reading(batch: &mut Batch, y: f32) {
@@ -250,13 +258,20 @@ fn reading(batch: &mut Batch, y: f32) {
     ] {
         let origin = Vec3::new(x, y + h + 0.001, 0.097);
         let spin = Quat::from_rotation_y(turn);
-        batch.surface_oriented_box(origin, Vec3::new(w, 0.024, 0.151), spin, color(cover, 1.), Surface::Concrete);
+        batch.surface_oriented_box(
+            origin,
+            Vec3::new(w, 0.024, 0.151),
+            spin,
+            color(cover, 1.),
+            Surface::Concrete,
+        );
         batch.surface_oriented_box(
             origin + spin * Vec3::new(0., 0.0, -0.008),
             Vec3::new(w * 0.95, 0.014, 0.15),
             spin,
             paper,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
     let green = color([0.332, 0.43, 0.406], 1.0);
     for (height, radius, thick) in [(0.006, 0.098, 0.012), (0.014, 0.079, 0.008)] {
@@ -264,7 +279,8 @@ fn reading(batch: &mut Batch, y: f32) {
             Vec3::new(0.144, y + height + 0.001, 0.098),
             Vec3::new(radius * 2.0, thick, radius * 2.0),
             green,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
 }
 
@@ -351,13 +367,15 @@ fn register(batch: &mut Batch, at: Vec3, scale: f32) {
         at + Vec3::Y * 0.007 * scale,
         Vec3::new(0.314, 0.014, 0.224) * scale,
         leather,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     for x in [-0.076, 0.076] {
         batch.surface_box(
             at + Vec3::new(x, 0.024, 0.) * scale,
             Vec3::new(0.142, 0.020, 0.209) * scale,
             ivory,
-         Surface::UpperLimewash,);
+            Surface::UpperLimewash,
+        );
         for z in [-0.067, -0.041, -0.015, 0.011, 0.037] {
             batch.horizontal(
                 top(x, z) + Vec3::Y * 0.001,
@@ -375,7 +393,8 @@ fn register(batch: &mut Batch, at: Vec3, scale: f32) {
         at + Vec3::Y * 0.015 * scale,
         Vec3::new(0.011, 0.007, 0.217) * scale,
         leather,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     work_block::lettering::letters(
         batch,
         &FacadeFace {
@@ -392,7 +411,8 @@ fn register(batch: &mut Batch, at: Vec3, scale: f32) {
         Vec3::new(0.012, 0.012, 0.131) * scale,
         Quat::from_rotation_y(-0.19),
         color([0.21, 0.30, 0.30], 1.),
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
 }
 
 fn bell(batch: &mut Batch, at: Vec3, scale: f32) {
@@ -444,7 +464,8 @@ fn key_tray(batch: &mut Batch, at: Vec3, scale: f32) {
             at + Vec3::from_array(offset) * scale,
             Vec3::from_array(size) * scale,
             tint,
-         Surface::Concrete,)
+            Surface::Concrete,
+        )
     };
     piece([0., 0.007, 0.], [0.216, 0.014, 0.148], frame);
     piece([0., 0.013, 0.], [0.194, 0.008, 0.126], felt);
@@ -469,12 +490,14 @@ fn plaque(batch: &mut Batch, front: f32, height: f32, scale: f32) {
         Vec3::new(0.0, height, -front - 0.008 * scale),
         Vec3::new(0.742, 0.123, 0.020) * scale,
         brass,
-     Surface::Sheet,);
+        Surface::Sheet,
+    );
     batch.surface_box(
         Vec3::new(0.0, height, -front - 0.020 * scale),
         Vec3::new(0.71, 0.099, 0.009) * scale,
         shade,
-     Surface::Concrete,);
+        Surface::Concrete,
+    );
     let face = FacadeFace {
         base: Vec3::ZERO,
         rotation: Quat::IDENTITY,

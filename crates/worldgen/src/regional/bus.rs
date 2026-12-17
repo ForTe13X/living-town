@@ -90,18 +90,22 @@ pub(super) struct BusAtlas {
 
 impl BusAtlas {
     pub(super) fn fit(world: &RegionalWorld) -> Self {
+        use rayon::prelude::*;
+        let routes: Vec<BusLoop> = world
+            .urban_districts()
+            .par_iter()
+            .filter_map(|district| fit_district(world, district))
+            .collect();
         let mut fitted = Self::default();
-        for district in world.urban_districts() {
-            if let Some(route) = fit_district(world, district) {
-                for stop in &route.stops {
-                    fitted.blockers.insert(stop.pole);
-                    if let Some(shelter) = stop.shelter {
-                        fitted.pads.extend(shelter.pad);
-                        fitted.blockers.extend(&shelter.pad[3..]);
-                    }
+        for route in routes {
+            for stop in &route.stops {
+                fitted.blockers.insert(stop.pole);
+                if let Some(shelter) = stop.shelter {
+                    fitted.pads.extend(shelter.pad);
+                    fitted.blockers.extend(&shelter.pad[3..]);
                 }
-                fitted.loops.insert(route.id, route);
             }
+            fitted.loops.insert(route.id, route);
         }
         fitted
     }

@@ -171,6 +171,8 @@ struct LivingWorldBinarySnapshot {
     icatus_minutes: Vec<((AgentId, crate::ontology::IcatusDivision), u64)>,
     #[serde(default)]
     isic_value_cents: Vec<(crate::ontology::IsicSection, i64)>,
+    #[serde(default)]
+    gameplay_loop: crate::gameplay_loop::GameplayLoopState,
 }
 
 impl LivingWorldBinarySnapshot {
@@ -233,7 +235,8 @@ impl LivingWorldBinarySnapshot {
             && s.ownership.blockage_ticks.is_empty()
             && s.fauna.animals.is_empty()
             && s.pasture_yields.is_empty()
-            && s.ontology.is_empty();
+            && s.ontology.is_empty()
+            && s.gameplay_loop.is_empty();
         if is_empty {
             return None;
         }
@@ -512,6 +515,7 @@ impl LivingWorldBinarySnapshot {
                 .iter()
                 .map(|(&k, &v)| (k, v))
                 .collect(),
+            gameplay_loop: s.gameplay_loop.clone(),
         })
     }
 
@@ -595,6 +599,7 @@ impl LivingWorldBinarySnapshot {
         }
         s.ontology.icatus_minutes = self.icatus_minutes.into_iter().collect();
         s.ontology.isic_value_cents = self.isic_value_cents.into_iter().collect();
+        s.gameplay_loop = self.gameplay_loop;
     }
 }
 
@@ -675,6 +680,8 @@ struct GlobalSnapshotBody<'a> {
     weather: crate::weather::WeatherSnapshot,
     #[serde(skip_serializing_if = "Option::is_none")]
     pinned_legacy_building: Option<Point>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    resident_dna: Vec<(u64, crate::resident_dna::ResidentDNA)>,
 }
 
 fn is_ground_floor(level: &i8) -> bool {
@@ -1357,6 +1364,7 @@ impl crate::Sandbox {
             tick_phase: self.tick_phase,
             weather: self.weather.snapshot(),
             pinned_legacy_building: self.pinned_legacy_building,
+            resident_dna: self.agents.saved_dnas(),
         };
         let global_env = GlobalBinarySnapshot {
             snapshot: body,

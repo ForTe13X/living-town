@@ -200,7 +200,8 @@ impl Builder<'_> {
                 Vec3::new(s, h * th, s * 0.94),
                 Quat::from_rotation_y(yaw),
                 tint,
-             Surface::Concrete,);
+                Surface::Concrete,
+            );
         }
     }
 
@@ -256,7 +257,8 @@ impl Builder<'_> {
                     Vec3::new(mid_s, ry * 0.76, mid_s * 0.92),
                     Quat::from_rotation_y(yaw + seed_yaw),
                     tint,
-                 Surface::Concrete,);
+                    Surface::Concrete,
+                );
             }
         }
     }
@@ -1554,7 +1556,8 @@ fn build_civic_plaza(mesh: &mut Batch, base: Vec3, w: f32, d: f32, evening: bool
             Vec3::new(7.4, 0.03, 3.2),
             Quat::from_rotation_y(ang),
             limestone,
-         Surface::TowerDressedStone,);
+            Surface::TowerDressedStone,
+        );
     }
     for &(sx0, sx1) in &[(-0.15_f32, 5.45), (10.55, w + 0.15)] {
         pb.rect(sx0, sx1, 0.18, 0.42, -0.15, 0.22, curb);
@@ -1579,13 +1582,15 @@ fn build_civic_plaza(mesh: &mut Batch, base: Vec3, w: f32, d: f32, evening: bool
             Vec3::new(seg_len, 0.52, 0.34),
             rot,
             limestone,
-         Surface::TowerDressedStone,);
+            Surface::TowerDressedStone,
+        );
         pb.mesh.surface_oriented_box(
             base + Vec3::new(px, 0.72, pz),
             Vec3::new(seg_len + 0.06, 0.08, 0.44),
             rot,
             curb,
-         Surface::Terrazzo,);
+            Surface::Terrazzo,
+        );
     }
     pb.up_quad(
         cx - 2.38,

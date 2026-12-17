@@ -364,14 +364,18 @@ fn build_psyche(spec: &CohortSeedSpec, profile: &CalibratedResidentProfile) -> D
         big_other_sensitivity_01: (0.22 + (1.0 - profile.ocean.agreeableness) * 0.35)
             .clamp(0.08, 0.85),
         objet_a_restlessness_01: (0.40 + profile.ocean.openness * 0.48).clamp(0.15, 0.95),
-        conatus_01: (0.45 + profile.ocean.extraversion * 0.30 + (1.0 - spec.ressentiment_bias) * 0.20)
+        conatus_01: (0.45
+            + profile.ocean.extraversion * 0.30
+            + (1.0 - spec.ressentiment_bias) * 0.20)
             .clamp(0.15, 0.96),
         recognition_hunger_01: (0.30 + profile.ocean.agreeableness * 0.55).clamp(0.10, 0.95),
         amor_fati_01: spec.amor_fati_bias,
         ressentiment_01: spec.ressentiment_bias,
         recent_defeat_shock_01: spec.initial_defeat_shock,
         panoptic_fatigue_01: spec.panoptic_exposure_bias,
-        care_of_self_affinity_01: (0.35 + (1.0 - profile.ocean.extraversion) * 0.35 + spec.initial_burnout_bias * 0.45)
+        care_of_self_affinity_01: (0.35
+            + (1.0 - profile.ocean.extraversion) * 0.35
+            + spec.initial_burnout_bias * 0.45)
             .clamp(0.15, 0.96),
         petites_perceptions_acc: 0.25,
         apperception_threshold: 0.72,
@@ -399,7 +403,8 @@ pub fn simulate_autonomous_cohort(days: u16) -> AutonomousCohortAudit {
 
     for spec in &COHORT_12_SPECS {
         let profile = priors.sample_calibrated_resident(spec.seed);
-        let mut body = DeepCharacterState::from_calibrated_profile(spec.name, spec.vocation, &profile);
+        let mut body =
+            DeepCharacterState::from_calibrated_profile(spec.name, spec.vocation, &profile);
         body.burnout_01 = spec.initial_burnout_bias.clamp(0.05, 0.95);
         body.skills.entry(spec.primary_skill).or_insert(42.0);
         let initial_burnout = body.burnout_01;
@@ -469,14 +474,20 @@ pub fn simulate_autonomous_cohort(days: u16) -> AutonomousCohortAudit {
             }
             // Nietzschean defeat shock decays gradually through self-overcoming or festers slowly.
             psyche.recent_defeat_shock_01 = match decision.chosen_kind {
-                AssemblageKind::AmorFatiSelfOvercoming => (psyche.recent_defeat_shock_01 * 0.72).max(0.05),
-                AssemblageKind::RessentimentIntrigue => (psyche.recent_defeat_shock_01 * 0.94).max(0.20),
+                AssemblageKind::AmorFatiSelfOvercoming => {
+                    (psyche.recent_defeat_shock_01 * 0.72).max(0.05)
+                }
+                AssemblageKind::RessentimentIntrigue => {
+                    (psyche.recent_defeat_shock_01 * 0.94).max(0.20)
+                }
                 _ => (psyche.recent_defeat_shock_01 * 0.85).max(0.0),
             };
 
             // 4. Translate chosen assemblage + calibrated 24h ATUS budget into concrete DailyLifeSchedule!
             let work_hours = match profile.employment {
-                EmploymentArchetype::RetiredOrUnemployed => (budget.paid_work_and_commute * 0.25).min(2.0),
+                EmploymentArchetype::RetiredOrUnemployed => {
+                    (budget.paid_work_and_commute * 0.25).min(2.0)
+                }
                 _ => budget.paid_work_and_commute.clamp(0.0, 10.5),
             };
             let is_spa_or_rest = decision.chosen_kind == AssemblageKind::CareOfTheSelfRest;
@@ -488,7 +499,11 @@ pub fn simulate_autonomous_cohort(days: u16) -> AutonomousCohortAudit {
                 decision.chosen_kind,
                 AssemblageKind::MutualRecognitionFeast | AssemblageKind::SensoryCampImmersion
             );
-            let current_skill = body.skills.get(&spec.primary_skill).copied().unwrap_or(42.0);
+            let current_skill = body
+                .skills
+                .get(&spec.primary_skill)
+                .copied()
+                .unwrap_or(42.0);
             let sched = DailyLifeSchedule {
                 work_hours: if is_spa_or_rest && is_weekend {
                     0.0
@@ -521,7 +536,11 @@ pub fn simulate_autonomous_cohort(days: u16) -> AutonomousCohortAudit {
                     profile.habitual_caffeine_mg * 0.15
                 },
                 alcoholic_drinks_tenths: if is_social_feast { 10 } else { 0 },
-                whole_food_quality_01: if is_social_feast || is_craft { 0.88 } else { 0.72 },
+                whole_food_quality_01: if is_social_feast || is_craft {
+                    0.88
+                } else {
+                    0.72
+                },
                 dining_and_grocery_spend_cents: if is_social_feast {
                     daily_food_cents + 1_800
                 } else {
@@ -534,7 +553,8 @@ pub fn simulate_autonomous_cohort(days: u16) -> AutonomousCohortAudit {
                     budget.leisure_and_social
                 },
                 is_thermal_spa_or_holiday: is_spa_or_rest,
-                cold_exposure_01: if decision.chosen_kind == AssemblageKind::AmorFatiSelfOvercoming {
+                cold_exposure_01: if decision.chosen_kind == AssemblageKind::AmorFatiSelfOvercoming
+                {
                     0.35
                 } else {
                     0.05
@@ -557,7 +577,11 @@ pub fn simulate_autonomous_cohort(days: u16) -> AutonomousCohortAudit {
                 .entry(decision.dominant_driver.to_string())
                 .or_insert(0) += 1;
 
-            let updated_skill = body.skills.get(&spec.primary_skill).copied().unwrap_or(42.0);
+            let updated_skill = body
+                .skills
+                .get(&spec.primary_skill)
+                .copied()
+                .unwrap_or(42.0);
             let peer_warmth = body.relationships.first().map_or(0.5, |r| r.warmth_01);
             records.push(AutonomousDayRecord {
                 day,
@@ -578,7 +602,11 @@ pub fn simulate_autonomous_cohort(days: u16) -> AutonomousCohortAudit {
             });
         }
 
-        let final_skill = body.skills.get(&spec.primary_skill).copied().unwrap_or(42.0);
+        let final_skill = body
+            .skills
+            .get(&spec.primary_skill)
+            .copied()
+            .unwrap_or(42.0);
         let final_warmth = body.relationships.first().map_or(0.5, |r| r.warmth_01);
         outcomes.push(ResidentCohortOutcome {
             name: spec.name,

@@ -115,6 +115,13 @@ impl QualityTier {
     }
 }
 
+/// When running on Windows `Backends::DX12` (e.g. AMD Radeon 8060S), route opaque PBR through
+/// Bevy's Forward pipeline (`DefaultOpaqueRendererMethod::forward()`) instead of DeferredPrepass,
+/// preventing blackened interior/roof shading on DX12 headless offscreen `RenderTarget::Image`
+/// while preserving full Deferred + SSR on NVIDIA Vulkan.
+#[derive(Resource, Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct Dx12ForwardCompat(pub bool);
+
 pub struct QualityPlugin;
 
 impl Plugin for QualityPlugin {
@@ -123,8 +130,14 @@ impl Plugin for QualityPlugin {
             app.init_resource::<QualityTier>();
         }
         let tier = *app.world().resource::<QualityTier>();
-        if tier.uses_ssr() {
+        let dx12_forward = app
+            .world()
+            .get_resource::<Dx12ForwardCompat>()
+            .is_some_and(|c| c.0);
+        if tier.uses_ssr() && !dx12_forward {
             app.insert_resource(DefaultOpaqueRendererMethod::deferred());
+        } else {
+            app.insert_resource(DefaultOpaqueRendererMethod::forward());
         }
     }
 }
@@ -137,6 +150,7 @@ pub(crate) fn configure_camera(
     tier: QualityTier,
     scattering_mediums: &mut Assets<ScatteringMedium>,
     studio_camera: bool,
+    dx12_forward: bool,
 ) {
     // v17 Filmic AgX calibration: natural architectural/CS2 color gamut without cartoon
     // over-saturation, preserving crisp shadow depth and clean highlight roll-off.
@@ -165,8 +179,6 @@ pub(crate) fn configure_camera(
             intensity: 0.11,
             ..Bloom::NATURAL
         },
-        DepthPrepass,
-        NormalPrepass,
         ContrastAdaptiveSharpening {
             enabled: true,
             sharpening_strength: 0.14,
@@ -201,29 +213,35 @@ pub(crate) fn configure_camera(
                 Smaa {
                     preset: SmaaPreset::High,
                 },
-                ScreenSpaceAmbientOcclusion {
-                    quality_level: ScreenSpaceAmbientOcclusionQualityLevel::Medium,
-                    radius: 0.65,
-                    constant_object_thickness: 0.25,
-                },
-                ContactShadows {
-                    linear_steps: 12,
-                    thickness: 0.08,
-                    length: 0.28,
-                },
-                DeferredPrepass,
-                ScreenSpaceReflections {
-                    min_perceptual_roughness: 0.04..0.12,
-                    max_perceptual_roughness: 0.24..0.34,
-                    linear_steps: 8,
-                    bisection_steps: 3,
-                    use_secant: true,
-                    thickness: 0.25,
-                    linear_march_exponent: 1.0,
-                    edge_fadeout: 0.0..0.05,
-                },
                 ShadowFilteringMethod::Gaussian,
             ));
+            if !dx12_forward {
+                entity.insert((
+                    DepthPrepass,
+                    NormalPrepass,
+                    ScreenSpaceAmbientOcclusion {
+                        quality_level: ScreenSpaceAmbientOcclusionQualityLevel::Medium,
+                        radius: 0.65,
+                        constant_object_thickness: 0.25,
+                    },
+                    ContactShadows {
+                        linear_steps: 12,
+                        thickness: 0.08,
+                        length: 0.28,
+                    },
+                    DeferredPrepass,
+                    ScreenSpaceReflections {
+                        min_perceptual_roughness: 0.04..0.12,
+                        max_perceptual_roughness: 0.24..0.34,
+                        linear_steps: 8,
+                        bisection_steps: 3,
+                        use_secant: true,
+                        thickness: 0.25,
+                        linear_march_exponent: 1.0,
+                        edge_fadeout: 0.0..0.05,
+                    },
+                ));
+            }
         }
         QualityTier::High => {
             entity.insert((
@@ -233,29 +251,35 @@ pub(crate) fn configure_camera(
                 Smaa {
                     preset: SmaaPreset::Ultra,
                 },
-                ScreenSpaceAmbientOcclusion {
-                    quality_level: ScreenSpaceAmbientOcclusionQualityLevel::High,
-                    radius: 0.72,
-                    constant_object_thickness: 0.25,
-                },
-                ContactShadows {
-                    linear_steps: 16,
-                    thickness: 0.08,
-                    length: 0.35,
-                },
-                DeferredPrepass,
-                ScreenSpaceReflections {
-                    min_perceptual_roughness: 0.02..0.08,
-                    max_perceptual_roughness: 0.16..0.24,
-                    linear_steps: 14,
-                    bisection_steps: 5,
-                    use_secant: true,
-                    thickness: 0.25,
-                    linear_march_exponent: 1.0,
-                    edge_fadeout: 0.0..0.05,
-                },
                 ShadowFilteringMethod::Gaussian,
             ));
+            if !dx12_forward {
+                entity.insert((
+                    DepthPrepass,
+                    NormalPrepass,
+                    ScreenSpaceAmbientOcclusion {
+                        quality_level: ScreenSpaceAmbientOcclusionQualityLevel::High,
+                        radius: 0.72,
+                        constant_object_thickness: 0.25,
+                    },
+                    ContactShadows {
+                        linear_steps: 16,
+                        thickness: 0.08,
+                        length: 0.35,
+                    },
+                    DeferredPrepass,
+                    ScreenSpaceReflections {
+                        min_perceptual_roughness: 0.02..0.08,
+                        max_perceptual_roughness: 0.16..0.24,
+                        linear_steps: 14,
+                        bisection_steps: 5,
+                        use_secant: true,
+                        thickness: 0.25,
+                        linear_march_exponent: 1.0,
+                        edge_fadeout: 0.0..0.05,
+                    },
+                ));
+            }
             if tier.uses_volumetric_fog() {
                 entity.insert(VolumetricFog {
                     ambient_intensity: 0.08,
@@ -280,7 +304,7 @@ pub(crate) fn configure_sun(
 ) {
     let shadow_size = match tier {
         QualityTier::High => 4096,
-        QualityTier::Balanced => 3072,
+        QualityTier::Balanced => 2048,
         QualityTier::PathTraced => 2048,
     };
     commands.insert_resource(DirectionalLightShadowMap { size: shadow_size });

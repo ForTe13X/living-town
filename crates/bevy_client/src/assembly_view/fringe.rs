@@ -260,7 +260,13 @@ fn driveway(
     // outside the front door. Its shallow riser meets the house slab.
     if depth == -1 && across.abs() <= 1 {
         let center = paving + rotation * Vec3::new(0.0, 0.017, 0.08);
-        decor.surface_oriented_box(center, Vec3::new(1.0, 0.037, 0.82), rotation, palette.wood, Surface::Oak);
+        decor.surface_oriented_box(
+            center,
+            Vec3::new(1.0, 0.037, 0.82),
+            rotation,
+            palette.wood,
+            Surface::Oak,
+        );
         if lod != Lod::Far {
             for row in [-0.24, -0.075, 0.09, 0.255, 0.42] {
                 let deck_joint = paving + rotation * Vec3::new(0.0, 0.037, row);
@@ -365,7 +371,8 @@ pub(super) fn porch(batch: &mut Batch, site: FringeSite, origin: Vec3, kit: &Kit
             Vec3::new(0.14, 0.20, 0.55),
             rotation,
             palette.trim,
-         Surface::Concrete,);
+            Surface::Concrete,
+        );
     }
 }
 
@@ -453,7 +460,8 @@ fn garden(batch: &mut Batch, base: Vec3, palette: &Palette, lod: Lod, key: u64, 
             base + Vec3::Y * trunk * 0.5,
             Vec3::new(0.14, trunk, 0.13),
             palette.soil,
-         Surface::Soil,);
+            Surface::Soil,
+        );
         foliage(
             batch,
             base + Vec3::Y * (height * 0.39),

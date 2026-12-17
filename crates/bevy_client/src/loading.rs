@@ -139,6 +139,11 @@ fn poll_loading_task(
             commands.run_system_cached(crate::assembly_view::inhabited::enable);
             commands.run_system_cached(crate::hud::setup_hud);
             loading.ready = true;
+            info!(
+                target: "startup",
+                "Loading overlay cleared in {:.3} s",
+                loading.started.elapsed().as_secs_f32()
+            );
         }
         Err(err) => {
             eprintln!("World initialization failed: {err}");

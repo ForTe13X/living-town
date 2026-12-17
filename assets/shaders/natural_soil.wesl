@@ -104,8 +104,9 @@ fn hex_grid(uv: vec2<f32>) -> HexCell {
     let w2 = abs(f.x - f.y);
     let w3 = min(f.x, f.y);
     var weights = vec3(w1, w2, w3);
-    // Sharpen blend slightly while keeping smooth transitions
-    weights = pow(max(weights, vec3(0.0)), vec3(3.0));
+    // Sharpen blend slightly while keeping smooth transitions (exact cube avoids HLSL pow(0, 3) log2(0))
+    let clamped_w = max(weights, vec3(0.0));
+    weights = clamped_w * clamped_w * clamped_w;
     weights /= max(weights.x + weights.y + weights.z, 1e-6);
     return HexCell(v1, v2, v3, weights);
 }
@@ -305,7 +306,8 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     let cliff_start = mix(0.78, 0.86, highland_mask);
     let cliff_end = mix(0.56, 0.62, highland_mask);
     let cliff_mask = smoothstep(cliff_start, cliff_end, wn.y);
-    var world_n = normalize(tbn * ground.normal);
+    let n_mapped = tbn * ground.normal;
+    var world_n = select(wn, normalize(n_mapped), dot(n_mapped, n_mapped) > 1e-8);
 
     // v18 golden wind-rippled inland erg sand & terracotta badlands floor (strictly >135 m & inland so lowland cities are untouched).
     let shore_dist = vertex.uv_b.x;
@@ -330,16 +332,22 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         ground.albedo = mix(ground.albedo, redrock_flat * (0.86 + 0.20 * macro_n), mesa_floor_mask * 0.72);
     }
 
+    // Precompute triplanar coordinates and screen-space gradients in uniform control flow
+    // so cliff sampling inside the branch uses explicit textureSampleGrad (DXC/HLSL & SPIR-V safe).
+    let cliff_scale = select(0.35, soil_params.w, soil_params.w > 0.01);
+    let wp = vertex.world_position.xyz * cliff_scale;
+    let dwp_x = dpdx(wp) * lod_bias;
+    let dwp_y = dpdy(wp) * lod_bias;
     if cliff_mask > 0.001 || (highland_mask > 0.01 && hw.r > 0.75) {
         let rock_blend = max(cliff_mask, highland_mask * smoothstep(0.72, 0.92, hw.r) * 0.88);
-        let cliff_scale = select(0.35, soil_params.w, soil_params.w > 0.01);
-        let wp = vertex.world_position.xyz * cliff_scale;
-        let tri_w = pow(abs(wn), vec3(4.0));
+        let aw = abs(wn);
+        let aw2 = aw * aw;
+        let tri_w = aw2 * aw2;
         let tri_norm = tri_w / max(tri_w.x + tri_w.y + tri_w.z, 1e-6);
 
-        let cx = textureSample(dry_color, ground_sampler, wp.zy);
-        let cy = textureSample(dry_color, ground_sampler, wp.xz);
-        let cz = textureSample(dry_color, ground_sampler, wp.xy);
+        let cx = textureSampleGrad(dry_color, ground_sampler, wp.zy, dwp_x.zy, dwp_y.zy);
+        let cy = textureSampleGrad(dry_color, ground_sampler, wp.xz, dwp_x.xz, dwp_y.xz);
+        let cz = textureSampleGrad(dry_color, ground_sampler, wp.xy, dwp_x.xy, dwp_y.xy);
         let cliff_base = (cx.rgb * tri_norm.x + cy.rgb * tri_norm.y + cz.rgb * tri_norm.z);
         // 3D dipping geological rock strata (tilted ~9 deg along E-W tectonic axis).
         let dip_coord = alt_m * 0.24 + vertex.world_position.x * 0.011 - vertex.world_position.z * 0.0045 + macro_n * 2.4;
@@ -357,17 +365,17 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         lith_tint = mix(lith_tint, alpine_granite, alpine_rock_mask);
         let cliff_albedo = cliff_base * lith_tint * strata * mix(1.0, 1.38, highland_mask);
 
-        let nx = unpack_bc5_normal(textureSample(dry_normal, ground_sampler, wp.zy).rg);
-        let ny = unpack_bc5_normal(textureSample(dry_normal, ground_sampler, wp.xz).rg);
-        let nz = unpack_bc5_normal(textureSample(dry_normal, ground_sampler, wp.xy).rg);
+        let nx = unpack_bc5_normal(textureSampleGrad(dry_normal, ground_sampler, wp.zy, dwp_x.zy, dwp_y.zy).rg);
+        let ny = unpack_bc5_normal(textureSampleGrad(dry_normal, ground_sampler, wp.xz, dwp_x.xz, dwp_y.xz).rg);
+        let nz = unpack_bc5_normal(textureSampleGrad(dry_normal, ground_sampler, wp.xy, dwp_x.xy, dwp_y.xy).rg);
         let cliff_wn_x = vec3(0.0, nx.y, nx.x) * sign(wn.x);
         let cliff_wn_y = vec3(ny.x, 0.0, ny.y) * sign(wn.y);
         let cliff_wn_z = vec3(nz.x, nz.y, 0.0) * sign(wn.z);
         let cliff_n = normalize(wn + (cliff_wn_x * tri_norm.x + cliff_wn_y * tri_norm.y + cliff_wn_z * tri_norm.z) * 0.88);
 
-        let ax = textureSample(dry_arm, ground_sampler, wp.zy).rg;
-        let ay = textureSample(dry_arm, ground_sampler, wp.xz).rg;
-        let az = textureSample(dry_arm, ground_sampler, wp.xy).rg;
+        let ax = textureSampleGrad(dry_arm, ground_sampler, wp.zy, dwp_x.zy, dwp_y.zy).rg;
+        let ay = textureSampleGrad(dry_arm, ground_sampler, wp.xz, dwp_x.xz, dwp_y.xz).rg;
+        let az = textureSampleGrad(dry_arm, ground_sampler, wp.xy, dwp_x.xy, dwp_y.xy).rg;
         let cliff_ar = ax * tri_norm.x + ay * tri_norm.y + az * tri_norm.z;
 
         ground.albedo = mix(ground.albedo, cliff_albedo, rock_blend);
