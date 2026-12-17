@@ -82,7 +82,15 @@ impl RichRelationMap {
                 .affection
                 .saturating_add(affection_delta)
                 .clamp(-100, 100);
-            if role_bond != RoleBond::Acquaintance {
+            // Buying something or chatting cannot erase a household or
+            // clinical tie and turn a protected relationship into a date.
+            let replace = match (edge.role_bond, role_bond) {
+                (RoleBond::Household, _) => false,
+                (_, RoleBond::Household) => true,
+                (RoleBond::ClinicianPatient, _) | (_, RoleBond::Acquaintance) => false,
+                _ => true,
+            };
+            if replace {
                 edge.role_bond = role_bond;
             }
             return &self.edges[pos];

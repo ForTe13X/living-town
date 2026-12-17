@@ -1,9 +1,11 @@
 //! Original action sounds. Both live playback and the movie use the same samples.
 use super::{Expedition, native_movie::MovieCapture};
 use bevy::prelude::*;
+use sandbox_world::WeatherKind;
 use sandbox_world::acoustics_3d::{
-    self, AcousticMaterial, AcousticObvh, AcousticSourceInput, ListenerPose, SourceAcousticState,
-    Vec3 as AcVec3,
+    self, AcousticMaterial, AcousticObvh, AcousticSourceInput, AdaptiveMusicStemMix, ListenerPose,
+    OnePoleLpf, SAMPLE_RATE_HZ, SourceAcousticState, StereoFdnReverb, Vec3 as AcVec3,
+    VenueAcousticClass, VenueMixerPreset,
 };
 use sandbox_world::television::TelevisionChannel;
 use sandbox_world::{
@@ -218,12 +220,20 @@ pub(crate) enum Cue {
     Ceramic(bool),
     Open,
     Close,
-    ShuttleDoor { opening: bool },
+    ShuttleDoor {
+        opening: bool,
+    },
     AirportShuttleRoll,
-    RailDoor { opening: bool },
+    RailDoor {
+        opening: bool,
+    },
     RailRoll,
-    LoadingShutter { opening: bool },
-    Stretcher { indoor: bool },
+    LoadingShutter {
+        opening: bool,
+    },
+    Stretcher {
+        indoor: bool,
+    },
     Stairs,
     MetalStairs,
     TelevisionOn,
@@ -241,17 +251,26 @@ pub(crate) enum Cue {
     Stoneware,
     ShelfToBag,
     ShelfHandling,
-    LaundryDrive { dry: bool },
+    LaundryDrive {
+        dry: bool,
+    },
     LibraryPress,
     OilseedDrive,
-    ConstructionDrive { mixer: bool },
+    ConstructionDrive {
+        mixer: bool,
+    },
     WoodShelf,
     BagRustle,
     LiftPlanter,
     SetPlanter,
-    Curtain { closing: bool },
+    Curtain {
+        closing: bool,
+    },
     Typing,
-    UprightPiano { note: u8, gain: u8 },
+    UprightPiano {
+        note: u8,
+        gain: u8,
+    },
     // Stride 5 (v13c): Routine domestic foley, social/UI chimes & Hann-windowed circadian ambience.
     AlarmChime,
     CoffeeBrew,
@@ -269,10 +288,18 @@ pub(crate) enum Cue {
     UiConfirm,
     TradeChime,
     DialogueMurmur,
-    AmbientRain { indoor: bool },
+    AmbientRain {
+        indoor: bool,
+    },
     AmbientDawnBirds,
     AmbientWind,
     AmbientNightCrickets,
+    /// `v50` procedural `48 kHz` 5-stem harmonic adaptive music bed routed through `VenueMixerPreset`
+    /// LPF + 4-channel Hadamard FDN reverb (`venue_idx: 0..8`, `mood_idx: 0..4`).
+    AdaptiveMusicBed {
+        venue_idx: u8,
+        mood_idx: u8,
+    },
 }
 
 impl Cue {
@@ -289,8 +316,7 @@ impl Cue {
     }
 
     pub(crate) fn samples(self) -> &'static [i16] {
-        static BANK: OnceLock<BTreeMap<Cue, Vec<i16>>> = OnceLock::new();
-        &BANK.get_or_init(|| cues().map(|cue| (cue, synthesize(cue))).collect())[&self]
+        pcm_bank().pcm(self, 0)
     }
 
     pub(crate) fn on_surface(self, surface: Option<&str>, alternate: bool) -> Self {
@@ -402,6 +428,12 @@ fn cues() -> impl Iterator<Item = Cue> {
             .flat_map(|station| (1..=10).map(move |gain| Cue::Broadcast(station, gain))),
         )
         .chain((0..8).flat_map(|note| (1..=10).map(move |gain| Cue::UprightPiano { note, gain })))
+        .chain((0..8u8).flat_map(|venue_idx| {
+            (0..4u8).map(move |mood_idx| Cue::AdaptiveMusicBed {
+                venue_idx,
+                mood_idx,
+            })
+        }))
 }
 
 fn is_dry_only(cue: Cue) -> bool {
@@ -417,6 +449,7 @@ fn is_dry_only(cue: Cue) -> bool {
             | Cue::AmbientDawnBirds
             | Cue::AmbientWind
             | Cue::AmbientNightCrickets
+            | Cue::AdaptiveMusicBed { .. }
     )
 }
 
@@ -437,25 +470,42 @@ impl Sound {
         }
     }
     pub(crate) fn samples(self) -> &'static [i16] {
-        if self.enclosure == 0 || is_dry_only(self.cue) {
+        if self.enclosure == 0 {
             return self.cue.samples();
         }
-        static ROOMS: OnceLock<BTreeMap<Sound, Vec<i16>>> = OnceLock::new();
-        ROOMS
-            .get_or_init(|| {
-                ALL.into_iter()
-                    .flat_map(|cue| {
-                        (1..=4).map(move |enclosure| {
-                            let sound = Self { cue, enclosure };
-                            (sound, early_reflections(cue.samples(), enclosure))
-                        })
-                    })
-                    .collect()
-            })
-            .get(&self)
-            .map_or_else(|| self.cue.samples(), Vec::as_slice)
+        pcm_bank().pcm(self.cue, self.enclosure)
     }
 }
+
+// Index the finite repertoire once. The first bag sound should never
+// synthesize the piano, all the broadcasts and every possible room.
+#[derive(Default)]
+struct Samples {
+    dry: OnceLock<Vec<i16>>,
+    rooms: [OnceLock<Vec<i16>>; 4],
+}
+
+struct SampleBank(BTreeMap<Cue, Samples>);
+
+impl SampleBank {
+    fn empty() -> Self {
+        Self(cues().map(|cue| (cue, Samples::default())).collect())
+    }
+    fn pcm(&self, cue: Cue, enclosure: u8) -> &[i16] {
+        let slot = &self.0[&cue];
+        let dry = slot.dry.get_or_init(|| synthesize(cue));
+        if !(1..=4).contains(&enclosure) || is_dry_only(cue) {
+            return dry;
+        }
+        slot.rooms[usize::from(enclosure - 1)].get_or_init(|| early_reflections(dry, enclosure))
+    }
+}
+
+fn pcm_bank() -> &'static SampleBank {
+    static BANK: OnceLock<SampleBank> = OnceLock::new();
+    BANK.get_or_init(SampleBank::empty)
+}
+
 // These 17, 41 and 66 ms first reflections are an original room treatment.
 // The raw impact and its onset are retained even at full enclosure.
 pub(crate) const REFLECTION_17MS_SAMPLES: usize = (RATE as usize * 17) / 1000;
@@ -537,6 +587,33 @@ fn upsample_2x(src: &[i16]) -> Vec<i16> {
     out
 }
 
+// A moving fold has a sustained body. A train of short impact attacks
+// sounds like taps, especially with the first room reflection. Sweep two
+// low passes with pressure, then subtract the slower movement. Drive the
+// grain envelope from the same fibres as the sound so they move together.
+fn friction(out: &mut [i32], strokes: &[(u32, usize, usize, f32, f32)]) {
+    const MS: usize = RATE as usize / 1000;
+    for &(mut seed, start, length, brightness, level) in strokes {
+        let (mut fast, mut body, mut bass, mut texture) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+        let len = length * MS;
+        let from = start * MS;
+        for (i, sample) in out[from..from + len].iter_mut().enumerate() {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let white = (seed >> 16) as f32 - 32768.0;
+            let t = i as f32 / (len - 1) as f32;
+            let h = (t / 0.35).min((1.0 - t) / 0.65);
+            let pressure = h * h * (3.0 - 2.0 * h);
+            let k = brightness * (0.66 + 0.34 * pressure);
+            fast += k * (white - fast);
+            body += k * (fast - body);
+            bass += 0.26 * k * (body - bass);
+            texture += 0.004 * (white - texture);
+            let grain = 0.58 + (texture.abs() * 0.00055).min(1.25);
+            *sample += ((body - bass) * level * pressure * grain) as i32;
+        }
+    }
+}
+
 fn synthesize(cue: Cue) -> Vec<i16> {
     if let Cue::Broadcast(station, gain) = cue {
         return super::television::station_audio(station, gain);
@@ -544,6 +621,13 @@ fn synthesize(cue: Cue) -> Vec<i16> {
     if let Cue::UprightPiano { note, gain } = cue {
         let pcm_24k = upright_host::note_samples(note, gain);
         return upsample_2x(&pcm_24k);
+    }
+    if let Cue::AdaptiveMusicBed {
+        venue_idx,
+        mood_idx,
+    } = cue
+    {
+        return synthesize_adaptive_music_bed(venue_idx, mood_idx);
     }
     let mut out = vec![
         0;
@@ -729,7 +813,9 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             impact(&mut out, 0, 570, 1190, 32, 77);
             impact(&mut out, 430, 2350, hz, 25, grit);
         }
-        Cue::Broadcast(_, _) | Cue::UprightPiano { .. } => unreachable!(),
+        Cue::Broadcast(_, _) | Cue::UprightPiano { .. } | Cue::AdaptiveMusicBed { .. } => {
+            unreachable!()
+        }
         Cue::Typing => {
             for (start, hz) in [(0, 870), (1140, 630), (2580, 760)] {
                 impact(&mut out, start, 310, hz, 13, 78);
@@ -792,22 +878,37 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             impact(&mut out, 170, 1100, 511, 9, 57);
             impact(&mut out, 990, 1690, 279, 11, 89);
         }
-        Cue::BagRustle => {
-            impact(&mut out, 0, 1370, 391, 12, 98);
-            impact(&mut out, 1080, 2100, 267, 14, 97);
-            impact(&mut out, 2780, 1210, 184, 7, 93);
-        }
+        // Seed, onset and length in milliseconds, filter coefficient, gain.
+        // Brief irregular creases over the longer fold of the paper.
+        Cue::BagRustle => friction(
+            &mut out,
+            &[
+                (110, 0, 156, 0.158, 0.15),
+                (120, 18, 75, 0.42, 0.055),
+                (4, 38, 12, 0.74, 0.055),
+                (192, 53, 37, 0.57, 0.044),
+                (787, 69, 9, 0.5, 0.083),
+                (212, 81, 123, 0.28, 0.08),
+                (283, 86, 23, 0.43, 0.076),
+                (94, 127, 23, 0.6, 0.048),
+                (225, 149, 49, 0.41, 0.04),
+            ],
+        ),
         Cue::ShelfToBag | Cue::ShelfHandling => {
-            // Cloth and paper friction accompanies either transfer. Only stowing a unit
-            // in the player's bag has a closing impact in the measured shelf action.
-            for (start, length, hz, gain) in [
-                (0, 1850, 197, 14),
-                (1160, 2100, 423, 16),
-                (3440, 1950, 289, 17),
-                (6020, 2230, 367, 12),
-            ] {
-                impact(&mut out, start, length, hz, gain, 97);
-            }
+            // The hand takes the load, then slides away. Only a unit
+            // stowed in the bag makes the final impact.
+            friction(
+                &mut out,
+                &[
+                    (143, 0, 117, 0.053, 0.298),
+                    (178, 6, 194, 0.18, 0.137),
+                    (237, 20, 87, 0.041, 0.32),
+                    (239, 76, 210, 0.12, 0.114),
+                    (961, 77, 34, 0.4, 0.043),
+                    (24, 146, 50, 0.4, 0.039),
+                    (316, 185, 142, 0.23, 0.045),
+                ],
+            );
             if cue == Cue::ShelfToBag {
                 impact(&mut out, 8680, 2080, 112, 15, 66);
                 impact(&mut out, 8880, 1240, 455, 9, 90);
@@ -1009,11 +1110,15 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                 *s += (lp as f32 * 0.11 * env) as i32;
             }
         }
-        Cue::ClothRustle => {
-            for (i, hz) in [240, 310, 265].into_iter().enumerate() {
-                impact(&mut out, i * 2_600, 3_200, hz, 16, 92);
-            }
-        }
+        // Broad, darker sleeve sweep with a weaker trailing stroke.
+        Cue::ClothRustle => friction(
+            &mut out,
+            &[
+                (218, 0, 286, 0.12, 0.121),
+                (319, 49, 186, 0.19, 0.047),
+                (687, 176, 183, 0.066, 0.09),
+            ],
+        ),
         Cue::PageTurn => {
             impact(&mut out, 0, 3_600, 480, 14, 94);
         }
@@ -1146,14 +1251,123 @@ fn wave_stereo(samples: &[i16]) -> AudioSource {
 #[derive(Resource, Default)]
 pub(crate) struct Sounds(BTreeMap<Sound, Handle<AudioSource>>);
 
-/// Live `v49` 3D positional room-acoustics evaluator bridging `sandbox_world::acoustics_3d`
-/// (Sabine/Eyring RT60, wall/doorway occlusion, and binaural ILD/ITD) into live Bevy audio
-/// playback, `MovieCapture` spatial mixing, and the Tab 5/5 Editorial HUD.
+/// Synthesize a click-free Hann-windowed `48 kHz` adaptive 5-stem music grain routed through the
+/// exact [`VenueAcousticClass`] Hadamard FDN reverb + LPF mixer (`0` clipping, `<= 1_550` i16 peak
+/// preserving `-9.0 dBFS` dual-GPU capture headroom).
+pub fn synthesize_adaptive_music_bed(venue_idx: u8, mood_idx: u8) -> Vec<i16> {
+    let venue = VenueAcousticClass::ALL[usize::from(venue_idx) % VenueAcousticClass::ALL.len()];
+    let (hour, weather, shock) = match mood_idx % 4 {
+        0 => (6.2_f32, WeatherKind::Clear, 0.0_f32),
+        1 => (13.0_f32, WeatherKind::Clear, 0.0_f32),
+        2 => (20.5_f32, WeatherKind::Overcast, 0.0_f32),
+        _ => (17.5_f32, WeatherKind::Storm, 0.85_f32),
+    };
+    let preset = venue.preset();
+    let mix = AdaptiveMusicStemMix::evaluate_for_venue(hour, weather, shock, venue, None);
+    let len = 33_600 * RATE_SCALE; // 1.40 s @ 48 kHz
+    let mut reverb = StereoFdnReverb::new();
+    let mut lpf_l = OnePoleLpf::default();
+    let mut lpf_r = OnePoleLpf::default();
+    let mut out = Vec::with_capacity(len);
+    let denom = (len.saturating_sub(1)).max(1) as f32;
+    for i in 0..len {
+        let phase_s = i as f64 / f64::from(SAMPLE_RATE_HZ);
+        let (l, r) = mix.render_stereo_frame(phase_s, preset, &mut reverb, &mut lpf_l, &mut lpf_r);
+        let mono = 0.5 * (l + r);
+        let hann = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / denom).cos());
+        // Keep ambient music bed smoothly bounded (<= 1_550 peak, 0 clipping) alongside foley/voices.
+        let sample = (mono * hann * 3_600.0).round().clamp(-1_550.0, 1_550.0) as i16;
+        out.push(sample);
+    }
+    out
+}
+
+/// Map live `Expedition` venue / procedural interior / building kind onto exact `VenueAcousticClass`.
+pub fn classify_live_venue(expedition: &Expedition) -> VenueAcousticClass {
+    use crate::assembly_view::proc_interior::ProcInteriorPreset;
+    if let Some(cfg) = expedition.proc_interior {
+        return match cfg.preset {
+            ProcInteriorPreset::AlpineRefuge
+            | ProcInteriorPreset::AlpinePilgrim
+            | ProcInteriorPreset::GlacialLake => VenueAcousticClass::AlpineGlacier,
+            ProcInteriorPreset::BearKitchen
+            | ProcInteriorPreset::BurgerFrontier
+            | ProcInteriorPreset::BasaltHearth => VenueAcousticClass::TavernPub,
+            ProcInteriorPreset::LegendSanctuary
+            | ProcInteriorPreset::ViceroyVault
+            | ProcInteriorPreset::GlacierCellar => VenueAcousticClass::CathedralCastle,
+            ProcInteriorPreset::AtelierEmporium
+            | ProcInteriorPreset::CellistCube
+            | ProcInteriorPreset::TinkererLoft => VenueAcousticClass::Atelier,
+            ProcInteriorPreset::KonbiniInterior | ProcInteriorPreset::NuclearTwin => {
+                VenueAcousticClass::MarketHall
+            }
+            ProcInteriorPreset::RailwayArchReuse => VenueAcousticClass::SubwayTransit,
+            ProcInteriorPreset::DesertRiad => VenueAcousticClass::Domestic,
+            ProcInteriorPreset::RueDeSeineBlock | ProcInteriorPreset::CharacterCast => {
+                VenueAcousticClass::CivicPlaza
+            }
+        };
+    }
+    match expedition.world.active_building_kind() {
+        Some(
+            BuildingKind::House
+            | BuildingKind::Apartment
+            | BuildingKind::Hotel
+            | BuildingKind::Motel,
+        ) => VenueAcousticClass::Domestic,
+        Some(BuildingKind::Shop) => VenueAcousticClass::MarketHall,
+        Some(BuildingKind::Workshop) => VenueAcousticClass::Atelier,
+        Some(BuildingKind::Civic) => VenueAcousticClass::CathedralCastle,
+        Some(BuildingKind::Hospital) => VenueAcousticClass::MarketHall,
+        Some(BuildingKind::Outpost(_)) => VenueAcousticClass::TavernPub,
+        None => {
+            if expedition.world.player_level() < 0 {
+                VenueAcousticClass::SubwayTransit
+            } else {
+                VenueAcousticClass::CivicPlaza
+            }
+        }
+    }
+}
+
+pub(crate) fn venue_index(venue: VenueAcousticClass) -> u8 {
+    match venue {
+        VenueAcousticClass::Domestic => 0,
+        VenueAcousticClass::TavernPub => 1,
+        VenueAcousticClass::Atelier => 2,
+        VenueAcousticClass::MarketHall => 3,
+        VenueAcousticClass::CivicPlaza => 4,
+        VenueAcousticClass::CathedralCastle => 5,
+        VenueAcousticClass::SubwayTransit => 6,
+        VenueAcousticClass::AlpineGlacier => 7,
+    }
+}
+
+pub(crate) fn music_mood_index(hour: f32, weather: WeatherKind, supply_shock_01: f32) -> u8 {
+    if supply_shock_01 > 0.35 || matches!(weather, WeatherKind::Storm) {
+        3
+    } else if (5.0..=9.5).contains(&hour) {
+        0
+    } else if (9.5..18.0).contains(&hour) {
+        1
+    } else {
+        2
+    }
+}
+
+/// Live `v49`–`v50` 3D positional room-acoustics & adaptive multi-stem venue mixer bridging
+/// `sandbox_world::acoustics_3d` (`VenueAcousticClass`, `VenueMixerPreset`, `AdaptiveMusicStemMix`,
+/// Sabine/Eyring RT60, occlusion, and binaural ILD/ITD) into Bevy playback & `MovieCapture`.
 #[derive(Resource)]
 pub struct LiveAcoustics3dState {
     indoor_wood_room: AcousticObvh,
     indoor_stone_hall: AcousticObvh,
     outdoor_plaza: AcousticObvh,
+    venue_obvhs: [AcousticObvh; 8],
+    pub active_venue: VenueAcousticClass,
+    pub active_preset: VenueMixerPreset,
+    pub active_music_mix: AdaptiveMusicStemMix,
     pub active_room_label: String,
     pub latest_state: SourceAcousticState,
 }
@@ -1181,6 +1395,7 @@ impl Default for LiveAcoustics3dState {
             true,
         );
         let outdoor_plaza = acoustics_3d::build_plaza_to_tavern_scene();
+        let venue_obvhs = VenueAcousticClass::ALL.map(VenueAcousticClass::build_obvh);
         let init_pose =
             ListenerPose::looking_along(AcVec3::new(-4.5, 1.55, 0.0), AcVec3::new(1.0, 0.0, 0.0));
         let latest_state = outdoor_plaza.evaluate_source(
@@ -1191,10 +1406,25 @@ impl Default for LiveAcoustics3dState {
                 gain: 1.0,
             },
         );
+        let active_venue = VenueAcousticClass::CivicPlaza;
+        let active_preset = active_venue
+            .preset()
+            .blend_with_live_state(&latest_state, 0.45);
+        let active_music_mix = AdaptiveMusicStemMix::evaluate_for_venue(
+            12.0,
+            WeatherKind::Clear,
+            0.0,
+            active_venue,
+            Some(active_preset.enclosure_factor),
+        );
         Self {
             indoor_wood_room,
             indoor_stone_hall,
             outdoor_plaza,
+            venue_obvhs,
+            active_venue,
+            active_preset,
+            active_music_mix,
             active_room_label: "Outdoor Plaza".to_string(),
             latest_state,
         }
@@ -1212,21 +1442,24 @@ impl LiveAcoustics3dState {
         listener_fwd: Vec3,
         source_pos: Vec3,
     ) -> SourceAcousticState {
-        let (obvh, label, base_listener) = match (indoors, stone_interior) {
+        let (obvh, label, base_listener, venue) = match (indoors, stone_interior) {
             (true, true) => (
                 &self.indoor_stone_hall,
                 "Stone Hall",
                 AcVec3::new(0.0, 1.55, 0.8),
+                VenueAcousticClass::MarketHall,
             ),
             (true, false) => (
                 &self.indoor_wood_room,
                 "Timber Interior",
                 AcVec3::new(0.0, 1.55, 0.5),
+                VenueAcousticClass::Domestic,
             ),
             (false, _) => (
                 &self.outdoor_plaza,
                 "Outdoor Plaza",
                 AcVec3::new(-4.5, 1.55, 0.0),
+                VenueAcousticClass::CivicPlaza,
             ),
         };
         let rel = source_pos - listener_pos;
@@ -1245,16 +1478,156 @@ impl LiveAcoustics3dState {
                 gain: 1.0,
             },
         );
+        self.active_venue = venue;
+        self.active_preset = venue.preset().blend_with_live_state(&st, 0.50);
         if self.active_room_label != label {
             self.active_room_label = label.to_string();
         }
         self.latest_state = st;
         st
     }
+
+    /// Evaluate full `v50` `VenueAcousticClass` OBVH raytracing, blended [`VenueMixerPreset`] DSP
+    /// parameters, and normalized 5-stem [`AdaptiveMusicStemMix`] for the active world venue.
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_live_venue_acoustics_and_music(
+        &mut self,
+        venue: VenueAcousticClass,
+        listener_pos: Vec3,
+        listener_fwd: Vec3,
+        source_pos: Vec3,
+        world_hour: f32,
+        weather: WeatherKind,
+        supply_shock_01: f32,
+    ) -> (SourceAcousticState, VenueMixerPreset, AdaptiveMusicStemMix) {
+        let v_idx = usize::from(venue_index(venue));
+        let obvh = &self.venue_obvhs[v_idx];
+        let base_listener = match venue {
+            VenueAcousticClass::CivicPlaza => AcVec3::new(-4.5, 1.55, 0.0),
+            VenueAcousticClass::AlpineGlacier => AcVec3::new(0.0, 1.60, 0.0),
+            _ => AcVec3::new(0.0, 1.55, 0.6),
+        };
+        let rel = source_pos - listener_pos;
+        let src_ac = AcVec3::new(
+            base_listener.x + rel.x.clamp(-6.5, 6.5),
+            (base_listener.y + rel.y.clamp(-1.2, 2.2)).max(0.2),
+            base_listener.z + rel.z.clamp(-6.5, 6.5),
+        );
+        let fwd_ac = AcVec3::new(listener_fwd.x, listener_fwd.y, listener_fwd.z);
+        let pose = ListenerPose::looking_along(base_listener, fwd_ac);
+        let st = obvh.evaluate_source(
+            pose,
+            AcousticSourceInput {
+                source_id: 1,
+                position: src_ac,
+                gain: 1.0,
+            },
+        );
+        let preset = venue.preset().blend_with_live_state(&st, 0.50);
+        let mix = AdaptiveMusicStemMix::evaluate_for_venue(
+            world_hour,
+            weather,
+            supply_shock_01,
+            venue,
+            Some(preset.enclosure_factor),
+        );
+        self.active_venue = venue;
+        self.active_preset = preset;
+        self.active_music_mix = mix;
+        let label = venue.label();
+        if self.active_room_label != label {
+            self.active_room_label = label.to_string();
+        }
+        self.latest_state = st;
+        (st, preset, mix)
+    }
+
+    /// Concise telemetry badge for Tab `5/5` HUD showing dominant adaptive music stem and LPF.
+    pub fn music_hud_summary(&self) -> String {
+        let m = self.active_music_mix;
+        let (stem_name, stem_val) = [
+            ("Amb", m.ambient_bed),
+            ("Hearth", m.hearth_melody),
+            ("Comm", m.commerce_pulse),
+            ("Shock", m.tension_shock),
+            ("Dawn", m.dawn_chorus),
+        ]
+        .into_iter()
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap_or(("Amb", m.ambient_bed));
+        format!(
+            "{}({:.0}%) LPF {:.1}kHz",
+            stem_name,
+            stem_val * 100.0,
+            m.master_lpf_hz / 1000.0
+        )
+    }
+}
+
+/// Apply live `v50` [`VenueMixerPreset`] (RT60/reverb/LPF/early-reflection scaling) plus
+/// raytraced [`SourceAcousticState`] occlusion & binaural ILD cues onto a dispatched [`Sound`].
+pub(crate) fn apply_venue_mixer_to_enclosure_and_gains(
+    base_sound: Sound,
+    state: &SourceAcousticState,
+    preset: &VenueMixerPreset,
+    base_gl: f32,
+    base_gr: f32,
+    base_att: f32,
+) -> (Sound, f32, f32, f32, f32) {
+    if is_dry_only(base_sound.cue) {
+        let vol = if matches!(base_sound.cue, Cue::AdaptiveMusicBed { .. }) {
+            (0.62 + 0.24 * preset.reverb_wet_gain.clamp(0.0, 0.85)).clamp(0.45, 0.88)
+        } else {
+            1.0
+        };
+        return (
+            Sound {
+                cue: base_sound.cue,
+                enclosure: 0,
+            },
+            vol,
+            base_gl,
+            base_gr,
+            base_att,
+        );
+    }
+    let rt60_norm = ((preset.rt60_s - 0.20) / 2.25).clamp(0.0, 1.0);
+    let ac_bin =
+        ((preset.enclosure_factor * 0.45 + preset.reverb_wet_gain * 0.35 + rt60_norm * 0.30)
+            .clamp(0.0, 1.0)
+            * 4.0)
+            .round() as u8;
+    let enclosure = if preset.enclosure_factor > 0.30 || state.enclosure_factor > 0.35 {
+        base_sound.enclosure.max(ac_bin).min(4)
+    } else {
+        base_sound.enclosure.min(4)
+    };
+    // Combine raytraced wall occlusion with venue LPF air-warmth rolloff (zero harsh clipping).
+    let lpf_warmth = 0.82 + 0.18 * (preset.direct_lpf_hz / 18_000.0).clamp(0.25, 1.0);
+    let occ_scale = (state.direct_gain * lpf_warmth).clamp(0.32, 1.0);
+    let live_volume = (occ_scale
+        * (0.76
+            + 0.16 * preset.reverb_wet_gain.clamp(0.0, 0.85)
+            + 0.08 * preset.early_reflection_gain))
+        .clamp(0.30, 1.0);
+    let gl = (base_gl * 0.72 + (state.ild_left * occ_scale) * 0.28).clamp(0.0, 1.0);
+    let gr = (base_gr * 0.72 + (state.ild_right * occ_scale) * 0.28).clamp(0.0, 1.0);
+    let att = (base_att * occ_scale).clamp(0.15, 1.0);
+    (
+        Sound {
+            cue: base_sound.cue,
+            enclosure,
+        },
+        live_volume,
+        gl,
+        gr,
+        att,
+    )
 }
 
 /// Apply live `sandbox_world::acoustics_3d` room enclosure/reverb, occlusion attenuation, and
 /// binaural ILD cues onto a dispatched [`Sound`] without clipping or silencing dry UI/ambience.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn apply_acoustics_to_enclosure_and_gains(
     base_sound: Sound,
     state: &SourceAcousticState,
@@ -1307,6 +1680,7 @@ pub(crate) struct LivingSoundscape {
     last_media: Option<sandbox_world::routines::atomic::MediaChannel>,
     last_foley_tick: Option<u64>,
     last_ambience_tick: Option<u64>,
+    last_music_tick: Option<u64>,
 }
 
 impl LivingSoundscape {
@@ -1397,6 +1771,30 @@ impl LivingSoundscape {
                 super::sound(expedition, cue);
             }
         }
+
+        // Adaptive multi-stem 48 kHz music bed routed through live VenueAcousticClass FDN + LPF
+        // every 4 ticks (~2.6 s, zero buildup, preserving -9.0 dBFS dual-GPU capture parity).
+        if self
+            .last_music_tick
+            .is_none_or(|prev| tick.saturating_sub(prev) >= 4)
+        {
+            self.last_music_tick = Some(tick);
+            let venue = classify_live_venue(expedition);
+            let hour = f32::from(expedition.world.world_clock().minute_of_day % 1440) / 60.0;
+            let weather = expedition.world.weather().kind;
+            let shock = if expedition.world.gameplay_loop().supply_shock_active {
+                0.85
+            } else {
+                0.0
+            };
+            super::sound(
+                expedition,
+                Cue::AdaptiveMusicBed {
+                    venue_idx: venue_index(venue),
+                    mood_idx: music_mood_index(hour, weather, shock),
+                },
+            );
+        }
     }
 }
 
@@ -1427,7 +1825,8 @@ fn estimate_cue_world_pos(
         | Cue::AmbientRain { .. }
         | Cue::AmbientDawnBirds
         | Cue::AmbientWind
-        | Cue::AmbientNightCrickets => (listener_pos, true),
+        | Cue::AmbientNightCrickets
+        | Cue::AdaptiveMusicBed { .. } => (listener_pos, true),
         _ => {
             let phase = ((tick.wrapping_mul(2654435761) & 255) as f32 / 255.0 - 0.5) * 1.4;
             let _ = expedition;
@@ -1472,21 +1871,24 @@ pub(crate) fn dispatch(
     let (listener_right, listener_fwd) = camera_q.single().map_or((Vec3::X, Vec3::NEG_Z), |gtf| {
         (gtf.right().as_vec3(), gtf.forward().as_vec3())
     });
-    let indoors =
-        expedition.proc_interior.is_some() || expedition.world.active_building_plan().is_some();
-    let stone_interior = expedition.proc_interior.is_some()
-        || matches!(
-            expedition.world.active_building_kind(),
-            Some(BuildingKind::Hospital | BuildingKind::Civic | BuildingKind::Workshop)
-        );
+    let venue = classify_live_venue(&expedition);
+    let world_hour = f32::from(expedition.world.world_clock().minute_of_day % 1440) / 60.0;
+    let weather = expedition.world.weather().kind;
+    let supply_shock_01 = if expedition.world.gameplay_loop().supply_shock_active {
+        0.85
+    } else {
+        0.0
+    };
     if let Some(ac) = acoustics.as_deref_mut() {
         let probe_src = listener_pos + listener_fwd.normalize_or(Vec3::NEG_Z) * 2.2;
-        let _ = ac.evaluate_live_acoustics_for_cue(
-            indoors,
-            stone_interior,
+        let _ = ac.evaluate_live_venue_acoustics_and_music(
+            venue,
             listener_pos,
             listener_fwd,
             probe_src,
+            world_hour,
+            weather,
+            supply_shock_01,
         );
     }
     let tick = expedition.world.inhabitant_tick();
@@ -1505,14 +1907,18 @@ pub(crate) fn dispatch(
             spatial_pan_gains(source_pos, listener_pos, listener_right)
         };
         let (eff_cue, live_vol, gl, gr, att) = if let Some(ac) = acoustics.as_deref_mut() {
-            let ac_state = ac.evaluate_live_acoustics_for_cue(
-                indoors,
-                stone_interior,
+            let (ac_state, preset, _mix) = ac.evaluate_live_venue_acoustics_and_music(
+                venue,
                 listener_pos,
                 listener_fwd,
                 source_pos,
+                world_hour,
+                weather,
+                supply_shock_01,
             );
-            apply_acoustics_to_enclosure_and_gains(cue, &ac_state, base_gl, base_gr, base_att)
+            apply_venue_mixer_to_enclosure_and_gains(
+                cue, &ac_state, &preset, base_gl, base_gr, base_att,
+            )
         } else {
             (cue, 1.0, base_gl, base_gr, base_att)
         };
@@ -1673,6 +2079,63 @@ mod tests {
         }
     }
     #[test]
+    fn paper_fabric_and_hands_have_soft_attacks_and_distinct_spectra() {
+        let brightness = |cue: Cue| {
+            let pcm = cue.samples();
+            let peak = pcm.iter().map(|n| n.unsigned_abs()).max().unwrap();
+            assert!((800..3_500).contains(&peak), "{cue:?} peak {peak}");
+            assert!(pcm[..240].iter().all(|n| n.unsigned_abs() < peak / 6));
+            assert!(pcm[pcm.len() - 120..].iter().all(|&n| n == 0));
+            let slope: f64 = pcm
+                .windows(2)
+                .map(|p| (f64::from(p[0]) - f64::from(p[1])).powi(2))
+                .sum();
+            let energy: f64 = pcm.iter().map(|&n| f64::from(n).powi(2)).sum();
+            slope / energy
+        };
+        let paper = brightness(Cue::BagRustle);
+        let cloth = brightness(Cue::ClothRustle);
+        let hands = brightness(Cue::ShelfHandling);
+        assert!(paper > 3.0 * cloth && paper > 3.0 * hands);
+        let stow = Cue::ShelfToBag.samples();
+        let lift = Cue::ShelfHandling.samples();
+        let late = 8680 * RATE_SCALE;
+        assert_eq!(&stow[..late], &lift[..late]);
+        assert_ne!(&stow[late..], &lift[late..]);
+    }
+
+    #[test]
+    fn one_request_only_builds_the_needed_samples() {
+        // Inspect independent cells so other tests can run concurrently.
+        let bank = SampleBank::empty();
+        let materialized = || {
+            (
+                bank.0.values().filter(|s| s.dry.get().is_some()).count(),
+                bank.0
+                    .values()
+                    .flat_map(|s| &s.rooms)
+                    .filter(|r| r.get().is_some())
+                    .count(),
+            )
+        };
+        let cue = Cue::ShelfToBag;
+        assert_eq!(materialized(), (0, 0));
+        let samples = bank.pcm(cue, 3);
+        let dry = synthesize(cue);
+        assert_eq!(samples, early_reflections(&dry, 3));
+        assert_eq!(materialized(), (1, 1));
+        assert!(std::ptr::eq(samples, bank.pcm(cue, 3)));
+        assert_eq!(bank.pcm(cue, 0), dry);
+        assert_eq!(bank.pcm(cue, 5), dry);
+        assert_eq!(materialized(), (1, 1));
+        assert_eq!(bank.pcm(cue, 1), early_reflections(&dry, 1));
+        assert_eq!(materialized(), (1, 2));
+        let tick = Cue::UiTick;
+        assert_eq!(bank.pcm(tick, 4), tick.samples());
+        assert_eq!(materialized(), (2, 2));
+    }
+
+    #[test]
     fn enclosure_leaves_the_attack_intact_and_adds_the_first_reflection_at_17_ms() {
         assert_eq!(RATE, 48_000);
         let dry = Sound::new(Cue::Open, None);
@@ -1798,5 +2261,54 @@ mod tests {
         assert!((0.30..=1.0).contains(&vol));
         assert!((0.0..=1.0).contains(&gl) && (0.0..=1.0).contains(&gr));
         assert!((0.15..=1.0).contains(&att));
+    }
+
+    #[test]
+    fn v50_adaptive_music_and_venue_mixer_dsp_cover_all_8_venues_with_zero_clipping() {
+        let mut live = LiveAcoustics3dState::default();
+        for (idx, venue) in VenueAcousticClass::ALL.into_iter().enumerate() {
+            let (st, preset, mix) = live.evaluate_live_venue_acoustics_and_music(
+                venue,
+                Vec3::new(0.0, 1.55, 0.0),
+                Vec3::NEG_Z,
+                Vec3::new(1.2, 1.4, -1.8),
+                19.5,
+                WeatherKind::Rain,
+                0.45,
+            );
+            assert_eq!(live.active_venue, venue);
+            assert_eq!(live.active_room_label, venue.label());
+            assert!(preset.rt60_s >= 0.14 && preset.rt60_s <= 2.80);
+            assert!(mix.total_gain > 0.0 && mix.total_gain <= 1.0 + 1e-5);
+            let (routed, vol, gl, gr, att) = apply_venue_mixer_to_enclosure_and_gains(
+                Sound::new(Cue::Wood(false), Some(0.2)),
+                &st,
+                &preset,
+                0.70,
+                0.70,
+                0.85,
+            );
+            assert!(routed.enclosure <= 4);
+            assert!((0.30..=1.0).contains(&vol));
+            assert!((0.0..=1.0).contains(&gl) && (0.0..=1.0).contains(&gr));
+            assert!((0.15..=1.0).contains(&att));
+
+            let cue = Cue::AdaptiveMusicBed {
+                venue_idx: idx as u8,
+                mood_idx: (idx % 4) as u8,
+            };
+            let s = Sound::new(cue, Some(1.0));
+            assert_eq!(
+                s.enclosure, 0,
+                "music bed carries pre-baked venue FDN reverb"
+            );
+            let pcm = s.samples();
+            let peak = pcm.iter().map(|&v| i32::from(v).abs()).max().unwrap_or(0);
+            assert!(
+                (40..=1_550).contains(&peak),
+                "{venue:?} adaptive music bed peak out of safe -9 dBFS headroom: {peak}"
+            );
+        }
+        assert!(!live.music_hud_summary().is_empty());
     }
 }

@@ -703,9 +703,82 @@ pub struct CinemaScopePostSet;
 #[derive(Default, Clone, Copy, Debug)]
 pub struct CinemaScopePlugin;
 
+/// In Bevy 0.20.1 the lower crossover of sectional_color_grading
+/// interpolates the highlight channel into the midtones. Separate contrast
+/// slopes cause a hard step across skin and plaster near linear grey 0.10.
+/// Keep a common transfer curve here and model the portrait with the lights.
+fn portrait_grade(g: &mut ColorGrading) {
+    g.global.post_saturation = 0.994;
+    for section in g.all_sections_mut() {
+        *section = default();
+        section.gain = 1.015;
+    }
+}
+
+struct CameraGrade {
+    entity: Entity,
+    exposure: Option<f32>,
+    bloom: Option<[f32; 4]>,
+    grading: Option<ColorGrading>,
+    contact: Option<(f32, f32)>,
+    occlusion: Option<(f32, f32)>,
+}
+
+#[derive(Default, Resource)]
+struct BeforeCinema(Vec<CameraGrade>);
+
+/// Undo only the properties owned by this pass. Lighting can skip a steady frame.
+/// The next update or a mode change must still start at the ungraded exposure.
+#[allow(clippy::type_complexity)]
+fn restore_before_cinema(
+    mut snapshots: ResMut<BeforeCinema>,
+    mut cameras: Query<
+        (
+            Option<&mut Exposure>,
+            Option<&mut Bloom>,
+            Option<&mut ColorGrading>,
+            Option<&mut bevy::pbr::ContactShadows>,
+            Option<&mut bevy::pbr::ScreenSpaceAmbientOcclusion>,
+        ),
+        With<Camera3d>,
+    >,
+) {
+    for saved in snapshots.0.drain(..) {
+        let Ok((exposure, bloom, grading, contact, occlusion)) = cameras.get_mut(saved.entity)
+        else {
+            continue;
+        };
+        if let (Some(mut current), Some((len, thickness))) = (contact, saved.contact) {
+            current.length = len;
+            current.thickness = thickness;
+        }
+        if let (Some(mut current), Some((radius, thickness))) = (occlusion, saved.occlusion) {
+            current.radius = radius;
+            current.constant_object_thickness = thickness;
+        }
+        if let (Some(mut current), Some(base)) = (exposure, saved.exposure) {
+            current.ev100 = base;
+        }
+        if let (Some(mut current), Some(base)) = (bloom, saved.bloom) {
+            current.intensity = base[0];
+            current.low_frequency_boost = base[1];
+            current.low_frequency_boost_curvature = base[2];
+            current.high_pass_frequency = base[3];
+        }
+        if let (Some(mut current), Some(base)) = (grading, saved.grading) {
+            current.global.post_saturation = base.global.post_saturation;
+            current.shadows = base.shadows;
+            current.midtones = base.midtones;
+            current.highlights = base.highlights;
+        }
+    }
+}
+
 impl Plugin for CinemaScopePlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<CinemaScopeState>()
+            .init_resource::<BeforeCinema>()
+            .add_systems(First, restore_before_cinema)
             .add_systems(Startup, setup_cinema_scope_overlay)
             .add_systems(
                 Update,
@@ -718,12 +791,16 @@ impl Plugin for CinemaScopePlugin {
                 PostUpdate,
                 (sync_cinema_scope_overlay, apply_cinema_scope_grade_and_rail)
                     .chain()
-                    .in_set(CinemaScopePostSet),
+                    .in_set(CinemaScopePostSet)
+                    // Both the frustum and the extracted clip matrix must use
+                    // this frame's final lens, including a cut to a portrait.
+                    .before(bevy::camera::CameraUpdateSystems)
+                    .before(bevy::transform::TransformSystems::Propagate),
             );
     }
 }
 
-/// Poll `film_spec_path` modification timestamp (`< 0.5 ms`) and hot-reload without restarting.
+/// Reload only when a configured film has changed. Keep the last good version on failure.
 pub fn poll_reload_film_spec(state: &mut CinemaScopeState) -> bool {
     let Some(path) = state.film_spec_path.as_deref() else {
         return false;
@@ -763,7 +840,14 @@ pub fn poll_reload_film_spec(state: &mut CinemaScopeState) -> bool {
 }
 
 fn reload_film_spec_from_disk(path: &Path) -> Result<crate::lisp_film::FilmSpec, String> {
-    let text = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    use std::io::Read;
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| {
+            file.take(crate::lisp_film::MAX_LISP_SPEC_BYTES as u64 + 1)
+                .read_to_string(&mut text)
+        })
+        .map_err(|e| e.to_string())?;
     crate::lisp_film::load_film_spec(&text)
 }
 
@@ -780,8 +864,19 @@ fn eval_active_film_spec(
     )
 }
 
-fn hot_reload_film_spec_system(mut state: ResMut<CinemaScopeState>) {
-    poll_reload_film_spec(&mut state);
+fn hot_reload_film_spec_system(
+    time: Res<Time<Real>>,
+    mut elapsed: Local<f32>,
+    mut state: ResMut<CinemaScopeState>,
+) {
+    if state.film_spec_path.is_none() {
+        return;
+    }
+    *elapsed += time.delta_secs();
+    if *elapsed >= 0.5 {
+        *elapsed = 0.0;
+        poll_reload_film_spec(&mut state);
+    }
 }
 
 fn setup_cinema_scope_overlay(
@@ -829,30 +924,22 @@ fn setup_cinema_scope_overlay(
 fn handle_cinema_scope_keys(
     keys: Option<Res<ButtonInput<KeyCode>>>,
     mut state: ResMut<CinemaScopeState>,
-    expedition: Option<Res<Expedition>>,
-    cameras: Query<&Transform, With<Camera3d>>,
+    cameras: Query<&DepthOfField, With<Camera3d>>,
 ) {
     let Some(keys) = keys else {
         return;
     };
-    if keys.just_pressed(KeyCode::F4) {
+    if crate::shortcut(&keys) == Some(crate::Shortcut::Cinema) {
         state.enabled = !state.enabled;
         state.dirty = true;
     }
-    if keys.just_pressed(KeyCode::F8)
-        && (state.cinema_35mm || state.enabled || state.film_spec.is_some())
-    {
-        state.focus_locked = !state.focus_locked;
-        if state.focus_locked
-            && let Some(cam_tf) = cameras.iter().next()
-        {
-            let subject = expedition.as_deref().map_or(Vec3::ZERO, |exp| {
-                ground(exp.world.player()) - ground(exp.render_origin)
-            });
-            state.locked_focus_distance_m = (cam_tf.translation
-                - (subject + Vec3::new(0.0, 1.35, 0.0)))
-            .length()
-            .clamp(1.2, 60.0);
+    if crate::shortcut(&keys) == Some(crate::Shortcut::Focus) && state.cinema_35mm {
+        // Lock the lens the player actually saw, including the followed actor or directed shot.
+        if state.focus_locked {
+            state.focus_locked = false;
+        } else if let Ok(lens) = cameras.single() {
+            state.locked_focus_distance_m = lens.focal_distance;
+            state.focus_locked = true;
         }
     }
 }
@@ -878,11 +965,15 @@ fn sync_cinema_scope_overlay(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn apply_cinema_scope_grade_and_rail(
     mut commands: Commands,
+    mut snapshots: ResMut<BeforeCinema>,
     time: Res<Time>,
     mut state: ResMut<CinemaScopeState>,
     expedition: Option<Res<Expedition>>,
     circadian: Option<Res<CircadianLightingState>>,
     quality: Option<Res<crate::QualityTier>>,
+    follow: Option<Res<crate::life_sim_hud::ResidentFollowCamState>>,
+    exchange: Option<Res<crate::shop_encounter::Framing>>,
+    walker: Query<&Transform, (With<crate::ExplorerView>, Without<Camera3d>)>,
     mut cameras: Query<
         (
             Entity,
@@ -891,12 +982,35 @@ fn apply_cinema_scope_grade_and_rail(
             Option<&mut Exposure>,
             Option<&mut Bloom>,
             Option<&mut ColorGrading>,
+            Option<&mut bevy::pbr::ContactShadows>,
+            Option<&mut bevy::pbr::ScreenSpaceAmbientOcclusion>,
             Option<&mut DepthOfField>,
         ),
         With<Camera3d>,
     >,
 ) {
-    if !state.enabled && !state.rail_active && !state.cinema_35mm && state.film_spec.is_none() {
+    let follow_frame = follow.as_deref().and_then(|f| f.frame);
+    let dialogue = exchange.as_deref().and_then(|e| e.shot);
+    let aisle = dialogue.is_none()
+        && follow_frame.is_none()
+        && !state.enabled
+        && !state.rail_active
+        && state.film_spec.is_none()
+        && expedition.as_deref().is_some_and(|e| {
+            e.is_archviz()
+                && !e.force_exterior
+                && e.camera_focus.is_none()
+                && e.studio_camera_offset.is_none()
+                && crate::shop_encounter::in_shop(e)
+        });
+    if !state.enabled
+        && !state.rail_active
+        && !state.cinema_35mm
+        && state.film_spec.is_none()
+        && follow_frame.is_none()
+        && dialogue.is_none()
+        && !aisle
+    {
         return;
     }
 
@@ -984,24 +1098,77 @@ fn apply_cinema_scope_grade_and_rail(
         .filter(|spec| !spec.shots.is_empty())
         .map(|spec| eval_active_film_spec(spec, state.film_elapsed_s));
 
-    for (cam_entity, mut tf, mut proj, exposure, bloom, grading, dof) in &mut cameras {
-        // 1. Report 48/49 Optical Halation + Circadian-Aware AgX Filmic Grade (`v42`) + `--cinema-35mm` halation:
-        if state.enabled {
+    for (cam_entity, mut tf, mut proj, exposure, bloom, grading, contact, occlusion, dof) in
+        &mut cameras
+    {
+        let paired = dialogue.is_some()
+            && active_lisp_eval.is_none()
+            && !state.rail_active
+            && exp.is_archviz();
+        if state.enabled || state.cinema_35mm || paired || aisle {
+            snapshots.0.push(CameraGrade {
+                entity: cam_entity,
+                contact: contact
+                    .as_deref()
+                    .filter(|_| paired || aisle)
+                    .map(|s| (s.length, s.thickness)),
+                occlusion: occlusion
+                    .as_deref()
+                    .filter(|_| paired || aisle)
+                    .map(|s| (s.radius, s.constant_object_thickness)),
+                exposure: exposure
+                    .as_deref()
+                    .filter(|_| state.enabled || paired || aisle)
+                    .map(|e| e.ev100),
+                bloom: bloom.as_deref().map(|b| {
+                    [
+                        b.intensity,
+                        b.low_frequency_boost,
+                        b.low_frequency_boost_curvature,
+                        b.high_pass_frequency,
+                    ]
+                }),
+                grading: grading
+                    .as_deref()
+                    .filter(|_| state.enabled || paired || aisle)
+                    .cloned(),
+            });
+        }
+        if paired || aisle {
+            // Furniture-scale contact shadows treat a lip or a finger as
+            // eight centimetres thick. Use the scale of the photographed
+            // detail and preserve absent features on low tiers.
+            if let Some(mut shadow) = contact {
+                shadow.length = shadow.length.min(0.065);
+                shadow.thickness = shadow.thickness.min(0.008);
+            }
+            if let Some(mut ao) = occlusion {
+                ao.radius = ao.radius.min(0.155);
+                ao.constant_object_thickness = ao.constant_object_thickness.min(0.036);
+            }
+            if let Some(mut meter) = exposure
+                && !exp.force_exterior
+                && exp.world.active_building_plan().is_some()
+            {
+                // Hold the walls below the faces. The window, sky bounce
+                // and return are calibrated together in light_pair.
+                meter.ev100 += if paired { 2.535 } else { 0.72 };
+            }
+            if let Some(mut glow) = bloom {
+                glow.intensity = 0.065;
+            }
+            if let Some(mut g) = grading {
+                portrait_grade(&mut g);
+            }
+        } else if state.enabled {
             if let Some(mut exp_c) = exposure {
-                if is_castle_hall {
-                    // `v43` Golden candlelit Gothic chiaroscuro sweet spot (`L ~ 85..110`, zero airy wash & 0 spikes!)
-                    exp_c.ev100 = 8.45;
-                } else if is_daytime {
-                    // Gently brighten shaded outdoor living-town alleys (`ev100 <= 12.65`) without clipping sky
-                    if exp_c.ev100 > 12.65 {
-                        exp_c.ev100 = 12.65;
-                    }
-                } else if is_paris_nocturne && exp_c.ev100 < 10.65 {
-                    exp_c.ev100 = 10.65;
-                }
-                if let Some((exp_bias, _)) = active_lisp_eval {
-                    exp_c.ev100 = (exp_c.ev100 + exp_bias).clamp(5.0, 15.0);
-                }
+                exp_c.ev100 = crate::camera_lens::exposure_ev(
+                    exp_c.ev100,
+                    is_castle_hall,
+                    is_daytime,
+                    is_paris_nocturne,
+                    active_lisp_eval.as_ref().map_or(0.0, |(bias, _)| *bias),
+                );
             }
             if let Some(mut b) = bloom {
                 b.intensity = if is_daytime { 0.11 } else { 0.16 };
@@ -1026,14 +1193,22 @@ fn apply_cinema_scope_grade_and_rail(
         }
 
         // 2. Hot-reloaded Lisp Director (`--film-spec`), Catmull-Rom `Plan-Séquence` Rail, OR static CinemaScope pose
-        let mut focus_distance_m = if state.focus_locked {
-            state.locked_focus_distance_m
+        // World coordinates include the parcel pad and storey. A generic
+        // floor height can put the focal plane many metres behind a shop.
+        // Follow the interpolated body while walking between logical tiles.
+        let mut subject = if aisle {
+            walker
+                .single()
+                .map(|tf| tf.translation)
+                .unwrap_or_else(|_| {
+                    crate::explorer_position(&exp.world) - ground(exp.render_origin)
+                })
+                + crate::shop_encounter::sole_offset(exp)
+                + Vec3::Y * 1.41
         } else {
-            (tf.translation - (base + Vec3::new(0.0, 1.35, 0.0)))
-                .length()
-                .clamp(1.2, 60.0)
+            base + Vec3::Y * 1.35
         };
-        let mut f_stop = 2.2_f32;
+        let mut f_stop = if aisle { 4.4_f32 } else { 2.2_f32 };
 
         if let Some((_, ref eval)) = active_lisp_eval {
             let eye_w = base + Vec3::from_array(eval.pos);
@@ -1046,9 +1221,7 @@ fn apply_cinema_scope_grade_and_rail(
             if let Projection::Perspective(ref mut p) = *proj {
                 p.fov = eval.fov_y_rad;
             }
-            if !state.focus_locked {
-                focus_distance_m = (tgt_w - eye_w).length().clamp(1.2, 60.0);
-            }
+            subject = tgt_w;
             if eval.aperture > 1e-4 {
                 f_stop = (0.035 / eval.aperture).clamp(1.4, 16.0);
             }
@@ -1063,9 +1236,7 @@ fn apply_cinema_scope_grade_and_rail(
             let eye_w = base + eval_catmull_rom_vec3(&eyes, u);
             let tgt_w = base + eval_catmull_rom_vec3(&targets, u);
             *tf = Transform::from_translation(eye_w).looking_at(tgt_w, Vec3::Y);
-            if !state.focus_locked {
-                focus_distance_m = (tgt_w - eye_w).length().clamp(1.2, 60.0);
-            }
+            subject = tgt_w;
 
             let fov_idx = (u * (keys.len() - 1) as f32).clamp(0.0, (keys.len() - 1) as f32);
             let i0 = (fov_idx.floor() as usize).min(keys.len() - 1);
@@ -1074,6 +1245,19 @@ fn apply_cinema_scope_grade_and_rail(
             let fov_deg = keys[i0].fov_deg + (keys[i1].fov_deg - keys[i0].fov_deg) * frac;
             if let Projection::Perspective(ref mut p) = *proj {
                 p.fov = fov_deg.to_radians();
+            }
+        } else if let Some(shot) = dialogue.filter(|_| exp.is_archviz()) {
+            *tf = Transform::from_translation(shot.eye).looking_at(shot.look, Vec3::Y);
+            subject = shot.focus;
+            f_stop = shot.aperture;
+            if let Projection::Perspective(ref mut p) = *proj {
+                p.fov = shot.fov;
+            }
+        } else if let Some(frame) = follow_frame.filter(|_| exp.is_archviz()) {
+            *tf = Transform::from_translation(frame.eye).looking_at(frame.look, Vec3::Y);
+            subject = frame.subject;
+            if let Projection::Perspective(ref mut p) = *proj {
+                p.fov = frame.fov_y(state.cinema_35mm);
             }
         } else if state.enabled
             && exp.is_archviz()
@@ -1094,15 +1278,13 @@ fn apply_cinema_scope_grade_and_rail(
                 pose.rotate_y(orbit_rad);
             }
             *tf = pose;
-            if !state.focus_locked {
-                focus_distance_m = (tgt_w - eye_w).length().clamp(1.2, 60.0);
-            }
+            subject = tgt_w;
             if let Projection::Perspective(ref mut p) = *proj {
                 p.fov = fov_deg.to_radians();
             }
         }
 
-        // 3. `--cinema-35mm` Cooke `f/2.2` Depth of Field + `F8` Focus Lock
+        // 3. `--cinema-35mm` Cooke `f/2.2` Depth of Field + `F3` Focus Lock
         // On `QualityTier::High` (where VolumetricFog + SSR + SSAO High are active), use separable
         // Gaussian DoF (`max_coc = 14.0`) to keep high-crowd routes responsive while preserving
         // bokeh disc highlights on Balanced cinema portraits.
@@ -1114,22 +1296,32 @@ fn apply_cinema_scope_grade_and_rail(
         };
         let max_coc = if use_gaussian { 14.0 } else { 22.0 };
         if state.cinema_35mm && matches!(*proj, Projection::Perspective(_)) {
+            // Project onto the final camera axis after all pose, orbit and lens choices.
+            let focus_distance_m = if state.focus_locked {
+                state.locked_focus_distance_m
+            } else {
+                crate::camera_lens::subject_depth(tf.translation, *tf.forward(), subject)
+                    .or_else(|| dof.as_deref().map(|lens| lens.focal_distance))
+                    .unwrap_or(3.0)
+            };
             if let Some(mut d) = dof {
                 d.mode = dof_mode;
                 d.focal_distance = focus_distance_m;
-                d.sensor_height = 0.024;
+                d.sensor_height = crate::camera_lens::SENSOR_HEIGHT_M;
                 d.aperture_f_stops = f_stop;
                 d.max_circle_of_confusion_diameter = max_coc;
             } else {
                 commands.entity(cam_entity).insert(DepthOfField {
                     mode: dof_mode,
                     focal_distance: focus_distance_m,
-                    sensor_height: 0.024,
+                    sensor_height: crate::camera_lens::SENSOR_HEIGHT_M,
                     aperture_f_stops: f_stop,
                     max_circle_of_confusion_diameter: max_coc,
                     ..default()
                 });
             }
+        } else if state.cinema_35mm && dof.is_some() {
+            commands.entity(cam_entity).remove::<DepthOfField>();
         }
     }
 }
@@ -1137,6 +1329,83 @@ fn apply_cinema_scope_grade_and_rail(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn return_to_gameplay_restores_the_camera_shadow_scale_once() {
+        use bevy::pbr::{ContactShadows, ScreenSpaceAmbientOcclusion};
+        let mut app = App::new();
+        let mut old = ColorGrading::default();
+        old.shadows.contrast = 1.05;
+        old.midtones.gamma = 0.97;
+        old.highlights.saturation = 1.07;
+        let mut portrait = old.clone();
+        portrait_grade(&mut portrait);
+        assert_eq!(portrait.shadows, portrait.midtones);
+        assert_eq!(portrait.shadows, portrait.highlights);
+        let e = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Exposure { ev100: 10.23 },
+                portrait,
+                ContactShadows {
+                    length: 0.065,
+                    thickness: 0.008,
+                    ..default()
+                },
+                ScreenSpaceAmbientOcclusion {
+                    radius: 0.155,
+                    constant_object_thickness: 0.036,
+                    ..default()
+                },
+            ))
+            .id();
+        app.insert_resource(BeforeCinema(vec![CameraGrade {
+            entity: e,
+            exposure: Some(8.93),
+            grading: Some(old.clone()),
+            bloom: None,
+            contact: Some((0.35, 0.08)),
+            occlusion: Some((0.72, 0.25)),
+        }]))
+        .add_systems(First, restore_before_cinema);
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<ColorGrading>(e)
+                .expect("restoring a shot preserves the camera controls"),
+            &old
+        );
+        let shadow = app
+            .world()
+            .get::<ContactShadows>(e)
+            .expect("restoring a shot preserves the camera controls");
+        let ao = app
+            .world()
+            .get::<ScreenSpaceAmbientOcclusion>(e)
+            .expect("restoring a shot preserves the camera controls");
+        assert_eq!((shadow.length, shadow.thickness), (0.35, 0.08));
+        assert_eq!((ao.radius, ao.constant_object_thickness), (0.72, 0.25));
+        assert_eq!(
+            app.world()
+                .get::<Exposure>(e)
+                .expect("restoring a shot preserves the camera controls")
+                .ev100,
+            8.93
+        );
+        app.world_mut()
+            .get_mut::<Exposure>(e)
+            .expect("restoring a shot preserves the camera controls")
+            .ev100 = 9.5;
+        app.update();
+        assert_eq!(
+            app.world()
+                .get::<Exposure>(e)
+                .expect("restoring a shot preserves the camera controls")
+                .ev100,
+            9.5
+        );
+    }
 
     #[test]
     fn catmull_rom_plan_sequence_rail_is_continuous_and_bounded_across_all_zones() {
@@ -1196,7 +1465,7 @@ mod tests {
     }
 
     #[test]
-    fn film_spec_hot_reload_mtime_poll_under_500us() {
+    fn film_spec_no_change_and_oversize_keep_last_good_version() {
         let dir = std::env::temp_dir().join(format!(
             "survival_lab_film_hot_reload_{}",
             std::process::id()
@@ -1220,13 +1489,14 @@ mod tests {
             Some("hot_v1")
         );
 
-        // Steady-state unchanged mtime poll must be < 0.5 ms
-        let t0 = std::time::Instant::now();
         assert!(!poll_reload_film_spec(&mut state));
-        assert!(
-            t0.elapsed() < std::time::Duration::from_micros(500),
-            "mtime poll took {:?}",
-            t0.elapsed()
+        std::fs::write(&path, vec![b' '; crate::lisp_film::MAX_LISP_SPEC_BYTES + 1])
+            .expect("oversize");
+        state.film_spec_mtime = None;
+        assert!(!poll_reload_film_spec(&mut state));
+        assert_eq!(
+            state.film_spec.as_ref().map(|s| s.title.as_str()),
+            Some("hot_v1")
         );
 
         let _ = std::fs::remove_file(&path);

@@ -11,6 +11,9 @@
 //!   keeping `Update` schedules 100% free of ambiguities and frozen `v215` worldgen untouched.
 #![warn(clippy::unwrap_used)]
 
+#[path = "market_print.rs"]
+mod market;
+pub use market::Print as MarketPrint;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 
@@ -36,6 +39,8 @@ pub enum SignStyle {
     IlluminatedCellar,
     /// Warm cream printed linen menu card / Expo Pass board with crimson accent bar.
     PrintedCard,
+    /// A linocut mounted on a grocery sales wall.
+    Market(MarketPrint),
 }
 
 /// Declarative 3D sign request queued on a [`super::Batch`] and materialized by [`DiegeticSignagePlugin`].
@@ -106,8 +111,14 @@ pub struct DiegeticSignagePlugin;
 
 impl Plugin for DiegeticSignagePlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SignageCache>()
-            .add_systems(PostUpdate, materialize_pending_signs);
+        app.init_resource::<SignageCache>().add_systems(
+            PostUpdate,
+            // The occupied shop can replace the entire shelf on a chunk
+            // change. Flush that replacement before reading its tickets.
+            materialize_pending_signs
+                .after(super::inhabited::sync)
+                .before(bevy::transform::TransformSystems::Propagate),
+        );
     }
 }
 
@@ -127,6 +138,7 @@ fn materialize_pending_signs(
             let img = rasterize_sign_image(sign);
             let tex = images.add(img);
             let (roughness, metallic, emissive) = match sign.style {
+                SignStyle::Market(_) => (0.92, 0.0, LinearRgba::BLACK),
                 SignStyle::Chalkboard => (0.86, 0.0, LinearRgba::rgb(0.03, 0.03, 0.025)),
                 SignStyle::BrushedBrass => (0.46, 0.16, LinearRgba::BLACK),
                 SignStyle::CarvedStone => (0.88, 0.0, LinearRgba::BLACK),
@@ -159,10 +171,13 @@ fn materialize_pending_signs(
             m
         };
 
+        // A separate streaming owner may also retire a parent between
+        // preparation and application. The child and its request then
+        // cease to exist. Both commands target the same entity generation.
         commands
             .entity(entity)
-            .remove::<PendingDiegeticSign>()
-            .insert((
+            .try_remove::<PendingDiegeticSign>()
+            .try_insert((
                 Mesh3d(mesh_handle),
                 MeshMaterial3d(mat_handle),
                 Visibility::Inherited,
@@ -333,6 +348,7 @@ fn rasterize_sign_image(sign: &DiegeticSign) -> Image {
     let tex_h: usize = ((tex_w as f32 / aspect).round() as usize).clamp(96, 384);
 
     let (bg, border, title_ink, body_ink, accent, shadow) = match sign.style {
+        SignStyle::Market(plate) => return market::print(plate),
         SignStyle::Chalkboard => (
             [27_u8, 31, 36],
             [98, 66, 38],
@@ -572,4 +588,85 @@ fn finish_image(w: usize, h: usize, rgba: Vec<u8>) -> Image {
         ..default()
     });
     img
+}
+
+#[cfg(test)]
+mod shelf_ticket_tests {
+    use super::*;
+
+    #[test]
+    fn the_two_wall_prints_share_a_frame_but_keep_their_own_bounded_map() {
+        let make = |plate| {
+            DiegeticSign::new(
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                0.585,
+                0.78,
+                SignStyle::Market(plate),
+                std::iter::empty::<String>(),
+            )
+        };
+        let orchard = make(MarketPrint::Orchard);
+        let grain = make(MarketPrint::Harvest);
+        assert_ne!(orchard.material_key(), grain.material_key());
+        assert_eq!(orchard.mesh_key(), grain.mesh_key());
+        let a = rasterize_sign_image(&orchard);
+        let b = rasterize_sign_image(&grain);
+        assert!(a.data != b.data);
+        for image in [a, b] {
+            assert_eq!(image.texture_descriptor.mip_level_count, 7);
+            let Some(data) = image.data else {
+                panic!("missing plate")
+            };
+            assert!(data.len() < 263_000);
+            assert!(data.chunks_exact(4).all(|rgba| rgba[3] == 255));
+            let dark = data.chunks_exact(4).filter(|px| px[0] < 75).count();
+            let light = data.chunks_exact(4).filter(|px| px[0] > 207).count();
+            assert!(dark > 5_000 && light > 8_000);
+        }
+    }
+
+    #[test]
+    fn retiring_a_shelf_between_query_and_flush_keeps_only_the_live_ticket() {
+        let mut world = World::new();
+        world.init_resource::<Assets<Image>>();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<StandardMaterial>>();
+        world.init_resource::<SignageCache>();
+        let shelf = world.spawn_empty().id();
+        let next = world.spawn_empty().id();
+        let ticket = || {
+            PendingDiegeticSign(DiegeticSign::new(
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                0.608,
+                0.074,
+                SignStyle::PrintedCard,
+                ["GROCERY"],
+            ))
+        };
+        let old = world.spawn((ChildOf(shelf), ticket())).id();
+        let live = world.spawn((ChildOf(next), ticket())).id();
+
+        // Model an independently streamed parent. Both commands see the
+        // sign, then parent retirement is flushed before the queued mesh.
+        let mut schedule = Schedule::default();
+        let retire = move |mut commands: Commands| {
+            commands.entity(shelf).despawn();
+        };
+        schedule.add_systems((retire, materialize_pending_signs).chain_ignore_deferred());
+        schedule.run(&mut world);
+
+        assert!(world.get_entity(old).is_err());
+        assert!(world.get::<PendingDiegeticSign>(live).is_none());
+        assert!(world.get::<Mesh3d>(live).is_some());
+        assert!(
+            world
+                .get::<MeshMaterial3d<StandardMaterial>>(live)
+                .is_some()
+        );
+        assert_eq!(world.get::<ChildOf>(live).map(ChildOf::parent), Some(next));
+        let cache = world.resource::<SignageCache>();
+        assert_eq!((cache.meshes.len(), cache.materials.len()), (1, 1));
+    }
 }

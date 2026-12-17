@@ -296,27 +296,26 @@ fn clear_site(
     lot: BuildingLot,
     street_x: i32,
 ) -> bool {
-    let valid = |p: Point| {
-        let land = world.atlas.sample(p)?;
-        if land.water
-            || land.settlement?.id != anchor.id
-            || world.projected_site_tile(p, land.elevation_m).is_some()
-            || world.studio_at_envelope(p).is_some()
-            || world.urban.donor_at(p).is_some()
-            || world.tracts.donor_at(p).is_some()
-        {
-            return None;
-        }
-        Some((world.compose(p, land, None), land.elevation_m))
-    };
+    // Two-pass pure boolean check (100% bit-exact): validate cheap ground/terrain/elevation/donor
+    // invariants across the footprint before touching lazy SiteLayer/Hotel/Studio caches.
     let mut low = u16::MAX;
     let mut high = 0;
     for p in lot.footprint_tiles() {
-        let Some((tile, grade)) = valid(p) else {
+        if district.ground(block, p) != Ground::Yard {
+            return false;
+        }
+        let Some(land) = world.atlas.sample(p) else {
             return false;
         };
-        if district.ground(block, p) != Ground::Yard
-            || tile.feature.is_some()
+        if land.water
+            || land.settlement.map(|s| s.id) != Some(anchor.id)
+            || world.urban.donor_at(p).is_some()
+            || world.tracts.donor_at(p).is_some()
+        {
+            return false;
+        }
+        let tile = world.compose(p, land, None);
+        if tile.feature.is_some()
             || !matches!(
                 tile.terrain,
                 Terrain::Grass | Terrain::Forest | Terrain::Field
@@ -324,9 +323,39 @@ fn clear_site(
         {
             return false;
         }
-        low = low.min(grade);
-        high = high.max(grade);
+        low = low.min(land.elevation_m);
+        high = high.max(land.elevation_m);
+        if high - low > 2 {
+            return false;
+        }
     }
+    for p in lot.footprint_tiles() {
+        let Some(land) = world.atlas.sample(p) else {
+            return false;
+        };
+        if world.projected_site_tile(p, land.elevation_m).is_some()
+            || world.studio_at_envelope(p).is_some()
+        {
+            return false;
+        }
+    }
+    let valid = |p: Point| {
+        let land = world.atlas.sample(p)?;
+        if land.water
+            || land.settlement?.id != anchor.id
+            || world.urban.donor_at(p).is_some()
+            || world.tracts.donor_at(p).is_some()
+        {
+            return None;
+        }
+        let tile = world.compose(p, land, None);
+        if world.projected_site_tile(p, land.elevation_m).is_some()
+            || world.studio_at_envelope(p).is_some()
+        {
+            return None;
+        }
+        Some((tile, land.elevation_m))
+    };
     if high - low > 2 {
         return false;
     }

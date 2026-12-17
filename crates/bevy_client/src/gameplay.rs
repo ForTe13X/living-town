@@ -1,6 +1,9 @@
 use super::*;
 #[path = "gameplay/harvest_view.rs"]
 mod harvest_view;
+mod ledger;
+use crate::shop_menu::BagCommand;
+pub(crate) use ledger::BagAccess;
 #[path = "gameplay/wall_transfer.rs"]
 mod wall_transfer;
 use sandbox_world::{
@@ -56,6 +59,7 @@ impl Plugin for GameplayPlugin {
                     crate::move_explorer,
                     advance_clock,
                     controls,
+                    crate::shop_menu::update,
                     update_panel,
                     update_location,
                 )
@@ -75,6 +79,8 @@ pub(crate) fn install_room_view(app: &mut App) {
 
 #[derive(Component)]
 pub(super) struct LocationHeading;
+#[derive(Component)]
+pub(super) struct RoomHeading;
 
 type LocationReadout = (
     u64,
@@ -89,6 +95,7 @@ pub(crate) fn update_location(
     expedition: Res<Expedition>,
     mut previous: Local<Option<LocationReadout>>,
     mut headings: Query<&mut Text, With<LocationHeading>>,
+    mut rooms: Query<&mut Text, (With<RoomHeading>, Without<LocationHeading>)>,
 ) {
     let Ok(mut heading) = headings.single_mut() else {
         return;
@@ -114,6 +121,11 @@ pub(crate) fn update_location(
         return;
     }
     *previous = Some(position);
+    if let Ok(mut room) = rooms.single_mut()
+        && !room.0.is_empty()
+    {
+        room.0.clear()
+    }
     if let Some(kind) = vehicle {
         **heading = match kind {
             sandbox_world::VehicleCutawayKind::Bus => "ONBOARD TRANSIT  /  BUS",
@@ -322,11 +334,22 @@ pub(crate) fn update_location(
         (_, _, Some(FloorCellKind::Door)) => "Doorway",
         _ => "Landing",
     };
-    **heading = if level == 0 {
-        format!("{site}  /  {room}")
+    if let Ok(mut field) = rooms.single_mut() {
+        field.0 = if level == 0 {
+            room.to_owned()
+        } else {
+            format!("{room} · {level:+}")
+        };
+        if heading.0 != site {
+            heading.0 = site.into()
+        }
     } else {
-        format!("{site}  /  {room}  /  {level:+}")
-    };
+        **heading = if level == 0 {
+            format!("{site}  /  {room}")
+        } else {
+            format!("{site}  /  {room}  /  {level:+}")
+        };
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -342,12 +365,13 @@ struct InventoryViewKey {
 }
 
 #[derive(Resource, Default)]
-struct InventoryPanel {
-    open: bool,
+pub(super) struct InventoryPanel {
+    pub(super) open: bool,
     fixture: Option<StoreyPosition>,
     shelf_row: usize,
     pocket_row: usize,
     last_view: Option<InventoryViewKey>,
+    pub(super) access: BagAccess,
 }
 
 const MAX_FRAME_DELTA: std::time::Duration = std::time::Duration::from_millis(250);
@@ -362,6 +386,27 @@ pub(crate) fn advance_clock(
     observer: Option<Res<crate::site_observation::Observation>>,
 ) {
     if observer.is_none_or(|o| o.render_ready()) {
+        let exp = &mut *expedition;
+        if exp
+            .shelf_reach
+            .as_mut()
+            .is_some_and(|r| r.finish_pickup(&exp.world, time.delta_secs()))
+        {
+            exp.shelf_reach = None;
+            exp.camera_snap = true;
+        }
+        let playing = exp.bread.beat.is_some();
+        if let Some(cue) = exp.bread.update(&exp.world, time.delta_secs()) {
+            sound(exp, cue);
+        }
+        if playing && exp.bread.beat.is_none() && exp.is_archviz() {
+            exp.camera_snap = true;
+        }
+        // The card has a resident's permission to stay. Its handoff runs
+        // on the live shop clock. A standalone shortcut has no such hold.
+        if exp.bread.busy() && !exp.visit.open() {
+            return;
+        }
         let riding = expedition.world.riding_hotel_escalator();
         expedition
             .world
@@ -375,47 +420,45 @@ pub(crate) fn advance_clock(
 }
 
 #[derive(Component)]
-struct Ledger;
+pub(crate) struct Ledger;
 #[derive(Component)]
 enum Field {
     Fixture,
     Shelf,
     Bag,
     Neighbor,
+    Guide,
 }
 
-fn setup_panel(mut commands: Commands, state: Res<InventoryPanel>, hud: Res<HudVisibility>) {
+fn setup_panel(
+    mut commands: Commands,
+    state: Res<InventoryPanel>,
+    hud: Res<HudVisibility>,
+    ink: Res<crate::hud::print::Print>,
+) {
+    use crate::hud::print::{self, HAZE, IVORY, Mark, SEA, SUN};
     let divider = || {
         (
             Node {
                 width: percent(100),
                 height: px(1),
-                margin: UiRect::vertical(px(2)),
+                margin: UiRect::vertical(px(5)),
                 ..default()
             },
-            BackgroundColor(crate::PANEL_DIVIDER),
+            BackgroundColor(print::RULE),
         )
     };
     commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                right: px(18),
-                top: px(16),
-                width: px(274),
-                padding: UiRect {
-                    left: px(15),
-                    right: px(15),
-                    top: px(11),
-                    bottom: px(11),
-                },
-                border: UiRect {
-                    left: px(3),
-                    right: px(1),
-                    top: px(1),
-                    bottom: px(1),
-                },
-                border_radius: BorderRadius::all(px(12)),
+                right: px(24),
+                top: px(102),
+                width: px(302),
+                max_width: percent(43),
+                padding: UiRect::axes(px(18), px(15)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(10)),
                 row_gap: px(5),
                 flex_direction: FlexDirection::Column,
                 display: if state.open {
@@ -425,28 +468,35 @@ fn setup_panel(mut commands: Commands, state: Res<InventoryPanel>, hud: Res<HudV
                 },
                 ..default()
             },
-            BackgroundColor(PANEL),
-            crate::hud::card_border(crate::ACCENT_COOL),
+            print::panel(),
+            BorderColor::all(print::RULE),
             crate::hud::card_shadow(),
             HudPanel,
             hud.0,
             Ledger,
+            GlobalZIndex(4),
         ))
         .with_children(|panel| {
-            panel.spawn((label("", 15.0, crate::ACCENT_COOL), Field::Fixture));
-            panel.spawn((label("", 13.0, INK), Field::Shelf));
+            panel
+                .spawn(Node {
+                    align_items: AlignItems::Center,
+                    column_gap: px(9),
+                    ..default()
+                })
+                .with_children(|top| {
+                    top.spawn(ink.mark(Mark::Bag, 24., SUN));
+                    top.spawn(ink.title("Your bag", 20., IVORY));
+                });
+            panel.spawn((ink.label("", 14., IVORY), Field::Bag));
             panel.spawn(divider());
-            panel.spawn(label("CARRYING", 11.0, ACCENT));
-            panel.spawn((label("", 13.0, INK), Field::Bag));
+            panel.spawn((ink.label("", 13., SUN), Field::Fixture));
+            panel.spawn((ink.label("", 13., IVORY), Field::Shelf));
             panel.spawn(divider());
-            panel.spawn(label("ON THIS FLOOR", 11.0, crate::ACCENT_WARM));
-            panel.spawn((label("", 12.5, INK), Field::Neighbor));
+            panel.spawn(ink.label("NEARBY", 11., SEA));
+            panel.spawn((ink.label("", 13.5, IVORY), Field::Neighbor));
             panel.spawn(divider());
-            panel.spawn(label(
-                "[Tab] Fixture  [T] Take  [R] Return\n[C] Eat  [G] Share  [I] Close",
-                10.0,
-                MUTED,
-            ));
+            panel.spawn((ink.label("", 12., HAZE), Field::Guide));
+            crate::hud::guide::legend(panel, &ink, crate::hud::guide::Legend::Bag);
         });
 }
 
@@ -514,12 +564,86 @@ impl StockTransfer {
     }
 }
 
+fn buy_loaf(
+    expedition: &mut Expedition,
+    fixture: Option<StoreyPosition>,
+    shelves: &Query<(&assembly_view::inhabited::DisplayedLoaf, &Visibility)>,
+) -> Result<String, &'static str> {
+    if expedition.bread.busy() {
+        return Err("Finish the handoff first.");
+    }
+    if expedition.wall_transfer.is_some()
+        || expedition.shelf_reach.as_ref().is_some_and(|r| {
+            r.pickup(&expedition.world).is_some() || r.before_contact(&expedition.world).is_some()
+        })
+    {
+        return Err("Finish reaching for the shelf first.");
+    }
+    let (bin, cost) = expedition.world.buy_displayed_bread(fixture)?;
+    expedition.bread.beat = None;
+    let target = shelves
+        .iter()
+        .filter(|(_, visibility)| **visibility != Visibility::Hidden)
+        .find_map(|(shelf, _)| shelf.pose(expedition, &bin))
+        .or_else(|| {
+            assembly_view::shelf_grip(&expedition.world, &bin, ItemKind::Bread).map(|p| {
+                Transform::from_translation(p).with_rotation(Quat::from_rotation_y(
+                    -std::f32::consts::FRAC_PI_2 * (f32::from(bin.facing) - 1.),
+                ))
+            })
+        });
+    expedition.shelf_reach = target.map(|grip| {
+        explorer_figure::ShelfReach::purchase(
+            &expedition.world,
+            grip,
+            &bin,
+            expedition.is_archviz(),
+        )
+    });
+    sound(expedition, footfall_audio::Cue::ShelfToBag);
+    Ok(format!("Bought bread for ${:.2}", cost as f64 / 100.0))
+}
+
+pub(super) fn counter_action(
+    expedition: &mut Expedition,
+    action: Shortcut,
+    shelves: &Query<(&assembly_view::inhabited::DisplayedLoaf, &Visibility)>,
+    cycle: bool,
+) {
+    if !expedition.ordinary_play
+        || expedition.proc_interior.is_some()
+        || expedition.desk_draft.is_some()
+    {
+        return;
+    }
+    // Repeated input cannot replace either the answer or its status.
+    if expedition.bread.busy() {
+        return;
+    }
+    let result = match action {
+        Shortcut::BuyBread => buy_loaf(expedition, None, shelves),
+        Shortcut::ShareBread => shop_encounter::address(expedition, cycle),
+        Shortcut::Relief => expedition
+            .world
+            .reopen_nearby_delivery()
+            .map(|()| "Reopened grocery route. Awaiting delivery.".to_owned()),
+        _ => return,
+    };
+    expedition.status = result.unwrap_or_else(str::to_owned);
+}
+
 fn controls(
     keys: Res<ButtonInput<KeyCode>>,
+    hud: Option<Res<HudVisibility>>,
+    shelves: Query<(&assembly_view::inhabited::DisplayedLoaf, &Visibility)>,
+    map: Option<Res<region_map_ui::RegionMapState>>,
     mut state: ResMut<InventoryPanel>,
     mut expedition: ResMut<Expedition>,
 ) {
-    if expedition.desk_draft.is_some()
+    let queued = expedition.visit.bag.take();
+    if region_map_ui::is_open(map.as_deref())
+        || keys.just_pressed(KeyCode::KeyM)
+        || expedition.desk_draft.is_some()
         || expedition.world.riding_hotel_escalator()
         || expedition.world.riding_bus().is_some()
         || expedition.world.riding_train().is_some()
@@ -528,33 +652,71 @@ fn controls(
     {
         return;
     }
-    if keys.just_pressed(KeyCode::KeyI) {
+    if expedition.visit.open() || expedition.visit.consumed {
+        return;
+    }
+    if keys.any_just_pressed([
+        KeyCode::F5,
+        KeyCode::F9,
+        KeyCode::F10,
+        KeyCode::F11,
+        KeyCode::KeyU,
+    ]) {
+        state.last_view = None;
+        return;
+    }
+    let command = queued.or_else(|| ledger::keyboard(&keys));
+    let shop = shop_encounter::in_shop(&expedition);
+    let toggle = command == Some(BagCommand::Toggle);
+    if shop && hud.is_some_and(|v| v.0 == Visibility::Hidden) && !(state.open && toggle) {
+        return;
+    }
+    if toggle {
+        if shop && !state.open {
+            if shop_encounter::performing(&expedition) {
+                return;
+            }
+            // Capture the person under the prompt before cancelling the
+            // conversation or allowing the rest of the shop to move.
+            if expedition.bread.partner(&expedition.world).is_none()
+                && let Some(id) = expedition.visit.target()
+            {
+                let at = StoreyPosition {
+                    point: expedition.world.player(),
+                    level: expedition.world.player_level(),
+                };
+                expedition.bread.select(at, id);
+            }
+            expedition.path.clear();
+        }
         state.open = !state.open;
         state.last_view = None;
+        state.access = default();
+        return;
     }
-    if keys.any_just_pressed([KeyCode::KeyE, KeyCode::F9]) {
+    if keys.just_pressed(KeyCode::KeyE) {
         state.last_view = None;
     }
-    if !state.open {
+    // The panel is invisible during the exchange. A stray C/R/G must not
+    // consume, return or transfer a second unit from that hidden selection.
+    if !state.open
+        || expedition.bread.beat.is_some()
+        || expedition
+            .shelf_reach
+            .as_ref()
+            .is_some_and(|r| r.pickup(&expedition.world).is_some())
+    {
         return;
     }
-    if !keys.any_just_pressed([
-        KeyCode::Tab,
-        KeyCode::BracketLeft,
-        KeyCode::BracketRight,
-        KeyCode::Comma,
-        KeyCode::Period,
-        KeyCode::KeyT,
-        KeyCode::KeyR,
-        KeyCode::KeyC,
-        KeyCode::KeyG,
-    ]) {
+    let Some(command) = command else { return };
+    if shop && expedition.wall_transfer.is_some() {
         return;
     }
+    let shift = matches!(command, BagCommand::Person(_));
     state.last_view = None;
     let bins = expedition.world.stock_within_reach();
     let mut index = selected_fixture(&bins, state.fixture);
-    if keys.just_pressed(KeyCode::Tab) && !bins.is_empty() {
+    if command == BagCommand::Fixture && !bins.is_empty() {
         index = (index + 1) % bins.len();
         state.shelf_row = 0;
     }
@@ -565,18 +727,53 @@ fn controls(
     cursor(
         &mut state.shelf_row,
         rows.len(),
-        keys.just_pressed(KeyCode::BracketLeft),
-        keys.just_pressed(KeyCode::BracketRight),
+        command == BagCommand::Stock(-1),
+        command == BagCommand::Stock(1),
     );
     cursor(
         &mut state.pocket_row,
         bag.len(),
-        keys.just_pressed(KeyCode::Comma),
-        keys.just_pressed(KeyCode::Period),
+        command == BagCommand::Pocket(-1),
+        command == BagCommand::Pocket(1),
     );
     let selected = bag.get(state.pocket_row).map(|s| s.item);
-    if keys.just_pressed(KeyCode::KeyT) {
+    if shop {
+        if !state.access.matches(
+            command,
+            shelf,
+            rows.get(state.shelf_row).map(|row| row.item),
+            selected,
+        ) {
+            expedition.status = "Check the selected item and who is in reach.".into();
+            return;
+        }
+        if selected.is_some_and(ItemKind::is_food) {
+            if matches!(command, BagCommand::Offer | BagCommand::Person(_))
+                && let Some(id) = state.access.recipient
+            {
+                let at = StoreyPosition {
+                    point: expedition.world.player(),
+                    level: expedition.world.player_level(),
+                };
+                expedition.bread.select(at, id);
+            }
+            if let BagCommand::Person(by) = command {
+                expedition.status =
+                    shop_encounter::cycle_person(&mut expedition, by).unwrap_or_else(str::to_owned);
+                return;
+            }
+        }
+    }
+    if command == BagCommand::Take {
         expedition.status = match shelf.zip(rows.get(state.shelf_row)) {
+            Some((s, row))
+                if expedition.ordinary_play
+                    && expedition.proc_interior.is_none()
+                    && s.room == worldgen::RoomKind::Retail
+                    && row.item == ItemKind::Bread =>
+            {
+                buy_loaf(&mut expedition, Some(s.at), &shelves).unwrap_or_else(str::to_owned)
+            }
             Some((s, row)) if StockTransfer::Take.apply(&mut expedition, s, row.item) => {
                 if s.wall_mounted {
                     format!("Reaching for {}.", row.item.label().to_lowercase())
@@ -589,7 +786,7 @@ fn controls(
                 None => "Move beside a stocked fixture or harvest plot.".into(),
             },
         };
-    } else if keys.just_pressed(KeyCode::KeyR) {
+    } else if command == BagCommand::Store {
         expedition.status = match shelf.zip(selected) {
             Some((s, item)) if StockTransfer::Return.apply(&mut expedition, s, item) => {
                 if s.wall_mounted {
@@ -600,20 +797,37 @@ fn controls(
             }
             _ => "Stand beside a fixture that carries the selected item.".into(),
         };
-    } else if keys.just_pressed(KeyCode::KeyC) {
+    } else if command == BagCommand::Eat {
         expedition.status = match selected {
             Some(item) if expedition.world.eat_item(item) => {
                 format!("Ate one {}.", item.label().to_lowercase())
             }
             _ => "Select food in your bag to eat.".into(),
         };
-    } else if keys.just_pressed(KeyCode::KeyG) {
+    } else if command == BagCommand::Offer || (!shop && shift) {
+        if selected == Some(ItemKind::Bread)
+            && expedition.ordinary_play
+            && expedition.proc_interior.is_none()
+        {
+            counter_action(&mut expedition, Shortcut::ShareBread, &shelves, shift);
+            return;
+        }
+        if shop
+            && let Some(id) = state.access.recipient
+            && !crate::shop_menu::willing(&mut expedition, id)
+        {
+            if !expedition.visit.rebuffed() {
+                expedition.status = "They moved away. Choose another neighbor.".into();
+            }
+            return;
+        }
         let accepted = selected.and_then(|item| {
             let world = &mut expedition.world;
             let mut people = world.inhabitants();
             people.sort_by_key(|r| (manhattan(world.player(), r.at.point), r.id));
             people
                 .into_iter()
+                .filter(|r| !shop || state.access.recipient == Some(r.id))
                 .find(|r| world.offer_meal(r.id, item))
                 .map(|r| (r, item))
         });
@@ -632,15 +846,21 @@ fn stack_list(rows: &[ItemStack], selected: usize, empty: &str) -> String {
     if rows.is_empty() {
         return empty.into();
     }
+    // Keep both inventories and the recipient in view. Slide over
+    // long shelves with the selection, without losing the row number.
+    let start = selected.saturating_sub(1).min(rows.len().saturating_sub(3));
     rows.iter()
         .enumerate()
+        .skip(start)
+        .take(3)
         .map(|(i, row)| {
-            format!(
-                "{} {}   x{}",
-                if i == selected { ">" } else { " " },
-                row.item.label(),
-                row.quantity
-            )
+            let marker = if i == selected { "◆" } else { "  " };
+            let count = if rows.len() > 3 && i == selected {
+                format!("     {} / {}", i + 1, rows.len())
+            } else {
+                String::new()
+            };
+            format!("{marker}  {}   × {}{count}", row.item.label(), row.quantity)
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -650,12 +870,19 @@ fn update_panel(
     observer: Res<ObservedPerson>,
     mut state: ResMut<InventoryPanel>,
     expedition: Res<Expedition>,
+    map: Option<Res<region_map_ui::RegionMapState>>,
     mut ledger: Query<&mut Node, With<Ledger>>,
     mut fields: Query<(&Field, &mut Text)>,
 ) {
     let Ok(mut node) = ledger.single_mut() else {
         return;
     };
+    if !state.open {
+        if node.display != Display::None {
+            node.display = Display::None;
+        }
+        return;
+    }
     let world = &expedition.world;
     // Auto-hide the shelf/stock panel outdoors when away from shelves, plots & plants
     // so carrying a bought item outdoors does not leave an empty "Nearby stock" card open.
@@ -663,7 +890,8 @@ fn update_panel(
         || world.carried_plant().is_some()
         || !world.stock_within_reach().is_empty()
         || !world.nearby_plots(world.player(), 1).is_empty();
-    let display = if state.open
+    let display = if !shop_encounter::performing(&expedition)
+        && !region_map_ui::is_open(map.as_deref())
         && outdoors_relevant
         && world.active_subway_station().is_none()
         && world.riding_bus().is_none()
@@ -681,7 +909,12 @@ fn update_panel(
         return;
     }
     let world = &expedition.world;
-    let observed = observer.0;
+    let shop = shop_encounter::in_shop(&expedition);
+    let partner = expedition
+        .bread
+        .partner(world)
+        .or_else(|| expedition.visit.target());
+    let observed = partner.or(observer.0);
     let key = InventoryViewKey {
         at: StoreyPosition {
             point: world.player(),
@@ -710,7 +943,44 @@ fn update_panel(
     let rows = shelf.map_or(&[][..], |s| s.stacks.as_slice());
     cursor(&mut state.shelf_row, rows.len(), false, false);
     cursor(&mut state.pocket_row, bag.len(), false, false);
-    let resident = observed_person(world, observed);
+    let selected = bag.get(state.pocket_row).map(|v| v.item);
+    let choosing_food = expedition.ordinary_play
+        && expedition.proc_interior.is_none()
+        && (selected == Some(ItemKind::Bread) || shop && selected.is_some_and(ItemKind::is_food));
+    let mut can_cycle = false;
+    let resident = if choosing_food {
+        let people = world.bread_neighbors();
+        can_cycle = people.len() > 1
+            || (partner.is_some() && people.first().is_some_and(|p| Some(p.id) != partner));
+        people
+            .into_iter()
+            .find(|p| partner.is_none_or(|id| p.id == id))
+    } else {
+        observed_person(world, observer.0)
+    };
+    let take = rows
+        .get(state.shelf_row)
+        .filter(|r| r.quantity > 0)
+        .map(|r| r.item);
+    let buy = expedition.ordinary_play
+        && expedition.proc_interior.is_none()
+        && take == Some(ItemKind::Bread)
+        && shelf.is_some_and(|s| s.room == worldgen::RoomKind::Retail);
+    state.access = BagAccess {
+        fixtures: bins.len(),
+        stock: rows.len(),
+        stacks: bag.len(),
+        shelf: shelf.map(|s| s.at),
+        take,
+        held: selected,
+        buy,
+        put: shop
+            && shelf
+                .zip(selected)
+                .is_some_and(|(s, item)| world.can_put_item(s.at, item)),
+        can_cycle,
+        recipient: resident.as_ref().filter(|_| choosing_food).map(|p| p.id),
+    };
     let plot = world
         .active_building_plan()
         .is_none()
@@ -718,12 +988,16 @@ fn update_panel(
         .flatten();
     for (field, mut text) in &mut fields {
         let value = match field {
+            Field::Guide if shop => String::new(),
+            Field::Guide => {
+                "Tab  Fixture    T  Take    R  Return\nC  Eat    G  Share    I  Close".into()
+            }
             Field::Fixture if let Some(plot) = plot => plot.crop.label().into(),
             Field::Shelf if let Some(plot) = plot => format!(
                 "{} units available\nT  Collect one",
                 world.plot_remaining(plot)
             ),
-            Field::Fixture => shelf.map_or("Nearby stock".into(), |s| {
+            Field::Fixture => shelf.map_or("Shelf".into(), |s| {
                 let kind = split_camel_lower(&format!("{:?}", s.role));
                 let room_lbl = split_camel_title(&format!("{:?}", s.room));
                 let name = if let Some(capacity) = s.weight_capacity() {
@@ -740,15 +1014,22 @@ fn update_panel(
                     name
                 }
             }),
-            Field::Shelf => stack_list(
-                rows,
-                state.shelf_row,
-                if shelf.is_some() {
-                    "Empty"
-                } else {
-                    "Walk beside a shelf or counter."
-                },
-            ),
+            Field::Shelf => {
+                let mut items = stack_list(
+                    rows,
+                    state.shelf_row,
+                    if shelf.is_some() {
+                        "Empty"
+                    } else {
+                        "Move closer to a shelf or counter."
+                    },
+                );
+                if buy && let Some(shop) = world.active_building_plan() {
+                    let cents = world.economy().prices.price_cents(shop.id, ItemKind::Bread);
+                    items.push_str(&format!("\nOne loaf    ${:.2}", cents as f64 / 100.0));
+                }
+                items
+            }
             Field::Bag if let Some(plant) = world.carried_plant() => {
                 let mut items = stack_list(&bag, state.pocket_row, "");
                 if !items.is_empty() {
@@ -762,6 +1043,17 @@ fn update_panel(
                 items
             }
             Field::Bag => stack_list(&bag, state.pocket_row, "Empty"),
+            Field::Neighbor if choosing_food && let Some(person) = resident.as_ref() => {
+                format!(
+                    "Offer to {}\n{}    ·    Hunger {}",
+                    person.name,
+                    person.activity.label(),
+                    person.hunger
+                )
+            }
+            Field::Neighbor if choosing_food && resident.is_none() && partner.is_some() => {
+                "Out of reach. Choose another person.".into()
+            }
             Field::Neighbor => resident.as_ref().map_or("Nobody in view".into(), |p| {
                 let activity = p.watching.map_or_else(
                     || p.activity.label().to_owned(),

@@ -2,7 +2,7 @@
 //!
 //! Opens a sleek top-left translucent mountain-physiology telemetry panel (toggled via `F6` or
 //! launched open via `--pilgrimage-hud [0..4]`, stepping across all 5 altitude stages via
-//! `-`/`=` or `PgDn`/`PgUp`, and cycling weather fronts via `F8`) displaying live data directly
+//! `-`/`=`, and cycling weather fronts via `Z`) displaying live data directly
 //! from `sandbox_world::alpine_pilgrimage`:
 //! - **5-Stage Elevation Bar** (`1,850 m` Sacred Tarn -> `3,680 m` High-Altitude Stone Compound)
 //! - **ISA Barometric Pressure (`hPa`) & Arterial `SpO2 (%)` Hypoxia Curve**
@@ -121,7 +121,8 @@ impl Plugin for AlpineHudPlugin {
                 Update,
                 (handle_alpine_hud_keys, refresh_alpine_hud)
                     .chain()
-                    .in_set(SimSet::Hud),
+                    .in_set(SimSet::Hud)
+                    .after(crate::region_map_ui::RegionMapHudSet),
             );
     }
 }
@@ -189,7 +190,7 @@ fn setup_alpine_hud(
         ))
         .with_children(|root| {
             root.spawn(hud_text(
-                "ALPINE ORDEAL & LIMNOLOGY  [F6]  [-/= Stage]  [F8 Weather]",
+                "ALPINE ORDEAL & LIMNOLOGY  [F6]  [-/= Stage]  [Z Weather]",
                 12.0,
                 Color::srgb(0.56, 0.88, 1.0),
             ));
@@ -277,24 +278,31 @@ fn setup_alpine_hud(
 fn handle_alpine_hud_keys(
     keys: Option<Res<ButtonInput<KeyCode>>>,
     mut state: ResMut<AlpineHudState>,
+    map: Option<Res<crate::region_map_ui::RegionMapState>>,
+    expedition: Option<Res<crate::Expedition>>,
 ) {
+    if crate::region_map_ui::is_open(map.as_deref())
+        || expedition.is_some_and(|exp| exp.desk_draft.is_some())
+    {
+        return;
+    }
     let Some(keys) = keys else {
         return;
     };
-    if keys.just_pressed(KeyCode::F6) {
+    if crate::shortcut(&keys) == Some(crate::Shortcut::Alpine) {
         state.visible = !state.visible;
         state.dirty = true;
     }
     if !state.visible {
         return;
     }
-    if keys.just_pressed(KeyCode::Equal) || keys.just_pressed(KeyCode::PageUp) {
+    if crate::shortcut(&keys) == Some(crate::Shortcut::StageNext) {
         state.stage_idx = (state.stage_idx + 1) % STAGE_SEGMENTS;
         state.dirty = true;
-    } else if keys.just_pressed(KeyCode::Minus) || keys.just_pressed(KeyCode::PageDown) {
+    } else if crate::shortcut(&keys) == Some(crate::Shortcut::StagePrevious) {
         state.stage_idx = (state.stage_idx + STAGE_SEGMENTS - 1) % STAGE_SEGMENTS;
         state.dirty = true;
-    } else if keys.just_pressed(KeyCode::F8) {
+    } else if crate::shortcut(&keys) == Some(crate::Shortcut::Weather) {
         state.weather_idx = (state.weather_idx + 1) % 3;
         state.recompute();
     }

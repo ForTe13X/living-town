@@ -11,7 +11,9 @@ pub mod alpine_hud;
 pub mod assembly_view;
 pub mod audio;
 pub mod bank_service;
+mod camera_lens;
 pub mod character_cast;
+mod character_gaze;
 pub mod cinema_scope;
 pub mod city_block_indirect;
 pub mod clouds;
@@ -21,6 +23,7 @@ pub mod demos;
 pub mod explorer_figure;
 pub mod footfall_audio;
 pub mod gameplay;
+pub mod gameplay_panel;
 pub mod hero_v2_showcase;
 pub mod home_activity;
 pub mod hotel_reception;
@@ -34,12 +37,19 @@ pub mod lisp_film;
 pub mod loading;
 #[cfg(feature = "demos")]
 pub mod lodging_path;
+mod map_observations;
 pub mod native_movie;
 pub mod oilseed;
 pub mod pottery;
 pub mod preserves_market;
 pub mod rain;
 pub mod region_map_ui;
+mod session_keys;
+mod shop_bread;
+mod shop_encounter;
+mod shop_menu;
+mod shop_surface;
+use session_keys::{Shortcut, shortcut};
 pub mod room_probes;
 pub mod save;
 pub mod scene_kit;
@@ -433,6 +443,7 @@ impl Plugin for ClientPlugins {
                 trajectory_hud::TrajectoryHudPlugin,
                 alpine_hud::AlpineHudPlugin,
                 life_sim_hud::LifeSimHudPlugin,
+                gameplay_panel::GameplayPanelPlugin,
                 cinema_scope::CinemaScopePlugin,
                 character_cast::CharacterCastPlugin,
                 region_map_ui::RegionMapPlugin,
@@ -489,6 +500,8 @@ pub struct Expedition {
     pub(crate) sounds: Vec<footfall_audio::Sound>,
     pub(crate) plant_motion: Option<houseplants::TransferMotion>,
     pub(crate) shelf_reach: Option<explorer_figure::ShelfReach>,
+    pub(crate) bread: shop_encounter::Conversation,
+    pub(crate) visit: shop_menu::Visit,
     pub(crate) wall_transfer: Option<gameplay::WallTransfer>,
     pub ordinary_play: bool,
     pub hotel_camera: bool,
@@ -989,6 +1002,8 @@ impl Expedition {
             sounds: Vec::new(),
             plant_motion: None,
             shelf_reach: None,
+            bread: default(),
+            visit: default(),
             wall_transfer: None,
             ordinary_play: true,
             hotel_camera: false,
@@ -2653,7 +2668,7 @@ impl StartSite {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Options {
     pub seed: u64,
     pub save: PathBuf,
@@ -2669,6 +2684,8 @@ pub struct Options {
     pub life_hud: bool,
     pub life_hud_tab: usize,
     pub life_hud_resident_idx: usize,
+    pub gameplay_panel: bool,
+    pub gameplay_panel_section: usize,
     pub follow_resident: bool,
     pub port_shock: bool,
     pub cinema_scope: bool,
@@ -2817,6 +2834,8 @@ impl Options {
             life_hud: false,
             life_hud_tab: 0,
             life_hud_resident_idx: 0,
+            gameplay_panel: false,
+            gameplay_panel_section: 0,
             follow_resident: false,
             port_shock: false,
             cinema_scope: false,
@@ -2975,6 +2994,16 @@ impl Options {
                     {
                         let _ = iter.next();
                         options.life_hud_tab = idx % life_sim_hud::TAB_COUNT;
+                    }
+                }
+                "--gameplay-panel" => {
+                    options.gameplay_panel = true;
+                    if let Some(next) = iter.peek()
+                        && !next.starts_with('-')
+                        && let Ok(idx) = next.parse::<usize>()
+                    {
+                        let _ = iter.next();
+                        options.gameplay_panel_section = idx % gameplay_panel::SECTION_COUNT;
                     }
                 }
                 "--inspect-resident" => {
@@ -3679,6 +3708,8 @@ impl Options {
         }
         if options.save.as_os_str().is_empty() {
             options.save = Self::default_save_path(options, selected_region, starting_site);
+        } else if !options.historical_capture() && options.market != Some(MarketMode::Observe) {
+            options.save = save::play_path(&options.save);
         }
         Ok(())
     }
@@ -3696,8 +3727,15 @@ impl Options {
         selected_region: Option<bool>,
         starting_site: Option<StartSite>,
     ) -> PathBuf {
+        if let Some(StartSite::ProcInterior(preset)) = starting_site {
+            return PathBuf::from(format!(
+                "local/sandbox/previews/{}-{}.slsave",
+                preset.slug(),
+                options.seed
+            ));
+        }
         if options.market == Some(MarketMode::Explore) {
-            return PathBuf::from(format!("local/sandbox/market-{}.json", options.seed));
+            return PathBuf::from(format!("local/sandbox/market-{}.slsave", options.seed));
         }
         if options.market == Some(MarketMode::Observe) {
             return options.capture.join("market-checkpoint.json");
@@ -3708,7 +3746,7 @@ impl Options {
         }
         let path = |region| {
             PathBuf::from(format!(
-                "local/sandbox/{}-{}.json",
+                "local/sandbox/{}-{}.slsave",
                 if region { "region" } else { "expedition" },
                 options.seed
             ))
@@ -3717,8 +3755,8 @@ impl Options {
         if options.resume
             && selected_region.is_none()
             && starting_site.is_none()
-            && !preferred.exists()
-            && path(false).is_file()
+            && !save::slot_exists(&preferred)
+            && save::slot_exists(&path(false))
         {
             path(false)
         } else {
@@ -4109,6 +4147,15 @@ fn build_ordinary_expedition(options: &Options) -> Result<Expedition, String> {
     } else {
         Sandbox::new(options.seed)
     };
+    if matches!(options.starting_site(), Some(StartSite::ProcInterior(_)))
+        && world.atlas().is_some()
+    {
+        return Err("A scene preview cannot load a regional save.".into());
+    }
+    if !options.historical_capture() && options.market != Some(MarketMode::Observe) {
+        // Seed a missing wallet once. An empty wallet is still an existing account.
+        world.economy_mut().ensure_player_account(12_000);
+    }
     if let Some(hour) = options.start_hour {
         let minute = (hour.rem_euclid(24.0) * 60.0).round() as u16 % 1_440;
         world.set_clock_minute_of_day(minute);
@@ -4134,6 +4181,8 @@ fn build_ordinary_expedition(options: &Options) -> Result<Expedition, String> {
         sounds: Vec::new(),
         plant_motion: None,
         shelf_reach: None,
+        bread: default(),
+        visit: default(),
         wall_transfer: None,
         ordinary_play: !options.historical_capture(),
         hotel_camera: false,
@@ -4226,6 +4275,25 @@ pub fn run_sandbox(options: Options) -> AppExit {
         file_path: asset_root.to_string_lossy().into_owned(),
         ..default()
     });
+    // The development launcher sets a per-pool budget. Keep one IO thread
+    // and one async worker, while leaving direct launches on Bevy defaults.
+    let plugins = if let Some(requested) = std::env::var_os("SURVIVAL_LAB_WORKERS") {
+        let workers = requested
+            .to_str()
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|n| (1..=8).contains(n))
+            .unwrap_or(1);
+        let mut pools = bevy::app::TaskPoolOptions::with_num_threads(workers + 2);
+        pools.io.max_threads = 1;
+        pools.async_compute.max_threads = 1;
+        pools.compute.max_threads = workers;
+        eprintln!("Development workers: compute <= {workers}, async = 1, IO = 1");
+        plugins.set(bevy::app::TaskPoolPlugin {
+            task_pool_options: pools,
+        })
+    } else {
+        plugins
+    };
     let plugins = if options.capture_fixed {
         plugins
             .set(bevy::render::RenderPlugin {
@@ -4372,10 +4440,11 @@ pub fn run_sandbox(options: Options) -> AppExit {
     #[cfg_attr(not(feature = "demos"), allow(unused_assignments))]
     let mut open_inventory = false;
     if use_async_loading {
-        let opts_clone = AsyncOrdinarySeed::from(&options);
+        // Loading in a task changes scheduling only. Capture and play must resolve the same site.
+        let opts_clone = options.clone();
         open_inventory = options.starting_site().is_some() || options.observe;
         app.insert_resource(PendingWorldBuild::spawn(move || {
-            opts_clone.build_expedition()
+            build_ordinary_expedition(&opts_clone)
         }))
         .add_plugins(LoadingPlugin);
         if options.observe {
@@ -4489,6 +4558,11 @@ pub fn run_sandbox(options: Options) -> AppExit {
         initial_resident_idx: options.life_hud_resident_idx,
         follow_on_start: options.follow_resident,
     });
+    app.insert_resource(gameplay_panel::GameplayPanelLaunch {
+        open_on_start: options.gameplay_panel,
+        initial_section: options.gameplay_panel_section,
+        seed_showcase_state: options.gameplay_panel,
+    });
     app.insert_resource(city_block_indirect::PortShockLaunch {
         active_on_start: options.port_shock,
     });
@@ -4502,7 +4576,8 @@ pub fn run_sandbox(options: Options) -> AppExit {
         url: options
             .slm_url
             .clone()
-            .or_else(|| std::env::var("SURVIVAL_LAB_SLM_URL").ok()),
+            .or_else(|| std::env::var("SURVIVAL_LAB_SLM_URL").ok())
+            .or_else(|| std::env::var("LLAMA_SERVER_URL").ok()),
     });
     app.add_plugins(ClientPlugins {
         open_inventory,
@@ -4528,217 +4603,6 @@ pub fn run_sandbox(options: Options) -> AppExit {
         return AppExit::error();
     }
     exit
-}
-
-#[derive(Clone)]
-struct AsyncOrdinarySeed {
-    seed: u64,
-    save: PathBuf,
-    capture: PathBuf,
-    resume: bool,
-    region: bool,
-    pcg_v2: bool,
-    venues_v2: bool,
-    non_grid_towns: bool,
-    megaprojects: bool,
-    nts_micro: bool,
-    urban_planning: bool,
-    modular_variants: bool,
-    macro_atlas_v2: bool,
-    geology_v3: bool,
-    overview: bool,
-    exterior: bool,
-    camera_turn: Option<u8>,
-    camera_zoom: Option<f32>,
-    camera_orbit: f32,
-    camera_mode: CameraMode,
-    archviz_fov: f32,
-    archviz_eye_height: f32,
-    archviz_yaw: Option<f32>,
-    archviz_pitch: f32,
-    observe: bool,
-    capture_fixed: bool,
-    observe_route: bool,
-    visit: Option<StartSite>,
-    market: Option<MarketMode>,
-}
-
-impl From<&Options> for AsyncOrdinarySeed {
-    fn from(options: &Options) -> Self {
-        Self {
-            seed: options.seed,
-            save: options.save.clone(),
-            capture: options.capture.clone(),
-            resume: options.resume,
-            region: options.region,
-            pcg_v2: options.pcg_v2,
-            venues_v2: options.venues_v2,
-            non_grid_towns: options.non_grid_towns,
-            megaprojects: options.megaprojects,
-            nts_micro: options.nts_micro,
-            urban_planning: options.urban_planning,
-            modular_variants: options.modular_variants,
-            macro_atlas_v2: options.macro_atlas_v2,
-            geology_v3: options.geology_v3,
-            overview: options.overview,
-            exterior: options.exterior,
-            camera_turn: options.camera_turn,
-            camera_zoom: options.camera_zoom,
-            camera_orbit: options.camera_orbit,
-            camera_mode: options.camera_mode,
-            archviz_fov: options.archviz_fov,
-            archviz_eye_height: options.archviz_eye_height,
-            archviz_yaw: options.archviz_yaw,
-            archviz_pitch: options.archviz_pitch,
-            observe: options.observe,
-            capture_fixed: options.capture_fixed,
-            observe_route: options.observe_route.is_some(),
-            visit: options.visit,
-            market: options.market,
-        }
-    }
-}
-
-impl AsyncOrdinarySeed {
-    fn build_expedition(self) -> Result<Expedition, String> {
-        let starting_site = self
-            .visit
-            .or(self.market.map(|_| StartSite::Building(SiteKind::Grocery)));
-        let world = if let Some(kind) = starting_site
-            && !self.resume
-        {
-            kind.start_with_options(self.seed, self.pcg_v2, self.venues_v2, self.non_grid_towns)
-                .ok_or_else(|| format!("No accessible {kind:?} was found for seed {}", self.seed))?
-        } else if self.resume {
-            load_world(&self.save)
-                .map_err(|error| format!("Cannot resume {}: {error}", self.save.display()))?
-        } else if self.region {
-            if self.megaprojects
-                || self.nts_micro
-                || self.urban_planning
-                || self.modular_variants
-                || self.macro_atlas_v2
-                || self.geology_v3
-            {
-                let region = build_region_world_full(
-                    self.seed,
-                    self.pcg_v2,
-                    self.venues_v2,
-                    self.non_grid_towns,
-                    self.megaprojects,
-                    self.nts_micro,
-                    self.urban_planning,
-                    self.modular_variants,
-                    self.macro_atlas_v2,
-                    self.geology_v3,
-                )
-                .ok_or_else(|| {
-                    format!(
-                        "No expedition site is available for regional seed {}",
-                        self.seed
-                    )
-                })?;
-                let start = if self.non_grid_towns {
-                    region.non_grid_start_point()
-                } else {
-                    region.spawn()
-                };
-                Sandbox::from_region_at(region, start)
-            } else {
-                start_region_with_options(
-                    self.seed,
-                    self.pcg_v2,
-                    self.venues_v2,
-                    self.non_grid_towns,
-                )
-            }
-            .ok_or_else(|| {
-                format!(
-                    "No expedition site is available for regional seed {}",
-                    self.seed
-                )
-            })?
-        } else {
-            Sandbox::new(self.seed)
-        };
-        let status =
-            if matches!(self.visit, Some(StartSite::Outdoors(OutdoorSite::Park))) && !self.resume {
-                "Follow a park path to the sidewalk and a neighboring building."
-            } else if matches!(self.visit, Some(StartSite::Works(_))) && !self.resume {
-                "Follow the public path to the workplace entrance or the service lane to receiving."
-            } else if matches!(self.visit, Some(StartSite::Outdoors(_))) && !self.resume {
-                "Walk the habitat. Use the wheel to look more closely."
-            } else if self.visit.is_some() && !self.resume {
-                "Explore the building. Open your inventory beside a fixture to use its contents."
-            } else if self.market.is_some() {
-                "Inspect the counter, take supplies or share food with a neighbor."
-            } else if self.resume {
-                "Saved expedition restored."
-            } else {
-                "Follow the road to the marked outpost."
-            };
-        let zoom = self.camera_zoom.unwrap_or_else(|| {
-            if self.overview {
-                WIDE_OVERVIEW_ZOOM
-            } else if starting_site.is_some() || self.observe {
-                0.72
-            } else if world.atlas().is_some() {
-                OVERVIEW_ZOOM
-            } else {
-                STANDARD_ZOOM
-            }
-        });
-        let render_origin = world.player().chunk().origin();
-        let visited = [world.player().chunk()].into();
-        let initial_turn = preferred_visit_camera_turn(&world, self.visit);
-        Ok(Expedition {
-            view_restore_epoch: u64::from(self.resume),
-            desk_draft: None,
-            sounds: Vec::new(),
-            plant_motion: None,
-            shelf_reach: None,
-            wall_transfer: None,
-            ordinary_play: true,
-            hotel_camera: false,
-            archived_suite_camera: self.capture_fixed && self.observe_route,
-            survey_label: None,
-            visited,
-            render_origin,
-            zoom,
-            world,
-            views: BTreeMap::new(),
-            dirty: BTreeSet::new(),
-            path: VecDeque::new(),
-            save_path: self.save,
-            capture_dir: self.capture,
-            capture_image: None,
-            status: status.into(),
-            step_cooldown: 0.0,
-            camera_scale: STANDARD_ZOOM,
-            camera_focus: None,
-            studio_camera_offset: None,
-            room_camera_turn: initial_turn.unwrap_or(0),
-            camera_turn_override: self.camera_turn.or(initial_turn),
-            camera_orbit_deg: self.camera_orbit,
-            camera_orbit_elapsed: 0.0,
-            camera_mode: self.camera_mode,
-            archviz_fov_deg: self.archviz_fov,
-            archviz_eye_height_m: self.archviz_eye_height,
-            archviz_yaw_deg: self.archviz_yaw,
-            archviz_pitch_deg: self.archviz_pitch,
-            foreground_cutaways_enabled: !self.exterior
-                && self.camera_mode != CameraMode::ArchVizPerspective,
-            force_exterior: self.exterior,
-            stair_motion: None,
-            door_transfer: None,
-            distance_walked: 0,
-            evictions: 0,
-            origin_shifts: 0,
-            camera_snap: true,
-            proc_interior: None,
-            castle_focus: None,
-        })
-    }
 }
 
 #[cfg(feature = "demos")]
@@ -5142,6 +5006,8 @@ fn setup_demo_world(app: &mut App, options: &Options) -> Option<AppExit> {
         sounds: Vec::new(),
         plant_motion: None,
         shelf_reach: None,
+        bread: default(),
+        visit: default(),
         wall_transfer: None,
         ordinary_play: false,
         hotel_camera: options.hotel_demo || options.hall_hotel.is_some(),
@@ -5531,12 +5397,44 @@ pub fn target(world: &Sandbox) -> Point {
 
 #[derive(SystemParam)]
 pub struct InputContext<'w, 's> {
+    hud: Option<Res<'w, HudVisibility>>,
+    pads: Query<'w, 's, (Entity, &'static Gamepad)>,
+    shelves: Query<
+        'w,
+        's,
+        (
+            &'static assembly_view::inhabited::DisplayedLoaf,
+            &'static Visibility,
+        ),
+    >,
+    inventory: Option<Res<'w, gameplay::InventoryPanel>>,
     keys: Res<'w, ButtonInput<KeyCode>>,
     text: MessageReader<'w, 's, bevy::input::keyboard::KeyboardInput>,
     buttons: Res<'w, ButtonInput<MouseButton>>,
     wheel: MessageReader<'w, 's, MouseWheel>,
     window: Query<'w, 's, &'static Window, With<PrimaryWindow>>,
     camera: Query<'w, 's, (&'static Camera, &'static GlobalTransform), With<Camera3d>>,
+}
+
+fn switch_view(expedition: &mut Expedition) {
+    shop_menu::cancel(expedition);
+    expedition.camera_mode = match expedition.camera_mode {
+        CameraMode::Orthographic => CameraMode::ArchVizPerspective,
+        CameraMode::ArchVizPerspective => CameraMode::Orthographic,
+    };
+    expedition.foreground_cutaways_enabled = !expedition.force_exterior && !expedition.is_archviz();
+    expedition.camera_snap = true;
+    // Leaving the perspective view releases the transient performance.
+    // The committed meal and the chosen person stay intact.
+    if !expedition.is_archviz() {
+        expedition.bread.beat = None;
+    }
+    expedition.status = if expedition.is_archviz() {
+        "Mode: ARCHVIZ (DEV/SHOWCASE) perspective active ([Q] orbit, [F7] HUD, [F8] follow, [V] return to ISO PZ)."
+                .into()
+    } else {
+        "Mode: ISO (Project Zomboid) default tactical camera active ([V] switch to ArchViz Dev/Showcase).".into()
+    };
 }
 
 pub(crate) fn input(
@@ -5548,6 +5446,9 @@ pub(crate) fn input(
     mut region_map: Option<ResMut<region_map_ui::RegionMapState>>,
     mut expedition: ResMut<Expedition>,
 ) {
+    expedition.visit.step = None;
+    expedition.visit.consumed = false;
+    expedition.visit.bag = None;
     if visuals.is_some_and(|v| v.demo_active) {
         return;
     }
@@ -5556,23 +5457,48 @@ pub(crate) fn input(
     }
     let keys = &context.keys;
     if keys.just_pressed(KeyCode::KeyM) {
+        shop_menu::cancel(&mut expedition);
         region_map_ui::handle_m_key(keys, &mut expedition, region_map.as_deref_mut());
         return;
     }
     if region_map_ui::is_open(region_map.as_deref()) {
         return;
     }
+    if !keys.any_just_pressed([KeyCode::F5, KeyCode::F9])
+        && shop_menu::input(&mut expedition, &context)
+    {
+        return;
+    }
     for event in context.wheel.read() {
         expedition.zoom = (expedition.zoom * (-event.y * 0.12).exp())
             .clamp(0.68, OVERVIEW_ZOOM.max(expedition.zoom));
     }
-    if keys.just_pressed(KeyCode::F5) {
-        save_expedition(&mut expedition);
+    match shortcut(keys) {
+        Some(Shortcut::Save) => {
+            save_expedition(&mut expedition);
+            return;
+        }
+        Some(Shortcut::Load) => {
+            restore_with_streaming(&mut commands, &mut expedition, streaming.as_deref_mut());
+            return;
+        }
+        Some(action @ (Shortcut::BuyBread | Shortcut::ShareBread | Shortcut::Relief)) => {
+            if !keys.any_just_pressed([KeyCode::Escape, KeyCode::Enter]) {
+                gameplay::counter_action(
+                    &mut expedition,
+                    action,
+                    &context.shelves,
+                    keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]),
+                );
+            }
+            return;
+        }
+        _ => {}
     }
-    if keys.just_pressed(KeyCode::F9) {
-        restore_with_streaming(&mut commands, &mut expedition, streaming.as_deref_mut());
-    }
-    if keys.just_pressed(KeyCode::F12) && observer.as_ref().is_none_or(|obs| !obs.profiling()) {
+    if keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
+        && keys.just_pressed(KeyCode::F12)
+        && observer.as_ref().is_none_or(|obs| !obs.profiling())
+    {
         let stamp = SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -5596,19 +5522,7 @@ pub(crate) fn input(
         }
     }
     if keys.just_pressed(KeyCode::KeyV) {
-        expedition.camera_mode = match expedition.camera_mode {
-            CameraMode::Orthographic => CameraMode::ArchVizPerspective,
-            CameraMode::ArchVizPerspective => CameraMode::Orthographic,
-        };
-        expedition.foreground_cutaways_enabled =
-            !expedition.force_exterior && !expedition.is_archviz();
-        expedition.camera_snap = true;
-        expedition.status = if expedition.is_archviz() {
-            "Mode: ARCHVIZ (DEV/SHOWCASE) perspective active ([Q] orbit, [F7] HUD, [F8] follow, [V] return to ISO PZ)."
-                .into()
-        } else {
-            "Mode: ISO (Project Zomboid) default tactical camera active ([V] switch to ArchViz Dev/Showcase).".into()
-        };
+        switch_view(&mut expedition);
     }
     if expedition.door_transfer.is_some() {
         return;
@@ -5741,6 +5655,7 @@ pub(crate) fn input(
         .into();
     }
     if keys.just_pressed(KeyCode::KeyG)
+        && !context.inventory.as_deref().is_some_and(|panel| panel.open)
         && expedition.world.generation_version()
             >= worldgen::regional::MEDICAL_STRETCHER_REGION_GENERATOR_VERSION
     {
@@ -6587,6 +6502,7 @@ pub(crate) fn move_explorer(
 ) {
     let demo_active = visuals.is_some_and(|v| v.demo_active);
     if expedition.desk_draft.is_some()
+        || expedition.visit.open()
         || expedition.world.riding_hotel_escalator()
         || expedition.world.riding_bus().is_some()
         || expedition.world.riding_airport_link().is_some()
@@ -6625,6 +6541,9 @@ pub(crate) fn move_explorer(
     {
         expedition.path.clear();
         Some((dx, dy))
+    } else if let Some(step) = expedition.visit.step.take() {
+        expedition.path.clear();
+        Some(step)
     } else {
         expedition
             .path
@@ -6711,6 +6630,7 @@ pub fn follow_explorer(
     >,
     mut parts: Query<(&IndustryActor, &mut Visibility), IndustryParts>,
     mut prev_origin: Local<Option<Point>>,
+    mut shop_view: Local<shop_encounter::walk::Cache>,
 ) {
     let visuals = visuals.as_deref().copied().unwrap_or_default();
     let offset = ground(expedition.render_origin);
@@ -6895,12 +6815,22 @@ pub fn follow_explorer(
         {
             expedition.camera_orbit_elapsed += time.delta_secs();
         }
+        if !expedition.is_archviz() || !walking {
+            *shop_view = None;
+        }
         if expedition.is_archviz() {
-            let pose = archviz_camera_pose(&expedition, cam_anchor);
+            let aisle = if walking {
+                shop_encounter::walk::pose(&expedition, cam_anchor, &mut shop_view)
+            } else {
+                None
+            };
+            let pose = aisle.unwrap_or_else(|| archviz_camera_pose(&expedition, cam_anchor));
             let archviz_smooth = (time.delta_secs() * 4.0).clamp(0.02, 0.30);
             // Under deterministic `--capture-fixed` or smooth orbit, apply the exact smoothstep
             // camera pose directly so orbit motion has zero lag jitter or variable-dt wobble.
-            let direct_pose = fixed_photo || expedition.camera_snap || orbiting;
+            // The aisle view already follows a smoothed actor. Interpolating
+            // from a reverse angle could carry it through a shelf or a face.
+            let direct_pose = fixed_photo || expedition.camera_snap || orbiting || aisle.is_some();
             transform.translation = if direct_pose {
                 pose.translation
             } else {
@@ -7134,6 +7064,36 @@ mod tests {
     }
 
     #[test]
+    fn play_and_observe_keep_the_same_preview_hour_and_isolated_slot() {
+        use assembly_view::proc_interior::ProcInteriorPreset;
+        let parse = |args: &str| {
+            Options::parse_args(args.split_whitespace().map(String::from)).expect("valid launch")
+        };
+        let normal = parse("--seed 42 --visit glacial-lake --hour 18.5 --view-mode archviz");
+        let observed =
+            parse("--seed 42 --visit glacial-lake --hour 18.5 --view-mode archviz --observe");
+        assert_eq!(normal.save, observed.save);
+        assert!(normal.save.starts_with("local/sandbox/previews"));
+        assert_ne!(normal.save, parse("--seed 42 --region").save);
+        assert_ne!(normal.save, parse("--seed 42 --expedition").save);
+        assert!(
+            parse("--resume --save manual.json")
+                .save
+                .ends_with("manual.slsave")
+        );
+        for options in [normal, observed] {
+            let expedition = build_ordinary_expedition(&options).expect("preview");
+            assert_eq!(expedition.world.seed(), 42);
+            assert_eq!(expedition.world.world_clock().minute_of_day, 1110);
+            assert_eq!(expedition.camera_mode, CameraMode::ArchVizPerspective);
+            assert_eq!(
+                expedition.proc_interior.expect("showcase").preset,
+                ProcInteriorPreset::GlacialLake
+            );
+        }
+    }
+
+    #[test]
     fn ordinary_launches_share_gameplay_and_preserve_historical_sources() {
         let parse = |args: &str| Options::parse_args(args.split_whitespace().map(String::from));
         let default = parse("--seed 998877").unwrap();
@@ -7153,10 +7113,10 @@ mod tests {
             observed.observe_route.as_deref(),
             Some(Path::new("walk.json"))
         );
-        assert!(default.save.ends_with("region-998877.json"));
+        assert!(default.save.ends_with("region-998877.slsave"));
         let legacy = parse("--expedition --seed 998877").unwrap();
         assert!(!legacy.region && !legacy.historical_capture());
-        assert!(legacy.save.ends_with("expedition-998877.json"));
+        assert!(legacy.save.ends_with("expedition-998877.slsave"));
         for kind in SiteKind::ALL {
             let v = parse(&format!("--visit {} --observe", kind.slug())).unwrap();
             assert!(v.offscreen_capture() && !v.historical_capture());

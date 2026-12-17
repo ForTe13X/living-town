@@ -5,6 +5,7 @@ use super::*;
 pub(super) mod clinical_sight;
 #[path = "interior_light/envelope.rs"]
 mod envelope;
+pub(crate) use envelope::shop_window_axis;
 #[path = "interior_light/exterior.rs"]
 mod exterior;
 #[path = "interior_light/fittings.rs"]
@@ -410,6 +411,16 @@ pub(crate) fn update(
                 _ => BTreeSet::new(),
             };
             if archviz {
+                let market_till = if f.level == 0 && b.kind == BuildingKind::Shop {
+                    super::compound_grocery::fit(world, b)
+                        .map(|fit| fit.checkout.point)
+                        .or_else(|| {
+                            (world.shop_goods_at(b.id) == worldgen::regional::ShopGoods::Groceries)
+                                .then_some(b.door)
+                        })
+                } else {
+                    None
+                };
                 let mut archviz_batch = envelope::build_archviz_shell(
                     b,
                     f,
@@ -418,6 +429,7 @@ pub(crate) fn update(
                     center,
                     (exterior, rail),
                     &screens,
+                    market_till,
                 );
                 let archviz_surfaces = archviz_batch.extract_surfaces();
                 archviz_surfaces.spawn(

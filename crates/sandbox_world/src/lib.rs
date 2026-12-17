@@ -6,7 +6,8 @@ pub mod actions;
 pub mod agents;
 pub mod ai;
 pub use ai::social_acting::{
-    MicroActingDirective, SlmMicroActAdapter, SocialActingInput, evaluate_social_micro_acting,
+    MicroActingDirective, SlmMicroActAdapter, SocialActingInput, blend_lipsync_into_directive,
+    evaluate_dialogue_lipsync_facs_24, evaluate_social_micro_acting,
 };
 mod airport;
 mod airport_coach_service;
@@ -89,7 +90,8 @@ pub mod relations;
 pub mod resident_dna;
 mod save;
 mod save_binary;
-pub use save_binary::{BINARY_SAVE_MAGIC, LazyChunkBlock};
+mod town_actions;
+pub use save_binary::{BINARY_SAVE_MAGIC, LazyChunkBlock, MAX_BINARY_SAVE_BYTES};
 pub mod site_cast_sim;
 mod site_visit;
 pub mod stock;
@@ -305,6 +307,9 @@ pub struct Sandbox {
     pub(crate) pasture_yields: BTreeMap<Point, stock::PastureYieldTotals>,
     pub(crate) interior_lru: nav::BoundedLru<Point, storey::Interior>,
     pub(crate) lazy_chunks: rustc_hash::FxHashMap<(i32, i32), save_binary::LazyChunkBlock>,
+    // Transient restore diagnostics. Cold blocks can only be removed from a running world.
+    pub(crate) rejected_lazy_chunks: BTreeSet<(i32, i32)>,
+    last_lazy_focus: Option<Point>,
     pub(crate) inspect_vehicle_cutaway: Option<VehicleCutawayKind>,
     /// Legacy grid building ID pinned for the life of a `--non-grid-towns` session when the player
     /// enters indoors (`from_region_at` / `enter_generated_site`). Always `None` on versions with
@@ -445,6 +450,49 @@ impl Sandbox {
         std::sync::Arc::clone(&self.generator)
     }
 
+    /// View for background terrain and building geometry. Reuse the immutable
+    /// generator, including its atlas, caches and world options. Copy only the
+    /// edits visible to the geometry builders, never agents, inventories or tasks.
+    /// Edits after this snapshot must be drawn from the authoritative world.
+    pub fn scenery_snapshot(&self) -> std::sync::Arc<Self> {
+        let mut view = Self::from_shared_source(self.shared_worldgen());
+        view.player = self.player;
+        view.player_level = self.player_level;
+        view.pinned_legacy_building = self.pinned_legacy_building;
+        view.opened_doors.clone_from(&self.opened_doors);
+        view.opened_storey_doors
+            .clone_from(&self.opened_storey_doors);
+        view.changed_door_locks.clone_from(&self.changed_door_locks);
+        view.closed_curtains.clone_from(&self.closed_curtains);
+        view.emptied_caches.clone_from(&self.emptied_caches);
+        view.relay_active = self.relay_active;
+        std::sync::Arc::new(view)
+    }
+
+    /// Move loaded base chunks across a matching quick restore without rebuilding them.
+    /// Callers retaining any rendered geometry must also match the viewer origin,
+    /// active building and presentation mode. Keep the edit comparisons in sync
+    /// with `scenery_snapshot`. Live entities and dynamic stock belong to the
+    /// new save and are never copied from the branch the player just left.
+    pub fn adopt_matching_scenery(&mut self, previous: &mut Self) -> bool {
+        if !std::sync::Arc::ptr_eq(&self.generator, &previous.generator)
+            || self.player.chunk() != previous.player.chunk()
+            || self.player_level != previous.player_level
+            || self.pinned_legacy_building != previous.pinned_legacy_building
+            || self.opened_doors != previous.opened_doors
+            || self.opened_storey_doors != previous.opened_storey_doors
+            || self.changed_door_locks != previous.changed_door_locks
+            || self.closed_curtains != previous.closed_curtains
+            || self.emptied_caches != previous.emptied_caches
+            || self.relay_active != previous.relay_active
+            || !previous.has_resident_chunk(self.player.chunk())
+        {
+            return false;
+        }
+        self.resident = std::mem::take(&mut previous.resident);
+        true
+    }
+
     pub(crate) fn saved_world_features(&self) -> Option<crate::save::SavedWorldFeatures> {
         let WorldSource::Region(region) = self.worldgen() else {
             return None;
@@ -460,6 +508,7 @@ impl Sandbox {
             urban_planning_v1: actual.urban_planning_v1,
             modular_variants_v1: actual.modular_variants_v1,
             macro_atlas_v2: actual.macro_atlas_v2,
+            geology_v3: actual.geology_v3,
         })
     }
 
@@ -665,6 +714,8 @@ impl Sandbox {
             pasture_yields: BTreeMap::new(),
             interior_lru: nav::BoundedLru::new(tiers::INTERIOR_LRU_CAP),
             lazy_chunks: Default::default(),
+            rejected_lazy_chunks: BTreeSet::new(),
+            last_lazy_focus: None,
             inspect_vehicle_cutaway: None,
             pinned_legacy_building: None,
             ontology: ontology::OntologyState::default(),
@@ -1863,6 +1914,7 @@ impl Sandbox {
     }
 
     fn move_player_to(&mut self, target: Point) {
+        self.end_conversation();
         self.player = target;
         if matches!(
             self.activity,
@@ -2183,7 +2235,12 @@ impl Sandbox {
     /// Step all 3 simulation tiers (`Tier0` / `Tier1` / `Tier2`) for `self.agents` around `self.player`.
     pub fn step_crowd_tiers(&mut self, parallel_tier1: bool) -> tiers::TierTickSummary {
         let focus = self.player;
-        let _ = self.promote_lazy_chunks_near(focus, tiers::TIER1_DEMOTE_M + 32);
+        if !self.lazy_chunks.is_empty() && self.last_lazy_focus != Some(focus) {
+            self.last_lazy_focus = Some(focus);
+            if let Err(err) = self.promote_lazy_chunks_near(focus, tiers::TIER1_DEMOTE_M + 32) {
+                eprintln!("Resident restore failed. Saving is disabled for this world. {err}");
+            }
+        }
         let tick = self.inhabitant_tick();
         let vehicle_tiles: Vec<Point> = self
             .parking

@@ -74,9 +74,25 @@ fn at(point: Point) -> StoreyPosition {
 }
 
 pub(super) fn connect(world: &RegionalWorld, atlas: &mut SubwayAtlas) {
+    use rayon::prelude::*;
     let starts: Vec<_> = atlas.sites.keys().copied().collect();
-    for id in starts {
-        if let Some((end, line, corridor)) = fit(world, atlas, &atlas.sites[&id]) {
+    let optimistic: Vec<_> = starts
+        .par_iter()
+        .map(|&id| fit(world, atlas, &atlas.sites[&id]))
+        .collect();
+    let mut prior_corridors: Vec<Point> = Vec::new();
+    for (id, cand) in starts.into_iter().zip(optimistic) {
+        let near_prior = prior_corridors
+            .iter()
+            .any(|&p| p.x.abs_diff(id.x) < 400 && p.y.abs_diff(id.y) < 400);
+        let result = if near_prior {
+            fit(world, atlas, &atlas.sites[&id])
+        } else {
+            cand
+        };
+        if let Some((end, line, corridor)) = result {
+            prior_corridors.push(id);
+            prior_corridors.push(end.id);
             atlas.insert(end);
             atlas.rail.corridor.extend(corridor);
             atlas.rail.lines.insert(id, line);

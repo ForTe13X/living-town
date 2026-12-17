@@ -1988,8 +1988,8 @@ impl Sandbox {
             .map(supply_items)
     }
 
-    pub(crate) fn deposit_stock(
-        &mut self,
+    fn accepts_deposit(
+        &self,
         building: Point,
         at: StoreyPosition,
         stand: StoreyPosition,
@@ -2009,6 +2009,19 @@ impl Sandbox {
                 .stock_from(building, at, stand)
                 .is_some_and(|bin| bin.can_hold_one(item))
         {
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn deposit_stock(
+        &mut self,
+        building: Point,
+        at: StoreyPosition,
+        stand: StoreyPosition,
+        item: ItemKind,
+    ) -> bool {
+        if !self.accepts_deposit(building, at, stand, item) {
             return false;
         }
         self.stock.change((building, at), item, 1);
@@ -2063,33 +2076,43 @@ impl Sandbox {
         true
     }
 
-    pub fn put_item(&mut self, at: StoreyPosition, item: ItemKind) -> bool {
-        if !self.activity.is_free() {
-            return false;
+    fn return_target(
+        &self,
+        at: StoreyPosition,
+        item: ItemKind,
+    ) -> Option<(Point, Option<StockCopy>)> {
+        if !self.activity.is_free() || !self.stock.pocket.contains_key(&item) {
+            return None;
         }
-        let Some(building) = self.fixture_owner(at) else {
-            return false;
-        };
+        let building = self.fixture_owner(at)?;
         let stand = StoreyPosition {
             point: self.player(),
             level: self.player_level(),
         };
         let copy = if item.individually_tracked() {
-            let Some(id) = self
-                .carried_item_copies(item)
-                .into_iter()
-                .min_by_key(|id| (id.building != building || id.at != at, *id))
-            else {
-                return false;
-            };
-            Some(id)
+            Some(
+                self.carried_item_copies(item)
+                    .into_iter()
+                    .min_by_key(|id| (id.building != building || id.at != at, *id))?,
+            )
         } else {
             None
         };
-        if !self.stock.pocket.contains_key(&item) || !self.deposit_stock(building, at, stand, item)
-        {
+        self.accepts_deposit(building, at, stand, item)
+            .then_some((building, copy))
+    }
+
+    /// Recheck the exact fixture, access side, capacity, assortment and
+    /// carried copy both when drawing a control and when acting on it.
+    pub fn can_put_item(&self, at: StoreyPosition, item: ItemKind) -> bool {
+        self.return_target(at, item).is_some()
+    }
+
+    pub fn put_item(&mut self, at: StoreyPosition, item: ItemKind) -> bool {
+        let Some((building, copy)) = self.return_target(at, item) else {
             return false;
-        }
+        };
+        self.stock.change((building, at), item, 1);
         if let Some(id) = copy {
             self.move_copy(id, Custody::Fixture { building, at });
         }

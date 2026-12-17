@@ -171,7 +171,9 @@ impl DistantLodState {
         key: DistantCellKey,
         task: Task<BuiltDistantCell>,
     ) -> bool {
-        if self.inflight.len() >= MAX_INFLIGHT_LOD_TASKS || self.inflight.contains_key(&key) {
+        if self.inflight.len() >= crate::streaming::worker_queue_limit(MAX_INFLIGHT_LOD_TASKS)
+            || self.inflight.contains_key(&key)
+        {
             return false;
         }
         self.desired.insert((key.ring, key.cell), key.border_mask);
@@ -1793,9 +1795,10 @@ pub(crate) fn sync_distant_lod(
         }
     }
 
-    let pool = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+    let pool = AsyncComputeTaskPool::get_or_init(crate::streaming::fallback_async_pool);
     for (ring, cell, border_mask) in missing {
-        if lod_state.inflight.len() >= MAX_INFLIGHT_LOD_TASKS {
+        if lod_state.inflight.len() >= crate::streaming::worker_queue_limit(MAX_INFLIGHT_LOD_TASKS)
+        {
             break;
         }
         let key = DistantCellKey {
@@ -1953,7 +1956,7 @@ mod tests {
 
     #[test]
     fn distant_lod_bounds_inflight_tasks_and_drops_stale_epoch_results() {
-        let pool = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let pool = AsyncComputeTaskPool::get_or_init(crate::streaming::fallback_async_pool);
         let mut state = DistantLodState::default();
         for x in 0..12 {
             let key = DistantCellKey {
@@ -1976,9 +1979,15 @@ mod tests {
                     }
                 }),
             );
-            assert_eq!(accepted, x < MAX_INFLIGHT_LOD_TASKS as i32);
+            assert_eq!(
+                accepted,
+                x < crate::streaming::worker_queue_limit(MAX_INFLIGHT_LOD_TASKS) as i32
+            );
         }
-        assert_eq!(state.inflight_len(), MAX_INFLIGHT_LOD_TASKS);
+        assert_eq!(
+            state.inflight_len(),
+            crate::streaming::worker_queue_limit(MAX_INFLIGHT_LOD_TASKS)
+        );
 
         // Stale epoch cancellation
         let mut app = App::new();

@@ -216,6 +216,8 @@ pub(crate) use work_block::loading::sync as sync_works_loading;
 pub(crate) use worldgen::regional::ShopGoods;
 
 pub(crate) const FLOOR: f32 = 0.045;
+/// Top of the indoor floor finish, relative to the building pad.
+pub(crate) const FINISHED_FLOOR: f32 = FLOOR + room_floors::FINISH_HEIGHT;
 pub(crate) const PAVEMENT_HEIGHT: f32 = 0.065;
 const BRIDGE_DECK: f32 = 0.15;
 pub(in crate::assembly_view) const SIDES: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
@@ -747,7 +749,8 @@ pub(crate) fn install_room_view(app: &mut App) {
             surfaces::sync_facade_glass_lighting,
             curtains::update,
             upper_windows::update,
-            inhabited::sync,
+            // A restore can change identities, poses and stock in this frame.
+            inhabited::sync.before(crate::character_cast::CharacterCastPostSet),
             dressing::update,
         )
             .before(bevy::transform::TransformSystems::Propagate)

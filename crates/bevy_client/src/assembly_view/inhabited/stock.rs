@@ -10,7 +10,11 @@ const WOOD: [u8; 3] = [142, 99, 58];
 const EDGE: [u8; 3] = [200, 163, 111];
 const STEEL: [u8; 3] = [66, 78, 77];
 const PAPER: [u8; 3] = [239, 219, 171];
-pub(in crate::assembly_view) const SHELF_DECKS: [f32; 2] = [0.38, 0.86];
+#[path = "stock/shelf_layout.rs"]
+mod shelf_layout;
+pub(in crate::assembly_view) use shelf_layout::SHELF_DECKS;
+pub(super) use shelf_layout::current_grip;
+use shelf_layout::{RetailFacings, Tray, ordinary_shelf, stock_pocket};
 
 /// The same support selection supplies both the permanent furniture and the
 /// positions of removable goods. A kit model owns its declared bounding box.
@@ -261,37 +265,7 @@ fn carrier(mesh: &mut Batch, at: ModelPlacement, room: RoomKind, style: &Style) 
     }
 }
 
-#[derive(Clone, Copy)]
-struct Tray {
-    top: Vec3,
-    width: f32,
-    depth: f32,
-}
-
 impl Tray {
-    const fn deck(y: f32, z: f32, width: f32, depth: f32) -> Self {
-        Self {
-            top: Vec3::new(0., y, z),
-            width,
-            depth,
-        }
-    }
-
-    fn pocket(self, index: usize, count: usize) -> (Vec3, Vec2) {
-        let usable_w = self.width - 0.06f32.min(self.width * 0.2);
-        let usable_d = self.depth - 0.055f32.min(self.depth * 0.2);
-        let cols = ((count as f32 * usable_w / usable_d).sqrt().ceil() as usize).clamp(1, count);
-        let rows = count.div_ceil(cols);
-        let pitch_x = usable_w / cols as f32;
-        let pitch_z = usable_d / rows as f32;
-        let x = ((index % cols) as f32 + 0.5) * pitch_x - usable_w * 0.5;
-        let z = ((index / cols) as f32 + 0.5) * pitch_z - usable_d * 0.5;
-        (
-            self.top + Vec3::new(x, 0.001, z),
-            Vec2::new(pitch_x, pitch_z),
-        )
-    }
-
     fn draw(self, mesh: &mut Batch, label: bool) {
         let p = self.top;
         let (w, d) = (self.width, self.depth);
@@ -400,12 +374,6 @@ fn shop_display_trays(kind: worldgen::regional::ShopDisplayKind) -> &'static [Tr
     }
 }
 
-fn stock_pocket(trays: &[Tray], ordinal: usize, count: usize) -> (Vec3, Vec2) {
-    let tier = ordinal % trays.len();
-    let on_tier = (count + trays.len() - 1 - tier) / trays.len();
-    trays[tier].pocket(ordinal / trays.len(), on_tier)
-}
-
 fn bedroom_storage_trays(hanging: bool) -> [Tray; 2] {
     let (center, width) = if hanging {
         (-0.218, 0.350)
@@ -427,11 +395,75 @@ pub(in crate::assembly_view) fn bedroom_storage_grip(
     item_grip(&bedroom_storage_trays(hanging), contents, item)
 }
 
+// A produce table has a front row for rolls and a back row for loose
+// goods. Reflowing both when a roll leaves moves jars through the
+// customer's hand. Keep rows independent, even when one is empty.
+struct ProduceRows {
+    rows: [Tray; 2],
+    counts: [usize; 2],
+    taken: [usize; 2],
+}
+
+impl ProduceRows {
+    fn new(kind: worldgen::regional::ShopDisplayKind, contents: &[ItemStack]) -> Option<Self> {
+        use worldgen::regional::ShopDisplayKind;
+        let decks = shop_display_trays(kind);
+        let rows = match kind {
+            ShopDisplayKind::MarketStall => {
+                let mut half = decks[0];
+                half.depth *= 0.5;
+                [-1., 1.].map(|side| Tray {
+                    top: half.top + Vec3::Z * (side * half.depth * 0.5),
+                    ..half
+                })
+            }
+            ShopDisplayKind::ProduceIsland => [decks[0], decks[1]],
+            _ => return None,
+        };
+        let mut counts = [0; 2];
+        for stack in contents {
+            counts[usize::from(stack.item != ItemKind::Bread)] += usize::from(stack.quantity);
+        }
+        // Three normal rolls fit abreast. The empty place stays visible
+        // after a sale. More stock still gets a pocket for every unit.
+        counts[0] = counts[0].max(3);
+        Some(Self {
+            rows,
+            counts,
+            taken: [0; 2],
+        })
+    }
+
+    fn advance(&mut self, item: ItemKind, units: usize) -> (Vec3, Vec2, usize) {
+        let row = usize::from(item != ItemKind::Bread);
+        debug_assert!(units > 0);
+        self.taken[row] += units;
+        let slot = self.taken[row] - 1;
+        let (p, pitch) = stock_pocket(&self.rows[row..=row], slot, self.counts[row]);
+        (p, pitch, slot)
+    }
+}
+
 pub(in crate::assembly_view) fn shop_display_grip(
     kind: worldgen::regional::ShopDisplayKind,
     contents: &[ItemStack],
     item: ItemKind,
 ) -> Option<Vec3> {
+    if let Some(mut rows) = ProduceRows::new(kind, contents) {
+        for stack in contents {
+            if stack.quantity > 0 {
+                let (pos, pitch, _) = rows.advance(stack.item, usize::from(stack.quantity));
+                if stack.item == item {
+                    return Some(if item == ItemKind::Bread {
+                        crate::shop_bread::on_tray(pos, pitch).translation
+                    } else {
+                        pos + Vec3::Y * 0.05
+                    });
+                }
+            }
+        }
+        return None;
+    }
     item_grip(shop_display_trays(kind), contents, item)
 }
 
@@ -488,11 +520,36 @@ pub(in crate::assembly_view) fn display_with_tray(
     rack: Option<ReserveRack>,
     fitted_tray: Option<FittedTop>,
 ) -> (Batch, Batch, Vec3) {
+    display_with_contact(
+        bin,
+        kit,
+        appliance_height,
+        crate_stack,
+        grocery,
+        rack,
+        fitted_tray,
+        None,
+    )
+    .0
+}
+
+/// Return the pre-sale loaf grip alongside the exact shelf mesh that supplied it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn display_with_contact(
+    bin: &StockContainer,
+    kit: &Kit,
+    appliance_height: Option<f32>,
+    crate_stack: bool,
+    grocery: bool,
+    rack: Option<ReserveRack>,
+    fitted_tray: Option<FittedTop>,
+    mut instances: Option<&mut Vec<Transform>>,
+) -> ((Batch, Batch, Vec3), Option<Transform>) {
     if matches!(fitted_tray, Some(FittedTop::HomeBookcase)) {
-        return home_bookcase(bin);
+        return (home_bookcase(bin), None);
     }
     if matches!(fitted_tray, Some(FittedTop::Records)) {
-        return bank_records(bin);
+        return (bank_records(bin), None);
     }
     let rack = if matches!(fitted_tray, Some(FittedTop::MedicalShelves)) {
         Some(ReserveRack::Medical)
@@ -567,9 +624,7 @@ pub(in crate::assembly_view) fn display_with_tray(
         trays.push(tray(ch + 0.027, 0., cw * 0.94, cd * 0.94));
     } else if matches!(surface, Surface::Shelf | Surface::Top) {
         if role == Role::Shelf {
-            for y in SHELF_DECKS {
-                trays.push(tray(h * y + 0.028, 0., w * 0.89, d * 0.93));
-            }
+            trays.extend(ordinary_shelf([w, h, d]));
         } else if grocery && role == Role::Counter && bin.room == RoomKind::Retail {
             let mut right = tray(h + 0.028, 0., w * 0.52, d * 0.86);
             right.top.x = w * 0.20;
@@ -627,6 +682,19 @@ pub(in crate::assembly_view) fn display_with_tray(
     }
     let count: usize = bin.stacks.iter().map(|s| usize::from(s.quantity)).sum();
     let mut ordinal = 0;
+    let mut contact = None;
+    let mut produce = match fitted_tray {
+        Some(FittedTop::ShopDisplay(kind)) => ProduceRows::new(kind, &bin.stacks),
+        _ => None,
+    };
+    // Keep specialized displays and their existing grip solvers paired.
+    let mut retail = (bin.room == RoomKind::Retail
+        && role == Role::Shelf
+        && surface == Surface::Shelf
+        && fitted_tray.is_none()
+        && !crate_stack
+        && rack.is_none())
+    .then(|| RetailFacings::new(&trays, count, bin.display_capacity));
     let steel_cradle = matches!(
         fitted_tray,
         Some(FittedTop::IndustrialRack(
@@ -668,7 +736,17 @@ pub(in crate::assembly_view) fn display_with_tray(
                 ordinal += 1;
                 continue;
             }
-            let (p, pitch) = stock_pocket(&trays, ordinal, count);
+            let (p, pitch, slot) = if let Some(rows) = produce.as_mut() {
+                rows.advance(stack.item, 1)
+            } else {
+                let (slot, slots) = if let Some(layout) = retail.as_mut() {
+                    layout.next(stack.item == ItemKind::Bread)
+                } else {
+                    (ordinal, count)
+                };
+                let (p, pitch) = stock_pocket(&trays, slot, slots);
+                (p, pitch, slot)
+            };
             // Long tools can use their share of the full shelf width. Keep each
             // stock unit inside its own pocket even on crowded or narrow trays.
             let (width, depth, max_scale) = match stack.item {
@@ -694,6 +772,20 @@ pub(in crate::assembly_view) fn display_with_tray(
             let footprint = (pitch.x * 0.95 / width)
                 .min(pitch.y * 0.95 / depth)
                 .min(max_scale);
+            if bin.room == RoomKind::Retail && stack.item == ItemKind::Bread {
+                // All decks, including the fitted sales shelf, report their
+                // actual final unit. The old batching path remains for previews.
+                if let Some(rolls) = instances.as_deref_mut() {
+                    let pose = crate::shop_bread::on_tray(p, pitch);
+                    rolls.push(pose);
+                    contact = Some(pose);
+                    ordinal += 1;
+                    continue;
+                }
+                contact = Some(Transform::from_translation(shelf_layout::bread_grip(
+                    p, footprint,
+                )));
+            }
             if let Some(rack) = rack
                 && stack.item == ItemKind::Cloth
             {
@@ -730,14 +822,17 @@ pub(in crate::assembly_view) fn display_with_tray(
                     stack.item,
                     p,
                     footprint,
-                    ordinal,
+                    slot,
                 );
             }
             ordinal += 1;
         }
     }
     let upper = trays.last().expect("every stock container has a tray");
-    (mesh, fabric, upper.top + Vec3::Z * (upper.depth * 0.5))
+    (
+        (mesh, fabric, upper.top + Vec3::Z * (upper.depth * 0.5)),
+        contact,
+    )
 }
 
 /// Each real volume owns a stable place on one of the four shelves of the music case.
@@ -1380,8 +1475,8 @@ pub(in crate::assembly_view) fn item(
                 );
             }
         }
-        FruitMash | Preserves => {
-            let jar = item == Preserves;
+        Preserves => preserves(mesh, ordinal),
+        FruitMash => {
             shape(
                 mesh,
                 [0.; 3],
@@ -1391,14 +1486,9 @@ pub(in crate::assembly_view) fn item(
                     [0.43, 0.29, 0.27],
                     [0.49, 0.24, 0.23],
                 ],
-                if jar { [165, 63, 33] } else { [184, 121, 58] },
+                [184, 121, 58],
             );
-            block(
-                mesh,
-                [0., 0.51, 0.],
-                [0.48, 0.06, 0.46],
-                if jar { [203, 166, 90] } else { [175, 178, 168] },
-            );
+            block(mesh, [0., 0.51, 0.], [0.48, 0.06, 0.46], [175, 178, 168]);
             block(
                 mesh,
                 [0., 0.25, -0.26],
@@ -2051,6 +2141,104 @@ pub(in crate::assembly_view) fn item(
     }
 }
 
+// Pressed glass shoulder, rolled metal lid and a two-sided paper band.
+// Keep the entire unit in the old stock pocket, including the label.
+fn preserves(mesh: &mut Batch, ordinal: usize) {
+    use std::f32::consts::{PI, TAU};
+    const SIDES: usize = 16;
+    const JAM: [u8; 3] = [147, 39, 29];
+    const BERRY: [u8; 3] = [99, 24, 28];
+    const INK: [u8; 3] = [82, 44, 37];
+    const GOLD: [u8; 3] = [188, 123, 57];
+    const CREAM: [u8; 3] = [240, 215, 165];
+    // Height and radius in modelling units. Close pairs form a crimp
+    // or a printed edge without an overlapping label or square cap.
+    let rows = [
+        (0., 0.205, BERRY),
+        (0.019, 0.245, [109, 53, 29]),
+        (0.049, 0.26, BERRY),
+        (0.116, 0.26, JAM),
+        (0.124, 0.262, INK),
+        (0.129, 0.262, CREAM),
+        (0.145, 0.262, CREAM),
+        (0.152, 0.262, GOLD),
+        (0.159, 0.262, CREAM),
+        (0.322, 0.262, CREAM),
+        (0.328, 0.262, GOLD),
+        (0.334, 0.262, CREAM),
+        (0.35, 0.262, CREAM),
+        (0.355, 0.26, JAM),
+        (0.402, 0.26, [171, 55, 30]),
+        (0.431, 0.249, [162, 61, 30]),
+        (0.46, 0.219, BERRY),
+        (0.477, 0.219, INK),
+        (0.482, 0.24, [126, 80, 38]),
+        (0.495, 0.24, GOLD),
+        (0.504, 0.234, [211, 165, 92]),
+        (0.53, 0.234, [151, 93, 50]),
+        (0.54, 0.221, [224, 181, 105]),
+        (0.54, 0.198, GOLD),
+        (0.533, 0.19, [157, 99, 48]),
+    ];
+    let turn = 0.11 * ((ordinal % 3) as f32 - 1.);
+    let radial: [Vec3; SIDES] = std::array::from_fn(|i| {
+        let (s, c) = (turn + TAU * i as f32 / SIDES as f32).sin_cos();
+        Vec3::new(s, 0., c)
+    });
+    let base = mesh.positions.len() as u32;
+    for (i, &(y, r, tint)) in rows.iter().enumerate() {
+        let (y0, r0, _) = rows[i.saturating_sub(1)];
+        let (y1, r1, _) = rows[(i + 1).min(rows.len() - 1)];
+        for (col, dir) in radial.iter().enumerate() {
+            mesh.positions.push((*dir * r + Vec3::Y * y).to_array());
+            mesh.normals.push(
+                (*dir * (y1 - y0) + Vec3::Y * (r0 - r1))
+                    .normalize_or(Vec3::Y)
+                    .to_array(),
+            );
+            let flute = if (20..=21).contains(&i) && col % 2 == 1 {
+                0.77
+            } else {
+                1.
+            };
+            let mut rgba = ink(tint);
+            for v in &mut rgba[..3] {
+                *v *= flute;
+            }
+            mesh.colors.push(rgba);
+            if i + 1 < rows.len() {
+                let row = base + (i * SIDES) as u32;
+                let a = row + col as u32;
+                let b = row + ((col + 1) % SIDES) as u32;
+                let n = SIDES as u32;
+                mesh.indices.extend([a, b, b + n, a, b + n, a + n]);
+            }
+        }
+    }
+    let cap = |d: Vec3| (d * 0.19 + Vec3::Y * 0.533, ink([201, 145, 75]));
+    mesh.triangle_fan_colors(&radial.map(cap), Vec3::Y);
+    let mut bottom = radial.map(|d| (d * 0.205, ink(BERRY)));
+    bottom.reverse();
+    mesh.triangle_fan_colors(&bottom, Vec3::NEG_Y);
+    // Tiny fruit and leaf, readable from both aisles. Keep each ink
+    // shape against the band as its surface turns away from the viewer.
+    for theta in [turn, turn + PI] {
+        let (s, c) = theta.sin_cos();
+        let normal = Vec3::new(s, 0., c);
+        let mut stamp = |x: f32, y: f32, w: f32, h: f32, tilt: f32, z: f32, dye| {
+            let outline: [_; 12] = std::array::from_fn(|i| {
+                let (v, u) = (TAU * i as f32 / 12.).sin_cos();
+                let (a, b) = (theta + (x + w * u) / 0.262).sin_cos();
+                (Vec3::new(a * z, y + h * v + tilt * u, b * z), ink(dye))
+            });
+            mesh.triangle_fan_colors(&outline, normal);
+        };
+        stamp(0., 0.223, 0.055, 0.049, 0., 0.270, JAM);
+        stamp(0.026, 0.282, 0.032, 0.012, 0.014, 0.270, [58, 92, 68]);
+        stamp(-0.022, 0.235, 0.010, 0.015, -0.006, 0.272, CREAM);
+    }
+}
+
 fn basketball(mesh: &mut Batch, ordinal: usize) {
     const RADIUS: f32 = 0.118;
     use std::f32::consts::{PI, TAU};
@@ -2236,6 +2424,107 @@ mod tests {
     }
 
     #[test]
+    fn shop_projection_a_sale_leaves_the_jars_where_they_were() {
+        use ItemKind::{Bread, Preserves};
+        use worldgen::regional::ShopDisplayKind;
+        let kit = Kit::default();
+        for kind in [ShopDisplayKind::MarketStall, ShopDisplayKind::ProduceIsland] {
+            let mut reference = None;
+            let mut seen = Vec::new();
+            for bread in [3, 2, 1, 0, 1, 2, 3] {
+                let mut stacks = vec![ItemStack {
+                    item: Preserves,
+                    quantity: 2,
+                }];
+                if bread > 0 {
+                    let index = if bread == 1 { 1 } else { 0 };
+                    stacks.insert(
+                        index,
+                        ItemStack {
+                            item: Bread,
+                            quantity: bread,
+                        },
+                    );
+                }
+                let bin = StockContainer {
+                    at: StoreyPosition {
+                        point: Point::new(-4, 5),
+                        level: 0,
+                    },
+                    room: RoomKind::Retail,
+                    role: PropRole::Table,
+                    facing: 3,
+                    wall_mounted: false,
+                    display_capacity: Some(14),
+                    weight_limit: None,
+                    stacks,
+                };
+                let mut units = Vec::new();
+                let ((other, _, _), last) = display_with_contact(
+                    &bin,
+                    &kit,
+                    None,
+                    false,
+                    false,
+                    None,
+                    Some(FittedTop::ShopDisplay(kind)),
+                    Some(&mut units),
+                );
+                assert_eq!(units.len(), usize::from(bread));
+                assert_eq!(last, units.last().copied());
+                assert_eq!(
+                    last.map(|pose| pose.translation),
+                    shop_display_grip(kind, &bin.stacks, Bread)
+                );
+                assert!(other.positions.len() >= 960);
+                let kept = (
+                    other.positions,
+                    other.colors,
+                    shop_display_grip(kind, &bin.stacks, Preserves).unwrap(),
+                );
+                assert_eq!(&kept, reference.get_or_insert_with(|| kept.clone()));
+                if seen.is_empty() {
+                    seen = units.clone();
+                }
+                assert_eq!(&seen[..units.len()], &units);
+                for roll in &units {
+                    assert!(roll.scale.x > 0.62);
+                    let back = roll.translation.z + 0.086 * roll.scale.z;
+                    assert!(kept.0.iter().all(|p| p[2] > back));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn shop_projection_jam_lid_and_label_share_the_unit_and_fit_the_pocket() {
+        for i in 0..3 {
+            let mut jar = Batch::default();
+            preserves(&mut jar, i);
+            assert!(jar.positions.len() <= 520);
+            assert_eq!(jar.positions.len(), jar.normals.len());
+            assert_eq!(jar.positions.len(), jar.colors.len());
+            for [x, y, z] in &jar.positions {
+                assert!(x.hypot(*z) < 0.274 && (0.0..=0.541).contains(y));
+            }
+            for ids in jar.indices.chunks_exact(3) {
+                let [a, b, c] =
+                    std::array::from_fn(|k| Vec3::from_array(jar.positions[ids[k] as usize]));
+                let n = (b - a).cross(c - a);
+                let authored: Vec3 = ids
+                    .iter()
+                    .map(|&k| Vec3::from_array(jar.normals[k as usize]))
+                    .sum();
+                assert!(
+                    n.dot(authored) > 1e-8,
+                    "jar {:?} has inverted or collapsed face {ids:?}",
+                    i
+                );
+            }
+        }
+    }
+
+    #[test]
     fn each_stock_unit_disappears_but_the_empty_tray_and_sign_stay() {
         use ItemKind::*;
         let kit = Kit::default();
@@ -2255,6 +2544,7 @@ mod tests {
         let (empty, _, rail) = display_with_tray(&bin, &kit, None, false, true, None, None);
         for item in [
             Bread,
+            Preserves,
             Apple,
             Beans,
             Tea,
@@ -2319,6 +2609,53 @@ mod tests {
         assert_eq!(depleted.positions, empty.positions);
         assert!(fabric.positions.is_empty());
         assert_eq!(sign, rail);
+    }
+
+    #[test]
+    fn fitted_sales_shelf_reports_the_removable_instance_without_a_second_loaf() {
+        let kit = Kit::default();
+        let mut bin = StockContainer {
+            at: StoreyPosition {
+                point: Point::new(9, 6),
+                level: 0,
+            },
+            room: RoomKind::Retail,
+            role: PropRole::Shelf,
+            facing: 3,
+            wall_mounted: false,
+            display_capacity: None,
+            weight_limit: None,
+            stacks: vec![ItemStack {
+                item: ItemKind::Bread,
+                quantity: 2,
+            }],
+        };
+        let mut first = None;
+        for count in (0..=2).rev() {
+            bin.stacks[0].quantity = count;
+            let mut rolls = Vec::new();
+            let ((other, _, _), grip) = display_with_contact(
+                &bin,
+                &kit,
+                None,
+                false,
+                false,
+                None,
+                Some(FittedTop::RetailSalesShelf),
+                Some(&mut rolls),
+            );
+            assert_eq!(rolls.len(), usize::from(count));
+            assert!(other.positions.is_empty());
+            assert_eq!(grip, rolls.last().copied());
+            if count == 2 {
+                first = Some(rolls[0]);
+                assert!(rolls[1].translation.y > rolls[0].translation.y);
+            } else if count == 1 {
+                assert_eq!(grip, first);
+            } else {
+                assert!(grip.is_none());
+            }
+        }
     }
 
     #[test]

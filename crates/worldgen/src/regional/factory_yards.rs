@@ -63,28 +63,35 @@ impl FactoryYardAtlas {
         }
         protected.extend(freight.iter().copied());
 
-        let mut atlas = Self::default();
-        for &site in world
+        use rayon::prelude::*;
+        let factories: Vec<IndustrialSite> = world
             .industrial_sites()
             .iter()
+            .copied()
             .filter(|site| site.factory.is_some())
-        {
-            let elevation = |point| {
-                let tile = world.tile(point);
-                if !tile.walkable() && point != site.id && point != site.loading_door
-                    || world.parking_pavement_at(point)
-                    || world.ground_detail_blocks_at(point)
-                    || (site.tile(point) == Some(IndustryTile::Yard)
-                        && (tile.terrain != Terrain::Pavement || tile.feature.is_some()))
-                {
-                    return None;
-                }
-                let land = world.atlas().sample(point)?;
-                (!land.water).then_some(land.elevation_m)
-            };
-            if let Some(plan) = fit_yard(site, elevation, &protected, &freight) {
-                atlas.insert(plan);
-            }
+            .collect();
+        let plans: Vec<Option<FactoryYard>> = factories
+            .into_par_iter()
+            .map(|site| {
+                let elevation = |point| {
+                    let tile = world.tile(point);
+                    if !tile.walkable() && point != site.id && point != site.loading_door
+                        || world.parking_pavement_at(point)
+                        || world.ground_detail_blocks_at(point)
+                        || (site.tile(point) == Some(IndustryTile::Yard)
+                            && (tile.terrain != Terrain::Pavement || tile.feature.is_some()))
+                    {
+                        return None;
+                    }
+                    let land = world.atlas().sample(point)?;
+                    (!land.water).then_some(land.elevation_m)
+                };
+                fit_yard(site, elevation, &protected, &freight)
+            })
+            .collect();
+        let mut atlas = Self::default();
+        for plan in plans.into_iter().flatten() {
+            atlas.insert(plan);
         }
         atlas
     }

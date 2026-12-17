@@ -10,7 +10,7 @@ use crate::{
 
 const NONE: usize = usize::MAX;
 const MAX_HOUSE_PLANS: usize = 512;
-const MAX_CACHED_BLOCKS: usize = 4_096;
+const MAX_CACHED_BLOCKS: usize = 16_384;
 
 struct LruNode<K, V> {
     key: K,
@@ -65,6 +65,13 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
             self.tail = idx;
         }
         self.head = idx;
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.nodes.clear();
+        self.head = NONE;
+        self.tail = NONE;
     }
 
     pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
@@ -264,6 +271,12 @@ impl<T: Clone> BlockCache<T> {
         }
         cache.insert(key, fit.clone());
         fit
+    }
+
+    pub(super) fn clear(&self) {
+        for shard in &self.shards {
+            shard.lock().clear();
+        }
     }
 }
 

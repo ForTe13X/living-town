@@ -16,6 +16,8 @@ pub(super) struct ChunkGeometry {
     pub(super) pcg_v2: bool,
     pub(super) geology_v3: bool,
     pub(super) cellar_grade: cellar::GradeGeometry,
+    // One lookup per floor cell. Exclude streets and gaps in irregular pads.
+    floor_heights: rustc_hash::FxHashMap<Point, f32>,
     pub(super) foundation: Batch,
     pub(super) decor: Batch,
     pub(super) lamp_bulbs: Batch,
@@ -267,8 +269,10 @@ pub(crate) fn build_chunk_cpu(
         && pcg_v2
     {
         for pad in region.parcel_pads_in_chunk(coord) {
-            pad_heights.insert(pad.building_id, pad.pad_cm as f32 * 0.01);
+            let pad_y = pad.pad_cm as f32 * 0.01;
+            pad_heights.insert(pad.building_id, pad_y);
             if let Some(plan) = plans.iter().find(|p| p.id == pad.building_id) {
+                geom.record_floor(plan, coord, pad_y);
                 cellar::draw_parcel_foundation(
                     &mut geom.foundation,
                     region,
@@ -754,6 +758,8 @@ pub(crate) fn build_chunk_cpu(
         }
     }
 
+    // The render-thread handoff needs the completed geometry only.
+    geom.floor_heights = Default::default();
     let mut pieces = Vec::new();
     let mut direct_plans = Vec::new();
     for plan in plans {
@@ -1405,6 +1411,16 @@ pub(crate) fn commit_built_chunk(
 }
 
 impl ChunkGeometry {
+    fn record_floor(&mut self, plan: &BuildingPlan, coord: ChunkCoord, height: f32) {
+        self.floor_heights.extend(
+            plan.tiles
+                .iter()
+                .copied()
+                .filter(|p| p.chunk() == coord)
+                .map(|p| (p, height)),
+        );
+    }
+
     pub(super) fn tile(
         &mut self,
         world: &Sandbox,
@@ -1510,6 +1526,20 @@ impl ChunkGeometry {
             grade.horizontal(center, Vec2::ONE, surface);
             if detail == Some(Lod::Near) {
                 floor_detail(grade, center, style, sample);
+            }
+            return;
+        }
+        // The shell and the finish are level on the parcel pad. Grading
+        // this backing at its corners samples the neighbouring hillside and
+        // can lift it through the finish. The existing foundation batch is
+        // already in pad space. Cellar cutaways above retain priority.
+        if terrain == Terrain::Floor
+            && let Some(&pad) = self.floor_heights.get(&point)
+        {
+            let at = center + Vec3::Y * pad;
+            self.foundation.horizontal(at, Vec2::ONE, surface);
+            if detail == Some(Lod::Near) {
+                floor_detail(&mut self.foundation, at, style, sample);
             }
             return;
         }
@@ -3588,6 +3618,75 @@ fn floor_detail(batch: &mut Batch, center: Vec3, style: &Style, sample: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shop_projection_raised_corner_and_fitted_table_share_the_actual_shop() {
+        use worldgen::furnishing::dressing::{DressingKind, room_dressings};
+        use worldgen::regional::{PCG_V2_REGION_GENERATOR_VERSION, RegionalWorld};
+        let seed = 42;
+        let version = PCG_V2_REGION_GENERATOR_VERSION;
+        let region = RegionalWorld::with_version(seed, version).unwrap();
+        let stand = Point::new(63107, -212307);
+        let counter = Point::new(stand.x - 1, stand.y);
+        let coord = stand.chunk();
+        let plan = region
+            .buildings_in_chunk(coord)
+            .into_iter()
+            .find(|p| p.tiles.contains(&counter))
+            .expect("fitted shop");
+        let pad = region
+            .parcel_pads_in_chunk(coord)
+            .into_iter()
+            .find(|p| p.building_id == plan.id)
+            .unwrap();
+        let floor = plan.resolved_storeys.as_ref().unwrap().floor(0).unwrap();
+        let base = room_dressings(seed, version, &plan, floor);
+        assert!(
+            base.iter()
+                .any(|m| m.anchor == counter && m.kind == DressingKind::Bonsai)
+        );
+        let relief = region.terrain_surface(coord).unwrap();
+        let world = Sandbox::from_region_at(region, stand).unwrap();
+        let index = dressing::Index::default();
+        let display = dressing::Binding::with_index(&index, true, &world, &plan).unwrap();
+        assert!(
+            display
+                .marks()
+                .iter()
+                .all(|m| m.anchor != counter || m.kind != DressingKind::Bonsai)
+        );
+        for m in base.iter().filter(|m| m.kind == DressingKind::Painting) {
+            assert!(display.marks().contains(m));
+        }
+        let mut geo = ChunkGeometry::default();
+        geo.record_floor(&plan, coord, pad.pad_cm as f32 * 0.01);
+        let kit = Kit::default();
+        let expected = pad.pad_cm as f32 * 0.01 + FLOOR;
+        let mut raised = 0;
+        for &p in plan.tiles.iter().filter(|p| p.chunk() == coord) {
+            let tile = world.tile(p);
+            if tile.terrain != Terrain::Floor {
+                continue;
+            }
+            let start = geo.foundation.positions.len();
+            geo.tile(&world, p, tile, None, Some(Lod::Near), &kit);
+            let slab = &geo.foundation.positions[start..];
+            assert!(slab.len() >= 4);
+            for &[x, y, z] in slab {
+                if terrain_surface_y(&relief, x, z) + FLOOR > expected + 0.20 {
+                    raised += 1;
+                }
+                assert!((expected - 0.00001..=expected + 0.0031).contains(&y));
+            }
+        }
+        assert!(raised != 0, "this site must expose a raised perimeter");
+        assert!(geo.ground.positions.is_empty() && geo.decor.positions.is_empty());
+        assert!(
+            geo.floor_heights
+                .keys()
+                .all(|p| p.chunk() == coord && plan.tiles.contains(p))
+        );
+    }
 
     #[test]
     fn loam_ridges_fit_the_tile_and_end_below_the_continuous_crest() {

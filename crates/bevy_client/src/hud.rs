@@ -1,16 +1,18 @@
-//! HUD panels, visibility toggle (`F8`), and live status readout.
+//! HUD panels, visibility toggle (`F2`), and live status readout.
 #![warn(clippy::unwrap_used)]
 
+pub(crate) mod guide;
 #[path = "hud/interact.rs"]
 pub mod interact;
+pub(crate) mod print;
 
 use bevy::prelude::*;
 
 use crate::{
-    ACCENT, ActiveKit, Expedition, INK, MUTED, PANEL, PANEL_BORDER, PANEL_SHADOW, SimSet, airport,
-    airport_coach, airport_link, airport_passenger_hall, assembly_view, bank_service, construction,
-    corrugated, gameplay, ground, home_activity, hotel_reception, houseplants, laundry,
-    library_print, manhattan, native_movie, oilseed, postal, pottery, preserves_market, rail,
+    ActiveKit, Expedition, PANEL_BORDER, PANEL_SHADOW, SimSet, airport, airport_coach,
+    airport_link, airport_passenger_hall, assembly_view, bank_service, construction, corrugated,
+    gameplay, ground, home_activity, hotel_reception, houseplants, laundry, library_print,
+    manhattan, native_movie, oilseed, postal, pottery, preserves_market, rail,
     regional_exploration, subway, subway_transfer, target, television, transit,
 };
 
@@ -48,21 +50,41 @@ pub struct HudPlugin {
 
 impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
-        app.insert_resource(HudVisibility(if self.hidden {
-            Visibility::Hidden
-        } else {
-            Visibility::Inherited
-        }))
-        .init_resource::<TourHudOverride>()
-        .add_systems(Startup, setup_hud.run_if(resource_exists::<Expedition>))
-        .add_systems(
-            Update,
-            (toggle_hud, update_hud)
-                .chain()
-                .in_set(SimSet::Hud)
-                .run_if(native_movie::fixed::gameplay_step),
+        app.init_resource::<print::Print>()
+            .insert_resource(HudVisibility(if self.hidden {
+                Visibility::Hidden
+            } else {
+                Visibility::Inherited
+            }))
+            .init_resource::<TourHudOverride>()
+            .add_systems(Startup, setup_hud.run_if(resource_exists::<Expedition>))
+            .add_systems(
+                Update,
+                (toggle_hud, update_hud)
+                    .chain()
+                    .in_set(SimSet::Hud)
+                    .run_if(native_movie::fixed::gameplay_step),
+            )
+            .add_systems(
+                Update,
+                (guide::update, crate::shop_encounter::sync_caption)
+                    .chain()
+                    .in_set(SimSet::Hud)
+                    .after(crate::region_map_ui::RegionMapHudSet)
+                    .after(update_hud)
+                    .run_if(resource_exists::<Expedition>)
+                    .run_if(native_movie::fixed::gameplay_step),
+            );
+        app.add_systems(
+            PostUpdate,
+            fit_hud
+                .after(bevy::camera::CameraUpdateSystems)
+                .before(bevy::ui::UiSystems::Prepare)
+                .run_if(resource_exists::<UiScale>),
         );
+        app.add_systems(Startup, crate::shop_encounter::caption);
         interact::install(app);
+        crate::shop_menu::install(app);
     }
 }
 
@@ -87,135 +109,204 @@ pub fn card_shadow() -> BoxShadow {
     BoxShadow::new(PANEL_SHADOW, px(0), px(10), px(0), px(22))
 }
 
-pub fn setup_hud(
+pub(crate) fn setup_hud(
     mut commands: Commands,
     expedition: Res<Expedition>,
     visibility: Res<HudVisibility>,
     tour_hud: Option<Res<TourHudOverride>>,
-    existing: Query<(), With<HudPanel>>,
+    ink: Res<print::Print>,
+    // The bag is a HudPanel too and already exists after asynchronous loading.
+    existing: Query<(), With<gameplay::LocationHeading>>,
 ) {
     if !existing.is_empty() {
         return;
     }
     let is_tour = tour_hud.as_ref().is_some_and(|t| t.active);
+    // A shallow fade keeps the middle clear on bright interiors and night streets.
+    commands.spawn((
+        HudPanel,
+        visibility.0,
+        Node {
+            position_type: PositionType::Absolute,
+            left: px(0),
+            right: px(0),
+            top: px(0),
+            height: px(136),
+            ..default()
+        },
+        print::shade(true),
+        GlobalZIndex(-3),
+    ));
     commands
         .spawn((
+            HudPanel,
+            visibility.0,
             Node {
                 position_type: PositionType::Absolute,
-                left: px(18),
-                top: px(16),
-                width: px(332),
-                padding: UiRect {
-                    left: px(15),
-                    right: px(15),
-                    top: px(10),
-                    bottom: px(10),
-                },
-                border: UiRect {
-                    left: px(3),
-                    right: px(1),
-                    top: px(1),
-                    bottom: px(1),
-                },
-                border_radius: BorderRadius::all(px(12)),
+                left: px(24),
+                top: px(18),
+                max_width: percent(54),
+                column_gap: px(13),
+                align_items: AlignItems::FlexStart,
+                ..default()
+            },
+        ))
+        .with_children(|bar| {
+            bar.spawn(ink.mark(print::Mark::Place, 42., print::SUN));
+            bar.spawn(Node {
                 flex_direction: FlexDirection::Column,
-                row_gap: px(3),
+                row_gap: px(2),
                 ..default()
-            },
-            BackgroundColor(PANEL),
-            card_border(ACCENT),
-            card_shadow(),
-            HudPanel,
-            visibility.0,
-        ))
-        .with_children(|panel| {
-            panel.spawn((
-                label(
-                    if is_tour {
-                        "REGIONAL ROAD SURVEY"
-                    } else {
-                        "LIVING WORLD"
-                    },
-                    13.5,
-                    INK,
-                ),
-                gameplay::LocationHeading,
-            ));
-            panel.spawn((label("", 11.5, ACCENT), HudField::Objective));
-            panel.spawn((label("", 10.5, MUTED), HudField::Details));
-        });
-    let studio_walk = expedition.studio_camera_offset.is_some();
-    commands
-        .spawn((
-            Node {
-                position_type: PositionType::Absolute,
-                left: px(0),
-                right: px(0),
-                bottom: px(14),
-                justify_content: if studio_walk {
-                    JustifyContent::FlexEnd
-                } else {
-                    JustifyContent::Center
-                },
-                padding: UiRect::horizontal(px(22)),
-                ..default()
-            },
-            HudPanel,
-            visibility.0,
-        ))
-        .with_children(|wrap| {
-            wrap.spawn((
-                Node {
-                    padding: UiRect {
-                        left: px(18),
-                        right: px(18),
-                        top: px(7),
-                        bottom: px(7),
-                    },
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(12)),
-                    flex_direction: FlexDirection::Column,
-                    align_items: AlignItems::Center,
-                    row_gap: px(3),
-                    ..default()
-                },
-                BackgroundColor(PANEL),
-                BorderColor {
-                    top: Color::srgba(0.84, 0.92, 0.98, 0.28),
-                    left: PANEL_BORDER,
-                    right: PANEL_BORDER,
-                    bottom: PANEL_BORDER,
-                },
-                card_shadow(),
-            ))
+            })
             .with_children(|panel| {
-                panel.spawn((label("", 13.0, INK), HudField::Status));
-                if !is_tour && !studio_walk {
-                    let controls = if expedition.world.atlas().is_some() {
-                        "[WASD] Move   [E] Use   [I] Bag   [K] Talk   [J] Rest   [M] Map   [V] ISO/ArchViz   [X] Speed   [Wheel] Zoom   [F8] HUD"
-                    } else {
-                        "[WASD] Move   [E] Use   [I] Bag   [M] Overview   [Wheel] Zoom   [F5/F9] Save/Load   [F8] HUD"
-                    };
-                    panel.spawn((label(controls, 10.5, MUTED), HudField::Controls(controls)));
-                }
+                panel.spawn((
+                    ink.title(
+                        if is_tour {
+                            "Regional road survey"
+                        } else {
+                            "Living world"
+                        },
+                        21.,
+                        print::IVORY,
+                    ),
+                    print::shadow(),
+                    gameplay::LocationHeading,
+                ));
+                panel
+                    .spawn(Node {
+                        flex_direction: FlexDirection::Row,
+                        column_gap: px(9),
+                        flex_wrap: FlexWrap::Wrap,
+                        ..default()
+                    })
+                    .with_children(|meta| {
+                        meta.spawn((
+                            ink.label("", 13., print::SUN),
+                            print::shadow(),
+                            gameplay::RoomHeading,
+                        ));
+                        meta.spawn((
+                            ink.label("", 13., print::HAZE),
+                            print::shadow(),
+                            HudField::Objective,
+                        ));
+                    });
+                panel.spawn((
+                    ink.label("", 11.5, print::HAZE),
+                    print::shadow(),
+                    HudField::Details,
+                ));
             });
         });
+    let studio_walk = expedition.studio_camera_offset.is_some();
+    commands.spawn((
+        HudPanel,visibility.0,GlobalZIndex(-2),
+        Node{
+            position_type:PositionType::Absolute,left:px(0),right:px(0),bottom:px(0),
+            min_height:px(112),flex_direction:FlexDirection::Column,justify_content:JustifyContent::FlexEnd,
+            align_items:if studio_walk{AlignItems::FlexEnd}else{AlignItems::Center},
+            padding:UiRect{left:px(26),right:px(26),bottom:px(18),top:px(28)},row_gap:px(10),
+            ..default()
+        },print::shade(false)
+    )).with_children(|panel|{
+        panel.spawn((ink.label("",15.,print::IVORY), print::shadow(),TextLayout::justify(Justify::Center),HudField::Status));
+        if !is_tour&&!studio_walk{
+            let controls = if expedition.world.atlas().is_some() {
+                "WASD  Move     E  Use     I  Bag     K  Talk     J  Rest     M  Map     V  View     F5 / F9  Save & load"
+            }else{
+                "WASD  Move     E  Use     I  Bag     M  Overview     Wheel  Zoom     F5 / F9  Save & load"
+            };
+            panel.spawn((ink.label(controls,13.,print::HAZE),print::shadow(),TextLayout::justify(Justify::Center),HudField::Controls(controls)));
+            guide::legend(panel,&ink,guide::Legend::Walk);
+        }
+    });
+}
+
+// Work in logical pixels so OS scaling, the camera and projected labels
+// agree. Small resizes must not keep re-rasterizing every font in the UI.
+fn reading_scale(size: Vec2) -> f32 {
+    if !size.is_finite() || size.min_element() <= 0. {
+        return 1.;
+    }
+    let fit = (size.x / 1248.).min(size.y / 702.);
+    ((fit * 8.).round() / 8.).clamp(0.625, 3.)
+}
+
+pub(crate) fn fit_hud(
+    exp: Option<Res<Expedition>>,
+    map: Option<Res<crate::region_map_ui::RegionMapState>>,
+    cameras: Query<&Camera, (With<IsDefaultUiCamera>, With<Camera3d>)>,
+    mut scale: ResMut<UiScale>,
+    mut last: Local<Option<f32>>,
+) {
+    // A custom user scale takes precedence. Return the default scale when
+    // leaving the venue or switching to a map with its own pointer mapping.
+    if scale.0 != last.unwrap_or(1.) {
+        *last = None;
+        return;
+    }
+    let shop = exp.as_deref().is_some_and(crate::shop_encounter::in_shop)
+        && !crate::region_map_ui::is_open(map.as_deref());
+    let next = if shop {
+        cameras
+            .single()
+            .ok()
+            .and_then(Camera::logical_target_size)
+            .map(reading_scale)
+            .unwrap_or(1.)
+    } else {
+        1.
+    };
+    if scale.0 != next {
+        scale.0 = next;
+    }
+    *last = Some(next);
+}
+
+#[test]
+fn equal_framing_across_small_hd_and_uhd_displays() {
+    for (w, h) in [
+        (800., 450.),
+        (1152., 648.),
+        (1280., 720.),
+        (1536., 864.),
+        (1920., 1080.),
+        (3840., 2160.),
+    ] {
+        let logical = Vec2::new(w, h) / reading_scale(Vec2::new(w, h));
+        assert!((1170.0..=1320.).contains(&logical.x));
+        assert!(logical.y > 650.);
+    }
+    assert_eq!(reading_scale(Vec2::new(2560., 1080.)), 1.5);
+    assert_eq!(reading_scale(Vec2::new(0., 0.)), 1.);
+    assert_eq!(reading_scale(Vec2::NAN), 1.);
 }
 
 pub fn toggle_hud(
     keys: Res<ButtonInput<KeyCode>>,
     mut setting: ResMut<HudVisibility>,
-    mut panels: Query<&mut Visibility, With<HudPanel>>,
+    expedition: Option<Res<Expedition>>,
+    mut panels: Query<(&mut Visibility, Has<interact::InteractHudPanel>), With<HudPanel>>,
 ) {
-    if keys.just_pressed(KeyCode::F8) {
+    if crate::shortcut(&keys) == Some(crate::Shortcut::Hud) {
         setting.0 = if setting.0 == Visibility::Hidden {
             Visibility::Inherited
         } else {
             Visibility::Hidden
         };
-        for mut panel in &mut panels {
-            *panel = setting.0;
-        }
+    }
+    let quiet = expedition
+        .as_deref()
+        .is_some_and(crate::shop_encounter::quiet_hud);
+    let compact = expedition
+        .as_deref()
+        .is_some_and(|e| crate::shop_encounter::in_shop(e) && !e.visit.details);
+    for (mut panel, detailed) in &mut panels {
+        panel.set_if_neq(if quiet || (compact && detailed) {
+            Visibility::Hidden
+        } else {
+            setting.0
+        });
     }
 }
 
@@ -246,7 +337,7 @@ pub fn update_hud(
     tour_hud: Option<Res<TourHudOverride>>,
     mut last_design: Local<Option<CachedSchool>>,
     mut status_decay: Local<StatusDecay>,
-    mut fields: Query<(&HudField, &mut Text)>,
+    mut fields: Query<(&HudField, &mut Text, &mut Node)>,
 ) {
     if status_decay.last != expedition.status {
         status_decay.last.clone_from(&expedition.status);
@@ -344,8 +435,33 @@ pub fn update_hud(
     let tour_objective = tour_hud.as_ref().and_then(|t| t.objective.as_deref());
     let tour_details = tour_hud.as_ref().and_then(|t| t.details.as_deref());
     let _ = ground(player);
-    for (field, mut text) in &mut fields {
+    let shop = crate::shop_encounter::in_shop(&expedition);
+    for (field, mut text, mut node) in &mut fields {
+        let hide = match field {
+            HudField::Controls(_) => shop,
+            HudField::Details => shop && !expedition.visit.details,
+            HudField::Status if shop => {
+                let v = &expedition.visit;
+                // Don't echo a name already attached to the speaker. Events
+                // are receipts, not permanent titles on the floor view.
+                v.has_feedback()
+                    || (v.target().is_some() && live_status.starts_with("Selected "))
+                    || status_decay.age_secs > 4.5
+                    || live_status.is_empty()
+            }
+            _ => false,
+        };
+        let display = if hide { Display::None } else { Display::Flex };
+        if node.display != display {
+            node.display = display
+        }
+        if hide {
+            continue;
+        }
         let value = match field {
+            HudField::Objective if shop && !expedition.visit.details => {
+                design.unwrap_or_default().to_owned()
+            }
             HudField::Objective if let Some(title) = tour_objective => title.to_owned(),
             HudField::Objective if let Some(kind) = expedition.world.vehicle_cutaway_target() => {
                 match kind {
@@ -605,14 +721,15 @@ pub fn update_hud(
             }
             HudField::Status => live_status.to_owned(),
             HudField::Controls(_) if expedition.world.riding_train().is_some() => {
-                "E alight at the platform   Wheel zoom   F5 save   F8 HUD   F9 load".into()
+                "E alight at the platform   Wheel zoom   F5 save   F2 HUD   F9 load".into()
             }
             HudField::Controls(_) if expedition.world.flying() => {
-                "E disembark on arrival   F5 save   F8 HUD   F9 load".into()
+                "E disembark on arrival   F5 save   F2 HUD   F9 load".into()
             }
             HudField::Controls(_) if airport::active(&expedition.world).is_some() => {
                 "WASD move   E interact   Right click route   Wheel zoom   F5 save   F9 load".into()
             }
+
             HudField::Controls(default) => (*default).into(),
         };
         if **text != value {
@@ -626,7 +743,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn f8_changes_both_hud_panels_from_the_clean_recording_state() {
+    fn f2_async_setup_creates_a_single_heading_even_if_the_bag_loaded_first() {
+        let mut app = App::new();
+        app.init_resource::<HudVisibility>()
+            .init_resource::<print::Print>()
+            .insert_resource(Expedition::test_instance(sandbox_world::Sandbox::new(42)))
+            .add_systems(Update, setup_hud);
+        app.world_mut().spawn((HudPanel, Visibility::Hidden));
+        app.update();
+        app.update();
+        let world = app.world_mut();
+        assert_eq!(
+            world
+                .query::<&gameplay::LocationHeading>()
+                .iter(world)
+                .count(),
+            1
+        );
+        assert_eq!(
+            world.query::<&gameplay::RoomHeading>().iter(world).count(),
+            1
+        );
+    }
+    #[test]
+    fn f2_changes_both_hud_panels_from_the_clean_recording_state() {
         let mut app = App::new();
         app.insert_resource(ButtonInput::<KeyCode>::default())
             .insert_resource(HudVisibility(Visibility::Inherited))
@@ -642,7 +782,7 @@ mod tests {
 
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::F8);
+            .press(KeyCode::F2);
         app.update();
         assert_eq!(
             *app.world()
@@ -659,10 +799,10 @@ mod tests {
 
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
-            .release(KeyCode::F8);
+            .release(KeyCode::F2);
         app.world_mut()
             .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::F8);
+            .press(KeyCode::F2);
         app.update();
         assert_eq!(
             *app.world()

@@ -46,11 +46,20 @@ struct ChunkSite {
 
 impl FringeAtlas {
     pub(super) fn fit_bedrooms(&mut self, seed: u64, version: u32) {
-        for plan in self.furnished.values_mut() {
-            let first_added = plan.props.len();
-            crate::furnishing::domestic::fit_bedrooms(seed, version, plan);
-            self.solid_fixtures
-                .extend(plan.props[first_added..].iter().map(|prop| prop.point));
+        let mut plans: Vec<&mut BuildingPlan> = self.furnished.values_mut().collect();
+        let added_lists: Vec<Vec<Point>> = plans
+            .par_iter_mut()
+            .map(|plan| {
+                let first_added = plan.props.len();
+                crate::furnishing::domestic::fit_bedrooms(seed, version, plan);
+                plan.props[first_added..]
+                    .iter()
+                    .map(|prop| prop.point)
+                    .collect()
+            })
+            .collect();
+        for pts in added_lists {
+            self.solid_fixtures.extend(pts);
         }
     }
 

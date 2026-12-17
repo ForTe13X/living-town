@@ -258,13 +258,19 @@ fn connected(
             if s.water
                 || s.settlement.map(|s| s.id) != Some(town.id)
                 || previous.is_some_and(|z| z.abs_diff(s.elevation_m) > 1)
+            {
+                return false;
+            }
+            let tile = world.compose(p, s, None);
+            if !tile.walkable()
+                || tile.feature.is_some()
+                || (road && tile.terrain != Terrain::Road)
                 || world.projected_site_tile(p, s.elevation_m).is_some()
             {
                 return false;
             }
             previous = Some(s.elevation_m);
-            let tile = world.compose(p, s, None);
-            tile.walkable() && tile.feature.is_none() && (!road || tile.terrain == Terrain::Road)
+            true
         })
     };
     let x = (court.min.x + court.max.x - 1) / 2;

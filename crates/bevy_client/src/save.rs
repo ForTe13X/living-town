@@ -1,19 +1,14 @@
 //! Save/restore atomic persistence and epoch advancement.
 #![warn(clippy::unwrap_used)]
 
+use crate::{CameraOnly, Expedition, streaming::StreamingState, world_fxaa};
 use bevy::anti_alias::fxaa::Fxaa;
 use bevy::prelude::*;
-use sandbox_world::Sandbox;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{CameraOnly, Expedition, streaming::StreamingState, world_fxaa};
-
-pub const MAX_SAVE_BYTES: usize = 16 * 1024 * 1024;
-const MAX_SAVE_RETRIES: usize = 16;
-static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+#[path = "save_slot.rs"]
+mod slot;
+pub use slot::{MAX_SAVE_BYTES, load_world, read_save, save_world};
+pub(crate) use slot::{play_path, slot_exists};
 
 pub struct SavePlugin;
 
@@ -21,72 +16,6 @@ impl Plugin for SavePlugin {
     fn build(&self, _app: &mut App) {
         // Save and F9 restore run through `crate::input` using `save_expedition` and `restore`.
     }
-}
-
-pub fn save_world(world: &Sandbox, path: &Path) -> Result<(), String> {
-    let bytes = world.to_json().map_err(|error| error.to_string())?;
-    if bytes.len() > MAX_SAVE_BYTES {
-        return Err("Expedition save exceeds 16 MiB".into());
-    }
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    let pid = std::process::id();
-    let mut last_error = None;
-    for _ in 0..MAX_SAVE_RETRIES {
-        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let temporary = parent.join(format!(".expedition-{pid}-{nonce}-{seq}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temporary)
-        {
-            Ok(mut file) => {
-                let result = file
-                    .write_all(bytes.as_bytes())
-                    .and_then(|()| file.sync_all());
-                drop(file);
-                let result = result.and_then(|()| fs::rename(&temporary, path));
-                if result.is_err() {
-                    let _ = fs::remove_file(&temporary);
-                }
-                return result.map_err(|error| error.to_string());
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                last_error = Some(error);
-            }
-            Err(error) => return Err(error.to_string()),
-        }
-    }
-    Err(last_error
-        .map(|error| error.to_string())
-        .unwrap_or_else(|| "Failed to allocate unique temporary save file".into()))
-}
-
-pub fn read_save(path: &Path) -> Result<String, String> {
-    let file = File::open(path).map_err(|error| error.to_string())?;
-    let mut bytes = Vec::new();
-    file.take(MAX_SAVE_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|error| error.to_string())?;
-    if bytes.len() > MAX_SAVE_BYTES {
-        return Err(
-            io::Error::new(io::ErrorKind::InvalidData, "Expedition save exceeds 16 MiB")
-                .to_string(),
-        );
-    }
-    String::from_utf8(bytes)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error).to_string())
-}
-
-pub fn load_world(path: &Path) -> Result<Sandbox, String> {
-    Sandbox::from_json(&read_save(path)?).map_err(|error| error.to_string())
 }
 
 pub fn save_expedition(expedition: &mut Expedition) -> bool {
@@ -111,15 +40,33 @@ pub fn restore_with_streaming(
     expedition: &mut Expedition,
     streaming: Option<&mut StreamingState>,
 ) -> bool {
-    match read_save(&expedition.save_path).and_then(|text| {
-        expedition
-            .world
-            .restore_json(&text)
-            .map_err(|e| e.to_string())
-    }) {
-        Ok(world) => {
-            for (_, view) in std::mem::take(&mut expedition.views) {
-                commands.entity(view.entity).try_despawn();
+    match slot::read_slot(&expedition.save_path, Some(&expedition.world)) {
+        Ok(mut world) => {
+            if expedition.ordinary_play {
+                world.economy_mut().ensure_player_account(12_000);
+            }
+            // A warm in-shop F9 used to expose an empty chunk while the worker
+            // rebuilt the same walls and floor. Keep only a fully backed view
+            // of the same loaded store. The epoch still invalidates inventory,
+            // cast, display bindings and all outstanding background requests.
+            let keep_scenery = crate::shop_encounter::in_shop(expedition)
+                && !expedition.force_exterior
+                && world.player_level() == 0
+                && expedition.render_origin == world.player().chunk().origin()
+                && expedition.dirty.is_empty()
+                && expedition.views.contains_key(&world.player().chunk())
+                && expedition
+                    .views
+                    .keys()
+                    .all(|coord| expedition.world.has_resident_chunk(*coord))
+                && crate::streaming::active_building(&world).is_some_and(|id| {
+                    crate::streaming::active_building(&expedition.world) == Some(id)
+                })
+                && world.adopt_matching_scenery(&mut expedition.world);
+            if !keep_scenery {
+                for (_, view) in std::mem::take(&mut expedition.views) {
+                    commands.entity(view.entity).try_despawn();
+                }
             }
             let previous_fxaa = expedition.uses_world_fxaa();
             expedition.world = world;
@@ -149,6 +96,8 @@ pub fn restore_with_streaming(
             expedition.step_cooldown = 0.0;
             expedition.plant_motion = None;
             expedition.shelf_reach = None;
+            expedition.bread = Default::default();
+            expedition.visit = Default::default();
             expedition.wall_transfer = None;
             expedition.render_origin = expedition.world.player().chunk().origin();
             expedition.dirty.clear();
@@ -171,7 +120,9 @@ pub fn restore_with_streaming(
 mod tests {
     use super::*;
     use crate::VisitedChunks;
+    use sandbox_world::Sandbox;
     use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::fs::{self, File};
     use worldgen::ChunkCoord;
 
     #[test]
@@ -236,6 +187,8 @@ mod tests {
             door_transfer: None,
             plant_motion: None,
             shelf_reach: None,
+            bread: Default::default(),
+            visit: Default::default(),
             wall_transfer: None,
             desk_draft: None,
             sounds: vec![crate::footfall_audio::Sound {

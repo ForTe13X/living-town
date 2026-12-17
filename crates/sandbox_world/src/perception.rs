@@ -352,6 +352,11 @@ impl Sandbox {
         self.perception.sound_queue.events()
     }
 
+    /// Borrow the existing memory ring for presentation without copying it each frame.
+    pub fn agent_memory_ring(&self, agent: AgentId) -> Option<&crate::memory::MemoryRing> {
+        self.perception.memories.ring_of(agent)
+    }
+
     pub fn agent_memories(&self, agent: AgentId) -> &[EpisodicMemory] {
         self.perception
             .memories

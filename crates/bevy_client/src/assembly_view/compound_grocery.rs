@@ -15,7 +15,8 @@ use grocery_clerk::{Clerk, ClerkLoad, ClerkMotion};
 pub(super) mod delivery;
 
 const RECEIVING_DECK: (Vec3, Vec2) = (Vec3::new(0., 0.850, -0.050), Vec2::new(0.660, 0.400));
-const CHECKOUT_DECK: (Vec3, Vec2) = (Vec3::new(0.22, 0.940, 0.030), Vec2::new(0.400, 0.340));
+pub(super) const CHECKOUT_DECK: (Vec3, Vec2) =
+    (Vec3::new(0.22, 0.940, 0.030), Vec2::new(0.400, 0.340));
 
 pub(super) fn fit(world: &Sandbox, plan: &BuildingPlan) -> Option<CompoundGrocery> {
     let WorldSource::Region(region) = world.worldgen() else {
@@ -49,6 +50,86 @@ pub(super) fn fixtures(
             pose: Transform::from_translation(base).with_rotation(facing(fixture.facing)),
         })
     })
+}
+
+// The two fitted grocer models carry a generic produce print on both
+// ticket rails. A bread tray can replace that stock. Use the measured
+// planes of these two models only. Attach to the stock parent, so the
+// label and the last displayed unit change together on hand contact.
+fn ticket_text(deck: f32, rolls: &[Transform], empty: bool) -> &'static str {
+    if rolls
+        .iter()
+        .any(|r| (deck..deck + 0.18).contains(&r.translation.y))
+    {
+        "BREAD ROLLS"
+    } else if empty {
+        "RESTOCK"
+    } else {
+        "GROCERIES"
+    }
+}
+
+pub(super) fn tickets(
+    commands: &mut Commands,
+    parent: Entity,
+    fit: &CompoundGrocery,
+    bin: &StockContainer,
+    rolls: &[Transform],
+) {
+    use super::signage::{DiegeticSign, PendingDiegeticSign, SignStyle};
+    if bin.at.level != 0 || !sales_display(fit, bin.at.point) {
+        return;
+    }
+    let empty = bin.stacks.iter().all(|s| s.quantity == 0);
+    let front = Quat::from_rotation_y(std::f32::consts::PI);
+    let mut plate = |p: Vec3, rotation: Quat, width_m, height_m, text: &'static str, style| {
+        // Set the exact dimensions of the rail, below the default minimum
+        // for architectural signage. Share a bounded set of printed cards.
+        let position = p + (rotation * Vec3::Z) * 0.002;
+        let sign = DiegeticSign {
+            position,
+            rotation,
+            width_m,
+            height_m,
+            style,
+            lines: vec![text.into()],
+            double_sided: false,
+        };
+        commands.spawn((
+            Name::new(format!("Shelf ticket / {text}")),
+            PendingDiegeticSign(sign),
+            Transform::from_translation(position).with_rotation(rotation),
+            Visibility::Inherited,
+            ChildOf(parent),
+        ));
+    };
+    let enamel = SignStyle::EnamelShopfront {
+        bg: [31, 62, 56],
+        ink: [244, 222, 178],
+    };
+    let (width, height, y, z) = match fit.kind {
+        CompoundGroceryKind::Compact => (0.350, 0.076, 1.046, 0.216),
+        CompoundGroceryKind::Extended => (0.379, 0.069, 1.087, 0.208),
+    };
+    plate(Vec3::new(0., y, z), front, width, height, "GROCERY", enamel);
+    let pitch = 0.059_f32.atan2(0.043);
+    let rotation = front * Quat::from_rotation_x(-pitch);
+    for deck in super::retail_sales::SUPPORT_HEIGHTS {
+        let text = ticket_text(deck, rolls, empty);
+        let style = if text == "BREAD ROLLS" {
+            enamel
+        } else {
+            SignStyle::PrintedCard
+        };
+        plate(
+            Vec3::new(0., deck - 0.0085, -0.2555),
+            rotation,
+            0.608,
+            0.074,
+            text,
+            style,
+        );
+    }
 }
 
 pub(super) fn replaces(fit: &CompoundGrocery, point: Point) -> bool {
@@ -397,4 +478,19 @@ pub(super) fn floor(
         );
     }
     true
+}
+
+#[cfg(test)]
+mod shelf_ticket_tests {
+    use super::*;
+    #[test]
+    fn bread_belongs_to_the_displayed_deck_until_contact() {
+        let decks = super::super::retail_sales::SUPPORT_HEIGHTS;
+        for (i, &deck) in decks.iter().enumerate() {
+            let roll = crate::shop_bread::on_tray(Vec3::Y * deck, Vec2::new(0.32, 0.38));
+            assert_eq!(ticket_text(deck, &[roll], false), "BREAD ROLLS");
+            assert_eq!(ticket_text(decks[1 - i], &[roll], false), "GROCERIES");
+            assert_eq!(ticket_text(deck, &[], true), "RESTOCK");
+        }
+    }
 }

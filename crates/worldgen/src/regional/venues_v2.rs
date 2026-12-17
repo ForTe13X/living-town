@@ -157,22 +157,61 @@ impl VenuesV2Atlas {
         let mut cand_idx = 0usize;
         // Guarantee >= 1 placement per kind in round 0, then fill up to per_1000_km2 targets.
         use rayon::prelude::*;
-        const PAR_BATCH: usize = 64;
         for round in 0..max_target {
             for (s_idx, entry) in spec_entries.iter().enumerate() {
                 if round > 0 && placed_per_kind[s_idx] >= entry.target_count {
                     continue;
                 }
+                // Adaptive parallel batching (1 -> 4 -> 16 -> 64) with zero-OnceLock eager
+                // prefilter first: avoids speculative OnceLock wakeups when an early candidate fits,
+                // while saturating all cores when scanning dense urban candidates (100% bit-exact).
+                let mut batch_len = 1usize;
                 while cand_idx < candidates.len() {
-                    let batch_end = (cand_idx + PAR_BATCH).min(candidates.len());
+                    if batch_len == 1 {
+                        let (_, pt) = candidates[cand_idx];
+                        cand_idx += 1;
+                        if Self::passes_eager_prefilter(
+                            world,
+                            &atlas,
+                            pt,
+                            entry.width_m,
+                            entry.depth_m,
+                        ) && let Some(placed) = Self::try_place_after_prefilter(
+                            world,
+                            pt,
+                            &entry.id,
+                            entry.width_m,
+                            entry.depth_m,
+                            entry.storeys,
+                            entry.era,
+                            &entry.rooms,
+                            &entry.fixtures,
+                            entry.category.clone(),
+                        ) {
+                            atlas.insert(placed);
+                            placed_per_kind[s_idx] += 1;
+                            break;
+                        }
+                        batch_len = 4;
+                        continue;
+                    }
+                    let batch_end = (cand_idx + batch_len).min(candidates.len());
                     let batch = &candidates[cand_idx..batch_end];
                     let found = batch
                         .par_iter()
                         .enumerate()
                         .find_map_first(|(rel_i, &(_, pt))| {
-                            Self::try_place(
+                            if !Self::passes_eager_prefilter(
                                 world,
                                 &atlas,
+                                pt,
+                                entry.width_m,
+                                entry.depth_m,
+                            ) {
+                                return None;
+                            }
+                            Self::try_place_after_prefilter(
+                                world,
                                 pt,
                                 &entry.id,
                                 entry.width_m,
@@ -192,16 +231,83 @@ impl VenuesV2Atlas {
                         break;
                     }
                     cand_idx = batch_end;
+                    batch_len = (batch_len * 4).min(64);
                 }
             }
         }
         atlas
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn try_place(
+    /// Zero-OnceLock pure prefilter (100% bit-exact subset of `try_place` rejection checks).
+    fn passes_eager_prefilter(
         world: &RegionalWorld,
         existing: &Self,
+        anchor: Point,
+        width_m: i32,
+        depth_m: i32,
+    ) -> bool {
+        let min = Point::new(anchor.x - width_m / 2, anchor.y);
+        let max = Point::new(min.x + width_m, min.y + depth_m);
+        if existing.sites.iter().any(|s| {
+            min.x - 4 < s.max.x && max.x + 4 > s.min.x && min.y - 4 < s.max.y && max.y + 4 > s.min.y
+        }) {
+            return false;
+        }
+        let check_stage0 = |p: Point| -> bool {
+            let Some(sample) = world.atlas.sample(p) else {
+                return false;
+            };
+            if sample.road.is_some()
+                || sample.water
+                || !world.atlas.is_dry_ground(p)
+                || world.atlas.county_road(p)
+                || world.site_tile(p, sample.elevation_m).is_some()
+            {
+                return false;
+            }
+            match sample.settlement {
+                None => {
+                    let t = world.unfitted_base_tile_with_sample(p, sample);
+                    t.feature.is_none()
+                        && matches!(t.terrain, Terrain::Grass | Terrain::Field | Terrain::Forest)
+                }
+                Some(anchor) => {
+                    if world.district_ground_fast(p, anchor) != crate::district::Ground::Yard {
+                        let t = world.unfitted_base_tile_with_sample(p, sample);
+                        t.feature.is_none()
+                            && matches!(
+                                t.terrain,
+                                Terrain::Grass | Terrain::Field | Terrain::Forest
+                            )
+                    } else {
+                        true
+                    }
+                }
+            }
+        };
+        let probe_pts = [
+            min,
+            Point::new(max.x - 1, min.y),
+            Point::new(min.x, max.y - 1),
+            Point::new(max.x - 1, max.y - 1),
+            Point::new((min.x + max.x) / 2, (min.y + max.y) / 2),
+        ];
+        if !probe_pts.into_iter().all(check_stage0) {
+            return false;
+        }
+        for y in min.y..max.y {
+            for x in min.x..max.x {
+                if !check_stage0(Point::new(x, y)) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_place_after_prefilter(
+        world: &RegionalWorld,
         anchor: Point,
         spec_id: &str,
         width_m: i32,
@@ -214,30 +320,27 @@ impl VenuesV2Atlas {
     ) -> Option<PlacedVenueV2> {
         let min = Point::new(anchor.x - width_m / 2, anchor.y);
         let max = Point::new(min.x + width_m, min.y + depth_m);
-        if existing.sites.iter().any(|s| {
-            min.x - 4 < s.max.x && max.x + 4 > s.min.x && min.y - 4 < s.max.y && max.y + 4 > s.min.y
-        }) {
-            return None;
-        }
-        // Check dry buildable ground with no pre-existing SiteLayer, studio, road, or building overlap.
-        let check_tile = |p: Point| -> bool {
+        let check_yard_base = |p: Point| -> bool {
             let Some(sample) = world.atlas.sample(p) else {
                 return false;
             };
-            if sample.road.is_some()
-                || sample.water
-                || !world.atlas.is_dry_ground(p)
-                || world.atlas.county_road(p)
-                || world.projected_site_tile(p, sample.elevation_m).is_some()
-                || world.studio_at_envelope(p).is_some()
-            {
-                return false;
+            let Some(anchor) = sample.settlement else {
+                return true;
+            };
+            if world.district_ground_fast(p, anchor) != crate::district::Ground::Yard {
+                return true;
             }
             let t = world.unfitted_base_tile_with_sample(p, sample);
             t.feature.is_none()
                 && matches!(t.terrain, Terrain::Grass | Terrain::Field | Terrain::Forest)
         };
-        // Fast probe of 4 corners + center before full rectangle scan (100% bit-exact pure predicate).
+        let check_projected = |p: Point| -> bool {
+            let Some(sample) = world.atlas.sample(p) else {
+                return false;
+            };
+            world.projected_site_tile(p, sample.elevation_m).is_none()
+        };
+        let check_studio = |p: Point| -> bool { world.studio_at_envelope(p).is_none() };
         let probe_pts = [
             min,
             Point::new(max.x - 1, min.y),
@@ -245,12 +348,32 @@ impl VenuesV2Atlas {
             Point::new(max.x - 1, max.y - 1),
             Point::new((min.x + max.x) / 2, (min.y + max.y) / 2),
         ];
-        if !probe_pts.into_iter().all(check_tile) {
+        if !probe_pts.into_iter().all(check_yard_base) {
             return None;
         }
         for y in min.y..max.y {
             for x in min.x..max.x {
-                if !check_tile(Point::new(x, y)) {
+                if !check_yard_base(Point::new(x, y)) {
+                    return None;
+                }
+            }
+        }
+        if !probe_pts.into_iter().all(check_projected) {
+            return None;
+        }
+        for y in min.y..max.y {
+            for x in min.x..max.x {
+                if !check_projected(Point::new(x, y)) {
+                    return None;
+                }
+            }
+        }
+        if !probe_pts.into_iter().all(check_studio) {
+            return None;
+        }
+        for y in min.y..max.y {
+            for x in min.x..max.x {
+                if !check_studio(Point::new(x, y)) {
                     return None;
                 }
             }

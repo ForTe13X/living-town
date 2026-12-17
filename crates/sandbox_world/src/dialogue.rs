@@ -123,6 +123,22 @@ pub const fn contract_reward_cents(kind: BlackboardJobKind) -> i64 {
 }
 
 impl Sandbox {
+    /// One tellable memory before either speaker learns anything from the
+    /// other. The menu and the answer ask the same question. Earlier ring
+    /// entries win exact ties, as in the ordinary two-way gossip exchange.
+    pub(crate) fn shop_news(&self, speaker: AgentId) -> Option<crate::memory::EpisodicMemory> {
+        let heard = self.agent_memory_ring(AgentId(0));
+        let now = self.inhabitant_tick();
+        self.agent_memories(speaker)
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| {
+                m.shareable() && heard.is_none_or(|ring| ring.can_learn(m.retold(now)))
+            })
+            .max_by_key(|(index, m)| (m.salience, m.tick, std::cmp::Reverse(*index)))
+            .map(|(_, m)| *m)
+    }
+
     pub fn player_needs(&self) -> NeedsPacked {
         self.agent_needs(AgentId(0))
     }
@@ -394,6 +410,29 @@ impl Sandbox {
             .map_or(u64::from(npc.0), |w| w.stable_id);
         let player_stable = self.agents.get_warm(AgentId(0)).map_or(0, |w| w.stable_id);
         let tick = self.inhabitant_tick();
+        use crate::inhabitants::bonds::SocialAction;
+        let request = match action {
+            DialogueAction::Converse => Some(SocialAction::Chat),
+            DialogueAction::AskRumors => Some(SocialAction::News),
+            _ => None,
+        }
+        .filter(|_| {
+            self.active_building_kind() == Some(worldgen::BuildingKind::Shop)
+                && self
+                    .observed_site_positions()
+                    .any(|(id, _)| id == npc_stable)
+        });
+        let shop_chat = request.is_some();
+        if request.is_some_and(|intent| !self.can_chat_in_shop(npc_stable, intent)) {
+            return DialogueOutcome {
+                accepted: false,
+                summary: "They aren't available to talk.".into(),
+                cents_delta: 0,
+                reputation_delta: 0,
+                rumors: Vec::new(),
+                contract_status: None,
+            };
+        }
         let player_pt = self.player();
         self.face_resident_by_stable_id(npc_stable, player_pt, 10);
         let dx_p = npc_pos.point.x - player_pt.x;
@@ -589,37 +628,77 @@ impl Sandbox {
                 }
             }
             DialogueAction::Converse | DialogueAction::AskRumors => {
-                self.agents.record_relation(npc, player_stable, tick, false);
-                self.agents
-                    .record_relation(AgentId(0), npc_stable, tick, false);
-                self.social.record_pair(
-                    player_stable,
-                    npc_stable,
-                    tick,
-                    RoleBond::Acquaintance,
-                    6,
-                    3,
-                    4,
-                );
-                self.social
-                    .player_reputation
-                    .adjust_npc(npc_stable, district, 2);
-                let _gossip_transferred = self.gossip_between(npc, AgentId(0));
-                let rumors: Vec<String> = self
-                    .agent_memories(npc)
-                    .iter()
-                    .map(|m| {
-                        format!(
-                            "I {} near ({}, {}).",
-                            m.kind.label(),
-                            m.place.point.x,
-                            m.place.point.y
-                        )
-                    })
-                    .collect();
+                // Chat and news are parts of one exchange. Reopening the
+                // card or reloading must not repeatedly mint social credit.
+                // Use the saved edge and the same window as an invitation.
+                let credit = !shop_chat
+                    || self
+                        .social
+                        .relations
+                        .get(&npc_stable)
+                        .and_then(|m| m.get(player_stable))
+                        .is_none_or(|edge| {
+                            tick.saturating_sub(edge.last_tick)
+                                >= crate::inhabitants::CONVERSATION_TICKS
+                        });
+                if credit {
+                    self.agents.record_relation(npc, player_stable, tick, false);
+                    self.agents
+                        .record_relation(AgentId(0), npc_stable, tick, false);
+                    self.social.record_pair(
+                        player_stable,
+                        npc_stable,
+                        tick,
+                        RoleBond::Acquaintance,
+                        6,
+                        3,
+                        4,
+                    );
+                    self.social
+                        .player_reputation
+                        .adjust_npc(npc_stable, district, 2);
+                }
+                let rumors: Vec<String> = if shop_chat {
+                    // An ordinary chat leaves any lead for the separate News
+                    // question. Pass on just the event the player hears.
+                    if matches!(action, DialogueAction::AskRumors)
+                        && let Some(m) = self.shop_news(npc)
+                    {
+                        self.record_agent_memory(AgentId(0), m.retold(tick));
+                        let point = m.place.point;
+                        let near = point
+                            .x
+                            .abs_diff(npc_pos.point.x)
+                            .saturating_add(point.y.abs_diff(npc_pos.point.y))
+                            <= 16;
+                        let subject = if m.gossip_hops == 0 { "I" } else { "Someone" };
+                        let where_ = if near { "nearby" } else { "some way off" };
+                        vec![format!("{subject} {} {where_}.", m.kind.label())]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    self.gossip_between(npc, AgentId(0));
+                    self.agent_memories(npc)
+                        .iter()
+                        .map(|m| {
+                            format!(
+                                "I {} near ({}, {}).",
+                                m.kind.label(),
+                                m.place.point.x,
+                                m.place.point.y
+                            )
+                        })
+                        .collect()
+                };
                 DialogueOutcome {
                     accepted: true,
-                    summary: if rumors.is_empty() {
+                    summary: if shop_chat
+                        && matches!(action, DialogueAction::AskRumors)
+                        && rumors.is_empty()
+                    {
+                        "Nothing new that I've heard.".to_owned()
+                    } else if rumors.is_empty() {
                         format!(
                             "{} chatted pleasantly about the neighborhood.",
                             format_name(npc_stable)
@@ -628,7 +707,7 @@ impl Sandbox {
                         rumors[0].clone()
                     },
                     cents_delta: 0,
-                    reputation_delta: 2,
+                    reputation_delta: if credit { 2 } else { 0 },
                     rumors,
                     contract_status: None,
                 }

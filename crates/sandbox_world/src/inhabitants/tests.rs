@@ -261,12 +261,35 @@ fn lounge_resident_accepts_food_and_waits_for_a_clear_exit_across_reloads() {
     encounter.people = vec![sitter, neighbor];
     encounter.meetings.clear();
     assert!(world.terrain_step_between(seat.point, front));
-    social::meet(&world, &mut encounter, &plan, world.inhabitant_tick());
+    social::meet(&world, &mut encounter, &plan, world.inhabitant_tick(), None);
     assert!(encounter.meetings.is_empty());
     assert_eq!(encounter.people[0].activity, Activity::Resting);
     assert_eq!(encounter.people[0].facing, resident.facing);
 
     assert!(world.restore_position(plan.key.at(front)));
+    // Isolate a negative reply from a failed reach or an empty pocket.
+    // Simulate a portion already in hand, keeping the valid seat and stand.
+    assert_eq!(world.life.sites[site].people[slot].portion, None);
+    world.life.sites[site].people[slot].portion = Some(food);
+    let before = (
+        world.inventory(),
+        world.stock_revision(),
+        world.inhabitants(),
+    );
+    assert_eq!(
+        world.try_offer_meal(resident.id, food),
+        Some(MealReply::AlreadyServed)
+    );
+    assert_eq!(
+        (
+            world.inventory(),
+            world.stock_revision(),
+            world.inhabitants()
+        ),
+        before
+    );
+    assert_eq!(world.life.sites[site].people[slot].portion, Some(food));
+    world.life.sites[site].people[slot].portion = None;
     assert!(world.offer_meal(resident.id, food));
     assert!(!world.offer_meal(resident.id, food));
     assert!(world.inventory().is_empty());
@@ -448,6 +471,578 @@ fn separate_households_remember_their_own_people_and_pantry() {
         after.meals - original.meals
     );
     assert_eq!(neighbors(&world), other_pantries);
+}
+
+#[test]
+fn shop_rejected_purchase_restores_even_an_absent_merchant_account() {
+    use crate::economy::accounts::AccountId;
+    let mut world = shop(42, Point::new(73542, -187609));
+    world.advance_inhabitants();
+    let plan = world.life.plan.clone().unwrap();
+    let mut fixture = None;
+    for bin in world.active_stock() {
+        if bin.room != worldgen::RoomKind::Retail
+            || !bin
+                .stacks
+                .iter()
+                .any(|s| s.item == ItemKind::Bread && s.quantity > 0)
+        {
+            continue;
+        }
+        for s in plan.stations.iter().filter(|s| s.fixture == bin.at.point) {
+            if world.restore_position(plan.key.at(s.stand))
+                && world.stock_within_reach().iter().any(|f| f.at == bin.at)
+            {
+                fixture = Some(bin.at);
+                break;
+            }
+        }
+        if fixture.is_some() {
+            break;
+        }
+    }
+    let at = fixture.expect("staffed store with a reachable loaf");
+    world.economy_mut().ensure_player_account(12000);
+    let merchant = AccountId::Business(plan.key.building);
+    let stock = world.active_stock();
+    let revision = world.stock_revision();
+    let transfers = world.economy().accounts.total_transfers;
+    let trades = world.gameplay_loop().trades_executed;
+    // Push the stack to its storage bound without simulating 65535 pickups.
+    world.stock.pocket.insert(ItemKind::Bread, u16::MAX);
+    for balance in [None, Some(117), Some(i64::MAX)] {
+        let accounts = &mut world.economy_mut().accounts;
+        if let Some(v) = balance {
+            accounts.balances.insert(merchant, v);
+        } else {
+            accounts.balances.remove(&merchant);
+        }
+        let before = accounts.balances.clone();
+        assert!(world.buy_displayed_bread(Some(at)).is_err());
+        assert_eq!(world.economy().accounts.balances, before);
+        assert_eq!(world.economy().accounts.total_transfers, transfers);
+        assert_eq!(world.gameplay_loop().trades_executed, trades);
+        assert_eq!(world.active_stock(), stock);
+        assert_eq!(world.stock_revision(), revision);
+        assert_eq!(world.stock.pocket[&ItemKind::Bread], u16::MAX);
+    }
+    world.stock.pocket.remove(&ItemKind::Bread);
+    world.economy_mut().accounts.balances.remove(&merchant);
+    world
+        .buy_displayed_bread(Some(at))
+        .expect("that same unit is still for sale");
+}
+
+// A real shop with a second person. Find an open aisle rather than
+// shifting a resident off a working position to fit the test.
+fn beside_listener() -> (Sandbox, Neighbor) {
+    let mut w = shop(42, Point::new(73542, -187609));
+    for _ in 0..24 {
+        w.advance_inhabitants();
+        let plan = w.life.plan.clone().unwrap();
+        for r in w.inhabitants() {
+            if r.carrying.is_some() || r.seated_at.is_some() || r.activity == Activity::Working {
+                continue;
+            }
+            let choices: Vec<_> = (0..4)
+                .map(|side| plan::offset(r.at.point, side))
+                .filter(|&p| {
+                    plan.passable(&w, r.at.point, p)
+                        && w.is_walkable(p)
+                        && !w.resident_at(plan.key.at(p))
+                        && w.terrain_step_between(p, r.at.point)
+                })
+                .collect();
+            if choices.len() < 2 {
+                continue;
+            }
+            let front = plan::offset(r.at.point, r.facing);
+            if !choices.contains(&front) || !w.restore_position(plan.key.at(front)) {
+                continue;
+            }
+            if let Some(n) = w
+                .conversation_neighbors()
+                .into_iter()
+                .find(|p| p.id == r.id && p.noticed)
+            {
+                return (w, n);
+            }
+        }
+    }
+    panic!("no reachable listener in the shop");
+}
+
+#[test]
+fn shop_attention_personal_steps_require_a_call_and_survive_reentry_without_an_invitation() {
+    use crate::agents::AgentId;
+    use crate::dialogue::DialogueAction;
+    use bonds::{Answer, Friendship, Romance, SocialAction::*, Topics};
+    let (mut w, n) = beside_listener();
+    let actor = w.agents.slot_for_stable_id(n.id).unwrap();
+    assert!(w.conversation_options(n, Topics::default()).is_none());
+    assert_eq!(
+        w.approach_neighbor(n, Initiative::Notice),
+        Some(Reception::Greeted)
+    );
+    assert!(w.ask_personal(n, AskDay).is_none());
+    assert_eq!(
+        w.approach_neighbor(n, Initiative::Call),
+        Some(Reception::Greeted)
+    );
+    let preview = w.conversation_options(n, Topics::default()).unwrap();
+    assert_eq!(preview.friendship, Friendship::New);
+    assert_eq!(preview.romance, Romance::None);
+    assert!(w.ask_personal(n, Confide).is_none());
+    assert!(w.ask_personal(n, Flirt).is_none());
+    let first = w.execute_dialogue_action(actor, DialogueAction::Converse);
+    assert!(first.accepted);
+    let player = w.agents.get_warm(AgentId(0)).unwrap().stable_id;
+    let now = w.inhabitant_tick();
+    w.social.record_pair(
+        player,
+        n.id,
+        now,
+        crate::relations::RoleBond::Acquaintance,
+        3,
+        8,
+        4,
+    );
+    let credit = w.social.player_reputation.global_score;
+    let base = w.to_binary_serial().unwrap();
+    let other = Neighbor {
+        id: n.id.wrapping_add(1),
+        ..n
+    };
+    assert!(w.ask_personal(other, AskDay).is_none());
+    let offered = w.conversation_options(n, Topics::default()).unwrap();
+    assert_eq!(offered.friendship_options.actions[0].lock, None);
+    assert_eq!(w.to_binary_serial().unwrap(), base);
+    let reply = w.ask_personal(n, AskDay).unwrap();
+    assert_eq!(reply.answer, Answer::Welcome);
+    let save = w.to_binary_serial().unwrap();
+    assert_ne!(save, base);
+    assert!(w.ask_personal(n, AskDay).is_none());
+    assert!(w.ask_personal(n, Encourage).is_none());
+    assert_eq!(w.to_binary_serial().unwrap(), save);
+    assert_eq!(w.social.player_reputation.global_score, credit);
+    let mut again = w.restore_matching_binary(&save).unwrap();
+    assert!(again.listening_to_player().is_none());
+    assert!(again.ask_personal(n, Encourage).is_none());
+    assert_eq!(
+        again.approach_neighbor(n, Initiative::Call),
+        Some(Reception::Greeted)
+    );
+    let menu = again.conversation_options(n, Topics::default()).unwrap();
+    assert_eq!(menu.friendship, Friendship::Familiar);
+    assert_eq!(menu.romance, Romance::None);
+    assert_eq!(
+        menu.friendship_options.actions[1].lock,
+        Some(bonds::Lock::Later)
+    );
+    // Attending does not turn a teen or a member of the household
+    // into an eligible partner, including after drawing an earlier menu.
+    for id in [actor, AgentId(0)] {
+        let age = again.agents.get_warm(id).unwrap().age_years;
+        again.agents.get_warm_mut(id).unwrap().age_years = 17;
+        assert!(
+            again
+                .conversation_options(n, Topics::default())
+                .unwrap()
+                .romance_options
+                .is_none()
+        );
+        assert!(again.ask_personal(n, Flirt).is_none());
+        again.agents.get_warm_mut(id).unwrap().age_years = age;
+    }
+    use crate::relations::RoleBond;
+    for role in [RoleBond::ClinicianPatient, RoleBond::Household] {
+        again.social.record_pair(player, n.id, now, role, 0, 0, 0);
+        again
+            .social
+            .record_pair(player, n.id, now, RoleBond::MerchantCustomer, 4, 2, 2);
+        assert_eq!(
+            again.social.relations[&n.id].get(player).unwrap().role_bond,
+            role
+        );
+        assert!(
+            again
+                .conversation_options(n, Topics::default())
+                .unwrap()
+                .romance_options
+                .is_none()
+        );
+    }
+    assert!(
+        again
+            .conversation_options(n, Topics::default())
+            .unwrap()
+            .romance_options
+            .is_none()
+    );
+    assert!(again.ask_personal(n, Flirt).is_none());
+    let portable = Sandbox::from_json(&w.to_json().unwrap()).unwrap();
+    assert_eq!(portable.life.bonds, w.life.bonds);
+}
+
+#[test]
+fn shop_attention_bad_timing_is_an_answer_and_never_a_saved_yes() {
+    use crate::agents::AgentId;
+    use bonds::{Answer, Friendship, Romance, SocialAction::*, Topics};
+    let (mut w, n) = beside_listener();
+    let actor = w.agents.slot_for_stable_id(n.id).unwrap();
+    let player = w.agents.get_warm(AgentId(0)).unwrap().stable_id;
+    let now = w.inhabitant_tick();
+    w.social.record_pair(
+        player,
+        n.id,
+        now,
+        crate::relations::RoleBond::Acquaintance,
+        44,
+        42,
+        44,
+    );
+    assert_eq!(
+        w.approach_neighbor(n, Initiative::Call),
+        Some(Reception::Greeted)
+    );
+    let original = w.agent_needs(actor);
+    w.agents.set_needs(
+        actor,
+        crate::needs::NeedsPacked {
+            stress: 66,
+            ..original
+        },
+    );
+    let history = w.social.relations[&n.id].clone();
+    assert_eq!(w.ask_personal(n, Flirt).unwrap().answer, Answer::Later);
+    w.agents.set_needs(actor, original);
+    assert!(w.ask_personal(n, Flirt).is_none());
+    assert_eq!(history, w.social.relations[&n.id]);
+    let bytes = w.to_binary_serial().unwrap();
+    let mut again = w.restore_matching_binary(&bytes).unwrap();
+    assert_eq!(
+        again.approach_neighbor(n, Initiative::Call),
+        Some(Reception::Greeted)
+    );
+    let menu = again.conversation_options(n, Topics::default()).unwrap();
+    assert_eq!(menu.friendship, Friendship::New);
+    assert_eq!(menu.romance, Romance::None);
+    assert_eq!(
+        menu.romance_options.unwrap().actions[0].lock,
+        Some(bonds::Lock::Later)
+    );
+    assert!(again.ask_personal(n, Flirt).is_none());
+    assert!(again.ask_personal(n, HoldHands).is_none());
+}
+
+#[test]
+fn shop_attention_news_is_a_single_shareable_story_the_visitor_has_not_heard() {
+    use crate::agents::AgentId;
+    use crate::dialogue::DialogueAction;
+    use crate::memory::{EpisodicMemory, MAX_GOSSIP_HOPS, MemoryKind::*};
+    use bonds::{Reason, SocialAction, Topics};
+    let (mut w, n) = beside_listener();
+    let npc = w.agents.slot_for_stable_id(n.id).unwrap();
+    let me = AgentId(0);
+    assert_eq!(
+        w.approach_neighbor(n, Initiative::Call),
+        Some(Reception::Greeted)
+    );
+    w.perception.memories = Default::default();
+    let read = |world: &Sandbox| {
+        let row = world
+            .conversation_options(n, Topics::default())
+            .unwrap()
+            .talk
+            .actions[2];
+        assert_eq!(row.action, SocialAction::News);
+        assert!(row.lock.is_none());
+        row.reason
+    };
+    let now = w.inhabitant_tick();
+    let story = |kind, subject_id, salience, gossip_hops| EpisodicMemory {
+        tick: now,
+        place: n.at,
+        subject_id,
+        kind,
+        salience,
+        gossip_hops,
+    };
+    let live = |w: &Sandbox| w.conversation_stamp(n, Topics::default()).unwrap();
+    let empty = live(&w);
+    let known = story(WitnessedTrespass, 2, 98, 1);
+    w.record_agent_memory(me, known);
+    w.record_agent_memory(me, story(ContractPosted, 3, 90, 0));
+    for mem in [
+        story(Sighting, 0, 100, 0),
+        story(MetPerson, 1, 100, 0),
+        known,
+        story(HeardRumor, 4, 97, MAX_GOSSIP_HOPS),
+        story(HeardAlarm, 5, 24, 0),
+    ] {
+        w.record_agent_memory(npc, mem);
+    }
+    assert_eq!(read(&w), None);
+    assert!(
+        live(&w) == empty,
+        "a private event must not refresh a suggestion"
+    );
+    let quiet = w.execute_dialogue_action(npc, DialogueAction::AskRumors);
+    assert!(quiet.accepted && quiet.rumors.is_empty());
+    assert_eq!(read(&w), None);
+    assert_eq!(w.agent_memories(npc).len(), 5);
+    let none = live(&w);
+    let fresh = story(HeardAlarm, 6, 75, 0);
+    w.record_agent_memory(npc, story(MissingStockDiscovered, 7, 25, 1));
+    assert!(
+        live(&w) != none,
+        "a shareable story must refresh the card before the next tick"
+    );
+    let with_story = live(&w);
+    w.record_agent_memory(npc, fresh);
+    assert!(
+        live(&w) == with_story,
+        "the card offers one action regardless of count"
+    );
+    assert_eq!(w.inhabitant_tick(), now);
+    assert_eq!(read(&w), Some(Reason::HasNews));
+    let chat = w.execute_dialogue_action(npc, DialogueAction::Converse);
+    assert!(chat.accepted && chat.rumors.is_empty());
+    assert_eq!(w.agent_memories(me).len(), 2);
+    assert_eq!(read(&w), Some(Reason::HasNews));
+    let first = w.execute_dialogue_action(npc, DialogueAction::AskRumors);
+    assert_eq!(first.rumors, ["I heard a loud alarm nearby."]);
+    assert_eq!(w.agent_memories(me).len(), 3);
+    assert!(w.agent_memories(me).contains(&fresh.retold(now)));
+    let last = live(&w);
+    let next = w.execute_dialogue_action(npc, DialogueAction::AskRumors);
+    assert!(live(&w) != last);
+    assert_eq!(next.rumors, ["Someone noticed missing shelf stock nearby."]);
+    assert_eq!(w.agent_memories(me).len(), 4);
+    assert_eq!(read(&w), None);
+    let save = w.to_binary_serial().unwrap();
+    let restored = w.restore_matching_binary(&save).unwrap();
+    assert!(restored.shop_news(npc).is_none());
+    assert!(restored.conversation_stamp(n, Topics::default()).is_none());
+}
+
+#[test]
+fn shop_attention_anchors_one_person_and_never_serializes_a_conversation() {
+    use crate::dialogue::DialogueAction;
+    let (mut world, n) = beside_listener();
+    let slot = world.agents.slot_for_stable_id(n.id).unwrap();
+    let bytes = world.to_binary_serial().unwrap();
+    let wrong = Neighbor {
+        at: StoreyPosition {
+            level: n.at.level + 1,
+            ..n.at
+        },
+        ..n
+    };
+    assert_eq!(world.approach_neighbor(wrong, Initiative::Call), None);
+    assert_eq!(
+        world.approach_neighbor(n, Initiative::Notice),
+        Some(Reception::Greeted)
+    );
+    assert_eq!(world.listening_to_player(), Some(n));
+    assert_eq!(world.to_binary_serial().unwrap(), bytes);
+    let copy = world.restore_matching_binary(&bytes).unwrap();
+    assert!(copy.listening_to_player().is_none());
+    for _ in 0..3 {
+        world.advance_inhabitants();
+    }
+    assert!(world.listening_to_player().is_none());
+    let mut world = copy;
+    assert_eq!(
+        world.approach_neighbor(n, Initiative::Call),
+        Some(Reception::Greeted)
+    );
+    let start = world.inhabitant_tick();
+    let other = world
+        .inhabitants()
+        .into_iter()
+        .find(|r| r.id != n.id)
+        .unwrap();
+    let mut moved = false;
+    for _ in 0..18 {
+        world.advance_inhabitants();
+        assert_eq!(world.listening_to_player(), Some(n));
+        assert_eq!(world.agent_position(slot), n.at);
+        assert!(world.resident_at(n.at));
+        assert!(!world.can_step_between(world.player(), n.at.point));
+        moved |= world
+            .inhabitants()
+            .iter()
+            .any(|r| r.id == other.id && r.at != other.at);
+    }
+    assert!(moved);
+    assert_eq!(world.inhabitant_tick(), start + 18);
+    let first = world.execute_dialogue_action(slot, DialogueAction::Converse);
+    assert!(first.accepted);
+    assert_eq!(first.reputation_delta, 2);
+    let player = world
+        .agents
+        .get_warm(crate::agents::AgentId(0))
+        .unwrap()
+        .stable_id;
+    let prior = *world.social.relations[&n.id].get(player).unwrap();
+    let save = world.to_binary_serial().unwrap();
+    let mut restored = world.restore_matching_binary(&save).unwrap();
+    assert!(restored.listening_to_player().is_none());
+    assert_eq!(restored.agent_position(slot), n.at);
+    assert_eq!(restored.to_binary_serial().unwrap(), save);
+    world.end_conversation();
+    assert!(world.listening_to_player().is_none());
+    // The legacy dialogue shortcut used to save a ten-tick hold. Standing
+    // activities permit at most four after a load.
+    let news = restored.execute_dialogue_action(slot, DialogueAction::AskRumors);
+    assert!(news.accepted);
+    assert_eq!(news.reputation_delta, 0);
+    assert_eq!(restored.social.relations[&n.id].get(player), Some(&prior));
+    let fresh = restored.to_binary_serial().unwrap();
+    restored.restore_matching_binary(&fresh).unwrap();
+}
+
+#[test]
+fn shop_attention_ignoring_and_leaving_cannot_freeze_or_move_other_people() {
+    use crate::relations::RoleBond;
+    let (mut w, n) = beside_listener();
+    let actor = w.agents.slot_for_stable_id(n.id).unwrap();
+    // Withdraw a real loaf before the encounter so the entire slot,
+    // including stock conservation, can be loaded back after a rejection.
+    let plan = w.life.plan.clone().unwrap();
+    let at = plan.key.at(w.player());
+    assert!(w.active_stock().into_iter().any(|bin| {
+        bin.stacks
+            .iter()
+            .any(|stack| stack.item == ItemKind::Bread && stack.quantity > 0)
+            && plan
+                .stations
+                .iter()
+                .filter(|s| s.fixture == bin.at.point)
+                .any(|s| {
+                    w.restore_position(plan.key.at(s.stand)) && w.take_item(bin.at, ItemKind::Bread)
+                })
+    }));
+    assert!(w.restore_position(at));
+    w.sync_player_to_agent();
+    assert_eq!(
+        w.approach_neighbor(n, Initiative::Call),
+        Some(Reception::Greeted)
+    );
+    let normal = w.agent_needs(actor);
+    w.agents.set_needs(
+        actor,
+        crate::needs::NeedsPacked {
+            stress: 96,
+            ..normal
+        },
+    );
+    let old = w.to_binary_serial().unwrap();
+    // The original yes has expired. A shortcut cannot use a stale
+    // listener to talk, ask for news or serve food before a second call.
+    assert!(w.listening_to_player().is_none());
+    assert!(
+        w.conversation_options(n, bonds::Topics::default())
+            .is_none()
+    );
+    assert!(w.offer_carried_bread(Some(n.id)).is_err());
+    assert!(
+        !w.execute_dialogue_action(actor, crate::dialogue::DialogueAction::AskRumors)
+            .accepted
+    );
+    assert_eq!(w.to_binary_serial().unwrap(), old);
+    assert_eq!(
+        w.approach_neighbor(n, Initiative::Call),
+        Some(Reception::Ignored)
+    );
+    assert!(w.listening_to_player().is_none());
+    assert!(w.offer_carried_bread(Some(n.id)).is_err());
+    let silence = w.execute_dialogue_action(actor, crate::dialogue::DialogueAction::Converse);
+    assert!(!silence.accepted);
+    assert_eq!(silence.reputation_delta, 0);
+    assert_eq!(w.try_offer_meal(n.id, ItemKind::Bread), None);
+    assert_eq!(w.to_binary_serial().unwrap(), old);
+    w.agents.set_needs(actor, normal);
+    let player = w
+        .agents
+        .get_warm(crate::agents::AgentId(0))
+        .unwrap()
+        .stable_id;
+    w.social.record_pair(
+        player,
+        n.id,
+        w.inhabitant_tick(),
+        RoleBond::Rival,
+        0,
+        -25,
+        -25,
+    );
+    let ledger = w.player_cents();
+    let other = w.inhabitants().into_iter().find(|r| r.id != n.id).unwrap();
+    assert_eq!(w.approach_neighbor(n, Initiative::Notice), None);
+    let saved = w.to_binary_serial().unwrap();
+    let mut fenced = w.restore_matching_binary(&saved).unwrap();
+    for facing in 0..4 {
+        let point = plan::offset(n.at.point, facing);
+        if point != w.player() {
+            fenced.set_resident_presence(StoreyPosition { point, ..n.at }, true);
+        }
+    }
+    assert_eq!(
+        fenced.approach_neighbor(n, Initiative::Call),
+        Some(Reception::Dismissed {
+            stepped_away: false
+        })
+    );
+    assert_eq!(fenced.agent_position(actor), n.at);
+    assert!(fenced.listening_to_player().is_none());
+    assert_eq!(
+        w.approach_neighbor(n, Initiative::Call),
+        Some(Reception::Dismissed { stepped_away: true })
+    );
+    assert!(w.listening_to_player().is_none());
+    let after = w.agent_position(actor);
+    assert!(w.terrain_step_between(n.at.point, after.point));
+    assert!(!w.resident_at(n.at));
+    assert!(w.resident_at(after));
+    assert_eq!(w.player_cents(), ledger);
+    assert!(w.inhabitants().into_iter().any(|r| r == other));
+    assert_eq!(w.approach_neighbor(n, Initiative::Call), None);
+    let bytes = w.to_binary_serial().unwrap();
+    let mut copy = w.restore_matching_binary(&bytes).unwrap();
+    assert_eq!(copy.agent_position(actor), after);
+    assert_eq!(copy.inhabitants(), w.inhabitants());
+    assert!(!plan.is_doorway_tile(after.point));
+    // The visitor can follow into the now vacant cell. Repeated presses
+    // must not let them shepherd this resident forward a second time.
+    let mut followed = w.restore_matching_binary(&bytes).unwrap();
+    assert!(followed.restore_position(n.at));
+    let again = followed
+        .conversation_neighbors()
+        .into_iter()
+        .find(|p| p.id == n.id)
+        .unwrap();
+    assert_eq!(
+        followed.approach_neighbor(again, Initiative::Call),
+        Some(Reception::Dismissed {
+            stepped_away: false
+        })
+    );
+    assert_eq!(followed.agent_position(actor), after);
+    assert!(followed.listening_to_player().is_none());
+    // Their ordinary task timer survives loading. No player interaction
+    // survives, and the shift advances in both worlds.
+    let start = w.inhabitant_tick();
+    for _ in 0..4 {
+        w.advance_inhabitants();
+        copy.advance_inhabitants();
+        assert!(w.listening_to_player().is_none());
+        assert_eq!(copy.inhabitants(), w.inhabitants());
+        assert_eq!(w.agent_position(actor), after);
+    }
+    assert_eq!(w.inhabitant_tick(), start + 4);
+    assert_eq!(w.agents.kinematics[actor.0 as usize].hold, 0);
 }
 
 #[test]

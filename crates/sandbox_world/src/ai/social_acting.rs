@@ -808,6 +808,18 @@ pub struct DialogueTurnRecord {
     pub affection_delta_step: i8,
 }
 
+impl DialogueTurnRecord {
+    /// Deterministic `24`-channel ARKit FACS lip-sync viseme vector for this turn's utterance.
+    pub fn lipsync_facs_24(&self, elapsed_s: f32) -> [f32; 24] {
+        evaluate_dialogue_lipsync_facs_24(&self.npc_utterance, elapsed_s)
+    }
+
+    /// Blend this turn's affective baseline `micro_acting` with live phoneme lip-sync at `elapsed_s`.
+    pub fn directive_at_speech_time(&self, elapsed_s: f32) -> MicroActingDirective {
+        blend_lipsync_into_directive(self.micro_acting, &self.npc_utterance, elapsed_s)
+    }
+}
+
 /// Final committed outcome produced when a multi-turn session reaches `OutcomeMemory`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DialogueOutcomeSummary {
@@ -1168,6 +1180,22 @@ impl MultiTurnDialogueSession {
 
     pub fn turn_count(&self) -> u8 {
         self.history.len() as u8
+    }
+
+    /// Evaluate the live `24`-channel ARKit FACS lip-sync viseme pose for the active dialogue turn.
+    pub fn active_lipsync_facs_24(&self, elapsed_s: f32) -> [f32; 24] {
+        self.history
+            .last()
+            .map_or([0.0; 24], |turn| turn.lipsync_facs_24(elapsed_s))
+    }
+
+    /// Evaluate the active dialogue turn's full micro-acting directive blended with live lip-sync.
+    pub fn active_micro_acting_at(&self, elapsed_s: f32) -> MicroActingDirective {
+        self.history
+            .last()
+            .map_or_else(MicroActingDirective::default, |turn| {
+                turn.directive_at_speech_time(elapsed_s)
+            })
     }
 
     /// Advance the stateful branching dialogue by one player choice (`Turn 2..=5`).
@@ -2323,6 +2351,11 @@ impl ApprovedSocialDirective {
     pub fn verified_sighting_id(&self) -> Option<u64> {
         self.verified_sighting_id
     }
+
+    /// Deterministic `24`-channel ARKit FACS lip-sync viseme pose for this approved utterance.
+    pub fn lipsync_facs_24(&self, elapsed_s: f32) -> [f32; 24] {
+        evaluate_dialogue_lipsync_facs_24(&self.utterance, elapsed_s)
+    }
 }
 
 /// `8/8` Adversarial Prompt-Injection & Hallucination Firewall guarding `System 1` from `System 2`.
@@ -3200,6 +3233,281 @@ pub fn evaluate_1000_concurrent_npcs() -> (usize, usize, u64) {
     (approved, fallbacks, digest)
 }
 
+// =============================================================================
+// v50 LIVE 24-CHANNEL ARKIT FACS PHONEME / UTTERANCE LIP-SYNC VISEME SOLVER
+// =============================================================================
+
+/// Biomechanical speech viseme family mapped deterministically onto the `24`-channel ARKit FACS rig.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub enum VisemeClass {
+    Silence,
+    /// `M / B / P` — pressed lips, closed jaw (`mouthPress`).
+    Bilabial,
+    /// `F / V / PH` — lower lip tucked under upper teeth (`mouthPress` + mild `jawOpen`).
+    Labiodental,
+    /// `A` — wide open vocal tract (`jawOpen` dominant).
+    OpenVowelA,
+    /// `E / I / Y` — wide lateral lip spread (`mouthSmile` + `mouthDimple`).
+    SpreadVowelEI,
+    /// `O / U / W` — rounded protruding lips (`mouthPucker` dominant).
+    RoundedVowelOU,
+    /// `S / Z / SH / CH / TH / T / D / N / L / R` — narrow sibilant / alveolar aperture.
+    AlveolarSibilant,
+    /// `K / G / H / J / Q` — mid-open velar/glottal release.
+    VelarStop,
+}
+
+/// Timed viseme span produced by parsing a spoken dialogue utterance.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VisemeFrame {
+    pub viseme: VisemeClass,
+    pub start_s: f32,
+    pub duration_s: f32,
+    pub emphasis_01: f32,
+}
+
+impl VisemeClass {
+    /// Target `24`-channel ARKit FACS weights for this viseme family at unit emphasis.
+    /// Channel map matches [`MicroActingDirective::facs_24`]:
+    /// - `4..6`: `browInnerUp`, `browOuterUp`
+    /// - `8..10`: `mouthSmileLeft`, `mouthSmileRight`
+    /// - `12`: `jawOpen`
+    /// - `13..15`: `cheekSquintLeft`, `cheekSquintRight`
+    /// - `20..24`: `mouthPress`, `mouthPucker`, `mouthDimpleLeft`, `mouthDimpleRight`
+    pub const fn target_facs_24(self, emphasis_01: f32) -> [f32; 24] {
+        let e = if emphasis_01 > 1.0 {
+            1.0
+        } else if emphasis_01 < 0.0 {
+            0.0
+        } else {
+            emphasis_01
+        };
+        let mut out = [0.0_f32; 24];
+        match self {
+            Self::Silence => {}
+            Self::Bilabial => {
+                out[12] = 0.03;
+                out[20] = 0.78 + 0.14 * e; // mouthPress
+                out[22] = 0.12;
+                out[23] = 0.12;
+            }
+            Self::Labiodental => {
+                out[12] = 0.14 + 0.04 * e;
+                out[20] = 0.44 + 0.10 * e;
+                out[21] = 0.14;
+                out[22] = 0.22;
+                out[23] = 0.22;
+            }
+            Self::OpenVowelA => {
+                out[4] = 0.08 + 0.18 * e;
+                out[5] = 0.06 + 0.14 * e;
+                out[8] = 0.14;
+                out[9] = 0.14;
+                out[12] = 0.72 + 0.20 * e; // jawOpen
+                out[13] = 0.10;
+                out[14] = 0.10;
+            }
+            Self::SpreadVowelEI => {
+                out[4] = 0.05 + 0.12 * e;
+                out[8] = 0.50 + 0.18 * e; // mouthSmileLeft
+                out[9] = 0.50 + 0.18 * e; // mouthSmileRight
+                out[12] = 0.30 + 0.10 * e;
+                out[13] = 0.18 + 0.08 * e;
+                out[14] = 0.18 + 0.08 * e;
+                out[22] = 0.38 + 0.12 * e; // mouthDimpleLeft
+                out[23] = 0.38 + 0.12 * e; // mouthDimpleRight
+            }
+            Self::RoundedVowelOU => {
+                out[4] = 0.06 + 0.14 * e;
+                out[12] = 0.36 + 0.12 * e;
+                out[21] = 0.76 + 0.18 * e; // mouthPucker
+            }
+            Self::AlveolarSibilant => {
+                out[8] = 0.22;
+                out[9] = 0.22;
+                out[12] = 0.18 + 0.06 * e;
+                out[20] = 0.14;
+                out[22] = 0.24;
+                out[23] = 0.24;
+            }
+            Self::VelarStop => {
+                out[4] = 0.05 + 0.10 * e;
+                out[12] = 0.32 + 0.10 * e;
+                out[20] = 0.16;
+            }
+        }
+        out
+    }
+}
+
+/// Deterministically parse an utterance string into timed phoneme/viseme frames.
+pub fn parse_utterance_viseme_timeline(utterance: &str) -> Vec<VisemeFrame> {
+    let chars: Vec<char> = utterance.chars().collect();
+    if chars.is_empty() {
+        return Vec::new();
+    }
+    let exclam_boost = if utterance.contains('!') || utterance.contains('?') {
+        0.55_f32
+    } else {
+        0.15_f32
+    };
+    let mut frames = Vec::with_capacity(chars.len());
+    let mut cursor_s = 0.0_f32;
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        let raw = chars[i];
+        let c = raw.to_ascii_lowercase();
+        let next = chars.get(i + 1).map(|ch| ch.to_ascii_lowercase());
+        let is_caps_emphasis = raw.is_ascii_uppercase() && i > 0;
+        let emph = if is_caps_emphasis {
+            (exclam_boost + 0.35).min(1.0)
+        } else {
+            exclam_boost
+        };
+
+        let (viseme, dur, step) = match (c, next) {
+            ('p', Some('h')) => (VisemeClass::Labiodental, 0.070, 2),
+            ('s', Some('h')) | ('c', Some('h')) | ('t', Some('h')) => {
+                (VisemeClass::AlveolarSibilant, 0.075, 2)
+            }
+            ('o', Some('o' | 'u' | 'w')) | ('q', Some('u')) => {
+                (VisemeClass::RoundedVowelOU, 0.105, 2)
+            }
+            ('e', Some('e' | 'a' | 'i')) | ('i', Some('e')) => {
+                (VisemeClass::SpreadVowelEI, 0.095, 2)
+            }
+            ('a', Some('a' | 'h' | 'w')) => (VisemeClass::OpenVowelA, 0.105, 2),
+            ('m' | 'b' | 'p', _) => (VisemeClass::Bilabial, 0.068, 1),
+            ('f' | 'v', _) => (VisemeClass::Labiodental, 0.070, 1),
+            ('a' | 'à' | 'á' | 'â' | 'ä', _) => (VisemeClass::OpenVowelA, 0.092, 1),
+            ('e' | 'i' | 'y' | 'é' | 'è' | 'ê' | 'ï', _) => {
+                (VisemeClass::SpreadVowelEI, 0.086, 1)
+            }
+            ('o' | 'u' | 'w' | 'ô' | 'ù' | 'ü', _) => (VisemeClass::RoundedVowelOU, 0.094, 1),
+            ('s' | 'z' | 'c' | 'x' | 't' | 'd' | 'n' | 'l' | 'r', _) => {
+                (VisemeClass::AlveolarSibilant, 0.064, 1)
+            }
+            ('k' | 'g' | 'h' | 'j' | 'q', _) => (VisemeClass::VelarStop, 0.068, 1),
+            ('0'..='9', _) => (VisemeClass::OpenVowelA, 0.080, 1),
+            (',' | ';' | ':', _) => (VisemeClass::Silence, 0.130, 1),
+            ('.' | '!' | '?' | '—', _) => (VisemeClass::Silence, 0.200, 1),
+            (ch, _) if ch.is_whitespace() => (VisemeClass::Silence, 0.045, 1),
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+
+        frames.push(VisemeFrame {
+            viseme,
+            start_s: cursor_s,
+            duration_s: dur,
+            emphasis_01: emph,
+        });
+        cursor_s += dur;
+        i += step;
+    }
+    frames
+}
+
+/// Total spoken duration (`s`) of a parsed dialogue utterance timeline.
+pub fn estimate_utterance_duration_s(utterance: &str) -> f32 {
+    parse_utterance_viseme_timeline(utterance)
+        .last()
+        .map_or(0.0, |f| f.start_s + f.duration_s)
+}
+
+/// Deterministic phoneme/utterance -> `24`-channel ARKit FACS lip-sync viseme evaluator (`< 5 µs`).
+///
+/// Uses smooth $C^1$ co-articulation across consecutive visemes so mouth shapes transition fluidly
+/// without single-frame pops, and cleanly settles to neutral `[0.0; 24]` outside `[0, duration]`.
+pub fn evaluate_dialogue_lipsync_facs_24(utterance: &str, elapsed_s: f32) -> [f32; 24] {
+    if !elapsed_s.is_finite() || elapsed_s < 0.0 {
+        return [0.0; 24];
+    }
+    let frames = parse_utterance_viseme_timeline(utterance);
+    if frames.is_empty() {
+        return [0.0; 24];
+    }
+    let total_s = frames.last().map_or(0.0, |f| f.start_s + f.duration_s);
+    if elapsed_s >= total_s {
+        return [0.0; 24];
+    }
+
+    // Binary search for active frame containing `elapsed_s`.
+    let idx = frames
+        .partition_point(|f| f.start_s + f.duration_s <= elapsed_s)
+        .min(frames.len() - 1);
+    let cur = frames[idx];
+    let local_u = ((elapsed_s - cur.start_s) / cur.duration_s.max(1e-4)).clamp(0.0, 1.0);
+
+    // Smooth co-articulation blend with previous frame in first 28% and next frame in final 28%.
+    let smooth = |x: f32| {
+        let t = x.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    let cur_w = cur.viseme.target_facs_24(cur.emphasis_01);
+    let mut out = cur_w;
+
+    const COARTIC_EDGE: f32 = 0.28;
+    if local_u < COARTIC_EDGE {
+        let prev_w = if idx > 0 {
+            let p = frames[idx - 1];
+            p.viseme.target_facs_24(p.emphasis_01)
+        } else {
+            [0.0; 24]
+        };
+        let alpha = smooth(local_u / COARTIC_EDGE);
+        for ch in 0..24 {
+            out[ch] = prev_w[ch] * (1.0 - alpha) + cur_w[ch] * alpha;
+        }
+    } else if local_u > 1.0 - COARTIC_EDGE {
+        let next_w = if idx + 1 < frames.len() {
+            let n = frames[idx + 1];
+            n.viseme.target_facs_24(n.emphasis_01)
+        } else {
+            [0.0; 24]
+        };
+        let alpha = smooth((local_u - (1.0 - COARTIC_EDGE)) / COARTIC_EDGE);
+        for ch in 0..24 {
+            out[ch] = cur_w[ch] * (1.0 - alpha) + next_w[ch] * alpha;
+        }
+    }
+
+    for v in &mut out {
+        *v = if v.is_finite() {
+            v.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+    out
+}
+
+/// Layer live phoneme lip-sync viseme channels onto an affective [`MicroActingDirective`] while
+/// preserving blinks (`0..2`), eye gaze (`16..20`), and baseline emotion channels.
+pub fn blend_lipsync_into_directive(
+    mut base: MicroActingDirective,
+    utterance: &str,
+    elapsed_s: f32,
+) -> MicroActingDirective {
+    let lip = evaluate_dialogue_lipsync_facs_24(utterance, elapsed_s);
+    // Phoneme mouth channels override static placeholder jaw/pucker while blending softly with smile.
+    base.facs_24[4] = base.facs_24[4].max(lip[4]).clamp(0.0, 1.0);
+    base.facs_24[5] = base.facs_24[5].max(lip[5]).clamp(0.0, 1.0);
+    base.facs_24[8] = (base.facs_24[8] * 0.60 + lip[8] * 0.65).clamp(0.0, 1.0);
+    base.facs_24[9] = (base.facs_24[9] * 0.60 + lip[9] * 0.65).clamp(0.0, 1.0);
+    base.facs_24[12] = lip[12].clamp(0.0, 1.0);
+    base.facs_24[13] = base.facs_24[13].max(lip[13]).clamp(0.0, 1.0);
+    base.facs_24[14] = base.facs_24[14].max(lip[14]).clamp(0.0, 1.0);
+    base.facs_24[20] = lip[20].max(base.facs_24[20] * 0.35).clamp(0.0, 1.0);
+    base.facs_24[21] = lip[21].clamp(0.0, 1.0);
+    base.facs_24[22] = base.facs_24[22].max(lip[22]).clamp(0.0, 1.0);
+    base.facs_24[23] = base.facs_24[23].max(lip[23]).clamp(0.0, 1.0);
+    base
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3390,6 +3698,87 @@ mod tests {
         assert!(
             per_call_us < 100.0,
             "deterministic_fallback_directive exceeded 100 us budget: {per_call_us:.2} us"
+        );
+    }
+
+    #[test]
+    fn v50_dialogue_lipsync_facs_24_is_deterministic_phoneme_distinct_and_coupled() {
+        // Bilabial ("mama"), open vowel ("aaa"), spread vowel ("eee"), rounded vowel ("ooo")
+        let bilabial = evaluate_dialogue_lipsync_facs_24("mmm", 0.09);
+        let open_a = evaluate_dialogue_lipsync_facs_24("aaa", 0.12);
+        let spread_e = evaluate_dialogue_lipsync_facs_24("eee", 0.12);
+        let round_o = evaluate_dialogue_lipsync_facs_24("ooo", 0.12);
+
+        // Determinism check
+        assert_eq!(open_a, evaluate_dialogue_lipsync_facs_24("aaa", 0.12));
+
+        // Phoneme biomechanical signatures
+        assert!(
+            bilabial[20] > 0.65 && bilabial[12] < 0.12,
+            "bilabial M should press lips with closed jaw: press={} jaw={}",
+            bilabial[20],
+            bilabial[12]
+        );
+        assert!(
+            open_a[12] > 0.60,
+            "open vowel A should drive jawOpen: {}",
+            open_a[12]
+        );
+        assert!(
+            spread_e[8] > 0.40 && spread_e[22] > 0.30,
+            "spread vowel E should drive smile + dimple: smile={} dimple={}",
+            spread_e[8],
+            spread_e[22]
+        );
+        assert!(
+            round_o[21] > 0.65,
+            "rounded vowel O should drive mouthPucker: {}",
+            round_o[21]
+        );
+
+        // Boundary silence before/after utterance
+        assert_eq!(evaluate_dialogue_lipsync_facs_24("Hello!", -0.1), [0.0; 24]);
+        let dur = estimate_utterance_duration_s("Fresh warm bread is ready!");
+        assert!(dur > 1.0 && dur < 4.0);
+        assert_eq!(
+            evaluate_dialogue_lipsync_facs_24("Fresh warm bread is ready!", dur + 0.05),
+            [0.0; 24]
+        );
+
+        // Coupled directly to a live MultiTurnDialogueSession turn
+        let social = SocialLedger::default();
+        let ctx = DialogueWorldContext {
+            player_stable_id: 1,
+            npc_stable_id: 42,
+            npc_name: "Claire Moreau".into(),
+            tick: 240,
+            active_hazard: HazardKind::Clear,
+            player_career_tier: CareerTier::Apprentice,
+            local_shortage_active: false,
+            community_meals_shared: 2,
+            shared_meals_with_npc: 1,
+            player_reputation: 15,
+            npc_needs: NeedsPacked::default(),
+            npc_traits: Traits::default(),
+            npc_temperament: Temperament::Easygoing,
+        };
+        let session = MultiTurnDialogueSession::start(ctx, None, &social, None);
+        let live_facs = session.active_lipsync_facs_24(0.25);
+        assert!(
+            live_facs
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
+        assert!(
+            live_facs.iter().copied().fold(0.0_f32, f32::max) > 0.15,
+            "active dialogue turn must produce live non-zero lip-sync activation"
+        );
+        let blended = session.active_micro_acting_at(0.25);
+        assert!(
+            blended
+                .facs_24
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
         );
     }
 }

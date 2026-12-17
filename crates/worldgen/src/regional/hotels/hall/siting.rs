@@ -172,7 +172,7 @@ struct FitRank {
 }
 
 pub(super) fn fit(w: &RegionalWorld, m: &Market) -> (Option<HallHotelBuilding>, HotelSitingStats) {
-    let mut scan = Search::new(w, m.settlement);
+    let mut scan = Search::new(w, m.settlement, m.bounds);
     let mut stats = HotelSitingStats::default();
     let arms = if m.program == HallHotelProgram::Compact32 {
         super::turns::along_market(w, m, &mut scan)

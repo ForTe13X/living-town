@@ -1,7 +1,7 @@
-//! `v30` Interactive Live HUD Resident Life-Trajectory & Vertical Slice 1 Inspector (`F7`).
+//! `v30` Interactive Live HUD Resident Life-Trajectory & Vertical Slice 1 Inspector (`F1`).
 //!
-//! Opens a sleek right-side translucent telemetry panel (toggled via `F7` or launched open via
-//! `--trajectory-hud`, cycling through all 12 stratified residents via `[` / `]`) displaying:
+//! Opens a sleek right-side translucent telemetry panel (toggled via `F1` or launched open via
+//! `--trajectory-hud`, cycling through all 12 stratified residents via `Insert` / `Delete`) displaying:
 //! - Live `2,000 × 365d` (`730,000` resident-day) Observatory & `8/8` Rationality Gates (`R1`–`R8`)
 //! - Real color-coded 365-day seasonal/assemblage trajectory ribbon bar (`24` fortnight blocks)
 //! - Resident OCEAN, Desiring-Function drivers (`Conatus`, `Burnout`, `Sleep Debt`, `Pearson r`),
@@ -146,7 +146,8 @@ impl Plugin for TrajectoryHudPlugin {
                 Update,
                 (handle_trajectory_hud_keys, refresh_trajectory_hud)
                     .chain()
-                    .in_set(SimSet::Hud),
+                    .in_set(SimSet::Hud)
+                    .after(crate::region_map_ui::RegionMapHudSet),
             );
     }
 }
@@ -226,7 +227,7 @@ fn setup_trajectory_hud(
         ))
         .with_children(|root| {
             root.spawn(hud_text(
-                "TRAJECTORY OBSERVATORY & VS1  [F7]  [ / ]",
+                "TRAJECTORY OBSERVATORY & VS1  [F1]  [Ins / Del]",
                 12.5,
                 Color::srgb(0.46, 0.92, 0.78),
             ));
@@ -288,19 +289,26 @@ fn setup_trajectory_hud(
 fn handle_trajectory_hud_keys(
     keys: Option<Res<ButtonInput<KeyCode>>>,
     mut state: ResMut<TrajectoryHudState>,
+    map: Option<Res<crate::region_map_ui::RegionMapState>>,
+    expedition: Option<Res<crate::Expedition>>,
 ) {
+    if crate::region_map_ui::is_open(map.as_deref())
+        || expedition.is_some_and(|exp| exp.desk_draft.is_some())
+    {
+        return;
+    }
     let Some(keys) = keys else {
         return;
     };
-    if keys.just_pressed(KeyCode::F7) {
+    if crate::shortcut(&keys) == Some(crate::Shortcut::Trajectory) {
         state.visible = !state.visible;
         state.dirty = true;
     }
     if state.visible {
-        if keys.just_pressed(KeyCode::BracketRight) {
+        if crate::shortcut(&keys) == Some(crate::Shortcut::TrajectoryNext) {
             state.selected_idx = (state.selected_idx + 1) % 12;
             state.dirty = true;
-        } else if keys.just_pressed(KeyCode::BracketLeft) {
+        } else if crate::shortcut(&keys) == Some(crate::Shortcut::TrajectoryPrevious) {
             state.selected_idx = (state.selected_idx + 11) % 12;
             state.dirty = true;
         }
@@ -376,9 +384,9 @@ fn refresh_trajectory_hud(
 
     let vs1_line = if let Some(m) = vs1.as_deref() {
         let port_tag = if m.port_shock_active {
-            "BLOCKADE [F5]"
+            "BLOCKADE [`]"
         } else {
-            "CALM [F5]"
+            "CALM [`]"
         };
         format!(
             "VS1 GPU: {} draws, {} inst ({:.2} MB) | L3 {}/{}\nKonbini {}/120 ({:.0}% | Dom {:.0}% Imp {:.0}%) | Port: {}\nNERC N-1: {:+.1} MW | {} Civil Programs\n{}",

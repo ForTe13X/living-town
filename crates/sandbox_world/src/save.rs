@@ -196,6 +196,8 @@ pub(crate) struct SavedWorldFeatures {
     pub(crate) modular_variants_v1: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) macro_atlas_v2: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) geology_v3: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -389,7 +391,30 @@ fn is_ground_floor(level: &i8) -> bool {
     *level == 0
 }
 
+impl Snapshot {
+    pub(crate) fn matches_header(&self, seed: u64, version: u32, clock: u64) -> bool {
+        self.seed == seed && self.generator_version == version && self.life.clock() == clock
+    }
+
+    pub(crate) fn same_source(&self, world: &Sandbox) -> bool {
+        self.seed == world.seed()
+            && self.generator_version == world.generation_version()
+            && self.world_features == world.saved_world_features()
+    }
+}
+
 impl Sandbox {
+    /// Validate a legacy slot against the current source before a quick load or replacement.
+    pub fn restore_matching_json(&self, json: &str) -> Result<Self, SaveError> {
+        let snapshot: Snapshot = serde_json::from_str(json)?;
+        if !snapshot.same_source(self) {
+            return Err(SaveError::Io(
+                "This save belongs to another world. Use a different slot.".into(),
+            ));
+        }
+        Self::decode_snapshot(snapshot, Some(self), None)
+    }
+
     /// Encode the seed and durable edits. The stream cache is rebuilt after load.
     pub fn to_json(&self) -> Result<String, SaveError> {
         let stock = self.stock_snapshot();
@@ -478,34 +503,39 @@ impl Sandbox {
 
     /// Validate the whole snapshot against its generator before returning a playable world.
     pub fn from_json(json: &str) -> Result<Self, SaveError> {
-        Self::decode_snapshot(serde_json::from_str(json)?, None)
+        Self::decode_snapshot(serde_json::from_str(json)?, None, None)
+    }
+
+    /// An interactive cold load may use the same versioned atlas cache as a new game.
+    pub fn from_json_cached(json: &str, cache: &std::path::Path) -> Result<Self, SaveError> {
+        Self::decode_snapshot(serde_json::from_str(json)?, None, Some(cache))
     }
 
     /// Restore all mutable state from the snapshot. A matching seed and version
     /// can share the immutable generator with this session.
     pub fn restore_json(&self, json: &str) -> Result<Self, SaveError> {
-        Self::decode_snapshot(serde_json::from_str(json)?, Some(self))
+        Self::decode_snapshot(serde_json::from_str(json)?, Some(self), None)
     }
 
     pub(crate) fn decode_snapshot(
         snapshot: Snapshot,
         existing: Option<&Self>,
+        cache: Option<&std::path::Path>,
     ) -> Result<Self, SaveError> {
         if snapshot.schema_version != SAVE_SCHEMA_VERSION {
             return Err(SaveError::UnsupportedSchema(snapshot.schema_version));
         }
-        let mut sandbox = if let Some(world) = existing.filter(|w| {
-            w.seed() == snapshot.seed
-                && w.generation_version() == snapshot.generator_version
-                && w.saved_world_features() == snapshot.world_features
-        }) {
+        if !snapshot.player.in_bounds() {
+            return Err(SaveError::OutOfBounds(snapshot.player));
+        }
+        let mut sandbox = if let Some(world) = existing.filter(|w| snapshot.same_source(w)) {
             Self::from_shared_source(world.generator.clone())
         } else {
             match snapshot.generator_version {
                 GENERATOR_VERSION => Self::new(snapshot.seed),
                 version if RegionalWorld::supports_version(version) => {
+                    let mut features = worldgen::regional::WorldFeatures::for_version(version);
                     if let Some(overrides) = snapshot.world_features {
-                        let mut features = worldgen::regional::WorldFeatures::for_version(version);
                         features.pcg_v2 = overrides.pcg_v2;
                         features.venues_v2 = overrides.venues_v2;
                         features.non_grid_towns = overrides.non_grid_towns;
@@ -514,6 +544,19 @@ impl Sandbox {
                         features.urban_planning_v1 = overrides.urban_planning_v1;
                         features.modular_variants_v1 = overrides.modular_variants_v1;
                         features.macro_atlas_v2 = overrides.macro_atlas_v2;
+                        features.geology_v3 = overrides.geology_v3;
+                    }
+                    if let Some(cache) = cache {
+                        RegionalWorld::load_or_build_cached_with_features(
+                            snapshot.seed,
+                            version,
+                            features,
+                            cache,
+                        )
+                        .map(|region| {
+                            Self::from_source(crate::WorldSource::Region(Box::new(region)))
+                        })
+                    } else if snapshot.world_features.is_some() {
                         Self::new_region_with_features(snapshot.seed, version, features)
                     } else {
                         Self::new_region_version(snapshot.seed, version)
@@ -523,9 +566,6 @@ impl Sandbox {
                 version => return Err(SaveError::UnsupportedGenerator(version)),
             }
         };
-        if !snapshot.player.in_bounds() {
-            return Err(SaveError::OutOfBounds(snapshot.player));
-        }
         if snapshot.relay_active && snapshot.emptied_caches.is_empty() {
             return Err(SaveError::RelayWithoutCollectedSupply);
         }

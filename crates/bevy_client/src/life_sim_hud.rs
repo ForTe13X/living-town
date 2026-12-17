@@ -71,7 +71,7 @@ pub struct LifeSimHudLaunch {
     pub follow_on_start: bool,
 }
 
-/// Live `F8` / `--follow-resident` Steadicam camera tracking state (`v45`–`v46`).
+/// Live `F8` / `--follow-resident` Steadicam camera tracking state (`v45`–`v50`).
 #[derive(Resource, Default, Clone, Debug)]
 pub struct ResidentFollowCamState {
     pub active: bool,
@@ -79,6 +79,8 @@ pub struct ResidentFollowCamState {
     pub locked_actor_key: Option<String>,
     pub smoothed_eye: Vec3,
     pub smoothed_target: Vec3,
+    pub(crate) frame: Option<crate::camera_lens::FollowFrame>,
+    last_epoch: u64,
 }
 
 /// Live evaluated `modular_variants_v9c.json` commonsense clause trace surfaced in Tab 1/4 HUD (`v46`).
@@ -179,6 +181,7 @@ pub struct GameplayHudSnapshot {
     pub acoustics_occlusion_db: f32,
     pub acoustics_enclosure_01: f32,
     pub acoustics_wall_hits: u8,
+    pub music_mix_summary: String,
     pub slm_director_status: String,
 }
 
@@ -196,8 +199,9 @@ impl Default for GameplayHudSnapshot {
             open_commissions: 2,
             shocks_resolved: 0,
             supply_shock_active: false,
-            next_commission: "Cook & Share Warm Hearth Meal at Third Place".to_string(),
-            last_event: "Ready: [F9] Cook [F10] Shock [F11] Trade [F12] Q-004 Cycle".to_string(),
+            next_commission: "No open commission".to_string(),
+            last_event: "[F11] Buy bread   [Shift+U] Choose   [U] Offer   [F12] Q-004 Cycle"
+                .to_string(),
             completion_net_pct: comp.overall_net_completion_pct,
             completion_raw_pct: comp.overall_raw_pct,
             completion_gap_pct: comp.overall_gap_deduction_pct,
@@ -235,6 +239,7 @@ impl Default for GameplayHudSnapshot {
             acoustics_occlusion_db: 0.0,
             acoustics_enclosure_01: 0.0,
             acoustics_wall_hits: 0,
+            music_mix_summary: "Amb(40%) LPF 15.0kHz".to_string(),
             slm_director_status: "8060S Async Ready (0ms Fallback, 8/8 FW)".to_string(),
         }
     }
@@ -707,6 +712,12 @@ enum LifeHudText {
 #[derive(Component)]
 struct LifeGaugeCell(usize);
 
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct LifeSimInputSet;
+
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct LifeSimHudSet;
+
 #[derive(Default, Clone, Copy, Debug)]
 pub struct LifeSimHudPlugin;
 
@@ -717,9 +728,11 @@ impl Plugin for LifeSimHudPlugin {
             .add_systems(Startup, setup_life_sim_hud)
             .add_systems(
                 Update,
-                handle_gameplay_loop_agency_keys
+                sync_gameplay_snapshot
+                    .in_set(LifeSimInputSet)
                     .in_set(SimSet::Input)
-                    .after(crate::input),
+                    .after(crate::input)
+                    .after(crate::gameplay_panel::GameplayPanelInputSet),
             )
             .add_systems(
                 Update,
@@ -730,13 +743,16 @@ impl Plugin for LifeSimHudPlugin {
                     refresh_life_sim_hud,
                 )
                     .chain()
-                    .in_set(SimSet::Hud),
+                    .in_set(LifeSimHudSet)
+                    .in_set(SimSet::Hud)
+                    .after(crate::region_map_ui::RegionMapHudSet)
+                    .after(crate::hud::toggle_hud),
             )
             .add_systems(
                 PostUpdate,
-                apply_resident_follow_cam
+                plan_resident_follow_cam
                     .after(CharacterCastPostSet)
-                    .after(CinemaScopePostSet)
+                    .before(CinemaScopePostSet)
                     .before(bevy::transform::TransformSystems::Propagate),
             );
     }
@@ -813,7 +829,7 @@ fn setup_life_sim_hud(
         ))
         .with_children(|root| {
             root.spawn(hud_text(
-                "LIVING-WORLD OBSERVATORY [F7] [LMB Pick] [F8 Follow] [N/P] [[/]]",
+                "Residents [F7]   Pick [LMB]   Follow [F8]   Cycle [; / ']   Tabs [Shift + brackets]",
                 11.1,
                 Color::srgb(0.98, 0.80, 0.40),
             ));
@@ -1204,6 +1220,9 @@ pub fn snapshot_q004_gameplay_hud(
         || snap.reputation != rep
         || snap.trades_executed != gl.trades_executed
         || snap.meals_cooked != gl.meals_cooked
+        || snap.meals_shared != gl.meals_shared
+        || snap.open_commissions != open_comms
+        || snap.shocks_resolved != gl.shocks_resolved
         || snap.completed_commissions != gl.completed_commissions
         || snap.supply_shock_active != gl.supply_shock_active
         || snap.current_week != gl.current_week
@@ -1263,70 +1282,42 @@ pub fn snapshot_q004_gameplay_hud(
             .active_commissions
             .iter()
             .find(|c| !c.completed)
-            .map_or_else(
-                || "Cook & Share Warm Hearth Meal at Third Place ([F9]/[F10]/[F11])".to_string(),
-                |c| c.title.clone(),
-            );
+            .map_or_else(|| "No open commission".to_string(), |c| c.title.clone());
         snap.last_event = gl.ledger.last().map_or_else(
-            || "Ready: [F9] Cook [F10] Shock [F11] Trade [F12] Q-004 Cycle".to_string(),
+            || "[F11] Buy bread   [Shift+U] Choose   [U] Offer   [F12] Q-004 Cycle".to_string(),
             |e| truncate_hud_ascii(&e.action, 44),
         );
     }
     changed
 }
 
-/// `v48`–`v49` (`EPIC-Z6-GAMEPLAY` + `Q-004`): live interactive town agency hotkeys
-/// (`F9`/`F10`/`F11`/`F12`) running in `SimSet::Input` after `crate::input` (zero ambiguity
-/// with `SimSet::Hud`) and operating atomically on the authoritative `AccountLedger`,
-/// `SpoilageLedger`, `SocialLedger`, and `GameplayLoopState`.
-fn handle_gameplay_loop_agency_keys(
+/// Only a spatially valid shop/delivery action or an explicit `[F12]` Q-004 cycle changes the
+/// world (`F5`/`F9`/`F10`/`F11`/`U` stay exclusively routed via `session_keys` in `gameplay.rs`).
+/// Running in `SimSet::Input` after `crate::input` keeps zero ambiguity with `SimSet::Hud`.
+fn sync_gameplay_snapshot(
     keys: Res<ButtonInput<KeyCode>>,
     mut expedition: ResMut<Expedition>,
     mut state: ResMut<LifeSimHudState>,
+    map: Option<Res<crate::region_map_ui::RegionMapState>>,
+    visuals: Option<Res<crate::LaunchVisuals>>,
 ) {
-    let mut changed = false;
-    if keys.just_pressed(KeyCode::F9) {
-        let shop = expedition.world.ensure_playable_town_loop_seeded();
-        let p_site = expedition.world.player();
-        if expedition
-            .world
-            .economy()
-            .spoilage
-            .site_qty(p_site, sandbox_world::stock::ItemKind::Bread)
-            == 0
-        {
-            let _ =
-                expedition
-                    .world
-                    .player_buy_item(shop, sandbox_world::stock::ItemKind::Bread, 1);
-        }
-        let _ = expedition
-            .world
-            .player_cook_and_serve_meal(sandbox_world::stock::ItemKind::Bread, true);
-        state.visible = true;
-        state.active_tab = 4;
-        changed = true;
-    } else if keys.just_pressed(KeyCode::F10) {
-        let shop = expedition.world.ensure_playable_town_loop_seeded();
-        let resolve = expedition.world.gameplay_loop().supply_shock_active;
-        let _ = expedition
-            .world
-            .player_trigger_or_resolve_supply_shock(shop, resolve);
-        state.visible = true;
-        state.active_tab = 4;
-        changed = true;
-    } else if keys.just_pressed(KeyCode::F11) {
-        let shop = expedition.world.ensure_playable_town_loop_seeded();
-        let _ = expedition
-            .world
-            .player_buy_item(shop, sandbox_world::stock::ItemKind::Apple, 2);
-        let _ = expedition
-            .world
-            .player_sell_item(shop, sandbox_world::stock::ItemKind::Apple, 2);
-        state.visible = true;
-        state.active_tab = 4;
-        changed = true;
-    } else if keys.just_pressed(KeyCode::F12) {
+    use crate::session_keys::{Shortcut, shortcut};
+    let action = shortcut(&keys);
+    let interactive = expedition.ordinary_play
+        && expedition.proc_interior.is_none()
+        && expedition.desk_draft.is_none()
+        && !crate::region_map_ui::is_open(map.as_deref())
+        && !visuals.is_some_and(|v| v.demo_active)
+        && !keys.just_pressed(KeyCode::Escape)
+        && !keys.just_pressed(KeyCode::Enter);
+    let trade = interactive
+        && matches!(
+            action,
+            Some(Shortcut::BuyBread | Shortcut::ShareBread | Shortcut::Relief)
+        );
+    let shift_held = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let mut changed = trade || action == Some(Shortcut::Load);
+    if interactive && shift_held && action == Some(Shortcut::GameplayPanel) {
         cycle_q004_quest_career_dialogue(&mut expedition.world, &mut state);
         state.visible = true;
         state.active_tab = 4;
@@ -1334,6 +1325,7 @@ fn handle_gameplay_loop_agency_keys(
     }
 
     let mode_badge = expedition.camera_mode.badge();
+    let status_note = trade.then(|| expedition.status.clone());
     let LifeSimHudState {
         gameplay_snap,
         active_dialogue,
@@ -1347,20 +1339,31 @@ fn handle_gameplay_loop_agency_keys(
         gameplay_snap,
     ) || changed
     {
+        if let Some(note) = status_note {
+            gameplay_snap.last_event = note;
+        }
         *dirty = true;
     }
 }
 
 fn handle_life_sim_hud_keys(
     keys: Res<ButtonInput<KeyCode>>,
+    inventory: Option<Res<crate::gameplay::InventoryPanel>>,
     mut state: ResMut<LifeSimHudState>,
     mut follow: ResMut<ResidentFollowCamState>,
+    map: Option<Res<crate::region_map_ui::RegionMapState>>,
+    expedition: Option<Res<Expedition>>,
 ) {
-    if keys.just_pressed(KeyCode::F7) {
+    if crate::region_map_ui::is_open(map.as_deref())
+        || expedition.is_some_and(|exp| exp.desk_draft.is_some())
+    {
+        return;
+    }
+    if crate::shortcut(&keys) == Some(crate::Shortcut::Life) {
         state.visible = !state.visible;
         state.dirty = true;
     }
-    if keys.just_pressed(KeyCode::F8) {
+    if crate::shortcut(&keys) == Some(crate::Shortcut::Follow) {
         follow.active = !follow.active;
         follow.initialized = false;
         state.dirty = true;
@@ -1368,18 +1371,25 @@ fn handle_life_sim_hud_keys(
     if !state.visible && !follow.active {
         return;
     }
-    if keys.just_pressed(KeyCode::BracketRight) {
+    if inventory.as_deref().is_some_and(|panel| panel.open)
+        && !keys.pressed(KeyCode::ShiftLeft)
+        && !keys.pressed(KeyCode::ShiftRight)
+        && keys.any_just_pressed([KeyCode::BracketLeft, KeyCode::BracketRight])
+    {
+        return;
+    }
+    if crate::shortcut(&keys) == Some(crate::Shortcut::LifeNext) {
         state.active_tab = (state.active_tab + 1) % TAB_COUNT;
         state.dirty = true;
-    } else if keys.just_pressed(KeyCode::BracketLeft) {
+    } else if crate::shortcut(&keys) == Some(crate::Shortcut::LifePrevious) {
         state.active_tab = (state.active_tab + TAB_COUNT - 1) % TAB_COUNT;
         state.dirty = true;
-    } else if keys.just_pressed(KeyCode::KeyN) {
+    } else if crate::shortcut(&keys) == Some(crate::Shortcut::ResidentNext) {
         state.inspected_index = state.inspected_index.wrapping_add(1);
         follow.locked_actor_key = None;
         follow.initialized = false;
         state.dirty = true;
-    } else if keys.just_pressed(KeyCode::KeyP) {
+    } else if crate::shortcut(&keys) == Some(crate::Shortcut::ResidentPrevious) {
         state.inspected_index = state.inspected_index.saturating_sub(1);
         follow.locked_actor_key = None;
         follow.initialized = false;
@@ -1388,19 +1398,24 @@ fn handle_life_sim_hud_keys(
 }
 
 /// Interactive `LMB` 3D click-to-inspect ray picking onto any live rigged `SimCastActor` (`v45`).
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn handle_life_sim_hud_click(
     mouse: Option<Res<ButtonInput<MouseButton>>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
-    actors: Query<(&SimCastActor, &GlobalTransform)>,
+    actors: Query<(&SimCastActor, &GlobalTransform, Option<&Visibility>)>,
+    map: Option<Res<crate::region_map_ui::RegionMapState>>,
+    expedition: Option<Res<Expedition>>,
     mut state: ResMut<LifeSimHudState>,
     mut follow: ResMut<ResidentFollowCamState>,
 ) {
     let Some(mouse) = mouse.as_deref() else {
         return;
     };
-    if !mouse.just_pressed(MouseButton::Left) {
+    if !mouse.just_pressed(MouseButton::Left)
+        || crate::region_map_ui::is_open(map.as_deref())
+        || expedition.is_some_and(|exp| exp.desk_draft.is_some())
+    {
         return;
     }
     let Ok(window) = windows.single() else {
@@ -1418,7 +1433,8 @@ fn handle_life_sim_hud_click(
 
     let mut roster: Vec<(&SimCastActor, Vec3)> = actors
         .iter()
-        .map(|(a, gtf)| (a, gtf.translation()))
+        .filter(|(_, _, v)| *v != Some(&Visibility::Hidden))
+        .map(|(a, gtf, _)| (a, gtf.translation()))
         .collect();
     if roster.is_empty() {
         return;
@@ -1433,7 +1449,7 @@ fn handle_life_sim_hud_click(
         state.inspected_index = hit_idx;
         state.visible = true;
         state.active_tab = 3;
-        follow.locked_actor_key = None;
+        follow.locked_actor_key = Some(roster[hit_idx].0.actor_key.clone());
         follow.initialized = false;
         state.dirty = true;
     }
@@ -1441,64 +1457,109 @@ fn handle_life_sim_hud_click(
 
 /// Smooth `F8` / `--follow-resident` Steadicam shadow camera tracking the inspected `SimCastActor`.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn apply_resident_follow_cam(
+fn plan_resident_follow_cam(
     time: Res<Time>,
     expedition: Option<Res<Expedition>>,
     cinema_scope: Option<Res<CinemaScopeState>>,
     state: Res<LifeSimHudState>,
     mut follow: ResMut<ResidentFollowCamState>,
-    actors: Query<(&SimCastActor, &Transform, Option<&ChildOf>), Without<Camera3d>>,
-    parent_tfs: Query<&Transform, (Without<SimCastActor>, Without<Camera3d>)>,
-    mut cameras: Query<(&mut Transform, &mut Projection), (With<Camera3d>, Without<SimCastActor>)>,
+    actors: Query<(Entity, &SimCastActor, Option<&Visibility>), Without<Camera3d>>,
+    joints: Query<(&ChildOf, &crate::character_cast::ActorHeadGazeBound)>,
+    transforms: bevy::transform::helper::TransformHelper,
 ) {
+    follow.frame = None;
     if !follow.active
         || expedition
             .as_deref()
             .is_some_and(|e| e.camera_mode.is_isometric_default())
-        || cinema_scope.as_deref().is_some_and(|c| c.rail_active)
+        || cinema_scope.as_deref().is_some_and(|c| {
+            c.rail_active || c.film_spec.as_ref().is_some_and(|s| !s.shots.is_empty())
+        })
     {
+        follow.initialized = false;
         return;
+    }
+    if let Some(exp) = expedition.as_deref()
+        && follow.last_epoch != exp.view_restore_epoch
+    {
+        follow.last_epoch = exp.view_restore_epoch;
+        follow.initialized = false;
+        follow.locked_actor_key = None;
     }
     let indoor = expedition
         .as_deref()
         .is_some_and(|e| e.proc_interior.is_some() || e.world.active_building_plan().is_some());
 
-    let mut roster: Vec<(&SimCastActor, Vec3)> = actors
-        .iter()
-        .map(|(a, tf, parent_opt)| {
-            let world_pos = parent_opt
-                .and_then(|c| parent_tfs.get(c.parent()).ok())
-                .map_or(tf.translation, |ptf| ptf.transform_point(tf.translation));
-            (a, world_pos)
-        })
-        .collect();
-    if roster.is_empty() {
-        return;
-    }
-    roster.sort_by(|a, b| a.0.actor_key.cmp(&b.0.actor_key));
-    // `v46` Sticky Actor-Key Lock: once locked onto a live citizen, keep following that EXACT
-    // `actor_key` even as background clerks enter/leave the 38 m upgrade radius (eliminates
-    // mid-take camera cuts / `abrupt_spikes = 0`!). Re-selects only when user cycles `N`/`P` or clicks `LMB`.
-    let (actor, world_pos) = if let Some(ref locked) = follow.locked_actor_key
-        && let Some(found) = roster.iter().find(|(a, _)| a.actor_key == *locked)
-    {
-        *found
+    // A locked subject must not be replaced with an unrelated passerby when
+    // streaming removes a rig. Only sort the roster when the selection changes.
+    let visible =
+        |(_, _, v): &(Entity, &SimCastActor, Option<&Visibility>)| *v != Some(&Visibility::Hidden);
+    let (actor_entity, actor, _) = if let Some(key) = follow.locked_actor_key.as_deref() {
+        let Some(found) = actors
+            .iter()
+            .filter(visible)
+            .find(|(_, a, _)| a.actor_key == key)
+        else {
+            follow.initialized = false;
+            return;
+        };
+        found
     } else {
-        let idx = state.inspected_index % roster.len();
-        let chosen = roster[idx];
-        follow.locked_actor_key = Some(chosen.0.actor_key.clone());
+        let mut roster: Vec<_> = actors.iter().filter(visible).collect();
+        if roster.is_empty() {
+            follow.initialized = false;
+            return;
+        }
+        roster.sort_unstable_by(|a, b| a.1.actor_key.cmp(&b.1.actor_key));
+        let chosen = roster[state.inspected_index % roster.len()];
+        follow.locked_actor_key = Some(chosen.1.actor_key.clone());
         follow.initialized = false;
         chosen
     };
-
-    let (desired_eye, desired_target) = follow_cam_target_pose(
-        world_pos,
-        actor.smoothed_yaw_rad,
-        indoor,
-        time.elapsed_secs(),
-    );
+    let Ok(root) = transforms.compute_global_transform(actor_entity) else {
+        return;
+    };
+    let estimated = crate::character_cast::acting_eye_position(actor, &root);
+    // Read the two current-frame joints after animation. GlobalTransform is still
+    // from the previous frame before Propagate, hence the hierarchy helper.
+    let mut eyes = joints
+        .iter()
+        .filter(|(_, j)| j.is_eye && j.actor_ent == actor_entity)
+        .filter_map(|(parent, joint)| {
+            // The eye's sampled anchor in the animated head, before local gaze compensation.
+            // Otherwise a saccade would also move the camera and its focus plane.
+            transforms
+                .compute_global_transform(parent.parent())
+                .ok()
+                .map(|head| head.transform_point(joint.base_translation))
+        });
+    let subject = match (eyes.next(), eyes.next()) {
+        (Some(a), Some(b))
+            if a.distance_squared(b) < 0.03 && a.distance_squared(estimated) < 0.64 =>
+        {
+            a.midpoint(b)
+        }
+        _ => estimated,
+    };
+    let gallery_portrait = cinema_scope.as_deref().is_some_and(|s| s.cinema_35mm)
+        && expedition
+            .as_deref()
+            .and_then(|exp| exp.proc_interior)
+            .is_some_and(|c| {
+                c.preset == crate::assembly_view::proc_interior::ProcInteriorPreset::CharacterCast
+            });
+    let (desired_eye, desired_target) = if gallery_portrait {
+        crate::camera_lens::portrait_pose(subject, actor.smoothed_yaw_rad)
+    } else {
+        follow_cam_target_pose(
+            subject - Vec3::Y * crate::camera_lens::eye_height(1.0, false),
+            actor.smoothed_yaw_rad,
+            indoor,
+            time.elapsed_secs(),
+        )
+    };
     let dt = time.delta_secs().clamp(1e-4, 0.1);
-    if !follow.initialized {
+    if !follow.initialized || desired_eye.distance_squared(follow.smoothed_eye) > 64.0 {
         follow.smoothed_eye = desired_eye;
         follow.smoothed_target = desired_target;
         follow.initialized = true;
@@ -1508,34 +1569,49 @@ fn apply_resident_follow_cam(
         follow.smoothed_target = follow.smoothed_target.lerp(desired_target, alpha);
     }
 
-    for (mut cam_tf, mut proj) in &mut cameras {
-        *cam_tf = Transform::from_translation(follow.smoothed_eye)
-            .looking_at(follow.smoothed_target, Vec3::Y);
-        if let Projection::Perspective(ref mut p) = *proj {
-            p.fov = if indoor { 48.0_f32 } else { 44.0_f32 }.to_radians();
-        }
-    }
+    follow.frame = Some(crate::camera_lens::FollowFrame {
+        eye: follow.smoothed_eye,
+        look: follow.smoothed_target,
+        subject,
+        indoor,
+    });
 }
 
 /// Bind the Editorial HUD dynamically to ANY live `SimCastActor` currently active in the scene
 /// (living-town `CivicPlaza` pedestrians, `PeakCastle` staff/guests, or sanctuary casts!).
 fn sync_inspected_live_resident(
     mut state: ResMut<LifeSimHudState>,
-    actors: Query<(&SimCastActor, Option<&GlobalTransform>)>,
+    follow: Res<ResidentFollowCamState>,
+    actors: Query<(&SimCastActor, Option<&GlobalTransform>, Option<&Visibility>)>,
 ) {
     if !state.visible {
         return;
     }
     let mut roster: Vec<(&SimCastActor, Vec3)> = actors
         .iter()
-        .map(|(a, gtf)| (a, gtf.map_or(a.prev_pos, GlobalTransform::translation)))
+        .filter(|(_, _, v)| *v != Some(&Visibility::Hidden))
+        .map(|(a, gtf, _)| (a, gtf.map_or(a.prev_pos, GlobalTransform::translation)))
         .collect();
     if roster.is_empty() {
+        if state.inspected.take().is_some() {
+            state.dirty = true;
+        }
         return;
     }
     roster.sort_by(|a, b| a.0.actor_key.cmp(&b.0.actor_key));
     let count = roster.len();
-    let idx = state.inspected_index % count;
+    let idx = if let Some(key) = follow.locked_actor_key.as_deref() {
+        let Some(index) = roster.iter().position(|(actor, _)| actor.actor_key == key) else {
+            if state.inspected.take().is_some() {
+                state.dirty = true;
+            }
+            return;
+        };
+        state.inspected_index = index;
+        index
+    } else {
+        state.inspected_index % count
+    };
     let (actor, pos) = roster[idx];
 
     let sig = actor_key_seed(&actor.actor_key)
@@ -1566,38 +1642,22 @@ fn sync_inspected_live_resident(
     }
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn refresh_life_sim_hud(
     mut state: ResMut<LifeSimHudState>,
     follow: Res<ResidentFollowCamState>,
     acoustics: Option<Res<LiveAcoustics3dState>>,
+    expedition: Option<Res<Expedition>>,
+    hud: Option<Res<crate::HudVisibility>>,
     mut root_q: Query<&mut Visibility, With<LifeSimHudRoot>>,
     mut text_q: Query<(&LifeHudText, &mut Text, &mut Node)>,
     mut cell_q: Query<(&LifeGaugeCell, &mut BackgroundColor)>,
 ) {
-    if let Some(ac) = acoustics.as_deref() {
-        let st = ac.latest_state;
-        let gs = &mut state.gameplay_snap;
-        if gs.acoustics_room_label != ac.active_room_label
-            || (gs.acoustics_rt60_sabine_s - st.rt60_sabine_s).abs() > 0.015
-            || (gs.acoustics_occlusion_db - st.occlusion_db).abs() > 0.25
-            || gs.acoustics_wall_hits != st.wall_hits
-        {
-            gs.acoustics_room_label = ac.active_room_label.clone();
-            gs.acoustics_rt60_sabine_s = st.rt60_sabine_s;
-            gs.acoustics_rt60_eyring_s = st.rt60_eyring_s;
-            gs.acoustics_occlusion_db = st.occlusion_db;
-            gs.acoustics_enclosure_01 = st.enclosure_factor;
-            gs.acoustics_wall_hits = st.wall_hits;
-            state.dirty = true;
-        }
-    }
-    if !state.dirty {
-        return;
-    }
-    state.dirty = false;
-
-    let target_vis = if state.visible {
+    let clean = hud.is_some_and(|s| s.0 == Visibility::Hidden)
+        || expedition
+            .as_deref()
+            .is_some_and(crate::shop_encounter::quiet_hud);
+    let target_vis = if state.visible && !clean {
         Visibility::Inherited
     } else {
         Visibility::Hidden
@@ -1605,6 +1665,31 @@ fn refresh_life_sim_hud(
     for mut vis in &mut root_q {
         vis.set_if_neq(target_vis);
     }
+
+    if let Some(ac) = acoustics.as_deref() {
+        let st = ac.latest_state;
+        let music_str = ac.music_hud_summary();
+        let gs = &mut state.gameplay_snap;
+        if gs.acoustics_room_label != ac.active_room_label
+            || (gs.acoustics_rt60_sabine_s - ac.active_preset.rt60_s).abs() > 0.015
+            || (gs.acoustics_occlusion_db - st.occlusion_db).abs() > 0.25
+            || gs.acoustics_wall_hits != st.wall_hits
+            || gs.music_mix_summary != music_str
+        {
+            gs.acoustics_room_label = ac.active_room_label.clone();
+            gs.acoustics_rt60_sabine_s = ac.active_preset.rt60_s;
+            gs.acoustics_rt60_eyring_s = st.rt60_eyring_s;
+            gs.acoustics_occlusion_db = st.occlusion_db;
+            gs.acoustics_enclosure_01 = ac.active_preset.enclosure_factor;
+            gs.acoustics_wall_hits = st.wall_hits;
+            gs.music_mix_summary = music_str;
+            state.dirty = true;
+        }
+    }
+    if !state.dirty {
+        return;
+    }
+    state.dirty = false;
 
     let (header, primary, gauge_lbl, fill_01, gauge_rgb, det_a, det_b, det_c, footer) = match state
         .active_tab
@@ -1869,16 +1954,14 @@ fn refresh_life_sim_hud(
                 ),
                 dlg_line,
                 format!(
-                    "Acoustics3D: {} RT60 {:.2}s/{:.2}s Occl {:.1}dB ({}w) | SLM: {} | R70 {:.1}%",
+                    "Venue3D: {} RT60 {:.2}s Occl {:.1}dB | Music: {} | R70 {:.1}%",
                     gs.acoustics_room_label,
                     gs.acoustics_rt60_sabine_s,
-                    gs.acoustics_rt60_eyring_s,
                     gs.acoustics_occlusion_db,
-                    gs.acoustics_wall_hits,
-                    gs.slm_director_status,
+                    gs.music_mix_summary,
                     gs.completion_net_pct
                 ),
-                "Keys: [V] ISO/ArchViz | [F9] Cook | [F10] Shock | [F11] Trade | [F12] Q-004 Cycle"
+                "Keys: [V] ISO/ArchViz | [F5] Save | [F9] Load | [F10] Reopen | [F11] Buy bread | [U] Offer | [F12] Q-004"
                     .to_string(),
             )
         }

@@ -82,7 +82,13 @@ pub(super) fn closest(site: &Site, seed: u64, who: usize) -> Option<Acquaintance
 
 /// Spatial-hash-accelerated meeting pass (`O(N)` instead of `O(N^2)`), enforcing
 /// `MAX_RELATIONS_PER_AGENT = 32` edges per resident.
-pub(super) fn meet(world: &Sandbox, site: &mut Site, plan: &Plan, tick: u64) {
+pub(super) fn meet(
+    world: &Sandbox,
+    site: &mut Site,
+    plan: &Plan,
+    tick: u64,
+    listener: Option<usize>,
+) {
     let n = site.people.len();
     if n < 2 {
         return;
@@ -143,7 +149,10 @@ pub(super) fn meet(world: &Sandbox, site: &mut Site, plan: &Plan, tick: u64) {
     let mut neighbors: Vec<AgentId> = Vec::with_capacity(8);
     let mut candidate_pairs: Vec<[usize; 2]> = Vec::new();
     for a in 0..n {
-        if !available(&site.people[a]) || site.duties.get(a).and_then(|d| d.lodging).is_some() {
+        if listener == Some(a)
+            || !available(&site.people[a])
+            || site.duties.get(a).and_then(|d| d.lodging).is_some()
+        {
             continue;
         }
         let a_pos = site.people[a].point;
@@ -160,7 +169,10 @@ pub(super) fn meet(world: &Sandbox, site: &mut Site, plan: &Plan, tick: u64) {
             if b <= a {
                 continue;
             }
-            if !available(&site.people[b]) || site.duties.get(b).and_then(|d| d.lodging).is_some() {
+            if listener == Some(b)
+                || !available(&site.people[b])
+                || site.duties.get(b).and_then(|d| d.lodging).is_some()
+            {
                 continue;
             }
             if is_adjacent(a_pos, site.people[b].point) {

@@ -862,7 +862,7 @@ fn decompress_deflate(compressed: &[u8], expected_len: usize) -> Result<Vec<u8>,
         ));
     }
     let dec = DeflateDecoder::new(compressed);
-    let mut limited = dec.take(MAX_BLOCK_UNCOMPRESSED_BYTES as u64 + 1);
+    let mut limited = dec.take(expected_len as u64 + 1);
     let mut out = Vec::with_capacity(expected_len.min(1024 * 1024));
     limited
         .read_to_end(&mut out)
@@ -1055,6 +1055,54 @@ struct DecodedChunk {
     agents: Vec<DecodedAgent>,
 }
 
+/// Check directory structure before a cold restore can start expensive world generation.
+/// Per-block payload validation stays lazy. Each entry needs a 52-byte header and data.
+fn read_block_table(
+    cur: &mut Cursor<'_>,
+    chunk_count: usize,
+    total_slots: usize,
+) -> Result<Vec<LazyChunkBlock>, SaveError> {
+    if chunk_count > cur.bytes.len().saturating_sub(cur.pos) / 53 {
+        return Err(SaveError::Binary("truncated save block table".into()));
+    }
+    let mut blocks = Vec::with_capacity(chunk_count.min(4096));
+    let mut seen_blocks = BTreeSet::new();
+    let mut remaining_slots = total_slots;
+    for _ in 0..chunk_count {
+        let bx = cur.read_i32()?;
+        let by = cur.read_i32()?;
+        let agent_count = cur.read_u32()?;
+        let uncompressed_len = cur.read_u32()?;
+        let compressed_len = cur.read_u32()? as usize;
+        if !seen_blocks.insert((bx, by))
+            || uncompressed_len < 24
+            || uncompressed_len as usize > MAX_BLOCK_UNCOMPRESSED_BYTES
+            || compressed_len == 0
+            || bx.checked_mul(SAVE_BLOCK_SIZE).is_none()
+            || by.checked_mul(SAVE_BLOCK_SIZE).is_none()
+        {
+            return Err(SaveError::Binary("invalid or duplicate save block".into()));
+        }
+        remaining_slots = remaining_slots
+            .checked_sub(agent_count as usize)
+            .ok_or_else(|| SaveError::Binary("too many agents in chunk table".into()))?;
+        let chunk_blake3 = cur.read_hash()?;
+        let compressed_bytes = cur.take(compressed_len)?.to_vec();
+        let block = LazyChunkBlock {
+            block: (bx, by),
+            agent_count,
+            uncompressed_len,
+            chunk_blake3,
+            compressed_bytes,
+        };
+        blocks.push(block);
+    }
+    if cur.pos != cur.bytes.len() {
+        return Err(SaveError::Binary("trailing bytes after chunk table".into()));
+    }
+    Ok(blocks)
+}
+
 fn decode_chunk_block(block: &LazyChunkBlock) -> Result<DecodedChunk, SaveError> {
     let raw = decompress_deflate(&block.compressed_bytes, block.uncompressed_len as usize)?;
     if *blake3::hash(&raw).as_bytes() != block.chunk_blake3 {
@@ -1116,10 +1164,10 @@ fn decode_chunk_block(block: &LazyChunkBlock) -> Result<DecodedChunk, SaveError>
     }
 
     let agents_n = cur.read_u32()? as usize;
-    if agents_n > crate::agents::MAX_SIM_AGENTS {
-        return Err(SaveError::Binary("chunk agent count exceeds cap".into()));
+    if agents_n > crate::agents::MAX_SIM_AGENTS || agents_n != block.agent_count as usize {
+        return Err(SaveError::Binary("invalid chunk agent count".into()));
     }
-    let mut agents = Vec::with_capacity(agents_n);
+    let mut agents = Vec::with_capacity(agents_n.min(4096));
     for _ in 0..agents_n {
         let slot_id = cur.read_u32()?;
         let k = AgentKinematic {
@@ -1141,6 +1189,9 @@ fn decode_chunk_block(block: &LazyChunkBlock) -> Result<DecodedChunk, SaveError>
         };
         if !Point::new(k.pos_x, k.pos_y).in_bounds() {
             return Err(SaveError::OutOfBounds(Point::new(k.pos_x, k.pos_y)));
+        }
+        if block_coord(Point::new(k.pos_x, k.pos_y)) != block.block {
+            return Err(SaveError::Binary("agent stored in wrong block".into()));
         }
         let w = AgentWarm {
             stable_id: cur.read_u64()?,
@@ -1284,6 +1335,20 @@ impl crate::Sandbox {
     /// into a compressed `SLSAVE01` binary envelope with dirty-only `16x16` chunk blocks
     /// and BLAKE3 integrity checksums.
     pub fn to_binary(&self) -> Result<Vec<u8>, SaveError> {
+        self.encode_binary(true)
+    }
+
+    /// Saving from a frame must not wake the global Rayon pool.
+    pub fn to_binary_serial(&self) -> Result<Vec<u8>, SaveError> {
+        self.encode_binary(false)
+    }
+
+    fn encode_binary(&self, parallel: bool) -> Result<Vec<u8>, SaveError> {
+        if let Some(coord) = self.rejected_lazy_chunks.first() {
+            return Err(SaveError::Binary(format!(
+                "Save blocked. Resident data at {coord:?} failed validation. Keep the original and recover from a verified backup."
+            )));
+        }
         let stock = self.stock_snapshot();
         let default_recipe = crate::stock::RecipeVersion::for_version(self.generation_version());
         let body = GlobalSnapshotBody {
@@ -1374,6 +1439,11 @@ impl crate::Sandbox {
             living_world: LivingWorldBinarySnapshot::from_sandbox(self),
         };
         let global_raw = serde_json::to_vec(&global_env)?;
+        if global_raw.len() > MAX_BLOCK_UNCOMPRESSED_BYTES {
+            return Err(SaveError::Binary(
+                "global state exceeds the load limit".into(),
+            ));
+        }
         let global_hash = *blake3::hash(&global_raw).as_bytes();
         let global_compressed = compress_deflate(&global_raw)?;
 
@@ -1381,9 +1451,14 @@ impl crate::Sandbox {
         let tile_blocks: FxHashMap<(i32, i32), DirtyTileBlock> = FxHashMap::default();
 
         let mut agent_entries: Vec<(i32, i32, u32)> = Vec::with_capacity(self.agents.len());
+        let mut seen_ids = rustc_hash::FxHashSet::default();
         for (idx, k) in self.agents.kinematics.iter().enumerate() {
             if k.flags & FLAG_ALIVE == 0 {
                 continue;
+            }
+            let id = self.agents.warm[idx].stable_id;
+            if id != 0 && !seen_ids.insert(id) {
+                return Err(SaveError::Binary("duplicate resident identity".into()));
             }
             let (bx, by) = block_coord(Point::new(k.pos_x, k.pos_y));
             agent_entries.push((bx, by, idx as u32));
@@ -1412,42 +1487,49 @@ impl crate::Sandbox {
         }
         block_spans.sort_unstable_by_key(|&(c, _, _)| c);
 
-        // Batch-encode into ~10 contiguous buffers (`par_chunks(256)`) with zero per-block
-        // Vec allocations and lazy `Compress` allocation only when a block >= 512 B.
-        let batch_bufs: Vec<Vec<u8>> = block_spans
-            .par_chunks(256)
-            .map_init(
-                || {
-                    (
-                        None::<Compress>,
-                        Vec::with_capacity(4096),
-                        Vec::with_capacity(4096),
-                    )
-                },
-                |(comp_opt, raw, comp_buf), chunk| {
-                    let mut batch = Vec::with_capacity(chunk.len() * 360);
-                    for &(coord, start, end) in chunk {
-                        let tiles = tile_blocks.get(&coord);
-                        encode_chunk_block_into(
-                            tiles,
-                            &agent_entries[start..end],
-                            &self.agents,
-                            raw,
-                        );
-                        let chunk_blake3 = *blake3::hash(raw).as_bytes();
-                        compress_deflate_into(comp_opt, raw, comp_buf)?;
-                        write_i32(&mut batch, coord.0);
-                        write_i32(&mut batch, coord.1);
-                        write_u32(&mut batch, (end - start) as u32);
-                        write_u32(&mut batch, raw.len() as u32);
-                        write_u32(&mut batch, comp_buf.len() as u32);
-                        batch.extend_from_slice(&chunk_blake3);
-                        batch.extend_from_slice(comp_buf);
-                    }
-                    Ok(batch)
-                },
+        // The interactive path uses one scratch buffer and never initializes Rayon.
+        let scratch = || {
+            (
+                None::<Compress>,
+                Vec::with_capacity(4096),
+                Vec::with_capacity(4096),
             )
-            .collect::<Result<Vec<_>, SaveError>>()?;
+        };
+        let encode_batch =
+            |(comp_opt, raw, comp_buf): &mut (Option<Compress>, Vec<u8>, Vec<u8>),
+             chunk: &[((i32, i32), usize, usize)]|
+             -> Result<Vec<u8>, SaveError> {
+                let mut batch = Vec::with_capacity(chunk.len() * 360);
+                for &(coord, start, end) in chunk {
+                    let tiles = tile_blocks.get(&coord);
+                    encode_chunk_block_into(tiles, &agent_entries[start..end], &self.agents, raw);
+                    if raw.len() > MAX_BLOCK_UNCOMPRESSED_BYTES {
+                        return Err(SaveError::Binary("chunk exceeds the load limit".into()));
+                    }
+                    let chunk_blake3 = *blake3::hash(raw).as_bytes();
+                    compress_deflate_into(comp_opt, raw, comp_buf)?;
+                    write_i32(&mut batch, coord.0);
+                    write_i32(&mut batch, coord.1);
+                    write_u32(&mut batch, (end - start) as u32);
+                    write_u32(&mut batch, raw.len() as u32);
+                    write_u32(&mut batch, comp_buf.len() as u32);
+                    batch.extend_from_slice(&chunk_blake3);
+                    batch.extend_from_slice(comp_buf);
+                }
+                Ok(batch)
+            };
+        let batch_bufs: Vec<Vec<u8>> = if parallel && block_spans.len() > 256 {
+            block_spans
+                .par_chunks(256)
+                .map_init(scratch, encode_batch)
+                .collect::<Result<_, _>>()?
+        } else {
+            let mut buffers = scratch();
+            block_spans
+                .chunks(256)
+                .map(|chunk| encode_batch(&mut buffers, chunk))
+                .collect::<Result<_, _>>()?
+        };
 
         let mut extra_lazy: Vec<&LazyChunkBlock> = Vec::new();
         if !self.lazy_chunks.is_empty() {
@@ -1457,6 +1539,11 @@ impl crate::Sandbox {
                     .is_err()
                 {
                     extra_lazy.push(lazy);
+                } else {
+                    // Writing just the active residents would silently erase the deferred ones.
+                    return Err(SaveError::Binary(format!(
+                        "Promote deferred block {coord:?} before saving its active residents"
+                    )));
                 }
             }
             extra_lazy.sort_unstable_by_key(|b| b.block);
@@ -1468,7 +1555,13 @@ impl crate::Sandbox {
             .iter()
             .map(|b| 52 + b.compressed_bytes.len())
             .sum();
-        let est_size = 128 + global_compressed.len() + batches_bytes + lazy_bytes;
+        // A write must never replace a valid save with bytes the reader rejects.
+        let est_size = 80 + global_compressed.len() + batches_bytes + lazy_bytes + 32;
+        if total_chunks > MAX_BINARY_CHUNKS || est_size > MAX_BINARY_SAVE_BYTES {
+            return Err(SaveError::Binary(
+                "binary save exceeds the load limit".into(),
+            ));
+        }
         let mut out = Vec::with_capacity(est_size);
         out.extend_from_slice(&BINARY_SAVE_MAGIC);
         write_u32(&mut out, BINARY_FORMAT_VERSION);
@@ -1561,6 +1654,24 @@ impl crate::Sandbox {
     /// Cold load from `SLSAVE01` binary bytes with whole-file BLAKE3 verification and
     /// lazy per-chunk deferral for Tier 2 blocks (`> 650 m` from player).
     pub fn from_binary(bytes: &[u8]) -> Result<Self, SaveError> {
+        Self::decode_binary(bytes, None, None)
+    }
+
+    /// Use the interactive client's atlas cache after source and checksum validation.
+    pub fn from_binary_cached(bytes: &[u8], cache: &Path) -> Result<Self, SaveError> {
+        Self::decode_binary(bytes, None, Some(cache))
+    }
+
+    /// Quick loads keep the existing immutable generator and refuse unrelated slots.
+    pub fn restore_matching_binary(&self, bytes: &[u8]) -> Result<Self, SaveError> {
+        Self::decode_binary(bytes, Some(self), None)
+    }
+
+    fn decode_binary(
+        bytes: &[u8],
+        existing: Option<&Self>,
+        cache: Option<&Path>,
+    ) -> Result<Self, SaveError> {
         if bytes.len() < 80 + 32 || bytes.len() > MAX_BINARY_SAVE_BYTES {
             return Err(SaveError::Binary(
                 "invalid or truncated binary save size".into(),
@@ -1584,9 +1695,9 @@ impl crate::Sandbox {
         if schema_version != SAVE_SCHEMA_VERSION {
             return Err(SaveError::UnsupportedSchema(schema_version));
         }
-        let _generator_version = cur.read_u32()?;
-        let _seed = cur.read_u64()?;
-        let _clock = cur.read_u64()?;
+        let generator_version = cur.read_u32()?;
+        let seed = cur.read_u64()?;
+        let clock = cur.read_u64()?;
         let global_uncompressed_len = cur.read_u32()? as usize;
         let global_compressed_len = cur.read_u32()? as usize;
         let global_hash = cur.read_hash()?;
@@ -1602,7 +1713,25 @@ impl crate::Sandbox {
         }
 
         let global_owned: GlobalBinarySnapshotOwned = serde_json::from_slice(&global_raw)?;
-        let mut sandbox = Self::decode_snapshot(global_owned.snapshot, None)?;
+        if existing.is_some_and(|world| !global_owned.snapshot.same_source(world)) {
+            return Err(SaveError::Binary(
+                "This save belongs to another world. Use a different slot.".into(),
+            ));
+        }
+        let total_slots = global_owned.total_agent_slots as usize;
+        if total_slots > crate::agents::MAX_SIM_AGENTS {
+            return Err(SaveError::Binary("agent slots exceed cap".into()));
+        }
+        if !global_owned
+            .snapshot
+            .matches_header(seed, generator_version, clock)
+        {
+            return Err(SaveError::Binary(
+                "binary save header and snapshot disagree".into(),
+            ));
+        }
+        let blocks = read_block_table(&mut cur, chunk_count, total_slots)?;
+        let mut sandbox = Self::decode_snapshot(global_owned.snapshot, existing, cache)?;
         sandbox.parking = global_owned.parking;
         sandbox.tiers = global_owned.tiers;
         sandbox
@@ -1621,27 +1750,13 @@ impl crate::Sandbox {
         let mut eager_curtains = BTreeSet::new();
         let mut eager_caches = BTreeSet::new();
 
-        for _ in 0..chunk_count {
-            let bx = cur.read_i32()?;
-            let by = cur.read_i32()?;
-            let agent_count = cur.read_u32()?;
-            let uncompressed_len = cur.read_u32()?;
-            let compressed_len = cur.read_u32()? as usize;
-            let chunk_blake3 = cur.read_hash()?;
-            let compressed_bytes = cur.take(compressed_len)?.to_vec();
-            let block = LazyChunkBlock {
-                block: (bx, by),
-                agent_count,
-                uncompressed_len,
-                chunk_blake3,
-                compressed_bytes,
-            };
-
+        for block in blocks {
+            let (bx, by) = block.block;
             let cx = i64::from(bx) * i64::from(SAVE_BLOCK_SIZE) + i64::from(SAVE_BLOCK_SIZE / 2);
             let cy = i64::from(by) * i64::from(SAVE_BLOCK_SIZE) + i64::from(SAVE_BLOCK_SIZE / 2);
             let dx = cx - i64::from(player.x);
             let dy = cy - i64::from(player.y);
-            let dist_sq = dx * dx + dy * dy;
+            let dist_sq = dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy));
 
             if dist_sq <= active_limit_sq {
                 let decoded = decode_chunk_block(&block)?;
@@ -1656,9 +1771,6 @@ impl crate::Sandbox {
             } else {
                 lazy_chunks.insert((bx, by), block);
             }
-        }
-        if cur.pos != payload.len() {
-            return Err(SaveError::Binary("trailing bytes after chunk table".into()));
         }
 
         for d in eager_doors {
@@ -1698,13 +1810,51 @@ impl crate::Sandbox {
 
     fn apply_decoded_chunk(
         &mut self,
-        decoded: DecodedChunk,
+        mut decoded: DecodedChunk,
         doors: &mut BTreeSet<Point>,
         storey_doors: &mut BTreeSet<StoreyPosition>,
         locks: &mut BTreeSet<StoreyPosition>,
         curtains: &mut BTreeSet<StoreyPosition>,
         caches: &mut BTreeSet<Point>,
     ) -> Result<(), SaveError> {
+        // Validate the entire block before claiming any reserved slot.
+        let mut slots = BTreeSet::new();
+        let mut identities = BTreeSet::new();
+        let mut resident_in_player_slot = false;
+        for agent in &mut decoded.agents {
+            let key = agent.warm.stable_id;
+            // Early site-only saves could spawn a resident before the player.
+            // Restrict repair to a proven roster identity. Generic crowd slots
+            // and saves with an existing input controller keep their numbering.
+            if agent.slot_id == 0
+                && key != 0
+                && agent.warm.flags & crate::agents::WARM_FLAG_INPUT_CONTROLLER == 0
+                && self.life.recover_site_resident(
+                    self.seed(),
+                    &mut agent.kinematic,
+                    &mut agent.warm,
+                    &mut agent.needs,
+                )
+            {
+                if self.agents.slot_len() >= crate::agents::MAX_SIM_AGENTS {
+                    return Err(SaveError::Binary(
+                        "no spare slot for legacy site resident".into(),
+                    ));
+                }
+                resident_in_player_slot = true;
+            }
+            if key != 0
+                && (self.agents.slot_for_stable_id(key).is_some() || !identities.insert(key))
+            {
+                return Err(SaveError::Binary("duplicate resident identity".into()));
+            }
+            if agent.slot_id as usize >= self.agents.slot_len()
+                || self.agents.is_alive(AgentId(agent.slot_id))
+                || !slots.insert(agent.slot_id)
+            {
+                return Err(SaveError::Binary("invalid or occupied agent slot".into()));
+            }
+        }
         doors.extend(decoded.opened_doors);
         storey_doors.extend(decoded.opened_storey_doors);
         locks.extend(decoded.changed_door_locks);
@@ -1741,6 +1891,11 @@ impl crate::Sandbox {
                 self.agents.restore_path(id, path);
             }
         }
+        if resident_in_player_slot {
+            // Relocate only after the bag, DNA, path, needs and memories are
+            // present. The standard relocation also updates the stable ID map.
+            self.ensure_player_agent();
+        }
         Ok(())
     }
 
@@ -1762,10 +1917,44 @@ impl crate::Sandbox {
     /// Lazily decompress, BLAKE3-validate, and promote a cold `16x16` chunk block
     /// on Tier 2 -> Tier 1 promotion. Returns `Err(SaveError)` on corrupt checksum or data.
     pub fn promote_lazy_chunk(&mut self, block_coord: (i32, i32)) -> Result<bool, SaveError> {
-        let Some(block) = self.lazy_chunks.remove(&block_coord) else {
+        if self.rejected_lazy_chunks.contains(&block_coord) {
+            return Err(SaveError::Binary(format!(
+                "Previously rejected resident block {block_coord:?}"
+            )));
+        }
+        let result = self.try_promote_lazy_chunk(block_coord);
+        if result.is_err() {
+            self.rejected_lazy_chunks.insert(block_coord);
+        }
+        result
+    }
+
+    /// Invalid compressed records are retained, never retried each tick or written as fresh data.
+    pub fn rejected_lazy_chunk_count(&self) -> usize {
+        self.rejected_lazy_chunks.len()
+    }
+
+    fn try_promote_lazy_chunk(&mut self, block_coord: (i32, i32)) -> Result<bool, SaveError> {
+        let Some(block) = self.lazy_chunks.get(&block_coord) else {
             return Ok(false);
         };
-        let decoded = decode_chunk_block(&block)?;
+        let decoded = decode_chunk_block(block)?;
+        // Leave the deferred bytes intact on any validation failure.
+        for &d in &decoded.opened_storey_doors {
+            if !self.valid_storey_door(d) {
+                return Err(SaveError::InvalidStoreyDoor(d));
+            }
+        }
+        for &l in &decoded.changed_door_locks {
+            if self.generated_private_lock(l).is_none() {
+                return Err(SaveError::InvalidDoorLock(l));
+            }
+        }
+        for &w in &decoded.closed_curtains {
+            if !self.valid_curtain(w) {
+                return Err(SaveError::InvalidCurtain(w));
+            }
+        }
         let mut doors = BTreeSet::new();
         let mut storey_doors = BTreeSet::new();
         let mut locks = BTreeSet::new();
@@ -1780,35 +1969,13 @@ impl crate::Sandbox {
             &mut caches,
         )?;
         for d in doors {
-            if !d.in_bounds() {
-                return Err(SaveError::OutOfBounds(d));
-            }
             self.opened_doors.insert(self.ground_door_anchor(d));
         }
-        for d in storey_doors {
-            if !self.valid_storey_door(d) {
-                return Err(SaveError::InvalidStoreyDoor(d));
-            }
-            self.opened_storey_doors.insert(d);
-        }
-        for l in locks {
-            if self.generated_private_lock(l).is_none() {
-                return Err(SaveError::InvalidDoorLock(l));
-            }
-            self.changed_door_locks.insert(l);
-        }
-        for w in curtains {
-            if !self.valid_curtain(w) {
-                return Err(SaveError::InvalidCurtain(w));
-            }
-            self.closed_curtains.insert(w);
-        }
-        for c in caches {
-            if !c.in_bounds() {
-                return Err(SaveError::OutOfBounds(c));
-            }
-            self.emptied_caches.insert(c);
-        }
+        self.opened_storey_doors.extend(storey_doors);
+        self.changed_door_locks.extend(locks);
+        self.closed_curtains.extend(curtains);
+        self.emptied_caches.extend(caches);
+        self.lazy_chunks.remove(&block_coord);
         Ok(true)
     }
 
@@ -1821,11 +1988,12 @@ impl crate::Sandbox {
         if self.lazy_chunks.is_empty() {
             return Ok(0);
         }
-        let r2 = radius_m * radius_m;
+        let r2 = radius_m.saturating_mul(radius_m);
         let coords: Vec<(i32, i32)> = self
             .lazy_chunks
             .keys()
             .copied()
+            .filter(|c| !self.rejected_lazy_chunks.contains(c))
             .filter(|&(bx, by)| {
                 let cx =
                     i64::from(bx) * i64::from(SAVE_BLOCK_SIZE) + i64::from(SAVE_BLOCK_SIZE / 2);
@@ -1833,34 +2001,38 @@ impl crate::Sandbox {
                     i64::from(by) * i64::from(SAVE_BLOCK_SIZE) + i64::from(SAVE_BLOCK_SIZE / 2);
                 let dx = cx - i64::from(focus.x);
                 let dy = cy - i64::from(focus.y);
-                dx * dx + dy * dy <= r2
+                dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy)) <= r2
             })
             .collect();
-        let mut promoted = 0usize;
-        for coord in coords {
-            if self.promote_lazy_chunk(coord)? {
-                promoted += 1;
-            }
-        }
-        if promoted > 0 {
-            self.agents.rebuild_spatial();
-        }
-        Ok(promoted)
+        self.promote_selection(coords)
     }
 
     /// Materialize and validate every remaining lazy chunk (e.g. for full verification).
     pub fn materialize_all_lazy_chunks(&mut self) -> Result<usize, SaveError> {
         let coords: Vec<(i32, i32)> = self.lazy_chunks.keys().copied().collect();
-        let mut promoted = 0usize;
+        self.promote_selection(coords)
+    }
+
+    fn promote_selection(&mut self, mut coords: Vec<(i32, i32)>) -> Result<usize, SaveError> {
+        coords.sort_unstable();
+        let mut promoted = 0;
+        let mut first_error = None;
         for coord in coords {
-            if self.promote_lazy_chunk(coord)? {
-                promoted += 1;
+            match self.promote_lazy_chunk(coord) {
+                Ok(true) => promoted += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    first_error.get_or_insert_with(|| {
+                        SaveError::Binary(format!("Cannot restore block {coord:?}: {e}"))
+                    });
+                }
             }
         }
+        // A bad block must not starve its neighbors or leave their spatial index stale.
         if promoted > 0 {
             self.agents.rebuild_spatial();
         }
-        Ok(promoted)
+        first_error.map_or(Ok(promoted), Err)
     }
 
     /// Test helper: corrupt a deferred lazy chunk's compressed bytes to verify

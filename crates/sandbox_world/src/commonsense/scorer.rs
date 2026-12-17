@@ -235,6 +235,57 @@ const fn splitmix64(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Decision for one explicit player intention. The underlying trace uses
+/// the installed rules. A context bonus cannot outweigh a hard violation.
+/// None means the intent is available only by choice, or has been vetoed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct IntentScore {
+    pub first_failure: Option<u16>,
+    pub violations: u8,
+    pub soft_ml: MLogit,
+    pub total_ml: Option<MLogit>,
+}
+
+impl CompiledDiagram {
+    /// Score the exact action and an optional consequence for another
+    /// participant. A repair or a stochastic choice is inappropriate for a
+    /// controller binding. Compare the consequence to that participant's
+    /// status quo so the same room and weather don't earn a second bonus.
+    pub(crate) fn score_intent(
+        &self,
+        action: &EvalInput<'_>,
+        consequence: Option<&EvalInput<'_>>,
+        bonus: Option<MLogit>,
+    ) -> IntentScore {
+        let trace = self.evaluate_fast(action);
+        let mut violations = trace.violated_count;
+        let mut first_failure = (!trace.is_valid()).then_some(trace.violated_axioms[0]);
+        let mut soft_ml = trace.soft_energy_ml;
+        if let Some(next) = consequence {
+            let outcome = self.evaluate_fast(next);
+            let idle = self.evaluate_fast(&EvalInput {
+                action: "Idle",
+                action_class: ActionClass::Other,
+                ..*next
+            });
+            soft_ml =
+                soft_ml.saturating_add(outcome.soft_energy_ml.saturating_sub(idle.soft_energy_ml));
+            violations = violations.saturating_add(outcome.violated_count);
+            if first_failure.is_none() && !outcome.is_valid() {
+                first_failure = Some(outcome.violated_axioms[0]);
+            }
+        }
+        IntentScore {
+            violations,
+            first_failure,
+            soft_ml,
+            total_ml: bonus
+                .filter(|_| violations == 0)
+                .map(|base| soft_ml.saturating_add(base).clamp(-30_000, 30_000)),
+        }
+    }
+}
+
 impl CompiledDiagram {
     /// Bit-exact fast path matching `CompiledDiagram::evaluate` via flat `FastMaskPred` bitmasks
     /// wherever a rule is purely conjunctive, falling back to `CompiledPred::eval` otherwise.

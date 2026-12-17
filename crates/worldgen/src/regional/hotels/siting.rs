@@ -26,7 +26,7 @@ pub(super) fn enclosing(a: Point, b: Point) -> Rect {
 pub(super) fn conflicts(r: Rect, obstacles: &[Rect]) -> bool {
     obstacles.iter().any(|o| r.intersects(o.min, o.max))
 }
-pub(super) fn previous_properties(w: &RegionalWorld) -> Vec<Rect> {
+pub(super) fn previous_properties_in(w: &RegionalWorld, bounds: Rect) -> Vec<Rect> {
     w.public_courts()
         .iter()
         .map(|s| (s.min, s.max))
@@ -37,6 +37,7 @@ pub(super) fn previous_properties(w: &RegionalWorld) -> Vec<Rect> {
         .chain(w.settlement_tracts().iter().map(|s| (s.min, s.max)))
         .chain(w.urban_districts().iter().map(|s| (s.min, s.max)))
         .chain(w.motels().iter().map(|b| b.parcel_bounds()))
+        .filter(|&(min, max)| bounds.intersects(min, max))
         .map(|(min, max)| Rect { min, max })
         .collect()
 }
@@ -138,40 +139,48 @@ fn frontages(d: District, b: Block, normal: Point, metro: bool, version: u32) ->
     }
     frontages
 }
-fn clean_surface(w: &RegionalWorld, p: Point, owner: u32) -> Option<(Terrain, u16)> {
-    let s = w.atlas.sample(p)?;
-    if s.settlement?.id != owner || s.water || w.site_tile(p, s.elevation_m).is_some() {
-        return None;
-    }
-    let t = w.compose(p, s, None);
-    t.feature.is_none().then_some((t.terrain, s.elevation_m))
+fn clean_surface_cached(
+    w: &RegionalWorld,
+    p: Point,
+    owner: u32,
+    cache: &mut FxHashMap<Point, Option<(Terrain, u16)>>,
+) -> Option<(Terrain, u16)> {
+    *cache.entry(p).or_insert_with(|| {
+        let s = w.atlas.sample(p)?;
+        if s.settlement?.id != owner || s.water || w.site_tile(p, s.elevation_m).is_some() {
+            return None;
+        }
+        let t = w.compose(p, s, None);
+        t.feature.is_none().then_some((t.terrain, s.elevation_m))
+    })
 }
-fn check_ground(w: &RegionalWorld, f: &Frontage, s: Settlement) -> Option<u16> {
+fn check_ground(
+    w: &RegionalWorld,
+    f: &Frontage,
+    s: Settlement,
+    cache: &mut FxHashMap<Point, Option<(Terrain, u16)>>,
+) -> Option<u16> {
     let n = f.site.inward;
-    let yard = |p| {
-        clean_surface(w, p, s.id)
-            .filter(|(t, _)| matches!(t, Terrain::Grass | Terrain::Field))
-            .map(|(_, h)| h)
-    };
     for p in [
         f.skirt.min,
         last(f.skirt),
         Point::new(f.skirt.max.x - 1, f.skirt.min.y),
         Point::new(f.skirt.min.x, f.skirt.max.y - 1),
     ] {
-        yard(p)?;
+        clean_surface_cached(w, p, s.id, cache)
+            .filter(|(t, _)| matches!(t, Terrain::Grass | Terrain::Field))?;
     }
     let along = Point::new(n.y.abs(), n.x.abs());
     for lane in 0..2 {
         let start = slide(f.street, along, lane);
-        let (terrain, mut height) = clean_surface(w, start, s.id)?;
+        let (terrain, mut height) = clean_surface_cached(w, start, s.id, cache)?;
         if terrain != Terrain::Road {
             return None;
         }
         let mut has_sidewalk = false;
         let mut at = start;
         while at != slide(f.site.entrance, along, lane) {
-            let (t, h) = clean_surface(w, at, s.id)?;
+            let (t, h) = clean_surface_cached(w, at, s.id, cache)?;
             if h.abs_diff(height) > 1
                 || !matches!(
                     t,
@@ -193,7 +202,8 @@ fn check_ground(w: &RegionalWorld, f: &Frontage, s: Settlement) -> Option<u16> {
     }
     let (mut low, mut high) = (u16::MAX, 0u16);
     for p in points(f.skirt) {
-        let h = yard(p)?;
+        let (_, h) = clean_surface_cached(w, p, s.id, cache)
+            .filter(|(t, _)| matches!(t, Terrain::Grass | Terrain::Field))?;
         low = low.min(h);
         high = high.max(h);
         if high - low > 2 {
@@ -247,7 +257,7 @@ pub(super) fn select(
     let mut stats = HotelSitingStats::default();
     let s = precinct.settlement;
     let d = w.district(s);
-    let protected = previous_properties(w);
+    let protected = previous_properties_in(w, expand(precinct.bounds, 128));
     let mut keys: Vec<_> = points(precinct.blocks).collect();
     // Select nearer real streets first, with a seeded order inside 4-block distance bands.
     keys.sort_by_key(|p| {
@@ -256,12 +266,24 @@ pub(super) fn select(
             sample(w.seed ^ u64::from(s.id), HOTEL_BLOCK, p.x, p.y),
         )
     });
+    let mut surface_cache: FxHashMap<Point, Option<(Terrain, u16)>> = FxHashMap::default();
     for key in keys {
         let b = d.block(key);
         stats.blocks_examined += 1;
         let mut faces = CARDINALS;
         faces.rotate_left((sample(w.seed, HOTEL_BLOCK, key.x, key.y) % 4) as usize);
         let mut ordinary = None;
+        surface_cache.clear();
+        let b_pad = expand(b.rect, 2);
+        let block_protected: Vec<Rect> = protected
+            .iter()
+            .copied()
+            .filter(|o| b_pad.intersects(o.min, o.max))
+            .collect();
+        let block_has_farm = w
+            .farmsteads
+            .as_ref()
+            .is_some_and(|farms| farms.overlaps(b_pad));
         for normal in faces {
             for f in frontages(
                 d,
@@ -273,8 +295,9 @@ pub(super) fn select(
             ) {
                 stats.frontages_examined += 1;
                 if [f.skirt, f.walk].into_iter().any(|r| {
-                    conflicts(r, &protected)
-                        || w.farmsteads.as_ref().is_some_and(|farms| farms.overlaps(r))
+                    conflicts(r, &block_protected)
+                        || (block_has_farm
+                            && w.farmsteads.as_ref().is_some_and(|farms| farms.overlaps(r)))
                 }) {
                     stats.blocked_by_property += 1;
                     continue;
@@ -284,7 +307,7 @@ pub(super) fn select(
                     stats.blocked_by_property += 1;
                     continue;
                 }
-                let Some(height) = check_ground(w, &f, s) else {
+                let Some(height) = check_ground(w, &f, s, &mut surface_cache) else {
                     stats.blocked_by_ground += 1;
                     continue;
                 };

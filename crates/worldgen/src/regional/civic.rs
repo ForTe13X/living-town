@@ -66,17 +66,27 @@ impl CivicAtlas {
     }
 
     pub(super) fn plan(world: &RegionalWorld) -> Self {
+        use rayon::prelude::*;
         let mut atlas = Self::default();
         let Some(roads) = &world.stitched else {
             return atlas;
         };
-        for anchor in world.atlas.settlements().iter().copied() {
-            let roll = sample(world.seed, LIBRARY_SITING, anchor.center.x, anchor.center.y);
-            match anchor.kind {
-                SettlementKind::Metro | SettlementKind::Regional => (),
-                SettlementKind::Town if roll % 100 < 57 => (),
-                _ => continue,
-            }
+        let eligible: Vec<Settlement> = world
+            .atlas
+            .settlements()
+            .iter()
+            .copied()
+            .filter(|anchor| {
+                let roll = sample(world.seed, LIBRARY_SITING, anchor.center.x, anchor.center.y);
+                match anchor.kind {
+                    SettlementKind::Metro | SettlementKind::Regional => true,
+                    SettlementKind::Town if roll % 100 < 57 => true,
+                    _ => false,
+                }
+            })
+            .collect();
+        let empty = Self::default();
+        let eval_anchor = |anchor: Settlement, against: &Self| -> Option<CivicSite> {
             let mut exits: Vec<_> = world
                 .atlas
                 .roads()
@@ -97,7 +107,7 @@ impl CivicAtlas {
             let prefix = (2 * (anchor.radius + OUTSIDE_EDGE) + 16) as usize;
             for (_, _, other) in exits.into_iter().take(3) {
                 if let Some(path) = roads.route(anchor.id, other, prefix)
-                    && let Some(site) = atlas.fit_approach(world, anchor, &path)
+                    && let Some(site) = against.fit_approach(world, anchor, &path)
                 {
                     let site =
                         if world.version() >= super::RECREATION_CENTER_REGION_GENERATOR_VERSION {
@@ -112,9 +122,29 @@ impl CivicAtlas {
                     } else {
                         site
                     };
-                    atlas.insert(site);
-                    break;
+                    return Some(site);
                 }
+            }
+            None
+        };
+        let optimistic: Vec<(Settlement, Option<CivicSite>)> = eligible
+            .into_par_iter()
+            .map(|anchor| (anchor, eval_anchor(anchor, &empty)))
+            .collect();
+        for (anchor, cand) in optimistic {
+            let Some(site) = cand else {
+                continue;
+            };
+            let overlaps = atlas.sites.iter().any(|other| {
+                site.min.x < other.max.x
+                    && site.max.x > other.min.x
+                    && site.min.y < other.max.y
+                    && site.max.y > other.min.y
+            });
+            if !overlaps {
+                atlas.insert(site);
+            } else if let Some(recomputed) = eval_anchor(anchor, &atlas) {
+                atlas.insert(recomputed);
             }
         }
         atlas

@@ -174,19 +174,17 @@ fn infill(
         )
         .collect();
     catalog.sort_unstable_by_key(|&(rank, id, _)| (rank, id));
+    use rayon::prelude::*;
     let mut admitted = Vec::new();
-    for (_, _, location) in catalog {
-        if admitted.len() == count {
-            break;
-        }
-        let fit = match location {
+    let eval_loc = |location: Location, blocked_towns: &BTreeSet<u32>| -> Option<Fit> {
+        match location {
             Location::Tract(id) => {
                 let site = world
                     .settlement_tracts()
                     .iter()
                     .find(|s| s.id == id)
                     .unwrap();
-                (!towns.contains(&site.settlement))
+                (!blocked_towns.contains(&site.settlement))
                     .then(|| {
                         vacant(
                             world,
@@ -202,7 +200,7 @@ fn infill(
             }
             Location::Urban(id) => {
                 let site = world.urban_districts().iter().find(|s| s.id == id).unwrap();
-                (!towns.contains(&site.settlement))
+                (!blocked_towns.contains(&site.settlement))
                     .then(|| {
                         vacant(
                             world,
@@ -216,10 +214,24 @@ fn infill(
                     })
                     .flatten()
             }
-        };
-        if let Some(fit) = fit {
+        }
+    };
+    let mut idx = 0usize;
+    while idx < catalog.len() && admitted.len() < count {
+        let end = (idx + 16).min(catalog.len());
+        let batch = &catalog[idx..end];
+        let found = batch
+            .par_iter()
+            .enumerate()
+            .find_map_first(|(rel, &(_, _, location))| {
+                eval_loc(location, towns).map(|fit| (rel, fit))
+            });
+        if let Some((rel, fit)) = found {
             towns.insert(fit.municipality);
             admitted.push(fit);
+            idx += rel + 1;
+        } else {
+            idx = end;
         }
     }
     admitted

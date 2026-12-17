@@ -31,7 +31,9 @@ param(
     [ValidateRange(1,6)][double]$JourneyRate=1,
     [ValidateNotNullOrEmpty()][string]$Adapter,
     [switch]$Release,
-    [ValidateSet('balanced','high','path-traced')][string]$Quality
+    [ValidateSet('balanced','high','path-traced')][string]$Quality,
+    [ValidateRange(1,8)][int]$Workers=1,
+    [switch]$PlanOnly
 )
 $ErrorActionPreference='Stop'
 if(($Visit -or $Observe -or $Expedition) -and $Action -ne 'Sandbox'){throw '-Visit, -Observe and -Expedition are options of the Sandbox action.'}
@@ -66,19 +68,56 @@ if($HotelCheckpoint -and ($Action -notin @('HotelDemo','HallHotelDemo') -or $PSB
 }
 if($Action -in @('HousingDistrictDemo','AttachedHomesDemo','AttachedJogDemo','CompactRowDemo','CompactRowJogDemo','StudioDemo','StudioHallDemo','StudioTransferDemo','MotelDemo','HotelDemo','HallHotelDemo','ShopFlatDemo','Market','MarketDemo') -and -not $PSBoundParameters.ContainsKey('Seed')){$Seed=42}
 $pzRoot=Split-Path -Parent $PSScriptRoot
-$pzCargoHome=Join-Path (Split-Path -Parent $pzRoot) '.toolchains\cargo'
-if(Test-Path -LiteralPath "$pzCargoHome\bin\cargo.exe"){
-    $env:CARGO_HOME=$pzCargoHome
-    $env:RUSTUP_HOME=Join-Path (Split-Path -Parent $pzRoot) '.toolchains\rustup'
-    $env:PATH="$pzCargoHome\bin;$env:PATH"
-} elseif(-not (Get-Command cargo -ErrorAction SilentlyContinue) -and $env:USERPROFILE -and (Test-Path -LiteralPath (Join-Path $env:USERPROFILE '.cargo\bin\cargo.exe'))){
-    $env:PATH="$(Join-Path $env:USERPROFILE '.cargo\bin');$env:PATH"
+# The launcher runs one foreground action at a time in this checkout.
+# These are per-pool limits. GPU/driver threads and compiler internals are separate.
+$pzLimits=[ordered]@{
+    CARGO_BUILD_JOBS="$Workers"
+    RUST_TEST_THREADS='1'
+    RAYON_NUM_THREADS="$Workers"
+    SURVIVAL_LAB_WORKERS="$Workers"
+    OMP_NUM_THREADS='1'
+    OPENBLAS_NUM_THREADS='1'
+    MKL_NUM_THREADS='1'
 }
-$pzReleaseArgs=if($Release){@('--release')}else{@()}
-function Assert-Exit([string]$Step){if($LASTEXITCODE -ne 0){throw "$Step failed with exit code $LASTEXITCODE"}}
-$pzPreviousAdapter=$env:WGPU_ADAPTER_NAME
-Push-Location $pzRoot
+$pzLocal=Join-Path $pzRoot 'local'
+$pzLockPath=Join-Path $pzLocal 'dev-run.lock'
+if($PlanOnly){
+    [pscustomobject]@{
+        Root=$pzRoot
+        Action=$Action
+        Lock=$pzLockPath
+        Limits=[pscustomobject]$pzLimits
+        WholeWorkspace=($Action -in @('Verify','Build'))
+        StartsGame=($Action -notin @('Oracle','VerifyReference','Verify','Build','Coverage'))
+        ExternalReference=($Action -in @('Oracle','VerifyReference','Coverage','Client'))
+    }
+    return
+}
+[void][IO.Directory]::CreateDirectory($pzLocal)
+try {
+    $pzLease=[IO.File]::Open($pzLockPath,'OpenOrCreate','ReadWrite','None')
+} catch [IO.IOException] {
+    throw "Cannot obtain the developer run lock at $pzLockPath. Check for an active run or an unavailable directory. No work started."
+}
+$pzBefore=@{}
+$pzPushed=$false
 try{
+    foreach($key in (@($pzLimits.Keys)+@('CARGO_HOME','RUSTUP_HOME','PATH','WGPU_ADAPTER_NAME','SURVIVAL_LAB_REFERENCE_IMAGE'))){
+        $pzBefore[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
+    }
+    foreach($key in $pzLimits.Keys){
+        [Environment]::SetEnvironmentVariable($key,$pzLimits[$key],'Process')
+    }
+    $pzCargoHome=Join-Path (Split-Path -Parent $pzRoot) '.toolchains\cargo'
+    if(Test-Path -LiteralPath "$pzCargoHome\bin\cargo.exe"){
+        $env:CARGO_HOME=$pzCargoHome
+        $env:RUSTUP_HOME=Join-Path (Split-Path -Parent $pzRoot) '.toolchains\rustup'
+        $env:PATH="$pzCargoHome\bin;$env:PATH"
+    }
+    $pzReleaseArgs=if($Release){@('--release')}else{@()}
+    function Assert-Exit([string]$Step){if($LASTEXITCODE -ne 0){throw "$Step failed with exit code $LASTEXITCODE"}}
+    Push-Location -LiteralPath $pzRoot
+    $pzPushed=$true
     if($Adapter){$env:WGPU_ADAPTER_NAME=$Adapter}
     if($Action -in @('Oracle','VerifyReference')){
         py tools/reference_harness/generate_corpus.py
@@ -301,6 +340,16 @@ try{
         Assert-Exit 'Procedural sandbox'
     }
 }finally{
-    if($Adapter){$env:WGPU_ADAPTER_NAME=$pzPreviousAdapter}
-    Pop-Location
+    try {
+        if($pzPushed){Pop-Location}
+        foreach($key in $pzBefore.Keys){
+            if($null -eq $pzBefore[$key]){
+                [Environment]::SetEnvironmentVariable($key,[NullString]::Value,'Process')
+            }else{
+                [Environment]::SetEnvironmentVariable($key,$pzBefore[$key],'Process')
+            }
+        }
+    }finally{
+        $pzLease.Dispose()
+    }
 }

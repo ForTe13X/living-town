@@ -297,10 +297,40 @@ pub(crate) fn exposed_fixtures(
 
 const MAX_POOLED_PERSONS: usize = 128;
 
+/// A contact is valid only for the displayed stock and restore epoch. A stale or
+/// absent mesh can never authorize a sale or pull the hand towards a different bin.
+#[derive(Component)]
+pub(crate) struct DisplayedLoaf {
+    before: StockContainer,
+    epoch: u64,
+    relative: Transform,
+}
+
+impl DisplayedLoaf {
+    pub(crate) fn pose(&self, expedition: &Expedition, bin: &StockContainer) -> Option<Transform> {
+        let translation = stock::current_grip(
+            &self.before,
+            self.epoch,
+            self.relative.translation,
+            bin,
+            expedition.view_restore_epoch,
+            StoreyPosition {
+                point: expedition.world.player(),
+                level: expedition.world.player_level(),
+            },
+        )?;
+        Some(Transform {
+            translation,
+            ..self.relative
+        })
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Scene {
     section: Option<Section>,
     stock_revision: Option<u64>,
+    display_epoch: u64,
     reach_pending: bool,
     viewer_chunk: Option<Entity>,
     tick: Option<u64>,
@@ -350,6 +380,7 @@ pub(crate) fn sync(
         MessageWriter<crate::footfall_audio::ResidentFootfall>,
     ),
     mut living_cast: Option<ResMut<crate::character_cast::LivingResidentCastBridge>>,
+    bread: Option<Res<crate::shop_bread::LoafAssets>>,
 ) {
     let Some(live) = &assets.live else { return };
     let pottery_catalog = (expedition.world.generation_version()
@@ -517,7 +548,9 @@ pub(crate) fn sync(
         .views
         .get(&world.player().chunk())
         .map(|chunk| chunk.entity);
-    let same_viewer_chunk = scene.viewer_chunk == viewer_chunk;
+    let same_viewer_chunk =
+        scene.viewer_chunk == viewer_chunk && scene.display_epoch == expedition.view_restore_epoch;
+    scene.display_epoch = expedition.view_restore_epoch;
     let before_contact = expedition
         .shelf_reach
         .as_ref()
@@ -607,7 +640,7 @@ pub(crate) fn sync(
         }) {
             let at = container.at;
             if let Some((old, entity)) = previous.remove(&at) {
-                if old == container {
+                if same_viewer_chunk && old == container {
                     scene.goods.insert(at, (container, entity));
                     continue;
                 }
@@ -669,7 +702,8 @@ pub(crate) fn sync(
                     .retain(|s| s.item != sandbox_world::stock::ItemKind::ReferenceBook);
                 other
             });
-            let (mut mesh, fabric, rail) = stock::display_with_tray(
+            let mut rolls = Vec::new();
+            let ((mut mesh, fabric, rail), loaf) = stock::display_with_contact(
                 middle_shelf.as_ref().unwrap_or(&container),
                 &assets.kit,
                 section.hotel.and_then(|(layout, _)| {
@@ -728,6 +762,7 @@ pub(crate) fn sync(
                             })
                             .map(stock::FittedTop::Tray)
                     }),
+                bread.as_ref().map(|_| &mut rolls),
             );
             if let Some(case) = bookcase {
                 let books = container
@@ -742,6 +777,13 @@ pub(crate) fn sync(
                 Quat::from_rotation_y(-FRAC_PI_2 * f32::from(container.facing)),
             );
             let mut display = commands.spawn((transform, visibility(at.point)));
+            if let Some(contact) = loaf {
+                display.insert(DisplayedLoaf {
+                    before: container.clone(),
+                    epoch: expedition.view_restore_epoch,
+                    relative: Transform::from_rotation(transform.rotation).mul_transform(contact),
+                });
+            }
             if container.role == PropRole::Chair {
                 display.insert(crate::character_cast::PullableChairAnchor {
                     base_translation: transform.translation,
@@ -754,6 +796,22 @@ pub(crate) fn sync(
                 ));
             }
             let id = display.id();
+            if let Some(fit) = &scene.grocery
+                && bread.is_some()
+            {
+                super::compound_grocery::tickets(&mut commands, id, fit, &container, &rolls);
+            }
+            if let Some(assets) = bread.as_deref() {
+                for pose in rolls {
+                    commands.spawn((
+                        Name::new("Retail roll"),
+                        Mesh3d(assets.0.clone()),
+                        MeshMaterial3d(assets.1.clone()),
+                        pose,
+                        ChildOf(id),
+                    ));
+                }
+            }
             if !fabric.positions.is_empty() {
                 commands.spawn((
                     Mesh3d(meshes.add(linen_mesh(fabric))),
@@ -863,6 +921,12 @@ pub(crate) fn sync(
                     resident_dna::{DNA_REFERENCE_YEAR, ResidentDNA},
                     site_cast_sim::ActorPosture,
                 };
+                if kind == BuildingKind::Shop
+                    && resident.at.level == 0
+                    && resident.seated_at.is_none()
+                {
+                    pos.y += super::room_floors::FINISH_HEIGHT;
+                }
                 scene.upgraded_v35.insert(resident.id);
                 let yaw_rad = std::f32::consts::PI - FRAC_PI_2 * f32::from(resident.facing);
                 let dna = resident.dna.unwrap_or_else(|| {
@@ -890,13 +954,27 @@ pub(crate) fn sync(
                 bridged_residents.push(crate::character_cast::ObservedLivingResident {
                     resident_id: resident.id,
                     dna,
-                    posture: ActorPosture::from_resident_context(
-                        resident.activity,
-                        resident.seated_at.is_some(),
-                        resident.carrying.is_some(),
-                        resident.interior_use,
-                        resident.id,
-                    ),
+                    // A station assignment alone cannot tell the animation
+                    // which object to lift. An empty-handed clerk watches
+                    // the counter between jobs. Keep the laden, seated and
+                    // actual transaction poses on their respective paths.
+                    posture: if kind == BuildingKind::Shop
+                        && resident.seated_at.is_none()
+                        && resident.carrying.is_none()
+                        && matches!(
+                            resident.activity,
+                            Activity::Eating | Activity::Waiting | Activity::Working
+                        ) {
+                        ActorPosture::IdleRelaxed
+                    } else {
+                        ActorPosture::from_resident_context(
+                            resident.activity,
+                            resident.seated_at.is_some(),
+                            resident.carrying.is_some(),
+                            resident.interior_use,
+                            resident.id,
+                        )
+                    },
                     world_pos: pos,
                     yaw_rad,
                     phase_offset_s: (resident.appearance & 31) as f32 * 0.11,

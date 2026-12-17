@@ -2,7 +2,8 @@
 //! Every entrance has a straight walk to a measured curb on the nominated road.
 use super::{
     siting::{
-        conflicts, enclosing, expand, ordinary_reservations, overlaps_studio, previous_properties,
+        conflicts, enclosing, expand, ordinary_reservations, overlaps_studio,
+        previous_properties_in,
     },
     *,
 };
@@ -116,12 +117,12 @@ pub(super) struct Search<'a> {
     terrain: FxHashMap<Point, Option<(Terrain, u16)>>,
 }
 impl<'a> Search<'a> {
-    pub(super) fn new(world: &'a RegionalWorld, place: Settlement) -> Self {
+    pub(super) fn new(world: &'a RegionalWorld, place: Settlement, bounds: Rect) -> Self {
         Self {
             world,
             place,
             district: world.district(place),
-            protected: previous_properties(world),
+            protected: previous_properties_in(world, expand(bounds, 256)),
             blocks: FxHashMap::default(),
             terrain: FxHashMap::default(),
         }
@@ -245,17 +246,35 @@ impl<'a> Search<'a> {
         radius: i32,
     ) -> Option<i32> {
         let mut nearest = radius * radius + 1;
-        for p in points(expand(plate, radius + 1)) {
-            let dx = (plate.min.x - p.x - 1).max(p.x - plate.max.x).max(0);
-            let dy = (plate.min.y - p.y - 1).max(p.y - plate.max.y).max(0);
-            let d = dx * dx + dy * dy;
-            if d >= nearest || plate.contains(p) {
-                continue;
+        for k in 1..=(radius + 1) {
+            let min_ring_d = (k - 1) * (k - 1);
+            if min_ring_d >= nearest {
+                break;
             }
-            if self.world.road_link_covers(link[0], link[1], p)
-                && self.surface(p).is_some_and(|(t, _)| t == Terrain::Road)
-            {
-                nearest = d
+            let x0 = plate.min.x - k;
+            let x1 = plate.max.x - 1 + k;
+            let y0 = plate.min.y - k;
+            let y1 = plate.max.y - 1 + k;
+            let mut check = |p: Point| {
+                let dx = (plate.min.x - p.x - 1).max(p.x - plate.max.x).max(0);
+                let dy = (plate.min.y - p.y - 1).max(p.y - plate.max.y).max(0);
+                let d = dx * dx + dy * dy;
+                if d >= nearest {
+                    return;
+                }
+                if self.world.road_link_covers(link[0], link[1], p)
+                    && self.surface(p).is_some_and(|(t, _)| t == Terrain::Road)
+                {
+                    nearest = d;
+                }
+            };
+            for x in x0..=x1 {
+                check(Point::new(x, y0));
+                check(Point::new(x, y1));
+            }
+            for y in (y0 + 1)..y1 {
+                check(Point::new(x0, y));
+                check(Point::new(x1, y));
             }
         }
         (nearest <= radius * radius).then_some(nearest)
@@ -313,9 +332,10 @@ impl Corridor {
         &self,
         w: &RegionalWorld,
         s: Settlement,
+        bounds: Rect,
     ) -> (Option<HotelBuilding>, HotelSitingStats) {
         let d = w.district(s);
-        let mut scan = Search::new(w, s);
+        let mut scan = Search::new(w, s, bounds);
         let mut stats = HotelSitingStats::default();
         let mut best = None;
         for x in &self.samples {

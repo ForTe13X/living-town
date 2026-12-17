@@ -75,9 +75,15 @@ impl HighStreetSite {
 
 impl HighStreetAtlas {
     pub(in crate::regional) fn fit_bedrooms(&mut self, seed: u64, version: u32) {
-        for plan in self.sites.iter_mut().flat_map(|site| &mut site.plans) {
+        use rayon::prelude::*;
+        let mut plans: Vec<&mut BuildingPlan> = self
+            .sites
+            .iter_mut()
+            .flat_map(|site| &mut site.plans)
+            .collect();
+        plans.par_iter_mut().for_each(|plan| {
             crate::furnishing::domestic::fit_bedrooms(seed, version, plan);
-        }
+        });
     }
 
     pub(in crate::regional) fn fit(world: &RegionalWorld) -> Self {
@@ -138,7 +144,7 @@ impl HighStreetAtlas {
                         }
                         Some(site)
                     };
-                    if eligible.len() > 24 {
+                    if eligible.len() > 8 {
                         for chunk in eligible.chunks(32) {
                             if let Some(hit) = chunk.par_iter().copied().find_map_first(eval_block)
                             {
@@ -543,6 +549,8 @@ struct Pad<'a> {
 
 impl Pad<'_> {
     fn dry_grade(&self, frame: ParcelFrame, area: &Rect) -> bool {
+        // Two-pass pure boolean check (100% bit-exact): evaluate cheap terrain/grade/settlement
+        // predicates across all cells before querying lazy studio/hotel SiteLayer caches.
         let mut heights: BTreeMap<(i32, i32), u16> = BTreeMap::new();
         for (x, y) in area.cells() {
             let p = frame.at(x, y);
@@ -553,10 +561,6 @@ impl Pad<'_> {
             let tile = self.world.compose(p, sample, None);
             if sample.water
                 || sample.settlement.map(|town| town.id) != Some(self.town.id)
-                || self.world.studio_at_envelope(p).is_some()
-                || self.world.projected_site_tile(p, h).is_some()
-                || self.world.commercial_pavement(p, sample)
-                || self.world.driveway_tile(p, sample, tile).is_some()
                 || matches!(
                     tile.terrain,
                     Terrain::Bridge | Terrain::Road | Terrain::Water | Terrain::Floor
@@ -565,10 +569,21 @@ impl Pad<'_> {
                     .into_iter()
                     .flatten()
                     .any(|previous| previous.abs_diff(h) > 1)
+                || self.world.commercial_pavement(p, sample)
+                || self.world.driveway_tile(p, sample, tile).is_some()
             {
                 return false;
             }
             heights.insert((x, y), h);
+        }
+        for (x, y) in area.cells() {
+            let p = frame.at(x, y);
+            let h = heights[&(x, y)];
+            if self.world.studio_at_envelope(p).is_some()
+                || self.world.projected_site_tile(p, h).is_some()
+            {
+                return false;
+            }
         }
         true
     }
@@ -577,40 +592,53 @@ impl Pad<'_> {
         if road >= -1 {
             return false;
         }
-        program
-            .entrances()
-            .into_iter()
-            .flat_map(|x| [x - 1, x])
-            .chain(program.lane()..program.envelope())
-            .all(|x| {
-                let mut previous = None::<u16>;
-                (road..=0).all(|y| {
-                    let p = frame.at(x, y);
-                    let Some(s) = self.world.atlas.sample(p) else {
-                        return false;
-                    };
-                    let grade = s.elevation_m;
-                    let tile = self.world.compose(p, s, None);
-                    let ground = self.district.ground(self.block, p);
-                    let checked = !s.water
-                        && s.settlement.map(|town| town.id) == Some(self.town.id)
-                        && previous.is_none_or(|h| h.abs_diff(grade) <= 1)
-                        && self.world.studio_at_envelope(p).is_none()
-                        && self.world.projected_site_tile(p, grade).is_none()
-                        && !self.world.commercial_pavement(p, s)
-                        && self.world.driveway_tile(p, s, tile).is_none()
-                        && match (y, ground) {
-                            (0, Ground::Yard) => true,
-                            (-1, Ground::Sidewalk) => tile.terrain == Terrain::Pavement,
-                            (depth, Ground::Street) if depth < -1 => tile.terrain == Terrain::Road,
-                            (depth, Ground::Sidewalk) if depth < -1 && depth != road => {
-                                tile.terrain == Terrain::Pavement
-                            }
-                            _ => false,
-                        };
-                    previous = Some(grade);
-                    checked
-                })
+        let cols = || {
+            program
+                .entrances()
+                .into_iter()
+                .flat_map(|x| [x - 1, x])
+                .chain(program.lane()..program.envelope())
+        };
+        let cheap_ok = cols().all(|x| {
+            let mut previous = None::<u16>;
+            (road..=0).all(|y| {
+                let p = frame.at(x, y);
+                let Some(s) = self.world.atlas.sample(p) else {
+                    return false;
+                };
+                let grade = s.elevation_m;
+                let tile = self.world.compose(p, s, None);
+                let ground = self.district.ground(self.block, p);
+                let checked = !s.water
+                    && s.settlement.map(|town| town.id) == Some(self.town.id)
+                    && previous.is_none_or(|h| h.abs_diff(grade) <= 1)
+                    && match (y, ground) {
+                        (0, Ground::Yard) => true,
+                        (-1, Ground::Sidewalk) => tile.terrain == Terrain::Pavement,
+                        (depth, Ground::Street) if depth < -1 => tile.terrain == Terrain::Road,
+                        (depth, Ground::Sidewalk) if depth < -1 && depth != road => {
+                            tile.terrain == Terrain::Pavement
+                        }
+                        _ => false,
+                    }
+                    && !self.world.commercial_pavement(p, s)
+                    && self.world.driveway_tile(p, s, tile).is_none();
+                previous = Some(grade);
+                checked
             })
+        });
+        if !cheap_ok {
+            return false;
+        }
+        cols().all(|x| {
+            (road..=0).all(|y| {
+                let p = frame.at(x, y);
+                let Some(s) = self.world.atlas.sample(p) else {
+                    return false;
+                };
+                self.world.studio_at_envelope(p).is_none()
+                    && self.world.projected_site_tile(p, s.elevation_m).is_none()
+            })
+        })
     }
 }

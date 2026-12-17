@@ -6,6 +6,54 @@ use worldgen::storeys::{FloorCellKind, plan_building};
 
 const DIRECTIONS: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)];
 
+#[test]
+fn shop_restore_reuses_only_matching_scenery() {
+    let mut current = Sandbox::new(52);
+    let center = current.player.chunk();
+    current.update_stream(1);
+    assert!(current.has_resident_chunk(center));
+    let mut loaded = Sandbox::from_shared_source(current.shared_worldgen());
+    let within = current.player;
+    let pos = StoreyPosition {
+        point: within,
+        level: 0,
+    };
+    let mut unrelated = Sandbox::new(52);
+    assert!(!unrelated.adopt_matching_scenery(&mut current));
+    loaded.player_level = 1;
+    assert!(!loaded.adopt_matching_scenery(&mut current));
+    loaded.player_level = 0;
+    loaded.player.x += worldgen::CHUNK_SIZE;
+    assert!(!loaded.adopt_matching_scenery(&mut current));
+    loaded.player = within;
+    loaded.opened_doors.insert(within);
+    assert!(!loaded.adopt_matching_scenery(&mut current));
+    loaded.opened_doors.clear();
+    loaded.opened_storey_doors.insert(pos);
+    assert!(!loaded.adopt_matching_scenery(&mut current));
+    loaded.opened_storey_doors.clear();
+    loaded.changed_door_locks.insert(pos);
+    assert!(!loaded.adopt_matching_scenery(&mut current));
+    loaded.changed_door_locks.clear();
+    loaded.closed_curtains.insert(pos);
+    assert!(!loaded.adopt_matching_scenery(&mut current));
+    loaded.closed_curtains.clear();
+    loaded.emptied_caches.insert(within);
+    assert!(!loaded.adopt_matching_scenery(&mut current));
+    loaded.emptied_caches.clear();
+    loaded.relay_active = !current.relay_active;
+    assert!(!loaded.adopt_matching_scenery(&mut current));
+    loaded.relay_active = current.relay_active;
+    loaded.pinned_legacy_building = Some(within);
+    assert!(!loaded.adopt_matching_scenery(&mut current));
+    loaded.pinned_legacy_building = current.pinned_legacy_building;
+    loaded.clock_start_minute = 123;
+    assert!(loaded.adopt_matching_scenery(&mut current));
+    assert!(loaded.has_resident_chunk(center));
+    assert_eq!(loaded.clock_start_minute, 123);
+    assert!(!current.has_resident_chunk(center));
+}
+
 fn neighbours(point: Point) -> impl Iterator<Item = Point> {
     DIRECTIONS
         .into_iter()

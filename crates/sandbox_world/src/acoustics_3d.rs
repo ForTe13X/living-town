@@ -1993,6 +1993,575 @@ pub fn measure_stereo_impulse_response(
     }
 }
 
+// =============================================================================
+// v50 VENUE-CLASS ACOUSTIC MIXER PRESETS & ADAPTIVE MULTI-STEM INTERACTIVE MUSIC
+// =============================================================================
+
+/// Architectural venue classes for live Bevy room-mixer DSP routing (`v50`).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VenueAcousticClass {
+    Domestic = 0,
+    TavernPub = 1,
+    Atelier = 2,
+    MarketHall = 3,
+    CivicPlaza = 4,
+    CathedralCastle = 5,
+    SubwayTransit = 6,
+    AlpineGlacier = 7,
+}
+
+/// Exact mixer DSP parameters calibrated per [`VenueAcousticClass`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VenueMixerPreset {
+    pub venue: VenueAcousticClass,
+    /// Target Eyring/Sabine late reverberation time (`s`).
+    pub rt60_s: f32,
+    /// Normalized stereo FDN wet send gain (`0.0..=0.85`).
+    pub reverb_wet_gain: f32,
+    /// Direct-path warmth / occlusion low-pass cutoff (`Hz`).
+    pub direct_lpf_hz: f32,
+    /// High-frequency damping cutoff (`Hz`) inside the 4-channel Hadamard FDN loop.
+    pub reflection_damping_hz: f32,
+    /// Early-reflection tap bank gain scalar (`0.0..=1.0`).
+    pub early_reflection_gain: f32,
+    /// Expected architectural enclosure ratio (`0.0 = open sky`, `1.0 = sealed vault`).
+    pub enclosure_factor: f32,
+    /// Pre-delay before diffuse late reverb onset (`ms`).
+    pub pre_delay_ms: f32,
+    /// Dominant room boundary material for OBVHS preset synthesis.
+    pub primary_material: AcousticMaterial,
+    /// Target peak headroom (`dBFS`) preserving dual-GPU `-9.0 dBFS` capture parity.
+    pub target_headroom_dbfs: f32,
+}
+
+impl VenueAcousticClass {
+    pub const ALL: [Self; 8] = [
+        Self::Domestic,
+        Self::TavernPub,
+        Self::Atelier,
+        Self::MarketHall,
+        Self::CivicPlaza,
+        Self::CathedralCastle,
+        Self::SubwayTransit,
+        Self::AlpineGlacier,
+    ];
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Domestic => "Domestic",
+            Self::TavernPub => "TavernPub",
+            Self::Atelier => "Atelier",
+            Self::MarketHall => "MarketHall",
+            Self::CivicPlaza => "CivicPlaza",
+            Self::CathedralCastle => "CathedralCastle",
+            Self::SubwayTransit => "SubwayTransit",
+            Self::AlpineGlacier => "AlpineGlacier",
+        }
+    }
+
+    /// Return calibrated RT60, wet send, LPF, damping, and early-gain mixer parameters.
+    #[inline]
+    pub const fn preset(self) -> VenueMixerPreset {
+        match self {
+            Self::Domestic => VenueMixerPreset {
+                venue: Self::Domestic,
+                rt60_s: 0.42,
+                reverb_wet_gain: 0.24,
+                direct_lpf_hz: 13_800.0,
+                reflection_damping_hz: 4_800.0,
+                early_reflection_gain: 0.34,
+                enclosure_factor: 0.88,
+                pre_delay_ms: 8.0,
+                primary_material: AcousticMaterial::Wood,
+                target_headroom_dbfs: -9.0,
+            },
+            Self::TavernPub => VenueMixerPreset {
+                venue: Self::TavernPub,
+                rt60_s: 0.86,
+                reverb_wet_gain: 0.42,
+                direct_lpf_hz: 11_200.0,
+                reflection_damping_hz: 4_200.0,
+                early_reflection_gain: 0.52,
+                enclosure_factor: 0.90,
+                pre_delay_ms: 14.0,
+                primary_material: AcousticMaterial::Wood,
+                target_headroom_dbfs: -9.0,
+            },
+            Self::Atelier => VenueMixerPreset {
+                venue: Self::Atelier,
+                rt60_s: 0.64,
+                reverb_wet_gain: 0.32,
+                direct_lpf_hz: 15_200.0,
+                reflection_damping_hz: 7_200.0,
+                early_reflection_gain: 0.44,
+                enclosure_factor: 0.84,
+                pre_delay_ms: 11.0,
+                primary_material: AcousticMaterial::Glass,
+                target_headroom_dbfs: -9.0,
+            },
+            Self::MarketHall => VenueMixerPreset {
+                venue: Self::MarketHall,
+                rt60_s: 1.24,
+                reverb_wet_gain: 0.48,
+                direct_lpf_hz: 13_400.0,
+                reflection_damping_hz: 6_400.0,
+                early_reflection_gain: 0.58,
+                enclosure_factor: 0.82,
+                pre_delay_ms: 22.0,
+                primary_material: AcousticMaterial::Stone,
+                target_headroom_dbfs: -9.0,
+            },
+            Self::CivicPlaza => VenueMixerPreset {
+                venue: Self::CivicPlaza,
+                rt60_s: 0.26,
+                reverb_wet_gain: 0.14,
+                direct_lpf_hz: 18_200.0,
+                reflection_damping_hz: 8_800.0,
+                early_reflection_gain: 0.22,
+                enclosure_factor: 0.16,
+                pre_delay_ms: 18.0,
+                primary_material: AcousticMaterial::Stone,
+                target_headroom_dbfs: -9.0,
+            },
+            Self::CathedralCastle => VenueMixerPreset {
+                venue: Self::CathedralCastle,
+                rt60_s: 2.45,
+                reverb_wet_gain: 0.72,
+                direct_lpf_hz: 12_600.0,
+                reflection_damping_hz: 7_800.0,
+                early_reflection_gain: 0.68,
+                enclosure_factor: 0.97,
+                pre_delay_ms: 36.0,
+                primary_material: AcousticMaterial::Stone,
+                target_headroom_dbfs: -9.0,
+            },
+            Self::SubwayTransit => VenueMixerPreset {
+                venue: Self::SubwayTransit,
+                rt60_s: 1.62,
+                reverb_wet_gain: 0.60,
+                direct_lpf_hz: 7_800.0,
+                reflection_damping_hz: 5_600.0,
+                early_reflection_gain: 0.64,
+                enclosure_factor: 0.95,
+                pre_delay_ms: 19.0,
+                primary_material: AcousticMaterial::Stone,
+                target_headroom_dbfs: -9.0,
+            },
+            Self::AlpineGlacier => VenueMixerPreset {
+                venue: Self::AlpineGlacier,
+                rt60_s: 0.58,
+                reverb_wet_gain: 0.26,
+                direct_lpf_hz: 19_200.0,
+                reflection_damping_hz: 10_400.0,
+                early_reflection_gain: 0.30,
+                enclosure_factor: 0.12,
+                pre_delay_ms: 42.0,
+                primary_material: AcousticMaterial::Stone,
+                target_headroom_dbfs: -9.0,
+            },
+        }
+    }
+
+    /// Build a representative pure-Rust `AcousticObvh` room/enclosure for this venue class.
+    pub fn build_obvh(self) -> AcousticObvh {
+        match self {
+            Self::Domestic => build_interior_room_obvh(
+                [0.0, 0.0],
+                0.0,
+                4.2,
+                2.8,
+                4.0,
+                AcousticMaterial::Wood,
+                AcousticMaterial::Velvet,
+                true,
+            ),
+            Self::TavernPub => build_interior_room_obvh(
+                [0.0, 0.0],
+                0.0,
+                6.2,
+                3.6,
+                5.4,
+                AcousticMaterial::Wood,
+                AcousticMaterial::Wood,
+                true,
+            ),
+            Self::Atelier => build_interior_room_obvh(
+                [0.0, 0.0],
+                0.0,
+                5.4,
+                3.4,
+                4.8,
+                AcousticMaterial::Glass,
+                AcousticMaterial::Wood,
+                true,
+            ),
+            Self::MarketHall => build_interior_room_obvh(
+                [0.0, 0.0],
+                0.0,
+                9.5,
+                5.8,
+                8.0,
+                AcousticMaterial::Stone,
+                AcousticMaterial::Wood,
+                true,
+            ),
+            Self::CivicPlaza => build_plaza_to_tavern_scene(),
+            Self::CathedralCastle => build_interior_room_obvh(
+                [0.0, 0.0],
+                0.0,
+                14.0,
+                11.5,
+                12.0,
+                AcousticMaterial::Stone,
+                AcousticMaterial::Stone,
+                false,
+            ),
+            Self::SubwayTransit => build_interior_room_obvh(
+                [0.0, 0.0],
+                0.0,
+                11.0,
+                4.4,
+                4.2,
+                AcousticMaterial::Stone,
+                AcousticMaterial::Stone,
+                false,
+            ),
+            Self::AlpineGlacier => {
+                // Open alpine cirque: granite valley walls + open sky above.
+                let panels = vec![
+                    AcousticPanel::from_aabb(
+                        0,
+                        Vec3::new(-32.0, -0.4, -32.0),
+                        Vec3::new(32.0, 0.0, 32.0),
+                        AcousticMaterial::Stone,
+                        true,
+                    ),
+                    AcousticPanel::from_obb_yaw(
+                        1,
+                        Vec3::new(-16.0, 6.0, 0.0),
+                        Vec3::new(0.8, 6.0, 18.0),
+                        0.28,
+                        AcousticMaterial::Stone,
+                        false,
+                    ),
+                    AcousticPanel::from_obb_yaw(
+                        2,
+                        Vec3::new(17.5, 7.0, 4.0),
+                        Vec3::new(0.8, 7.0, 18.0),
+                        -0.24,
+                        AcousticMaterial::Stone,
+                        false,
+                    ),
+                ];
+                AcousticObvh::build(panels)
+            }
+        }
+    }
+
+    /// Infer a `VenueAcousticClass` from live client interior flags and a room/venue tag string.
+    pub fn classify(indoors: bool, stone_interior: bool, venue_tag: &str) -> Self {
+        let tag = venue_tag.to_ascii_lowercase();
+        if tag.contains("glacier") || tag.contains("alpine") || tag.contains("sanctuary") {
+            return Self::AlpineGlacier;
+        }
+        if tag.contains("subway") || tag.contains("metro") || tag.contains("station") {
+            return Self::SubwayTransit;
+        }
+        if tag.contains("cathedral") || tag.contains("castle") || tag.contains("vault") {
+            return Self::CathedralCastle;
+        }
+        if tag.contains("tavern")
+            || tag.contains("pub")
+            || tag.contains("bistro")
+            || tag.contains("cafe")
+        {
+            return Self::TavernPub;
+        }
+        if tag.contains("atelier")
+            || tag.contains("studio")
+            || tag.contains("emporium")
+            || tag.contains("luthier")
+        {
+            return Self::Atelier;
+        }
+        if tag.contains("market")
+            || tag.contains("konbini")
+            || tag.contains("grocery")
+            || tag.contains("hall")
+        {
+            return Self::MarketHall;
+        }
+        if !indoors {
+            Self::CivicPlaza
+        } else if stone_interior {
+            Self::MarketHall
+        } else {
+            Self::Domestic
+        }
+    }
+}
+
+impl VenueMixerPreset {
+    /// Smoothly blend this venue preset with live raytraced [`SourceAcousticState`] telemetry.
+    pub fn blend_with_live_state(self, live: &SourceAcousticState, live_weight: f32) -> Self {
+        let w = live_weight.clamp(0.0, 1.0);
+        let inv = 1.0 - w;
+        Self {
+            venue: self.venue,
+            rt60_s: (self.rt60_s * inv + live.rt60_eyring_s * w).clamp(0.14, 2.80),
+            reverb_wet_gain: (self.reverb_wet_gain * inv + live.reverb_wet_gain * w)
+                .clamp(0.05, 0.85),
+            direct_lpf_hz: (self.direct_lpf_hz * inv + live.direct_lpf_hz * w)
+                .clamp(350.0, 20_000.0),
+            reflection_damping_hz: (self.reflection_damping_hz * inv + live.mean_refl_lpf_hz * w)
+                .clamp(1_200.0, 16_000.0),
+            early_reflection_gain: (self.early_reflection_gain * inv
+                + (live.early_tap_count as f32 / EARLY_TAP_COUNT as f32) * 0.65 * w)
+                .clamp(0.08, 0.90),
+            enclosure_factor: (self.enclosure_factor * inv + live.enclosure_factor * w)
+                .clamp(0.0, 1.0),
+            pre_delay_ms: self.pre_delay_ms,
+            primary_material: self.primary_material,
+            target_headroom_dbfs: self.target_headroom_dbfs,
+        }
+    }
+}
+
+/// Normalized 5-stem adaptive interactive music mix driven by world hour, weather, supply shock,
+/// and room enclosure (`sum_stems <= 1.0`, `0` clipping).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct AdaptiveMusicStemMix {
+    pub ambient_bed: f32,
+    pub hearth_melody: f32,
+    pub commerce_pulse: f32,
+    pub tension_shock: f32,
+    pub dawn_chorus: f32,
+    /// Resulting master LPF cutoff (`Hz`) after room enclosure & weather warmth shaping.
+    pub master_lpf_hz: f32,
+    /// Recommended stereo FDN wet ratio for the music bus (`0.08..=0.72`).
+    pub master_reverb_wet: f32,
+    /// Normalized sum of all 5 stem gains (strictly `<= 1.0`).
+    pub total_gain: f32,
+}
+
+impl AdaptiveMusicStemMix {
+    /// Compute normalized adaptive multi-stem gains from world hour (`0..24`), [`crate::weather::WeatherKind`],
+    /// supply shock severity (`0..=1`), and room enclosure (`0..=1`).
+    pub fn evaluate(
+        world_hour: f32,
+        weather: crate::weather::WeatherKind,
+        supply_shock_01: f32,
+        room_enclosure_01: f32,
+    ) -> Self {
+        let hour = if world_hour.is_finite() {
+            world_hour.rem_euclid(24.0)
+        } else {
+            12.0
+        };
+        let shock = if supply_shock_01.is_finite() {
+            supply_shock_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let enclosure = if room_enclosure_01.is_finite() {
+            room_enclosure_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let (weather_tension, weather_dawn_damp, weather_lpf_scale) = match weather {
+            crate::weather::WeatherKind::Clear => (0.00_f32, 1.00_f32, 1.00_f32),
+            crate::weather::WeatherKind::Overcast => (0.08, 0.78, 0.92),
+            crate::weather::WeatherKind::Fog => (0.14, 0.65, 0.84),
+            crate::weather::WeatherKind::Rain => (0.22, 0.35, 0.78),
+            crate::weather::WeatherKind::ColdSnap => (0.28, 0.45, 0.88),
+            crate::weather::WeatherKind::Storm => (0.48, 0.10, 0.68),
+        };
+
+        // Smooth circular Gaussian envelopes over the 24-hour clock.
+        let circ_dist = |a: f32, b: f32| {
+            let d = (a - b).abs();
+            d.min(24.0 - d)
+        };
+        let gauss = |d: f32, sigma: f32| (-0.5 * (d / sigma) * (d / sigma)).exp();
+
+        let dawn_env = gauss(circ_dist(hour, 6.2), 1.65);
+        let commerce_env = gauss(circ_dist(hour, 13.0), 3.4);
+        let hearth_env =
+            gauss(circ_dist(hour, 20.5), 3.1).max(0.45 * gauss(circ_dist(hour, 2.0), 2.5));
+
+        let raw_ambient = 0.24 + 0.14 * (1.0 - commerce_env * 0.5) + 0.08 * enclosure;
+        let raw_dawn = (0.44 * dawn_env * weather_dawn_damp * (1.0 - 0.55 * enclosure)).max(0.0);
+        let raw_commerce =
+            (0.42 * commerce_env * (1.0 - 0.45 * shock) * (1.0 - 0.30 * weather_tension)).max(0.0);
+        let raw_hearth = (0.10 + 0.36 * hearth_env + 0.24 * enclosure) * (1.0 - 0.35 * shock);
+        let raw_tension = (0.02 + 0.68 * shock + 0.42 * weather_tension).clamp(0.0, 0.95);
+
+        let raw_sum = raw_ambient + raw_hearth + raw_commerce + raw_tension + raw_dawn;
+        // Target combined gain cap <= 0.96 so headroom always remains <= 1.0 even with FDN wet send.
+        let norm = if raw_sum > 0.96 { 0.96 / raw_sum } else { 1.0 };
+
+        let ambient_bed = raw_ambient * norm;
+        let hearth_melody = raw_hearth * norm;
+        let commerce_pulse = raw_commerce * norm;
+        let tension_shock = raw_tension * norm;
+        let dawn_chorus = raw_dawn * norm;
+        let total_gain =
+            (ambient_bed + hearth_melody + commerce_pulse + tension_shock + dawn_chorus).min(1.0);
+
+        let master_lpf_hz =
+            ((16_500.0 - 6_500.0 * enclosure) * weather_lpf_scale).clamp(3_200.0, 18_500.0);
+        let master_reverb_wet = (0.14 + 0.46 * enclosure + 0.08 * shock).clamp(0.10, 0.72);
+
+        Self {
+            ambient_bed,
+            hearth_melody,
+            commerce_pulse,
+            tension_shock,
+            dawn_chorus,
+            master_lpf_hz,
+            master_reverb_wet,
+            total_gain,
+        }
+    }
+
+    /// Evaluate adaptive multi-stem music scaled cleanly by a [`VenueAcousticClass`] mixer preset.
+    pub fn evaluate_for_venue(
+        world_hour: f32,
+        weather: crate::weather::WeatherKind,
+        supply_shock_01: f32,
+        venue: VenueAcousticClass,
+        room_enclosure_override: Option<f32>,
+    ) -> Self {
+        let preset = venue.preset();
+        let enc = room_enclosure_override.unwrap_or(preset.enclosure_factor);
+        let mut mix = Self::evaluate(world_hour, weather, supply_shock_01, enc);
+
+        // Venue-specific musical emphasis before re-normalizing <= 1.0.
+        match venue {
+            VenueAcousticClass::TavernPub | VenueAcousticClass::Domestic => {
+                mix.hearth_melody *= 1.25;
+            }
+            VenueAcousticClass::MarketHall => {
+                mix.commerce_pulse *= 1.30;
+            }
+            VenueAcousticClass::Atelier => {
+                mix.hearth_melody *= 1.12;
+                mix.ambient_bed *= 1.10;
+            }
+            VenueAcousticClass::CathedralCastle | VenueAcousticClass::AlpineGlacier => {
+                mix.ambient_bed *= 1.28;
+            }
+            VenueAcousticClass::SubwayTransit => {
+                mix.commerce_pulse *= 1.15;
+                mix.dawn_chorus *= 0.15;
+            }
+            VenueAcousticClass::CivicPlaza => {
+                mix.dawn_chorus *= 1.15;
+            }
+        }
+        let sum = mix.ambient_bed
+            + mix.hearth_melody
+            + mix.commerce_pulse
+            + mix.tension_shock
+            + mix.dawn_chorus;
+        if sum > 0.96 {
+            let s = 0.96 / sum;
+            mix.ambient_bed *= s;
+            mix.hearth_melody *= s;
+            mix.commerce_pulse *= s;
+            mix.tension_shock *= s;
+            mix.dawn_chorus *= s;
+        }
+        mix.total_gain = (mix.ambient_bed
+            + mix.hearth_melody
+            + mix.commerce_pulse
+            + mix.tension_shock
+            + mix.dawn_chorus)
+            .min(1.0);
+        mix.master_lpf_hz = mix.master_lpf_hz.min(preset.direct_lpf_hz);
+        mix.master_reverb_wet =
+            (0.5 * mix.master_reverb_wet + 0.5 * preset.reverb_wet_gain).clamp(0.08, 0.78);
+        mix
+    }
+
+    /// Synthesize one stereo `48 kHz` harmonic sample from all 5 stems routed through the venue's
+    /// LPF + 4-channel Hadamard FDN reverb and zero-clipping soft limiter (preserving `-9.0 dBFS`
+    /// target headroom).
+    #[inline]
+    pub fn render_stereo_frame(
+        self,
+        phase_s: f64,
+        preset: VenueMixerPreset,
+        reverb: &mut StereoFdnReverb,
+        lpf_l: &mut OnePoleLpf,
+        lpf_r: &mut OnePoleLpf,
+    ) -> (f32, f32) {
+        let tau = std::f64::consts::TAU;
+        // 1. Ambient bed: warm fifth drone (C3 130.81 Hz + G3 196.00 Hz)
+        let s_amb_l =
+            ((tau * 130.81 * phase_s).sin() * 0.65 + (tau * 196.00 * phase_s).sin() * 0.35) as f32;
+        let s_amb_r = ((tau * 130.81 * phase_s + 0.35).sin() * 0.65
+            + (tau * 196.00 * phase_s - 0.25).sin() * 0.35) as f32;
+
+        // 2. Hearth melody: gentle pentatonic arpeggio (A3/C4/E4/G4)
+        let step_idx = ((phase_s * 1.5).floor() as u64) % 4;
+        let hearth_hz = [220.00_f64, 261.63, 329.63, 392.00][step_idx as usize];
+        let beat_frac = (phase_s * 1.5).fract() as f32;
+        let env_h = (beat_frac * 12.0).min(1.0) * (-beat_frac * 2.2).exp();
+        let s_hearth = (tau * hearth_hz * phase_s).sin() as f32 * env_h;
+
+        // 3. Commerce pulse: brisk rhythmic fifth pulse (D4/A4)
+        let pulse_frac = (phase_s * 2.5).fract() as f32;
+        let env_c = (pulse_frac * 18.0).min(1.0) * (-pulse_frac * 4.5).exp();
+        let s_comm = ((tau * 293.66 * phase_s).sin() * 0.6 + (tau * 440.00 * phase_s).sin() * 0.4)
+            as f32
+            * env_c;
+
+        // 4. Tension shock: low minor-second ostinato (E2 82.41 Hz + F2 87.31 Hz)
+        let lfo_t = (0.5 + 0.5 * (tau * 0.85 * phase_s).sin()) as f32;
+        let s_tens = ((tau * 82.41 * phase_s).sin() * 0.55 + (tau * 87.31 * phase_s).sin() * 0.45)
+            as f32
+            * (0.45 + 0.55 * lfo_t);
+
+        // 5. Dawn chorus: airy high triad shimmer (E5/B5)
+        let lfo_d = (0.5 + 0.5 * (tau * 0.35 * phase_s).sin()) as f32;
+        let s_dawn_l = (tau * 659.25 * phase_s).sin() as f32 * lfo_d;
+        let s_dawn_r = (tau * 987.77 * phase_s + 0.5).sin() as f32 * (1.0 - 0.35 * lfo_d);
+
+        // Target -9.0 dBFS nominal calibration (~0.355 linear peak headroom before wet mix).
+        let headroom = db_to_linear(preset.target_headroom_dbfs.clamp(-18.0, -3.0));
+        let dry_l = headroom
+            * (self.ambient_bed * s_amb_l
+                + self.hearth_melody * s_hearth
+                + self.commerce_pulse * s_comm
+                + self.tension_shock * s_tens
+                + self.dawn_chorus * s_dawn_l);
+        let dry_r = headroom
+            * (self.ambient_bed * s_amb_r
+                + self.hearth_melody * s_hearth * 0.92
+                + self.commerce_pulse * s_comm * 1.04
+                + self.tension_shock * s_tens
+                + self.dawn_chorus * s_dawn_r);
+
+        let filt_l = lpf_l.process(dry_l, self.master_lpf_hz.min(preset.direct_lpf_hz));
+        let filt_r = lpf_r.process(dry_r, self.master_lpf_hz.min(preset.direct_lpf_hz));
+        let wet = self.master_reverb_wet.clamp(0.0, 0.85);
+        let (rev_l, rev_r) = reverb.process_stereo(
+            filt_l * wet,
+            filt_r * wet,
+            preset.rt60_s,
+            preset.reflection_damping_hz,
+        );
+        soft_limit_stereo(
+            filt_l * (1.0 - 0.35 * wet) + rev_l,
+            filt_r * (1.0 - 0.35 * wet) + rev_r,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2217,5 +2786,129 @@ mod tests {
         let closed_wall = velvet_lounge.evaluate_source(listener, outside_src);
         assert_eq!(open_door.wall_hits, 0);
         assert!(closed_wall.wall_hits >= 1 && closed_wall.occlusion_db > 4.0);
+    }
+
+    #[test]
+    fn v50_venue_acoustic_presets_cover_all_8_classes_with_monotonic_rt60() {
+        for class in VenueAcousticClass::ALL {
+            let p = class.preset();
+            assert_eq!(p.venue, class);
+            assert!(
+                (0.15..=2.80).contains(&p.rt60_s),
+                "{class:?} rt60={}",
+                p.rt60_s
+            );
+            assert!((0.08..=0.85).contains(&p.reverb_wet_gain));
+            assert!((3_000.0..=20_000.0).contains(&p.direct_lpf_hz));
+            assert!((0.10..=0.90).contains(&p.early_reflection_gain));
+            assert!((p.target_headroom_dbfs + 9.0).abs() < 1e-4);
+            let obvh = class.build_obvh();
+            assert!(obvh.panel_count() >= 3, "{class:?} OBVH missing panels");
+        }
+        assert!(
+            VenueAcousticClass::CathedralCastle.preset().rt60_s
+                > VenueAcousticClass::SubwayTransit.preset().rt60_s
+        );
+        assert!(
+            VenueAcousticClass::SubwayTransit.preset().rt60_s
+                > VenueAcousticClass::TavernPub.preset().rt60_s
+        );
+        assert!(
+            VenueAcousticClass::TavernPub.preset().rt60_s
+                > VenueAcousticClass::Domestic.preset().rt60_s
+        );
+        assert!(
+            VenueAcousticClass::Domestic.preset().rt60_s
+                > VenueAcousticClass::CivicPlaza.preset().rt60_s
+        );
+        assert_eq!(
+            VenueAcousticClass::classify(true, false, "Oak & Brass Tavern"),
+            VenueAcousticClass::TavernPub
+        );
+        assert_eq!(
+            VenueAcousticClass::classify(false, false, "Alpine Glacier Ridge"),
+            VenueAcousticClass::AlpineGlacier
+        );
+    }
+
+    #[test]
+    fn v50_adaptive_music_stem_mix_responds_to_world_state_and_renders_zero_clipping() {
+        use crate::weather::WeatherKind;
+
+        let dawn_plaza = AdaptiveMusicStemMix::evaluate(6.2, WeatherKind::Clear, 0.0, 0.1);
+        let noon_market = AdaptiveMusicStemMix::evaluate_for_venue(
+            13.0,
+            WeatherKind::Clear,
+            0.0,
+            VenueAcousticClass::MarketHall,
+            None,
+        );
+        let evening_tavern = AdaptiveMusicStemMix::evaluate_for_venue(
+            20.5,
+            WeatherKind::Clear,
+            0.0,
+            VenueAcousticClass::TavernPub,
+            None,
+        );
+        let storm_shock = AdaptiveMusicStemMix::evaluate(15.0, WeatherKind::Storm, 0.95, 0.4);
+
+        for mix in [dawn_plaza, noon_market, evening_tavern, storm_shock] {
+            let sum = mix.ambient_bed
+                + mix.hearth_melody
+                + mix.commerce_pulse
+                + mix.tension_shock
+                + mix.dawn_chorus;
+            assert!(sum <= 1.0 + 1e-5, "stem sum exceeded 1.0: {sum}");
+            assert!(mix.total_gain <= 1.0 + 1e-5);
+            assert!(mix.ambient_bed >= 0.0 && mix.hearth_melody >= 0.0);
+            assert!(
+                mix.commerce_pulse >= 0.0 && mix.tension_shock >= 0.0 && mix.dawn_chorus >= 0.0
+            );
+        }
+        assert!(
+            dawn_plaza.dawn_chorus > evening_tavern.dawn_chorus * 3.0,
+            "dawn chorus should dominate at clear outdoor dawn"
+        );
+        assert!(
+            noon_market.commerce_pulse > dawn_plaza.commerce_pulse * 1.5,
+            "commerce pulse should peak at midday market"
+        );
+        assert!(
+            evening_tavern.hearth_melody > dawn_plaza.hearth_melody * 1.5,
+            "hearth melody should warm enclosed evening tavern"
+        );
+        assert!(
+            storm_shock.tension_shock > dawn_plaza.tension_shock * 5.0,
+            "tension stem must spike during storm + supply shock"
+        );
+
+        // Render 48 kHz frames across all 8 venue classes and assert 0 clipping and finite output.
+        for class in VenueAcousticClass::ALL {
+            let preset = class.preset();
+            let mix = AdaptiveMusicStemMix::evaluate_for_venue(
+                18.5,
+                WeatherKind::Rain,
+                0.65,
+                class,
+                None,
+            );
+            let mut rev = StereoFdnReverb::new();
+            let mut lpf_l = OnePoleLpf::default();
+            let mut lpf_r = OnePoleLpf::default();
+            let mut peak = 0.0_f32;
+            for n in 0..4800usize {
+                let (l, r) = mix.render_stereo_frame(
+                    n as f64 / SAMPLE_RATE_HZ as f64,
+                    preset,
+                    &mut rev,
+                    &mut lpf_l,
+                    &mut lpf_r,
+                );
+                assert!(l.is_finite() && r.is_finite());
+                assert!(l.abs() < 1.0 && r.abs() < 1.0, "clipped on {class:?}");
+                peak = peak.max(l.abs()).max(r.abs());
+            }
+            assert!(peak > 0.01 && peak <= 0.985, "{class:?} peak={peak}");
+        }
     }
 }

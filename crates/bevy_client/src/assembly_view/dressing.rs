@@ -17,6 +17,8 @@ use worldgen::regional::{
 };
 #[path = "dressing/activity.rs"]
 mod activity;
+#[path = "dressing/shop_lamp.rs"]
+mod shop_lamp;
 pub(crate) use activity::home_worktop_grip;
 #[path = "dressing/activity_playback.rs"]
 mod activity_playback;
@@ -201,6 +203,9 @@ pub(super) struct Binding<'a> {
     pub(super) service_corridor: Option<&'a worldgen::hotel::HotelServiceCorridor>,
     exam: &'a [worldgen::regional::MedicalExamWorkgroup],
     regional_design: Option<&'a RegionalWorld>,
+    // Fitted sales displays predate domestic accents. Only query the
+    // immutable layout here. A sale cannot invalidate the dressing cache.
+    shop: Option<&'a Sandbox>,
     seed: u64,
     version: u32,
     pub level: i8,
@@ -239,6 +244,7 @@ impl<'a> Binding<'a> {
                 },
                 service_corridor: super::hotel::fitted_service(world, plan.id),
                 exam: exam::groups(world, plan),
+                shop: (plan.kind == BuildingKind::Shop).then_some(world),
                 regional_design: match world.worldgen() {
                     WorldSource::Region(region)
                         if region.version() >= DOMESTIC_ACCENT_REGION_GENERATOR_VERSION
@@ -300,6 +306,31 @@ impl<'a> Binding<'a> {
                     })
                     .collect();
                 let mut marks = room_dressings(self.seed, self.version, self.plan, floor);
+                if let Some(world) = self.shop.filter(|_| floor.level == 0) {
+                    // The floor plan still calls a fitted stall a table. Its sales
+                    // decks and fascia occupy the volume of the generic ornament.
+                    let grocer = super::compound_grocery::fit(world, self.plan);
+                    let preserves = super::preserves_market::site(world, self.plan.id);
+                    marks.retain(|m| {
+                        if !matches!(m.mount, DressingMount::Furniture { .. })
+                            || !matches!(m.kind, DressingKind::Bonsai | DressingKind::Earthenware)
+                            || floor.cell(m.anchor) != Some(FloorCellKind::Room(RoomKind::Retail))
+                        {
+                            return true;
+                        }
+                        !floor.props.iter().any(|slot| {
+                            slot.point == m.anchor
+                                && slot.role == PropRole::Table
+                                && (super::tract_trade::replaces(world, self.plan.id, floor, slot)
+                                    || grocer.as_ref().is_some_and(|g| {
+                                        super::compound_grocery::replaces(g, slot.point)
+                                    })
+                                    || preserves.is_some_and(|market| {
+                                        super::preserves_market::replaces(market, slot.point)
+                                    }))
+                        })
+                    });
+                }
                 let admissions = self.hospital_admissions();
                 marks.retain(|mark| {
                     !matches!(mark.mount, DressingMount::Furniture { .. })
@@ -757,6 +788,7 @@ pub(crate) fn update(
     assets: Res<ViewAssets>,
     server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
     (mut scene, mut registers): (Local<Visible>, Query<(Entity, &mut court::StockRegister)>),
 ) {
     let world = &expedition.world;
@@ -1423,6 +1455,7 @@ pub(crate) fn update(
             spawn_shop_merchandising(
                 &mut cmd,
                 &mut meshes,
+                &mut materials,
                 &assets,
                 root,
                 world,
@@ -1522,6 +1555,7 @@ pub(crate) fn update(
 fn spawn_shop_merchandising(
     cmd: &mut Commands,
     meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
     assets: &ViewAssets,
     root: Entity,
     world: &Sandbox,
@@ -1742,8 +1776,12 @@ fn spawn_shop_merchandising(
         items.push((p, e));
     }
 
-    // 3. Warm checkout desk lamp + brass register + stacked books on a shop table/counter.
+    // 3. Respect the point, rotation and stock surface of an authored till.
+    let fitted = super::compound_grocery::fit(world, plan);
     if let Some(slot) = floor.props.iter().find(|s| {
+        if let Some(fit) = fitted.as_ref() {
+            return s.point == fit.checkout.point;
+        }
         matches!(s.role, PropRole::Counter | PropRole::Table)
             && matches!(
                 floor.cell(s.point),
@@ -1761,7 +1799,11 @@ fn spawn_shop_merchandising(
         );
         let e = cmd
             .spawn((
-                Transform::from_translation(at),
+                Transform::from_translation(at).with_rotation(
+                    fitted.as_ref().map_or(Quat::IDENTITY, |fit| {
+                        Quat::from_rotation_y(-FRAC_PI_2 * f32::from(fit.checkout.facing))
+                    }),
+                ),
                 Visibility::Hidden,
                 ChildOf(root),
             ))
@@ -1771,68 +1813,37 @@ fn spawn_shop_merchandising(
         } else {
             0.78
         };
-        let mut b = Batch::default();
-        // Compact brass checkout register / ledger stack on corner of counter.
-        b.surface_box(
-            Vec3::new(-0.24, top_y + 0.07, -0.18),
-            Vec3::new(0.24, 0.14, 0.20),
-            color([0.24, 0.25, 0.27], 1.0),
-            Surface::Concrete,
-        );
-        b.surface_box(
-            Vec3::new(-0.24, top_y + 0.16, -0.20),
-            Vec3::new(0.20, 0.08, 0.12),
-            color([0.74, 0.60, 0.30], 1.0),
-            Surface::Concrete,
-        );
-        // Stacked display books beside register.
-        b.surface_box(
-            Vec3::new(0.24, top_y + 0.022, 0.16),
-            Vec3::new(0.22, 0.044, 0.16),
-            color(rug_main, 1.0),
-            Surface::Concrete,
-        );
-        b.surface_box(
-            Vec3::new(0.23, top_y + 0.062, 0.15),
-            Vec3::new(0.19, 0.036, 0.14),
-            color(rug_border, 1.0),
-            Surface::Concrete,
-        );
-        // Brass stem lamp base.
-        b.surface_box(
-            Vec3::new(0.26, top_y + 0.11, -0.20),
-            Vec3::new(0.05, 0.22, 0.05),
-            color([0.76, 0.62, 0.32], 1.0),
-            Surface::Concrete,
-        );
-        b.spawn(cmd, meshes, assets, e);
-        // Glowing warm lamp shade + soft warm interior pool.
-        let mut shade = Batch::default();
-        shade.surface_box(
-            Vec3::new(0.26, top_y + 0.26, -0.20),
-            Vec3::new(0.16, 0.12, 0.16),
-            color([1.0, 0.92, 0.72], 1.0),
-            Surface::Concrete,
-        );
-        cmd.spawn((
-            Mesh3d(meshes.add(shade.into_mesh())),
-            MeshMaterial3d(assets.lamp_bulb.clone()),
-            Transform::IDENTITY,
-            ChildOf(e),
-            NotShadowCaster,
-        ));
-        cmd.spawn((
-            PointLight {
-                color: Color::srgb(1.0, 0.87, 0.66),
-                intensity: 16_000.0,
-                range: 5.8,
-                radius: 0.18,
-                shadow_maps_enabled: false,
-                ..default()
-            },
-            Transform::from_xyz(0.26, top_y + 0.42, -0.20),
-            ChildOf(e),
-        ));
+        if fitted.is_none() {
+            let mut b = Batch::default();
+            // Compact brass checkout register / ledger stack on corner of counter.
+            b.surface_box(
+                Vec3::new(-0.24, top_y + 0.07, -0.18),
+                Vec3::new(0.24, 0.14, 0.20),
+                color([0.24, 0.25, 0.27], 1.0),
+                Surface::Concrete,
+            );
+            b.surface_box(
+                Vec3::new(-0.24, top_y + 0.16, -0.20),
+                Vec3::new(0.20, 0.08, 0.12),
+                color([0.74, 0.60, 0.30], 1.0),
+                Surface::Concrete,
+            );
+            // Stacked display books beside register.
+            b.surface_box(
+                Vec3::new(0.24, top_y + 0.022, 0.16),
+                Vec3::new(0.22, 0.044, 0.16),
+                color(rug_main, 1.0),
+                Surface::Concrete,
+            );
+            b.surface_box(
+                Vec3::new(0.23, top_y + 0.062, 0.15),
+                Vec3::new(0.19, 0.036, 0.14),
+                color(rug_border, 1.0),
+                Surface::Concrete,
+            );
+            b.spawn(cmd, meshes, assets, e);
+        }
+        shop_lamp::place(cmd, meshes, materials, assets, e, fitted.is_some(), top_y);
         items.push((slot.point, e));
     }
 }
@@ -1861,6 +1872,7 @@ mod bank_waiting_tests {
             plan: &plan,
             gallery: None,
             regional_design: None,
+            shop: None,
             bank: Some(bank),
             pottery: None,
             nursing: &[],
@@ -1924,6 +1936,7 @@ mod bedroom_accent_tests {
                 service_corridor: None,
                 exam: &[],
                 regional_design: Some(&region),
+                shop: None,
                 seed,
                 version,
                 level,

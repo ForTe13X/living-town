@@ -8,9 +8,13 @@ pub(crate) struct ShelfReach {
     tick: u64,
     phase: f32,
     grip: Vec3,
+    roll: Option<Transform>,
     before: StockContainer,
     revision: u64,
     contact_ticks: Option<f32>,
+    // Paid, close-view pickup runs in real play time even at 4x / 16x.
+    // The stock and payment have already committed in the simulation.
+    pickup_seconds: Option<f32>,
 }
 
 impl ShelfReach {
@@ -23,10 +27,57 @@ impl ShelfReach {
             tick: world.inhabitant_tick(),
             phase: world.tick_fraction(),
             grip,
+            roll: None,
             before: before.clone(),
             revision: world.stock_revision(),
             contact_ticks: None,
+            pickup_seconds: None,
         }
+    }
+
+    pub(crate) fn purchase(
+        world: &Sandbox,
+        placement: Transform,
+        before: &StockContainer,
+        perspective: bool,
+    ) -> Self {
+        Self {
+            pickup_seconds: perspective.then_some(0.),
+            roll: perspective.then_some(placement),
+            ..Self::new(world, placement.translation, before)
+        }
+    }
+
+    pub(crate) fn finish_pickup(&mut self, world: &Sandbox, dt: f32) -> bool {
+        let Some(t) = &mut self.pickup_seconds else {
+            return false;
+        };
+        *t += dt.clamp(0., 0.25);
+        self.presentation(world).is_none()
+    }
+
+    pub(crate) const PICKUP_DURATION: f32 = 1.20;
+    pub(crate) const CONTACT: f32 = 0.44;
+
+    pub(crate) fn pickup(&self, world: &Sandbox) -> Option<(Transform, f32)> {
+        self.presentation(world).filter(|(_, t)| *t < 1.)
+    }
+
+    /// Keep the last settling motion interruptible. The player can take
+    /// another action at the original deadline. Moving or changing level
+    /// releases both hands immediately, including during that last motion.
+    pub(crate) fn presentation(&self, world: &Sandbox) -> Option<(Transform, f32)> {
+        let roll = self.roll?;
+        let t = self.pickup_seconds? / Self::PICKUP_DURATION;
+        if t >= 1.38
+            || self.stand.point != world.player()
+            || self.stand.level != world.player_level()
+        {
+            return None;
+        }
+        // A change of display can invalidate a pending reach. Once lifted,
+        // the paid unit belongs to the player, independently of the shelf.
+        (t >= Self::CONTACT || self.revision == world.stock_revision()).then_some((roll, t))
     }
 
     pub(crate) fn mounted(
@@ -42,12 +93,15 @@ impl ShelfReach {
     }
 
     fn fraction(&self, world: &Sandbox) -> Option<f32> {
+        if self.stand.point != world.player() || self.stand.level != world.player_level() {
+            return None;
+        }
+        if let Some(age) = self.pickup_seconds {
+            return (age < Self::PICKUP_DURATION).then_some(age / Self::PICKUP_DURATION);
+        }
         let ticks = world.inhabitant_tick().checked_sub(self.tick)?;
         let duration = self.contact_ticks.map_or(0.87, |until| until + 0.36);
-        if ticks > duration.ceil() as u64
-            || self.stand.point != world.player()
-            || self.stand.level != world.player_level()
-        {
+        if ticks > duration.ceil() as u64 {
             return None;
         }
         let t = (ticks as f32 + world.tick_fraction() - self.phase) / duration;
@@ -59,7 +113,7 @@ impl ShelfReach {
     pub(crate) fn before_contact(&self, world: &Sandbox) -> Option<&StockContainer> {
         (self.contact_ticks.is_none()
             && self.revision == world.stock_revision()
-            && self.fraction(world)? < 0.44)
+            && self.fraction(world)? < Self::CONTACT)
             .then_some(&self.before)
     }
 

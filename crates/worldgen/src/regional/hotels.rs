@@ -179,7 +179,7 @@ struct Precinct {
 impl Precinct {
     fn result(&self, w: &RegionalWorld) -> &(Option<HotelBuilding>, HotelSitingStats) {
         self.result.get_or_init(|| match &self.corridor {
-            Some(c) => c.fit(w, self.settlement),
+            Some(c) => c.fit(w, self.settlement, self.bounds),
             None => siting::select(w, self),
         })
     }

@@ -4,6 +4,7 @@
 //! utility (`Power`/`Water`) badges, and floating dialogue/activity banners.
 #![warn(clippy::unwrap_used)]
 
+use super::print;
 use bevy::prelude::*;
 use sandbox_world::{
     Sandbox,
@@ -21,13 +22,13 @@ use sandbox_world::{
 use worldgen::storeys::StoreyPosition;
 
 use crate::{
-    ACCENT, ACCENT_COOL, ACCENT_WARM, Expedition, INK, MUTED, PANEL, PANEL_BORDER, PANEL_DIVIDER,
+    ACCENT, ACCENT_COOL, ACCENT_WARM, Expedition, INK, MUTED, PANEL_BORDER, PANEL_DIVIDER,
     PANEL_ELEVATED, SimSet,
-    hud::{HudPanel, HudVisibility, TourHudOverride, card_border, card_shadow, label},
+    hud::{HudPanel, HudVisibility, TourHudOverride, card_border, card_shadow},
     native_movie,
 };
 
-const INTERACT_RADIUS_M: i32 = 4;
+pub(crate) const INTERACT_RADIUS_M: i32 = 4;
 const MAX_VISIBLE_ACTIONS: usize = 4;
 
 const OK_COLOR: Color = Color::srgb(0.32, 0.87, 0.62);
@@ -35,7 +36,7 @@ const WARN_COLOR: Color = Color::srgb(0.96, 0.72, 0.28);
 const CRIT_COLOR: Color = Color::srgb(0.95, 0.36, 0.36);
 const TRACK_BG: Color = Color::srgba(0.03, 0.055, 0.068, 0.92);
 const ROW_IDLE_BG: Color = Color::srgba(0.065, 0.105, 0.118, 0.72);
-const ROW_ACTIVE_BG: Color = Color::srgba(0.14, 0.27, 0.25, 0.95);
+const ROW_ACTIVE_BG: Color = Color::srgba(0.21, 0.29, 0.26, 0.95);
 const CHIP_BG: Color = Color::srgba(0.10, 0.16, 0.18, 0.94);
 const CHIP_MEDIA_ON: Color = Color::srgba(0.11, 0.28, 0.31, 0.96);
 
@@ -146,6 +147,7 @@ enum VisualText {
     NpcHeader,
     NpcStats,
     NpcHint,
+    ActionHelp,
     ActionLabel(usize),
     QuoteText,
     BannerSpeaker,
@@ -232,6 +234,7 @@ pub fn install(app: &mut App) {
         .allow_ambiguous_component::<Node>()
         .allow_ambiguous_component::<BackgroundColor>()
         .allow_ambiguous_component::<BorderColor>()
+        .allow_ambiguous_component::<ImageNode>()
         .add_systems(
             Update,
             (interact_controls, setup_interact_hud, sync_interact_hud)
@@ -736,6 +739,30 @@ pub fn interact_controls(
         }
     }
 
+    // A named food offer and the dialogue panel must agree. Copy the
+    // selection only on a deliberate offer or cycle, leaving N independent.
+    // Never execute an invisible K trade while a reply hides this panel.
+    if let Some(who) = expedition.bread.take_menu_target()
+        && let Some(slot) = expedition.world.agent_store().slot_for_stable_id(who)
+    {
+        if state.selected_npc != Some(slot) {
+            state.selected_npc = Some(slot);
+            state.selected_action = 0;
+        }
+        return;
+    }
+    if crate::shop_encounter::performing(&expedition) || expedition.visit.consumed {
+        return;
+    }
+    if crate::shop_encounter::in_shop(&expedition)
+        && !expedition.visit.details
+        && let Some(who) = expedition.visit.target()
+        && let Some(slot) = expedition.world.agent_store().slot_for_stable_id(who)
+        && state.selected_npc != Some(slot)
+    {
+        state.selected_npc = Some(slot);
+        state.selected_action = 0;
+    }
     if keys.just_pressed(KeyCode::KeyX) {
         let next = expedition.world.time_scale().next();
         expedition.world.set_time_scale(next);
@@ -756,7 +783,9 @@ pub fn interact_controls(
         .unwrap_or(0);
     state.selected_npc = Some(nearby[current_idx].0);
 
-    if keys.just_pressed(KeyCode::KeyN) {
+    if keys.just_pressed(KeyCode::KeyN)
+        && !keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])
+    {
         let next_idx = (current_idx + 1) % nearby.len();
         state.selected_npc = Some(nearby[next_idx].0);
         state.selected_action = 0;
@@ -766,6 +795,9 @@ pub fn interact_controls(
     let Some((menu, entries)) = active_npc_menu(&expedition.world, &state) else {
         return;
     };
+    if expedition.visit.details {
+        expedition.visit.focus_on(menu.npc_stable_id);
+    }
     if entries.is_empty() {
         state.selected_action = 0;
         return;
@@ -778,7 +810,25 @@ pub fn interact_controls(
     }
 
     if keys.just_pressed(KeyCode::KeyK) {
+        if crate::shop_encounter::in_shop(&expedition) && !expedition.visit.details {
+            return;
+        }
         let action = entries[state.selected_action].action;
+        if !matches!(
+            action,
+            DialogueAction::ApplyFirstAid | DialogueAction::EscortToHospitalBed { .. }
+        ) && crate::shop_encounter::in_shop(&expedition)
+            && expedition
+                .world
+                .observed_site_positions()
+                .any(|(id, _)| id == menu.npc_stable_id)
+            && !crate::shop_menu::willing(&mut expedition, menu.npc_stable_id)
+        {
+            if !expedition.visit.rebuffed() {
+                expedition.status = "Stand beside them to talk.".into();
+            }
+            return;
+        }
         let outcome = expedition.world.execute_dialogue_action(menu.npc, action);
         let cue = match action {
             DialogueAction::BuyItem { .. } | DialogueAction::SellItem { .. } => {
@@ -841,6 +891,7 @@ fn setup_interact_hud(
     visibility: Res<HudVisibility>,
     tour_hud: Option<Res<TourHudOverride>>,
     existing: Query<(), With<InteractHudPanel>>,
+    ink: Res<super::print::Print>,
 ) {
     if !existing.is_empty() {
         return;
@@ -851,100 +902,97 @@ fn setup_interact_hud(
         return;
     }
 
-    // 1. Sleek floating Top-Center Clock, Weather, Utilities & Economy bar.
+    use super::print::{HAZE, IVORY, Mark, SEA, SUN};
+    let label = |s: &str, size: f32, color: Color| ink.label(s, size, color);
     commands
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                left: px(372),
-                right: px(314),
-                top: px(16),
-                justify_content: JustifyContent::Center,
+                right: px(25),
+                top: px(18),
+                max_width: percent(39),
+                align_items: AlignItems::FlexEnd,
+                flex_direction: FlexDirection::Column,
+                row_gap: px(5),
                 ..default()
             },
             HudPanel,
             visibility.0,
         ))
-        .with_children(|wrap| {
-            wrap.spawn((
-                Node {
-                    padding: UiRect {
-                        left: px(16),
-                        right: px(16),
-                        top: px(8),
-                        bottom: px(8),
-                    },
-                    border: UiRect::all(px(1)),
-                    border_radius: BorderRadius::all(px(999)),
-                    flex_direction: FlexDirection::Row,
-                    align_items: AlignItems::Center,
-                    column_gap: px(10),
-                    ..default()
-                },
-                BackgroundColor(PANEL),
-                BorderColor {
-                    top: Color::srgba(0.84, 0.92, 0.98, 0.28),
-                    left: PANEL_BORDER,
-                    right: PANEL_BORDER,
-                    bottom: PANEL_BORDER,
-                },
-                card_shadow(),
-            ))
-            .with_children(|bar| {
-                let vsep = || {
-                    (
-                        Node {
-                            width: px(1),
-                            height: px(14),
-                            ..default()
-                        },
-                        BackgroundColor(PANEL_DIVIDER),
-                    )
-                };
-                bar.spawn((
+        .with_children(|p| {
+            p.spawn(Node {
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::FlexEnd,
+                column_gap: px(9),
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn(ink.mark(Mark::Clock, 22., IVORY));
+                row.spawn((
+                    ink.title("07:00", 20., IVORY),
+                    print::shadow(),
+                    VisualText::ClockTime,
+                ));
+                let speed = spawn_pill(row, CHIP_BG, PANEL_BORDER, VisualStyle::SpeedPill);
+                row.commands_mut()
+                    .entity(speed)
+                    .with_child((label("1x", 12., SUN), VisualText::SpeedChip));
+                row.spawn((
                     Node {
-                        width: px(9),
-                        height: px(9),
-                        border_radius: BorderRadius::all(px(999)),
+                        height: px(18),
+                        width: px(1),
+                        margin: UiRect::horizontal(px(8)),
                         ..default()
                     },
-                    BackgroundColor(ACCENT_WARM),
-                    VisualStyle::ClockDot,
+                    BackgroundColor(print::RULE),
                 ));
-                bar.spawn((label("07:00", 17.5, INK), VisualText::ClockTime));
-                bar.spawn((
-                    label("Day 1 / Winter / Clear 6.0C", 11.5, MUTED),
-                    VisualText::ClockMeta,
-                ));
-                bar.spawn(vsep());
-                let speed_id = spawn_pill(bar, CHIP_BG, PANEL_BORDER, VisualStyle::SpeedPill);
-                bar.commands_mut().entity(speed_id).with_children(|p| {
-                    p.spawn((label("1x", 11.0, ACCENT_WARM), VisualText::SpeedChip));
-                });
-                let pwr_id = spawn_pill(
-                    bar,
-                    CHIP_BG,
-                    OK_COLOR.with_alpha(0.45),
-                    VisualStyle::PowerPill,
-                );
-                bar.commands_mut().entity(pwr_id).with_children(|p| {
-                    p.spawn((label("PWR", 10.0, OK_COLOR), VisualText::PowerChip));
-                });
-                let h2o_id = spawn_pill(
-                    bar,
-                    CHIP_BG,
-                    OK_COLOR.with_alpha(0.45),
-                    VisualStyle::WaterPill,
-                );
-                bar.commands_mut().entity(h2o_id).with_children(|p| {
-                    p.spawn((label("H2O", 10.0, OK_COLOR), VisualText::WaterChip));
-                });
-                bar.spawn(vsep());
-                bar.spawn((
-                    label("$0.00 / Rep 0", 11.5, ACCENT_WARM),
+                row.spawn(ink.mark(Mark::Purse, 22., SUN));
+                row.spawn((
+                    ink.title("", 20., SUN),
+                    print::shadow(),
                     VisualText::CashChip,
                 ));
-                bar.spawn((label("Public", 10.5, MUTED), VisualText::ZoneChip));
+            });
+            p.spawn(Node {
+                align_items: AlignItems::Center,
+                justify_content: JustifyContent::FlexEnd,
+                column_gap: px(9),
+                row_gap: px(2),
+                flex_wrap: FlexWrap::Wrap,
+                ..default()
+            })
+            .with_children(|row| {
+                row.spawn((
+                    Node {
+                        height: px(6),
+                        width: px(6),
+                        border_radius: BorderRadius::all(px(4)),
+                        ..default()
+                    },
+                    BackgroundColor(SUN),
+                    VisualStyle::ClockDot,
+                ));
+                row.spawn((
+                    label("", 13., IVORY),
+                    print::shadow(),
+                    VisualText::ClockMeta,
+                ));
+                row.spawn((label("", 13., HAZE), print::shadow(), VisualText::ZoneChip));
+            });
+            p.spawn(Node {
+                align_items: AlignItems::Center,
+                column_gap: px(8),
+                ..default()
+            })
+            .with_children(|row| {
+                let power = spawn_pill(row, CHIP_BG, PANEL_BORDER, VisualStyle::PowerPill);
+                row.commands_mut()
+                    .entity(power)
+                    .with_child((label("", 11., SEA), VisualText::PowerChip));
+                let water = spawn_pill(row, CHIP_BG, PANEL_BORDER, VisualStyle::WaterPill);
+                row.commands_mut()
+                    .entity(water)
+                    .with_child((label("", 11., SEA), VisualText::WaterChip));
             });
         });
 
@@ -953,28 +1001,19 @@ fn setup_interact_hud(
         .spawn((
             Node {
                 position_type: PositionType::Absolute,
-                left: px(18),
-                top: px(114),
-                width: px(332),
-                padding: UiRect {
-                    left: px(15),
-                    right: px(15),
-                    top: px(12),
-                    bottom: px(12),
-                },
-                border: UiRect {
-                    left: px(3),
-                    right: px(1),
-                    top: px(1),
-                    bottom: px(1),
-                },
-                border_radius: BorderRadius::all(px(12)),
+                left: px(24),
+                top: px(97),
+                width: px(325),
+                max_width: percent(43),
+                padding: UiRect::axes(px(14), px(12)),
+                border: UiRect::all(px(1)),
+                border_radius: BorderRadius::all(px(10)),
                 flex_direction: FlexDirection::Column,
-                row_gap: px(9),
+                row_gap: px(7),
                 ..default()
             },
-            BackgroundColor(PANEL),
-            card_border(ACCENT_WARM),
+            print::panel(),
+            BorderColor::all(print::RULE),
             card_shadow(),
             HudPanel,
             InteractHudPanel,
@@ -1000,7 +1039,7 @@ fn setup_interact_hud(
                     ..default()
                 })
                 .with_children(|row| {
-                    row.spawn(label("VITALS & DAILY LIFE", 11.0, ACCENT_WARM));
+                    row.spawn(ink.title("Daily life", 17., IVORY));
                     row.spawn((
                         Node {
                             padding: UiRect {
@@ -1017,10 +1056,7 @@ fn setup_interact_hud(
                         BorderColor::all(PANEL_BORDER),
                     ))
                     .with_children(|chip| {
-                        chip.spawn((
-                            label("EVERYDAY", 9.5, ACCENT_COOL),
-                            VisualText::ClothingChip,
-                        ));
+                        chip.spawn((label("EVERYDAY", 10.5, SEA), VisualText::ClothingChip));
                     });
                 });
 
@@ -1275,9 +1311,9 @@ fn setup_interact_hud(
                             BackgroundColor(ACCENT),
                             VisualStyle::NpcAvatarDot,
                         ));
-                        hdr.spawn((label("", 12.5, INK), VisualText::NpcHeader));
+                        hdr.spawn((ink.title("", 15., IVORY), VisualText::NpcHeader));
                     });
-                    card.spawn((label("", 10.0, MUTED), VisualText::NpcStats));
+                    card.spawn((label("", 11.5, HAZE), VisualText::NpcStats));
                     // Rel & Fam mini-bars
                     card.spawn(Node {
                         width: percent(100),
@@ -1349,10 +1385,13 @@ fn setup_interact_hud(
                             VisualStyle::ActionRow(idx),
                         ))
                         .with_children(|r| {
-                            r.spawn((label("", 11.0, INK), VisualText::ActionLabel(idx)));
+                            r.spawn((label("", 12.5, IVORY), VisualText::ActionLabel(idx)));
                         });
                     }
-                    card.spawn(label("[N] Next NPC   [O] Action   [K] Confirm", 9.5, MUTED));
+                    card.spawn((
+                        label("N   Person       O   Action       K   Confirm", 11.5, HAZE),
+                        VisualText::ActionHelp,
+                    ));
                 });
 
             // Inline last dialogue / rumor quote card (shown when present)
@@ -1441,6 +1480,7 @@ fn setup_interact_hud(
 
 #[derive(Clone, PartialEq, Eq)]
 struct InteractHudKey {
+    details: bool,
     seed: u64,
     version: u32,
     restore_epoch: u64,
@@ -1508,6 +1548,7 @@ fn sync_interact_hud(
         || expedition.door_transfer.is_some();
     let riding = world.riding_bus().is_some() || world.riding_train().is_some() || world.flying();
     let key = InteractHudKey {
+        details: expedition.visit.details,
         seed: world.seed(),
         version: world.generation_version(),
         restore_epoch: expedition.view_restore_epoch,
@@ -1555,7 +1596,7 @@ fn sync_interact_hud(
     let cash_str = format_cents(world.player_cents());
     let hhmm = clock.format_hh_mm();
     let meta = format!(
-        "Day {} / {} / {} {:.1}C",
+        "Day {}   ·   {}   ·   {}  {:.0}°C",
         clock.day_of_year + 1,
         clock.season().label(),
         weather.kind.label(),
@@ -1720,15 +1761,27 @@ fn sync_interact_hud(
                 color.0 = if boosted { ACCENT_WARM } else { INK };
             }
             VisualText::PowerChip => {
-                **text = if util.power_on { "PWR" } else { "PWR OFF" }.into();
+                **text = if util.power_on {
+                    "Power on"
+                } else {
+                    "Power outage"
+                }
+                .into();
                 color.0 = pwr_col;
             }
             VisualText::WaterChip => {
-                **text = if util.water_on { "H2O" } else { "H2O OFF" }.into();
+                **text = if util.water_on {
+                    "Water on"
+                } else {
+                    "Water outage"
+                }
+                .into();
                 color.0 = h2o_col;
             }
-            VisualText::CashChip => **text = format!("{cash_str} / Rep {rep}"),
-            VisualText::ZoneChip => **text = ownership_label(zone).into(),
+            VisualText::CashChip => **text = cash_str.clone(),
+            VisualText::ZoneChip => {
+                **text = format!("   {}   ·   Rep {rep}", ownership_label(zone))
+            }
             VisualText::NeedVal(slot) => {
                 let (_, val, col) = slot.eval(need_raw(slot));
                 **text = format!("{val}");
@@ -1740,7 +1793,7 @@ fn sync_interact_hud(
             VisualText::RoutineStep => **text = step_text.clone(),
             VisualText::CommonsenseTrace => {
                 **text = if cs_ok {
-                    "Commonsense OK".into()
+                    String::new()
                 } else {
                     cs_text.clone()
                 };
@@ -1762,7 +1815,7 @@ fn sync_interact_hud(
             VisualText::NpcStats => {
                 if let Some((menu, _)) = &active_npc {
                     **text = format!(
-                        "{} / {} / Rel {:+} / Fam {}",
+                        "{}  ·  {}  ·  Rel {:+}  ·  Fam {}",
                         menu.role,
                         format_cents(menu.npc_cents),
                         rel_score,
@@ -1771,17 +1824,28 @@ fn sync_interact_hud(
                 }
             }
             VisualText::NpcHint => {}
+            VisualText::ActionHelp => {
+                **text = if expedition.visit.details {
+                    String::new()
+                } else {
+                    "N   Person       O   Action       K   Confirm".into()
+                };
+            }
             VisualText::ActionLabel(idx) => {
                 if let Some((_, entries)) = &active_npc
                     && let Some(entry) = entries.get(idx)
                 {
-                    let marker = if idx == selected_idx { "> " } else { "  " };
+                    let marker = if idx == selected_idx {
+                        "◆   "
+                    } else {
+                        "     "
+                    };
                     let suffix = if entry.enabled { "" } else { " (locked)" };
                     **text = format!("{marker}{}{suffix}", entry.label);
                     color.0 = if !entry.enabled {
                         MUTED
                     } else if idx == selected_idx {
-                        ACCENT
+                        print::SUN
                     } else {
                         INK
                     };
@@ -1807,6 +1871,11 @@ fn sync_interact_hud(
         match *tag {
             VisualStyle::ClockDot => bg.0 = phase_dot_color(clock.minute_of_day),
             VisualStyle::SpeedPill => {
+                node.display = if boosted {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
                 bg.0 = if boosted {
                     Color::srgba(0.28, 0.21, 0.08, 0.95)
                 } else {
@@ -1821,11 +1890,21 @@ fn sync_interact_hud(
                 }
             }
             VisualStyle::PowerPill => {
+                node.display = if expedition.visit.details || !util.power_on {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
                 if let Some(mut b) = border {
                     b.set_all(pwr_col.with_alpha(0.55));
                 }
             }
             VisualStyle::WaterPill => {
+                node.display = if expedition.visit.details || !util.water_on {
+                    Display::Flex
+                } else {
+                    Display::None
+                };
                 if let Some(mut b) = border {
                     b.set_all(h2o_col.with_alpha(0.55));
                 }
@@ -1897,9 +1976,9 @@ fn sync_interact_hud(
                     let active = idx == selected_idx;
                     bg.0 = if active { ROW_ACTIVE_BG } else { ROW_IDLE_BG };
                     if let Some(mut b) = border {
-                        b.left = if active { ACCENT } else { PANEL_DIVIDER };
+                        b.left = if active { print::SUN } else { PANEL_DIVIDER };
                         b.top = if active {
-                            ACCENT.with_alpha(0.45)
+                            print::SUN.with_alpha(0.48)
                         } else {
                             PANEL_DIVIDER
                         };

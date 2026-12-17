@@ -64,6 +64,19 @@ pub struct EpisodicMemory {
     pub gossip_hops: u8,
 }
 
+impl EpisodicMemory {
+    pub(crate) fn shareable(&self) -> bool {
+        self.kind.is_shareable_rumor() && self.gossip_hops < MAX_GOSSIP_HOPS && self.salience >= 25
+    }
+
+    pub(crate) fn retold(mut self, now: u64) -> Self {
+        self.gossip_hops = self.gossip_hops.saturating_add(1);
+        self.salience = self.salience.saturating_sub(15).max(10);
+        self.tick = now;
+        self
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MemoryRing<const N: usize = DEFAULT_MEMORY_CAP> {
     entries: Vec<EpisodicMemory>,
@@ -92,6 +105,17 @@ impl<const N: usize> MemoryRing<N> {
 
     pub fn entries(&self) -> &[EpisodicMemory] {
         &self.entries
+    }
+
+    // Used only for a new subject. Match record's eviction rule so
+    // a full memory cannot keep advertising a story it cannot retain.
+    pub(crate) fn can_learn(&self, mem: EpisodicMemory) -> bool {
+        !self.has_memory_of(mem.kind, mem.subject_id)
+            && (self.entries.len() < N
+                || self
+                    .entries
+                    .iter()
+                    .any(|e| (e.salience, e.tick) <= (mem.salience, mem.tick)))
     }
 
     pub fn record(&mut self, mem: EpisodicMemory) {
@@ -167,21 +191,16 @@ impl<const N: usize> MemoryRing<N> {
             .entries
             .iter()
             .copied()
-            .filter(|e| {
-                e.kind.is_shareable_rumor() && e.gossip_hops < MAX_GOSSIP_HOPS && e.salience >= 25
-            })
+            .filter(EpisodicMemory::shareable)
             .collect();
         candidates.sort_by_key(|e| std::cmp::Reverse((e.salience, e.tick)));
 
         let mut transferred = 0usize;
-        for mut mem in candidates.into_iter().take(2) {
+        for mem in candidates.into_iter().take(2) {
             if other.has_memory_of(mem.kind, mem.subject_id) {
                 continue;
             }
-            mem.gossip_hops = mem.gossip_hops.saturating_add(1);
-            mem.salience = mem.salience.saturating_sub(15).max(10);
-            mem.tick = now_tick;
-            other.record(mem);
+            other.record(mem.retold(now_tick));
             transferred += 1;
         }
         transferred

@@ -193,6 +193,7 @@ fn sync_proc_interior_showcase(
     mut weath_mats: Option<ResMut<Assets<super::surfaces::FacadeWeatheringMaterial>>>,
     mut anim_graphs: Option<ResMut<Assets<AnimationGraph>>>,
     city_block_state: Option<Res<crate::city_block_indirect::CityBlockStreamingState>>,
+    quality: Option<Res<crate::QualityTier>>,
     mut state: ResMut<ProcInteriorSpawnState>,
 ) {
     let Some(cfg) = expedition.proc_interior else {
@@ -283,6 +284,28 @@ fn sync_proc_interior_showcase(
     let _ = bulbs.spawn(&mut commands, &mut meshes, &assets, root);
 
     for (idx, (pos, intensity, color_rgb)) in light_positions.into_iter().enumerate() {
+        if archviz && cfg.preset == ProcInteriorPreset::CharacterCast && idx == 0 {
+            // Aim one key across the faces. Limit the optional shadow pass to the
+            // high-quality gallery and keep the other two lights unshadowed.
+            let high = quality.as_deref() == Some(&crate::QualityTier::High);
+            commands.spawn((
+                Name::new("Gallery portrait key"),
+                SpotLight {
+                    color: Color::srgb(color_rgb[0], color_rgb[1], color_rgb[2]),
+                    intensity,
+                    range: 9.0,
+                    radius: 0.32,
+                    inner_angle: 0.43,
+                    outer_angle: 0.91,
+                    shadow_maps_enabled: high,
+                    contact_shadows_enabled: high,
+                    ..default()
+                },
+                Transform::from_translation(pos).looking_at(Vec3::new(0.32, 1.38, 0.18), Vec3::Y),
+                ChildOf(root),
+            ));
+            continue;
+        }
         let mut ent = commands.spawn((
             PointLight {
                 color: Color::srgb(color_rgb[0], color_rgb[1], color_rgb[2]),
@@ -3158,18 +3181,14 @@ fn build_character_cast_scene(archviz: bool) -> (Batch, Batch, Vec<(Vec3, f32, [
             6.2,
             0.52,
             SignStyle::BrushedBrass,
-            [
-                "V42 SOTA 12-BEHAVIOR CAST  -  7 HELD PROPS & SAVILE ROW WOOL",
-                "0 DORSAL POKES | BRIEFCASE | SKILLET | PEAK CASTLE | 64-GATE CRITIC",
-            ],
+            ["PASSAGE DES TILLEULS", "COUR DES ATELIERS"],
         ));
     }
 
-    // Calibrated 3-point Leica editorial studio portrait lighting:
-    // High overhead hair-rim (`y = 4.45, z = -0.35`) eliminates the v38 plaque solar-flare blowout!
-    lights.push((Vec3::new(-3.20, 2.95, 3.45), 440_000.0, [1.0, 0.91, 0.78]));
-    lights.push((Vec3::new(3.35, 2.40, 3.15), 210_000.0, [0.93, 0.96, 1.0]));
-    lights.push((Vec3::new(0.0, 4.45, -0.35), 240_000.0, [0.84, 0.92, 1.0]));
+    // Bring the fill nearer the eye line. Keep the cooler edge light behind the hair.
+    lights.push((Vec3::new(-2.65, 3.05, 3.50), 390_000.0, [1.0, 0.93, 0.84]));
+    lights.push((Vec3::new(3.35, 2.00, 3.15), 135_000.0, [0.91, 0.96, 1.0]));
+    lights.push((Vec3::new(0.0, 4.15, -0.85), 105_000.0, [0.84, 0.92, 1.0]));
 
     (batch, bulbs, lights)
 }

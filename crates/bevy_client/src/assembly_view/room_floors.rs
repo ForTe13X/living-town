@@ -29,7 +29,7 @@ pub(super) fn grade(
             let origin = ground(chunk.origin());
             for cell in floor.cells.iter().filter(|c| c.point.chunk() == chunk) {
                 if let FloorCellKind::Room(room) = cell.kind {
-                    let at = ground(cell.point) - origin + Vec3::Y * (FLOOR + 0.021);
+                    let at = ground(cell.point) - origin + Vec3::Y * (FLOOR + FINISH_HEIGHT);
                     if grocery.is_some_and(|fit| {
                         compound_grocery::floor(&mut out, fit, room, cell.point, at)
                     }) {
@@ -75,7 +75,7 @@ pub(super) fn grade(
         if let Some(fit) = reserve {
             let origin = ground(chunk.origin());
             for (point, _) in fit.zones().filter(|(p, _)| p.chunk() == chunk) {
-                let at = ground(point) - origin + Vec3::Y * (FLOOR + 0.021);
+                let at = ground(point) - origin + Vec3::Y * (FLOOR + FINISH_HEIGHT);
                 retail_reserve::floor(&mut out, fit, point, at);
             }
         }

@@ -396,84 +396,95 @@ fn select(world: &RegionalWorld) -> Option<(MedicalCampus, Reserves)> {
                 .collect();
             positions
                 .sort_unstable_by_key(|&i| (sample(world.seed, SITE, road[i].x, road[i].y), i));
-            for i in positions {
-                let axis = if road[i - 12].x.abs_diff(road[i + 12].x)
-                    >= road[i - 12].y.abs_diff(road[i + 12].y)
-                {
-                    [0, 1]
-                } else {
-                    [1, 0]
-                };
-                let roll = sample(world.seed, SITE.rotate_left(21), road[i].x, road[i].y);
-                let sign = if roll & 1 == 0 { 1 } else { -1 };
-                for inward in [axis.map(|a| a * sign), axis.map(|a| -a * sign)] {
-                    let at = Site {
-                        entrance: road[i],
-                        inward,
+            use rayon::prelude::*;
+            let per_pos: Vec<Vec<(usize, (MedicalCampus, Reserves))>> = positions
+                .par_iter()
+                .map(|&i| {
+                    let mut found = Vec::new();
+                    let axis = if road[i - 12].x.abs_diff(road[i + 12].x)
+                        >= road[i - 12].y.abs_diff(road[i + 12].y)
+                    {
+                        [0, 1]
+                    } else {
+                        [1, 0]
                     };
-                    let setback = 18 + ((roll >> 1) % 24) as i32;
-                    let Some(first_land) =
-                        (1..=24).find(|&n| !world.road_link_covers(anchor.id, other, at.at(0, n)))
-                    else {
-                        continue;
-                    };
-                    let end_frontage = Site {
-                        entrance: at.at(0, first_land - 1 + setback),
-                        inward,
-                    };
-                    let middle = at.at(0, first_land - 1 + setback + HALF);
-                    let side_frontage = |side| {
-                        let along = [inward[1] * side, -inward[0] * side];
-                        (
-                            Site {
-                                entrance: Point::new(
-                                    middle.x - 46 * along[0],
-                                    middle.y - 46 * along[1],
-                                ),
-                                inward: along,
-                            },
-                            [(side * HALF, FRONT), (side * HALF, 36), (side * HALF, 94)],
-                            [side, 0],
-                        )
-                    };
-                    // The district can present its long side to the highway; a shorter frontage
-                    // still supports a campus where the neighboring block is deep enough.
-                    for (site, taps, outward) in [
-                        side_frontage(1),
-                        side_frontage(-1),
-                        (
-                            end_frontage,
-                            [(0, FRONT), (-HALF + 1, FRONT), (HALF - 1, FRONT)],
-                            [0, -1],
-                        ),
-                    ] {
-                        if let Some(result) = fit(world, anchor, other, class, site, taps, outward)
-                            && road[..=i].iter().all(|&p| {
-                                matches!(world.tile(p).terrain, Terrain::Road | Terrain::Bridge)
-                            })
-                        {
-                            // The measured campus crossings span 28–124 tiles between
-                            // the road and the outside threshold. Rank the actual paths.
-                            let error: usize = result
-                                .0
-                                .approaches
-                                .iter()
-                                .map(|a| {
-                                    let steps = a.points.len() - 2;
-                                    28usize.saturating_sub(steps) + steps.saturating_sub(124)
+                    let roll = sample(world.seed, SITE.rotate_left(21), road[i].x, road[i].y);
+                    let sign = if roll & 1 == 0 { 1 } else { -1 };
+                    for inward in [axis.map(|a| a * sign), axis.map(|a| -a * sign)] {
+                        let at = Site {
+                            entrance: road[i],
+                            inward,
+                        };
+                        let setback = 18 + ((roll >> 1) % 24) as i32;
+                        let Some(first_land) = (1..=24)
+                            .find(|&n| !world.road_link_covers(anchor.id, other, at.at(0, n)))
+                        else {
+                            continue;
+                        };
+                        let end_frontage = Site {
+                            entrance: at.at(0, first_land - 1 + setback),
+                            inward,
+                        };
+                        let middle = at.at(0, first_land - 1 + setback + HALF);
+                        let side_frontage = |side| {
+                            let along = [inward[1] * side, -inward[0] * side];
+                            (
+                                Site {
+                                    entrance: Point::new(
+                                        middle.x - 46 * along[0],
+                                        middle.y - 46 * along[1],
+                                    ),
+                                    inward: along,
+                                },
+                                [(side * HALF, FRONT), (side * HALF, 36), (side * HALF, 94)],
+                                [side, 0],
+                            )
+                        };
+                        for (site, taps, outward) in [
+                            side_frontage(1),
+                            side_frontage(-1),
+                            (
+                                end_frontage,
+                                [(0, FRONT), (-HALF + 1, FRONT), (HALF - 1, FRONT)],
+                                [0, -1],
+                            ),
+                        ] {
+                            if let Some(result) =
+                                fit(world, anchor, other, class, site, taps, outward)
+                                && road[..=i].iter().all(|&p| {
+                                    matches!(world.tile(p).terrain, Terrain::Road | Terrain::Bridge)
                                 })
-                                .sum();
-                            if error == 0 {
-                                return Some(result);
-                            }
-                            if best.as_ref().is_none_or(|(prior, _)| error < *prior) {
-                                best = Some((error, result));
-                            }
-                            fitted += 1;
-                            if fitted == 6 {
-                                return best.map(|(_, site)| site);
+                            {
+                                let error: usize = result
+                                    .0
+                                    .approaches
+                                    .iter()
+                                    .map(|a| {
+                                        let steps = a.points.len() - 2;
+                                        28usize.saturating_sub(steps) + steps.saturating_sub(124)
+                                    })
+                                    .sum();
+                                found.push((error, result));
+                                if error == 0 {
+                                    return found;
+                                }
                             }
                         }
+                    }
+                    found
+                })
+                .collect();
+            for group in per_pos {
+                for (error, result) in group {
+                    if error == 0 {
+                        return Some(result);
+                    }
+                    if best.as_ref().is_none_or(|(prior, _)| error < *prior) {
+                        best = Some((error, result));
+                    }
+                    fitted += 1;
+                    if fitted == 6 {
+                        return best.map(|(_, site)| site);
                     }
                 }
             }

@@ -69,19 +69,42 @@ impl Footprint {
     }
     fn roads(&self, w: &RegionalWorld, m: &MotelBuilding) -> (u32, u32) {
         // The registered approach supplies an actual upper bound for every motel.
+        // Scan outward by concentric Chebyshev rings around `self.bounds` so `serving`
+        // tightens immediately and provably prunes all farther rings (100% bit-exact).
         let mut nearest = self.distance2(m.street);
         let mut serving = nearest;
         let border = (nearest as f64).sqrt().ceil() as i32 + 1;
-        for p in points(grow(self.bounds, border)) {
+        let visit = |p: Point, nearest: &mut u32, serving: &mut u32| {
             if self.spans.iter().any(|s| s.contains(p)) {
-                continue;
+                return;
             }
             let gap = self.distance2(p);
-            if gap < serving && matches!(w.tile(p).terrain, Terrain::Road | Terrain::Bridge) {
-                nearest = nearest.min(gap);
+            if gap < *serving && matches!(w.tile(p).terrain, Terrain::Road | Terrain::Bridge) {
+                *nearest = (*nearest).min(gap);
                 if w.road_link_covers(m.road[0], m.road[1], p) {
-                    serving = gap;
+                    *serving = gap;
                 }
+            }
+        };
+        for p in points(self.bounds) {
+            visit(p, &mut nearest, &mut serving);
+        }
+        for k in 1..=border {
+            let min_ring_gap = ((k - 1) as u32).saturating_mul((k - 1) as u32);
+            if min_ring_gap >= serving {
+                break;
+            }
+            let x0 = self.bounds.min.x - k;
+            let x1 = self.bounds.max.x - 1 + k;
+            let y0 = self.bounds.min.y - k;
+            let y1 = self.bounds.max.y - 1 + k;
+            for x in x0..=x1 {
+                visit(Point::new(x, y0), &mut nearest, &mut serving);
+                visit(Point::new(x, y1), &mut nearest, &mut serving);
+            }
+            for y in (y0 + 1)..y1 {
+                visit(Point::new(x0, y), &mut nearest, &mut serving);
+                visit(Point::new(x1, y), &mut nearest, &mut serving);
             }
         }
         (nearest, serving)
@@ -95,11 +118,35 @@ impl Footprint {
     }
 }
 
+fn rect_gap2(a: Rect, b: Rect) -> u32 {
+    let dx = (b.min.x - a.max.x).max(a.min.x - b.max.x).max(0) as u32;
+    let dy = (b.min.y - a.max.y).max(a.min.y - b.max.y).max(0) as u32;
+    dx.saturating_mul(dx).saturating_add(dy.saturating_mul(dy))
+}
+
+fn points_aabb(pts: &[Point]) -> Option<Rect> {
+    let first = *pts.first()?;
+    let mut min_x = first.x;
+    let mut min_y = first.y;
+    let mut max_x = first.x;
+    let mut max_y = first.y;
+    for &p in &pts[1..] {
+        min_x = min_x.min(p.x);
+        min_y = min_y.min(p.y);
+        max_x = max_x.max(p.x);
+        max_y = max_y.max(p.y);
+    }
+    Some(Rect {
+        min: Point::new(min_x, min_y),
+        max: Point::new(max_x + 1, max_y + 1),
+    })
+}
+
 /// Adjacent candidate frontages commonly reuse the same chunks during scoring.
 #[derive(Default)]
 pub(super) struct NeighborSurvey {
     chunks: FxHashMap<ChunkCoord, Vec<Point>>,
-    rooms: FxHashMap<Point, Vec<Point>>,
+    rooms: FxHashMap<Point, (Option<Rect>, Vec<Point>)>,
 }
 impl NeighborSurvey {
     pub(super) fn preload_for_candidates(
@@ -122,17 +169,17 @@ impl NeighborSurvey {
                 }
             }
         }
-        type ChunkRoomPlans = (ChunkCoord, Vec<(Point, Vec<Point>)>);
+        type ChunkRoomPlans = (ChunkCoord, Vec<(Point, Option<Rect>, Vec<Point>)>);
         let needed: Vec<ChunkCoord> = needed.into_iter().collect();
         let fetched: Vec<ChunkRoomPlans> = needed
             .into_par_iter()
             .map(|c| {
-                let plans: Vec<(Point, Vec<Point>)> = w
-                    .buildings_in_chunk(c)
+                let plans = w
+                    .building_room_points_in_chunk(c)
                     .into_iter()
-                    .map(|p| {
-                        let pts = p.room_tiles.into_iter().map(|(point, _)| point).collect();
-                        (p.id, pts)
+                    .map(|(id, pts)| {
+                        let aabb = points_aabb(&pts);
+                        (id, aabb, pts)
                     })
                     .collect();
                 (c, plans)
@@ -140,9 +187,9 @@ impl NeighborSurvey {
             .collect();
         for (c, plans) in fetched {
             let mut ids = Vec::with_capacity(plans.len());
-            for (id, pts) in plans {
+            for (id, aabb, pts) in plans {
                 ids.push(id);
-                self.rooms.entry(id).or_insert(pts);
+                self.rooms.entry(id).or_insert((aabb, pts));
             }
             self.chunks.insert(c, ids);
         }
@@ -184,7 +231,13 @@ impl NeighborSurvey {
             far += usize::from(gap <= 150 * 150);
         }
         for id in seen {
-            let gap = self.rooms[&id]
+            let (aabb, pts) = &self.rooms[&id];
+            if let Some(aabb) = *aabb
+                && rect_gap2(aabb, f.bounds) > 150 * 150
+            {
+                continue;
+            }
+            let gap = pts
                 .iter()
                 .map(|&p| f.distance2(p))
                 .min()
@@ -218,11 +271,11 @@ impl NeighborSurvey {
                 let c = ChunkCoord::new(x, y);
                 let ids = self.chunks.entry(c).or_insert_with(|| {
                     let mut ids = Vec::new();
-                    for p in w.buildings_in_chunk(c) {
-                        ids.push(p.id);
-                        self.rooms.entry(p.id).or_insert_with(|| {
-                            p.room_tiles.into_iter().map(|(point, _)| point).collect()
-                        });
+                    for (id, pts) in w.building_room_points_in_chunk(c) {
+                        ids.push(id);
+                        self.rooms
+                            .entry(id)
+                            .or_insert_with(|| (points_aabb(&pts), pts));
                     }
                     ids
                 });
@@ -248,7 +301,13 @@ impl NeighborSurvey {
             far += usize::from(gap <= 150 * 150);
         }
         for id in seen {
-            let gap = self.rooms[&id]
+            let (aabb, pts) = &self.rooms[&id];
+            if let Some(aabb) = *aabb
+                && rect_gap2(aabb, f.bounds) > 150 * 150
+            {
+                continue;
+            }
+            let gap = pts
                 .iter()
                 .map(|&p| f.distance2(p))
                 .min()

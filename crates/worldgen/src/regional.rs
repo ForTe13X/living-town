@@ -138,6 +138,14 @@ pub use non_grid_town::{
 pub mod transit_hooks;
 pub use transit_hooks::{FerryRouteCandidate, RvSite, RvSiteKind};
 mod urban_link;
+pub mod urban_v3_ribbons;
+pub use urban_v3_ribbons::{
+    JunctionFillet, Q010_MAX_RING3_DRAWS, Q010_MAX_SOCKET_ERROR_MM, Q010_MAX_SPLINE_GRADE_PCT,
+    Q010_MIN_ROAD_CLEARANCE_M, Q010DrawBudgetReport, Q010TownSummary, RING3_HORIZON_SPAN_M,
+    RigidInteriorFrame, RoadRibbonCurbSpec, RotatedFixtureAnchor, RotatedInteriorArchetype,
+    RotatedInteriorPlan, RotatedInteriorPortal, RotatedRoomCell, SplineRoadRibbon,
+    SplineRoadSample, UrbanRibbonAtlas, obb_overlaps_sat,
+};
 pub mod utilities;
 pub use utilities::{StreetUtility, UtilitiesPass, UtilityKind};
 pub mod venues_v2;
@@ -1007,31 +1015,19 @@ pub struct RegionalWorld {
     rural_parcels: RuralParcelsPass,
     utilities: UtilitiesPass,
     transit_hooks: OnceLock<transit_hooks::TransitHooksCache>,
+    default_urban_ribbons: OnceLock<UrbanRibbonAtlas>,
     block_v2_ground: block_cache::BlockCache<crate::district::BlockV2GroundInfo>,
+    lots_cache: block_cache::BlockCache<Arc<Vec<BuildingLot>>>,
+    live_lots_cache: block_cache::BlockCache<Arc<Vec<BuildingLot>>>,
+    retained_lots_cache: block_cache::BlockCache<Arc<Vec<BuildingLot>>>,
     site_oracle: crate::site_oracle::SiteOracleReport,
 }
 
 /// Reusable scratch buffer for unified `RegionalWorld::tile(p)` / `chunk(c)` resolution.
+#[derive(Default)]
 pub(crate) struct TileScratch<'a> {
-    chunk: Option<ChunkCoord>,
-    chunk_min: Point,
-    chunk_max: Point,
     studios: Option<Vec<&'a studios::StudioBuilding>>,
     commons: Option<Vec<Arc<CornerCommons>>>,
-    blocks: FxHashMap<(u32, Point), Vec<BuildingLot>>,
-}
-
-impl Default for TileScratch<'_> {
-    fn default() -> Self {
-        Self {
-            chunk: None,
-            chunk_min: Point::new(0, 0),
-            chunk_max: Point::new(0, 0),
-            studios: None,
-            commons: None,
-            blocks: FxHashMap::default(),
-        }
-    }
 }
 
 impl<'a> TileScratch<'a> {
@@ -1040,18 +1036,12 @@ impl<'a> TileScratch<'a> {
     }
 
     pub(crate) fn for_chunk(world: &'a RegionalWorld, coord: ChunkCoord) -> Self {
-        let min = coord.origin();
-        let max = end_of_chunk(min);
         let mut studios = world.studios.in_chunk(world, coord);
         studios.extend(world.transfers.in_chunk(world, coord));
         let commons = world.corner_commons_in_chunk(coord);
         Self {
-            chunk: Some(coord),
-            chunk_min: min,
-            chunk_max: max,
             studios: Some(studios),
             commons: Some(commons),
-            blocks: FxHashMap::default(),
         }
     }
 }
@@ -1339,11 +1329,18 @@ impl RegionalWorld {
             rural_parcels: RuralParcelsPass::new(seed, features.pcg_v2),
             utilities: UtilitiesPass::default(),
             transit_hooks: OnceLock::new(),
+            default_urban_ribbons: OnceLock::new(),
             block_v2_ground: Default::default(),
+            lots_cache: Default::default(),
+            live_lots_cache: Default::default(),
+            retained_lots_cache: Default::default(),
             site_oracle: crate::site_oracle::SiteOracleReport::pending(seed, version),
         };
         if since_epoch(version, DOWNTOWN_REGION_GENERATOR_VERSION) {
             world.downtown_landmarks = world.plan_downtown_landmarks(anchor);
+            world.lots_cache.clear();
+            world.live_lots_cache.clear();
+            world.retained_lots_cache.clear();
         }
         if since_epoch(version, PUBLIC_COURT_REGION_GENERATOR_VERSION) {
             world.public_courts = CourtAtlas::plan(&world);
@@ -1371,15 +1368,23 @@ impl RegionalWorld {
         }
         if since_epoch(version, HOUSING_MIX_REGION_GENERATOR_VERSION) {
             world.housing_mix = Some(HousingMix::default());
+            world.lots_cache.clear();
+            world.live_lots_cache.clear();
+            world.retained_lots_cache.clear();
         }
         if since_epoch(version, ATTACHED_HOMES_REGION_GENERATOR_VERSION) {
             world.attached = Some(AttachedCache::default());
+            world.lots_cache.clear();
+            world.live_lots_cache.clear();
+            world.retained_lots_cache.clear();
         }
         if since_epoch(version, STUDIO_REGION_GENERATOR_VERSION) {
             world.studios = StudioAtlas::new(&world);
         }
         if since_epoch(version, STUDIO_TRANSFER_REGION_GENERATOR_VERSION) {
             world.transfers = TransferAtlas::new(&world);
+            world.live_lots_cache.clear();
+            world.retained_lots_cache.clear();
         }
         if since_epoch(version, MOTEL_REGION_GENERATOR_VERSION) {
             world.motels = MotelAtlas::for_world(&world);
@@ -1431,13 +1436,16 @@ impl RegionalWorld {
         }
         if since_epoch(version, FRONTAGE_ZONE_REGION_GENERATOR_VERSION) {
             world.zoning = Some(zoning::Zoning::plan(&world));
+            world.live_lots_cache.clear();
             world.parking = parking::ParkingAtlas::fit(&world);
         }
         if since_epoch(version, SIDE_STREET_REGION_GENERATOR_VERSION) {
             world.side_streets = Some(side_street::SideStreets::new(&world));
+            world.live_lots_cache.clear();
         }
         if since_epoch(version, COMMERCIAL_BLOCK_REGION_GENERATOR_VERSION) {
             world.commercial = Some(commercial::CommercialBlocks::default());
+            world.live_lots_cache.clear();
         }
         if since_epoch(version, WORKS_DISTRICT_REGION_GENERATOR_VERSION) {
             world.works = works_district::WorksAtlas::fit(&world);
@@ -1459,6 +1467,7 @@ impl RegionalWorld {
         }
         if since_epoch(version, HIGHSTREET_COMPOUND_REGION_GENERATOR_VERSION) {
             world.highstreet = HighStreetAtlas::fit(&world);
+            world.live_lots_cache.clear();
             for site in world.highstreet.compounds() {
                 world.parking.register_compound(seed, site);
             }
@@ -1468,6 +1477,7 @@ impl RegionalWorld {
             && let Some(commercial) = &mut world.commercial
         {
             commercial.enable_staff_access();
+            world.live_lots_cache.clear();
         }
         if since_epoch(version, DOMESTIC_ROOM_REGION_GENERATOR_VERSION) {
             use rayon::prelude::*;
@@ -1609,6 +1619,7 @@ impl RegionalWorld {
         }
         if since_epoch(version, LIBRARY_PRINT_REGION_GENERATOR_VERSION) {
             world.library_print = library_print::LibraryPrintAtlas::fit(&world);
+            world.live_lots_cache.clear();
         }
         if since_epoch(version, POSTAL_COLLECTION_REGION_GENERATOR_VERSION) {
             let mut postal = std::mem::take(&mut world.postal_branches);
@@ -2442,11 +2453,23 @@ impl RegionalWorld {
             .expect("block_v2_ground_info is always Some")
     }
 
+    #[inline]
+    pub(super) fn district_ground_fast(&self, point: Point, anchor: Settlement) -> Ground {
+        let district = self.district(anchor);
+        let block = district.block_at(point);
+        if self.features.pcg_v2 {
+            let info = self.block_v2_ground_info(district, anchor, block);
+            district.ground_v2_with_info(block, point, info)
+        } else {
+            district.ground(block, point)
+        }
+    }
+
     fn resolve_lot_at(
         &self,
         point: Point,
         anchor: Settlement,
-        scratch: &mut TileScratch<'_>,
+        _scratch: &mut TileScratch<'_>,
     ) -> Option<BuildingLot> {
         let district = self.district(anchor);
         let block = district.block_at(point);
@@ -2459,24 +2482,8 @@ impl RegionalWorld {
         if ground != Ground::Yard {
             return None;
         }
-        if scratch.chunk.is_some() {
-            let min = scratch.chunk_min;
-            let max = scratch.chunk_max;
-            scratch
-                .blocks
-                .entry((anchor.id, block.key))
-                .or_insert_with(|| {
-                    self.live_lots_in(district, block, anchor, min, max)
-                        .collect::<Vec<_>>()
-                })
-                .iter()
-                .copied()
-                .find(|lot| lot.contains(point))
-        } else {
-            let end = Point::new(point.x + 1, point.y + 1);
-            self.live_lots_in(district, block, anchor, point, end)
-                .find(|lot| lot.contains(point))
-        }
+        let lots = self.live_lots_for_block(district, block, anchor);
+        lots.iter().copied().find(|lot| lot.contains(point))
     }
 
     pub fn building_id_at(&self, point: Point) -> Option<Point> {
@@ -2736,9 +2743,8 @@ impl RegionalWorld {
         if district.ground(block, point) != Ground::Yard {
             return None;
         }
-        let end = Point::new(point.x + 1, point.y + 1);
-        self.live_lots_in(district, block, anchor, point, end)
-            .find(|lot| lot.contains(point))
+        let lots = self.live_lots_for_block(district, block, anchor);
+        lots.iter().copied().find(|lot| lot.contains(point))
     }
 
     fn district(&self, anchor: Settlement) -> District {
@@ -2786,7 +2792,39 @@ impl RegionalWorld {
         })
     }
 
+    fn live_lots_for_block(
+        &self,
+        district: District,
+        block: Block,
+        anchor: Settlement,
+    ) -> Arc<Vec<BuildingLot>> {
+        self.live_lots_cache
+            .fit((anchor.id, block.key), || {
+                let min = Point::new(block.rect.min.x - 4, block.rect.min.y - 4);
+                let max = Point::new(block.rect.max.x + 4, block.rect.max.y + 4);
+                Some(Arc::new(
+                    self.live_lots_in_uncached(district, block, anchor, min, max)
+                        .collect(),
+                ))
+            })
+            .expect("live_lots_for_block is always Some")
+    }
+
     fn live_lots_in(
+        &self,
+        district: District,
+        block: Block,
+        anchor: Settlement,
+        min: Point,
+        max: Point,
+    ) -> impl Iterator<Item = BuildingLot> + '_ {
+        let lots = self.live_lots_for_block(district, block, anchor);
+        (0..lots.len())
+            .map(move |i| lots[i])
+            .filter(move |lot| lot.intersects(min, max))
+    }
+
+    fn live_lots_in_uncached(
         &self,
         district: District,
         block: Block,
@@ -2893,6 +2931,36 @@ impl RegionalWorld {
             })
     }
 
+    fn retained_lots_for_block(
+        &self,
+        district: District,
+        block: Block,
+        anchor: Settlement,
+    ) -> Arc<Vec<BuildingLot>> {
+        self.retained_lots_cache
+            .fit((anchor.id, block.key), || {
+                let base_lots = self.lots_for_block(district, block, anchor);
+                // TransferAtlas::Ward donors are strictly `belt_apartment_units().is_some()` lots
+                // excluding `first_outpost()`. When a block contains no such lot, skip waking the
+                // lazy 64-block Ward OnceLock (100% bit-exact).
+                let has_transfer_candidate = base_lots.iter().any(|lot| {
+                    lot.belt_apartment_units().is_some() && lot.door != self.objective.door
+                });
+                if !has_transfer_candidate {
+                    return Some(base_lots);
+                }
+                let ward = self.transfers.by_block(self, anchor, block.key);
+                Some(Arc::new(
+                    base_lots
+                        .iter()
+                        .copied()
+                        .filter(move |lot| ward.is_none_or(|w| !w.donors.contains(&lot.door)))
+                        .collect(),
+                ))
+            })
+            .expect("retained_lots_for_block is always Some")
+    }
+
     fn retained_lots_in(
         &self,
         district: District,
@@ -2901,9 +2969,38 @@ impl RegionalWorld {
         min: Point,
         max: Point,
     ) -> impl Iterator<Item = BuildingLot> + '_ {
-        let ward = self.transfers.by_block(self, anchor, block.key);
-        self.lots_in(district, block, anchor, min, max)
-            .filter(move |lot| ward.is_none_or(|w| !w.donors.contains(&lot.door)))
+        let lots = self.retained_lots_for_block(district, block, anchor);
+        (0..lots.len())
+            .map(move |i| lots[i])
+            .filter(move |lot| lot.intersects(min, max))
+    }
+
+    fn lots_for_block(
+        &self,
+        district: District,
+        block: Block,
+        anchor: Settlement,
+    ) -> Arc<Vec<BuildingLot>> {
+        self.lots_cache
+            .fit((anchor.id, block.key), || {
+                let min = Point::new(block.rect.min.x - 4, block.rect.min.y - 4);
+                let max = Point::new(block.rect.max.x + 4, block.rect.max.y + 4);
+                let fit = self.housing_mix_fit(district, block, anchor);
+                let row = self.attached_fit(district, block, anchor);
+                let replaced = row.clone();
+                let lots: Vec<BuildingLot> = self
+                    .baseline_lots_in(district, block, anchor, min, max)
+                    .filter(move |lot| !replaced.as_ref().is_some_and(|r| r.removes(lot.door)))
+                    .map(move |lot| fit.map_or(lot, |pair| pair.apply(lot)))
+                    .chain(
+                        row.into_iter()
+                            .flat_map(move |r| (0..r.lots.len()).map(move |i| r.lots[i]))
+                            .filter(move |lot| lot.intersects(min, max)),
+                    )
+                    .collect();
+                Some(Arc::new(lots))
+            })
+            .expect("lots_for_block is always Some")
     }
 
     fn lots_in(
@@ -2914,17 +3011,10 @@ impl RegionalWorld {
         min: Point,
         max: Point,
     ) -> impl Iterator<Item = BuildingLot> + '_ {
-        let fit = self.housing_mix_fit(district, block, anchor);
-        let row = self.attached_fit(district, block, anchor);
-        let replaced = row.clone();
-        self.baseline_lots_in(district, block, anchor, min, max)
-            .filter(move |lot| !replaced.as_ref().is_some_and(|r| r.removes(lot.door)))
-            .map(move |lot| fit.map_or(lot, |pair| pair.apply(lot)))
-            .chain(
-                row.into_iter()
-                    .flat_map(move |r| (0..r.lots.len()).map(move |i| r.lots[i]))
-                    .filter(move |lot| lot.intersects(min, max)),
-            )
+        let lots = self.lots_for_block(district, block, anchor);
+        (0..lots.len())
+            .map(move |i| lots[i])
+            .filter(move |lot| lot.intersects(min, max))
     }
 
     fn baseline_lots_in(
@@ -3362,6 +3452,70 @@ impl RegionalWorld {
         plans
     }
 
+    /// Fast room-tile footprint query matching `buildings_in_chunk` ids and `room_tiles`
+    /// bit-for-bit, without materializing domestic/focal/workshop/preserves furniture or roof decks.
+    pub(super) fn building_room_points_in_chunk(
+        &self,
+        coord: ChunkCoord,
+    ) -> Vec<(Point, Vec<Point>)> {
+        let min = coord.origin();
+        let max = end_of_chunk(min);
+        let mut lots = Vec::new();
+        for anchor in self.atlas.settlements_in_rect(min, max) {
+            let district = self.district(anchor);
+            for block in district.blocks_in_chunk(coord) {
+                lots.extend(self.live_lots_in(district, block, anchor, min, max));
+            }
+        }
+        let mut out: Vec<(Point, Vec<Point>)> = lots
+            .into_iter()
+            .filter_map(|lot| {
+                let mut plan = lot.plan();
+                if self.select_cellar(lot)
+                    && plan
+                        .tiles
+                        .iter()
+                        .all(|&point| self.atlas.is_dry_ground(point))
+                {
+                    if self.features.pcg_v2 {
+                        let min_wt = plan
+                            .tiles
+                            .iter()
+                            .map(|&p| self.atlas.water_table_depth_cm(p))
+                            .min()
+                            .unwrap_or(0);
+                        cellar::fit_with_water_table(self.seed, &mut plan, min_wt);
+                    } else {
+                        cellar::fit(self.seed, &mut plan);
+                    }
+                }
+                let in_chunk = plan.tiles.iter().any(|point| point.chunk() == coord)
+                    || plan.resolved_storeys.as_ref().is_some_and(|s| {
+                        s.floors.iter().any(|f| {
+                            (self.features.pcg_v2 || !f.edges.is_empty())
+                                && f.cells.iter().any(|c| c.point.chunk() == coord)
+                        })
+                    });
+                in_chunk.then(|| {
+                    let pts = plan
+                        .room_tiles
+                        .into_iter()
+                        .map(|(point, _)| point)
+                        .collect();
+                    (plan.id, pts)
+                })
+            })
+            .collect();
+        let mut site_plans = Vec::new();
+        self.append_site_buildings(coord, &mut site_plans);
+        out.extend(site_plans.into_iter().map(|p| {
+            let pts = p.room_tiles.into_iter().map(|(point, _)| point).collect();
+            (p.id, pts)
+        }));
+        out.sort_unstable_by_key(|(id, _)| *id);
+        out
+    }
+
     fn append_site_buildings(&self, coord: ChunkCoord, plans: &mut Vec<BuildingPlan>) {
         self.layer_registry.append_buildings(self, coord, plans);
         if let Some(farms) = &self.farmsteads {
@@ -3745,6 +3899,44 @@ impl RegionalWorld {
     fn transit_hooks(&self) -> &transit_hooks::TransitHooksCache {
         self.transit_hooks
             .get_or_init(|| transit_hooks::TransitHooksCache::build(self))
+    }
+
+    /// Lazy-evaluated `Q-010` P6.5 rotated interiors & P6.6 continuous cubic-spline road ribbons
+    /// wired into default `v300` / `v400` towns (empty on frozen `v215`).
+    pub fn urban_ribbon_atlas(&self) -> &UrbanRibbonAtlas {
+        self.default_urban_ribbons
+            .get_or_init(|| UrbanRibbonAtlas::build_default_towns(self))
+    }
+
+    /// Aggregate `Q-010` P6.5/P6.6 verification metrics & Ring-3 `6.14 km` draw budget.
+    pub fn q010_town_morphology_summary(&self) -> Q010TownSummary {
+        self.urban_ribbon_atlas().summary()
+    }
+
+    pub fn rotated_interiors_for_settlement(
+        &self,
+        settlement_id: u32,
+    ) -> Vec<&RotatedInteriorPlan> {
+        self.urban_ribbon_atlas()
+            .interiors_for_settlement(settlement_id)
+    }
+
+    pub fn rotated_interiors_in_chunk(&self, coord: ChunkCoord) -> Vec<&RotatedInteriorPlan> {
+        self.urban_ribbon_atlas().interiors_in_chunk(coord)
+    }
+
+    pub fn spline_road_ribbons_for_settlement(&self, settlement_id: u32) -> Vec<&SplineRoadRibbon> {
+        self.urban_ribbon_atlas()
+            .ribbons_for_settlement(settlement_id)
+    }
+
+    pub fn spline_road_ribbons_in_chunk(&self, coord: ChunkCoord) -> Vec<&SplineRoadRibbon> {
+        self.urban_ribbon_atlas().ribbons_in_chunk(coord)
+    }
+
+    pub fn junction_fillets_for_settlement(&self, settlement_id: u32) -> Vec<&JunctionFillet> {
+        self.urban_ribbon_atlas()
+            .fillets_for_settlement(settlement_id)
     }
 
     pub fn rv_sites(&self) -> &[RvSite] {
@@ -4419,5 +4611,121 @@ mod tests {
         assert_eq!(w.venues_v2().len(), 64);
         assert_eq!(&hex(&h)[..16], "cd14cf426b279e96");
         assert_eq!(&hex(&so)[..16], "1007ad17aca863d2");
+    }
+
+    #[test]
+    fn v50_q010_rotated_interiors_and_spline_ribbons_in_default_v300_towns() {
+        let w300 = RegionalWorld::new_v2(42).expect("default v300 world");
+        assert!(!w300.features().non_grid_towns);
+        let summary = w300.q010_town_morphology_summary();
+        assert!(
+            summary.enabled,
+            "Q-010 must be active on default v300 towns"
+        );
+        assert!(
+            summary.towns_covered >= 8,
+            "expected >= 8 default towns covered, got {}",
+            summary.towns_covered
+        );
+        assert!(summary.spline_ribbon_count >= 32);
+        assert!(summary.total_spline_length_m > 2_000.0);
+        assert!(summary.junction_fillet_count >= 24);
+        assert!(
+            summary.max_endpoint_gap_mm < 0.01,
+            "junction gap {:.4}mm must be 0.00 mm",
+            summary.max_endpoint_gap_mm
+        );
+        assert!(
+            summary.min_c1_tangent_dot >= 0.90,
+            "spline C1 tangent continuity {:.4} < 0.90",
+            summary.min_c1_tangent_dot
+        );
+        assert!(
+            summary.max_spline_grade_pct <= Q010_MAX_SPLINE_GRADE_PCT,
+            "spline grade {:.2}% > {:.2}%",
+            summary.max_spline_grade_pct,
+            Q010_MAX_SPLINE_GRADE_PCT
+        );
+        assert!(summary.rotated_interior_count >= 24);
+        assert_eq!(
+            summary.non_axis_aligned_interiors, summary.rotated_interior_count,
+            "every P6.5 interior must be non-axis-aligned"
+        );
+        assert!(
+            summary.tavern_patio_interiors >= 4,
+            "Oak & Brass Tavern front-patio interiors must be present"
+        );
+        assert!(
+            summary.max_socket_error_mm < Q010_MAX_SOCKET_ERROR_MM,
+            "portal socket error {:.4}mm >= 0.01mm",
+            summary.max_socket_error_mm
+        );
+        assert!(
+            summary.max_frame_roundtrip_err_m < 1.0e-6,
+            "local<->world rigid frame roundtrip error {:.3e}m",
+            summary.max_frame_roundtrip_err_m
+        );
+        assert!(
+            summary.min_road_clearance_m >= Q010_MIN_ROAD_CLEARANCE_M,
+            "min road clearance {:.2}m < 1.8m",
+            summary.min_road_clearance_m
+        );
+        assert_eq!(summary.pairwise_obb_overlaps, 0);
+        assert!(
+            summary.all_can_round_corner_ok,
+            "every rotated interior must preserve can_round_corner"
+        );
+        assert!(summary.draw_budget.within_budget);
+        assert!((summary.draw_budget.ring3_horizon_span_m - RING3_HORIZON_SPAN_M).abs() < 0.1);
+
+        // Verify chunk-indexed lookups match settlement interiors & spline ribbons.
+        let first_interior = w300
+            .urban_ribbon_atlas()
+            .interiors()
+            .first()
+            .expect("first rotated interior");
+        assert!(
+            w300.rotated_interiors_in_chunk(first_interior.owner_chunk())
+                .iter()
+                .any(|b| b.id == first_interior.id)
+        );
+        assert!(
+            !w300
+                .rotated_interiors_for_settlement(first_interior.settlement_id)
+                .is_empty()
+        );
+        let first_ribbon = w300
+            .urban_ribbon_atlas()
+            .ribbons()
+            .first()
+            .expect("first spline ribbon");
+        let mid = first_ribbon
+            .sample_at_u((first_ribbon.total_length_m * 0.5) as f32)
+            .expect("mid sample");
+        let mid_chunk = Point::new(mid.pos[0].floor() as i32, mid.pos[2].floor() as i32).chunk();
+        assert!(
+            w300.spline_road_ribbons_in_chunk(mid_chunk)
+                .iter()
+                .any(|r| r.id == first_ribbon.id)
+        );
+
+        // Determinism check against an independent rebuild of the ribbon atlas.
+        let atlas_again = UrbanRibbonAtlas::build_default_towns(&w300);
+        assert_eq!(atlas_again.summary(), summary);
+        assert_eq!(
+            atlas_again.interiors().len(),
+            w300.urban_ribbon_atlas().interiors().len()
+        );
+        assert_eq!(
+            atlas_again.ribbons().len(),
+            w300.urban_ribbon_atlas().ribbons().len()
+        );
+
+        // Frozen v215 remains 100% untouched (Q-010 empty on v215).
+        let w215 = RegionalWorld::new(42).expect("frozen v215 world");
+        let s215 = w215.q010_town_morphology_summary();
+        assert!(!s215.enabled);
+        assert_eq!(s215.rotated_interior_count, 0);
+        assert_eq!(s215.spline_ribbon_count, 0);
     }
 }

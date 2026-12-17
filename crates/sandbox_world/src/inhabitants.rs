@@ -1,7 +1,9 @@
 //! Generated inhabitants anchored to a dwelling or public workplace. Only the
 //! occupied site does spatial work. On returning, its people have grown hungry
 //! during the elapsed time, while stock and any parcel in transit persist.
+mod attention;
 mod bank;
+pub mod bonds;
 mod cinema;
 mod clinical;
 mod lodging;
@@ -11,6 +13,8 @@ mod pottery;
 mod reception;
 mod simulation;
 mod social;
+pub use attention::{Initiative, Neighbor, Reception};
+pub(crate) const CONVERSATION_TICKS: u64 = 32;
 mod vocational;
 mod warehouse;
 pub use social::Acquaintance;
@@ -113,6 +117,14 @@ impl Temperament {
             Self::Easygoing => 2,
         }
     }
+}
+
+/// A reply to an offer within reach. A blocked interaction has no reply.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MealReply {
+    Accepted,
+    Full,
+    AlreadyServed,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -322,10 +334,53 @@ struct Person {
 }
 
 impl Person {
+    fn wants_meal(&self) -> bool {
+        self.portion.is_none() && self.hunger >= 10
+    }
+
     fn at(&self, key: Address) -> StoreyPosition {
         StoreyPosition {
             point: self.point,
             level: self.away_level.unwrap_or(key.level),
+        }
+    }
+
+    // Site life owns the position, task and appetite. Project all three
+    // together for dialogue, movement and the binary save's packed needs.
+    fn project(
+        &self,
+        address: Address,
+        k: &mut crate::agents::AgentKinematic,
+        w: &mut crate::agents::AgentWarm,
+        needs: &mut crate::needs::NeedsPacked,
+    ) {
+        let at = self.at(address);
+        k.pos_x = at.point.x;
+        k.pos_y = at.point.y;
+        k.level = at.level;
+        k.facing = self.facing;
+        k.activity = self.activity as u8;
+        k.hold = self.hold;
+        w.hunger = self.hunger;
+        needs.hunger = self.hunger;
+        w.meals = self.meals;
+        w.jobs = self.jobs;
+        w.set_carrying(self.parcel.or(self.portion));
+    }
+
+    fn sync_agent(
+        &self,
+        address: Address,
+        id: crate::agents::AgentId,
+        agents: &mut crate::agents::AgentStore,
+    ) {
+        let slot = id.0 as usize;
+        if let (Some(k), Some(w), Some(needs)) = (
+            agents.kinematics.get_mut(slot),
+            agents.warm.get_mut(slot),
+            agents.needs.get_mut(slot),
+        ) {
+            self.project(address, k, w, needs);
         }
     }
 
@@ -365,6 +420,10 @@ pub(crate) struct LifeState {
     version: u8,
     clock: u64,
     sites: Vec<Site>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    bonds: std::collections::BTreeMap<u64, bonds::Bond>,
+    #[serde(skip)]
+    attention: Option<attention::Attention>,
     #[serde(skip)]
     occupied: OccupiedGrid,
     #[serde(skip)]
@@ -381,6 +440,8 @@ impl Default for LifeState {
             version: 1,
             clock: 0,
             sites: vec![],
+            bonds: Default::default(),
+            attention: None,
             occupied: OccupiedGrid(TileOccupancyGrid::new()),
             plan: None,
             mill_floor_plan: None,
@@ -395,9 +456,31 @@ impl LifeState {
     }
     pub(super) fn elapse_outdoors(&mut self, ticks: u64) {
         self.clock = self.clock.saturating_add(ticks);
+        self.attention = None;
         self.plan = None;
         self.mill_floor_plan = None;
         self.lodging_floors.clear();
+    }
+
+    // An old slot-zero resident may have inherited the player's location,
+    // inventory indicator and meal count before the save was written.
+    pub(super) fn recover_site_resident(
+        &self,
+        seed: u64,
+        k: &mut crate::agents::AgentKinematic,
+        w: &mut crate::agents::AgentWarm,
+        needs: &mut crate::needs::NeedsPacked,
+    ) -> bool {
+        for site in &self.sites {
+            for (slot, person) in site.people.iter().enumerate() {
+                if identity(seed, site.address, slot) == w.stable_id {
+                    person.project(site.address, k, w, needs);
+                    k.flags &= !(crate::agents::FLAG_SEATED | crate::agents::FLAG_IN_TRANSIT);
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     pub(crate) fn oldest_roster(&self) -> Option<u8> {
@@ -532,6 +615,23 @@ impl Sandbox {
             return 0;
         };
         self.life.sites[index].people.len()
+    }
+
+    /// Only the occupied address reports live site positions. Do not update schedules,
+    /// synthesize a crowd, or build avatars just because the player opened the map.
+    pub fn observed_site_positions(&self) -> impl Iterator<Item = (u64, Point)> + '_ {
+        let current = Address::current(self).and_then(|key| {
+            self.life
+                .index(key)
+                .ok()
+                .map(|i| (key, &self.life.sites[i]))
+        });
+        current.into_iter().flat_map(move |(key, site)| {
+            site.people
+                .iter()
+                .enumerate()
+                .map(move |(slot, person)| (identity(self.seed(), key, slot), person.at(key).point))
+        })
     }
 
     pub fn inhabitants(&self) -> Vec<Resident> {
@@ -700,14 +800,18 @@ impl Sandbox {
     }
 
     pub fn offer_meal(&mut self, id: u64, item: ItemKind) -> bool {
+        self.try_offer_meal(id, item) == Some(MealReply::Accepted)
+    }
+
+    /// Resolve intent, physical access and custody in one place. An unreachable
+    /// resident cannot reply. Only a real transfer advances either meal counter.
+    pub(super) fn try_offer_meal(&mut self, id: u64, item: ItemKind) -> Option<MealReply> {
         if !self.activity.is_free() {
-            return false;
+            return None;
         }
-        let Some(key) = Address::current(self) else {
-            return false;
-        };
+        let key = Address::current(self)?;
         let gallery = self.is_gallery_motel(key.building);
-        let Some((i, slot)) = self
+        let (i, slot) = self
             .life
             .sites
             .iter()
@@ -728,38 +832,42 @@ impl Sandbox {
                             && identity(self.seed(), s.address, *slot) == id
                     })
                     .map(|(slot, _)| (i, slot))
-            })
-        else {
-            return false;
-        };
+            })?;
         let person = &self.life.sites[i].people[slot];
-        // A seated person's cushion is solid. Food can pass across its front
-        // edge from the same floor square the resident uses to stand up.
-        if person.home_activity.is_some() || person.portion.is_some() {
-            return false;
+        if !person.within_reach(self)
+            || !self.permits_offer(id, person.activity == Activity::Working)
+        {
+            return None;
         }
-        let reachable = if person.lounge_seated {
-            plan::offset(person.point, person.facing) == self.player()
-                && self.terrain_step_between(person.point, self.player())
-        } else {
-            self.terrain_step_between(self.player(), person.point)
-        };
-        if person.hunger < 10 || !reachable || !self.take_carried_food(item) {
-            return false;
+        if item == ItemKind::Bread
+            && self.active_building_kind() == Some(worldgen::BuildingKind::Shop)
+            && !self.shop_shortcut_valid(
+                Neighbor {
+                    id,
+                    at: person.at(key),
+                    noticed: false,
+                },
+                bonds::SocialAction::Bread,
+            )
+        {
+            return None;
         }
+        if person.portion.is_some() {
+            return Some(MealReply::AlreadyServed);
+        }
+        if !person.wants_meal() {
+            return Some(MealReply::Full);
+        }
+        if !self.take_carried_food(item) {
+            return None;
+        }
+        self.sync_player_to_agent();
         self.life.sites[i].people[slot].meal();
-        let person = &self.life.sites[i].people[slot];
         if let Some(agent_id) = self.agents.slot_for_stable_id(id) {
-            if let Some(k) = self.agents.get_kinematic_mut(agent_id) {
-                k.activity = person.activity as u8;
-                k.hold = person.hold;
-            }
-            if let Some(w) = self.agents.get_warm_mut(agent_id) {
-                w.hunger = person.hunger;
-                w.meals = person.meals;
-            }
+            let site = &self.life.sites[i];
+            site.people[slot].sync_agent(site.address, agent_id, &mut self.agents);
         }
-        true
+        Some(MealReply::Accepted)
     }
 
     pub fn advance_inhabitants(&mut self) {
@@ -808,6 +916,7 @@ impl Sandbox {
 
     fn run_life_tick(&mut self, life: &mut LifeState) {
         life.clock = life.clock.saturating_add(1);
+        life.check_attention(self);
         self.advance_pottery_clock(1);
         let Some(key) = Address::current(self) else {
             life.plan = None;
@@ -967,6 +1076,7 @@ impl Sandbox {
                 i
             }
         };
+        let listener = life.attention.and_then(|_| life.listener(self, key));
         let site = &mut life.sites[site_idx];
         let elapsed = life.clock.saturating_sub(site.last_tick).clamp(1, 100) as u8;
         site.last_tick = life.clock;
@@ -975,8 +1085,26 @@ impl Sandbox {
         for n in 0..count {
             let i = (n + (life.clock % count as u64) as usize) % count;
             let person = &mut site.people[i];
-            life.occupied.remove(&person.at(key));
             person.hunger = person.hunger.saturating_add(elapsed).min(100);
+            // A conversation reserves this person's actual square. Needs,
+            // deliveries, other residents and the rest of the clock continue.
+            if listener == Some(i) {
+                // Keep the visitor's place, but let an accepted meal finish.
+                // Otherwise repeated calls freeze the eating pose and lock
+                // the resident's hands for the entire conversation.
+                if person.activity == Activity::Eating
+                    && person.portion.is_none()
+                    && !person.lounge_seated
+                    && person.home_activity.is_none()
+                {
+                    person.hold = person.hold.saturating_sub(1);
+                    if person.hold == 0 {
+                        person.activity = Activity::Waiting;
+                    }
+                }
+                continue;
+            }
+            life.occupied.remove(&person.at(key));
             let specialized_post = site.duties[i].pottery.is_some()
                 || site.duties[i].vocational.is_some()
                 || site.duties[i].bank.is_some()
@@ -1037,29 +1165,21 @@ impl Sandbox {
             bank::serve(self, plan, site);
         }
         if self.generation_version() >= 43 {
-            social::meet(self, site, plan, life.clock);
+            social::meet(self, site, plan, life.clock, listener);
         }
-        // Mirror active site residents into `AgentStore` slots for unified crowd queries.
+        // A local site can be the first producer of agents, before any input
+        // or crowd tick. Slot zero belongs to the player in every HUD query.
+        // Reserved slots in a partly loaded save may belong to deferred blocks.
+        if !site.people.is_empty() && self.agents.slot_len() == 0 {
+            self.ensure_player_agent();
+        }
         let address = site.address;
         let seed = self.seed();
         for (slot, person) in site.people.iter().enumerate() {
             let stable_id = identity(seed, address, slot);
             let pos = person.at(address);
             if let Some(agent_id) = self.agents.slot_for_stable_id(stable_id) {
-                if let Some(k) = self.agents.get_kinematic_mut(agent_id) {
-                    k.pos_x = pos.point.x;
-                    k.pos_y = pos.point.y;
-                    k.level = pos.level;
-                    k.facing = person.facing;
-                    k.activity = person.activity as u8;
-                    k.hold = person.hold;
-                }
-                if let Some(w) = self.agents.get_warm_mut(agent_id) {
-                    w.hunger = person.hunger;
-                    w.meals = person.meals;
-                    w.jobs = person.jobs;
-                    w.set_carrying(person.parcel.or(person.portion));
-                }
+                person.sync_agent(address, agent_id, &mut self.agents);
                 if self.agents.dna_of(agent_id).is_none() {
                     let age_years = 18 + (plan::mix(stable_id.rotate_right(17)) % 59) as u8;
                     let birth_year = crate::resident_dna::DNA_REFERENCE_YEAR
@@ -1130,6 +1250,7 @@ impl Sandbox {
         if life.version != 1 || !life.sites.windows(2).all(|w| w[0].address < w[1].address) {
             return Err("unsupported version or unordered inhabitant sites".into());
         }
+        life.validate_bonds(self.seed())?;
         let mut occupied_pianos: BTreeSet<_> = self
             .player_home_activity()
             .filter(|s| s.kind == worldgen::furnishing::activity::ActivityKind::Music)
@@ -1137,6 +1258,7 @@ impl Sandbox {
             .into_iter()
             .collect();
         life.occupied.clear();
+        life.attention = None;
         life.plan = None;
         life.mill_floor_plan = None;
         let player = StoreyPosition {
@@ -1396,13 +1518,24 @@ impl Sandbox {
         toward: Point,
         min_hold: u8,
     ) {
+        if self
+            .listening_to_player()
+            .is_some_and(|a| a.id == stable_id)
+        {
+            return;
+        }
         let seed = self.seed();
         for site in &mut self.life.sites {
             for (slot, person) in site.people.iter_mut().enumerate() {
                 if identity(seed, site.address, slot) != stable_id {
                     continue;
                 }
-                if person.lounge_seated || person.home_activity.is_some() {
+                // Browsing must keep the shelf-facing pose for a valid save.
+                // Conversation orientation is layered on the live actor.
+                if person.lounge_seated
+                    || person.home_activity.is_some()
+                    || person.activity == Activity::Browsing
+                {
                     return;
                 }
                 let dx = toward.x - person.point.x;
@@ -1416,11 +1549,14 @@ impl Sandbox {
                         0
                     };
                     person.facing = facing;
-                    person.hold = person.hold.max(min_hold);
+                    // Standing duties persist at most four ticks. Longer attention
+                    // belongs to the transient conversation.
+                    person.hold = person.hold.max(min_hold.min(4));
                     if let Some(agent_id) = self.agents.slot_for_stable_id(stable_id)
                         && let Some(k) = self.agents.get_kinematic_mut(agent_id)
                     {
                         k.facing = facing;
+                        k.hold = person.hold;
                     }
                 }
                 return;

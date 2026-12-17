@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use worldgen::ecology::{EcologyChunk, HabitatCover, HabitatGround};
 use worldgen::regional::{
     HABITAT_COVER_REGION_GENERATOR_VERSION, HIGHSTREET_COVER_REGION_GENERATOR_VERSION,
-    HighStreetCover, RegionalWorld, TerrainSurface, WorldFeatures,
+    HighStreetCover, RegionalWorld, TerrainSurface,
 };
 use worldgen::{CHUNK_SIZE, Chunk, ChunkCoord, Point, Terrain, Tile};
 
@@ -29,6 +29,17 @@ pub const MAX_INFLIGHT_MESH_TASKS: usize = 8;
 pub const MAX_MAIN_COMMITS_PER_FRAME: usize = 4;
 pub const MAIN_COMMIT_BUDGET: Duration = Duration::from_micros(500);
 pub const MAX_VISITED_CHUNKS: usize = 4_096;
+
+/// Used only before the plugin group exists, e.g. in standalone tests.
+pub(crate) fn fallback_async_pool() -> bevy::tasks::TaskPool {
+    bevy::tasks::TaskPoolBuilder::new().num_threads(1).build()
+}
+
+/// Limit outstanding work per stream to one job per available async worker.
+/// Each stream keeps a slot, including on single-worker systems.
+pub(crate) fn worker_queue_limit(hard_limit: usize) -> usize {
+    AsyncComputeTaskPool::try_get().map_or(1, |pool| pool.thread_num().clamp(1, hard_limit))
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct VisitedChunks {
@@ -178,8 +189,7 @@ pub struct StreamingState {
     ready_chunks: VecDeque<AsyncChunkPayload>,
     ready_outdoors: FxHashMap<ChunkCoord, OutdoorPrebuiltChunk>,
     ready_chunk_builds: VecDeque<(ChunkTaskKey, BuiltChunk)>,
-    async_world_key: Option<(u64, u32, WorldFeatures)>,
-    async_world_task: Option<Task<Option<Arc<Sandbox>>>>,
+    authoritative_only: bool,
     async_world: Option<Arc<Sandbox>>,
     edited_chunks: FxHashSet<ChunkCoord>,
     dropped_stale_tasks: u64,
@@ -203,17 +213,37 @@ impl StreamingState {
         self.ready_outdoors.clear();
         self.ready_chunk_builds.clear();
         self.edited_chunks.clear();
+        self.authoritative_only = false;
+        self.async_world = None;
     }
 
     pub fn mark_chunk_edited(&mut self, coord: ChunkCoord) {
-        if self.edited_chunks.len() >= MAX_VISITED_CHUNKS {
-            self.edited_chunks.clear();
+        // Never forget which cells need live state just to reclaim bookkeeping.
+        if self.authoritative_only || self.edited_chunks.contains(&coord) {
+            return;
         }
-        self.edited_chunks.insert(coord);
+        if self.edited_chunks.len() >= MAX_VISITED_CHUNKS {
+            self.authoritative_only = true;
+            self.edited_chunks.clear();
+            self.async_world = None;
+            self.inflight_chunk_builds.clear();
+            self.inflight_meshes.clear();
+            self.ready_chunk_builds.clear();
+            self.ready_outdoors.clear();
+        } else {
+            self.edited_chunks.insert(coord);
+            // The worker was built from a snapshot predating this edit.
+            self.inflight_chunk_builds
+                .retain(|key, _| key.coord != coord);
+            self.inflight_meshes.retain(|key, _| key.coord != coord);
+            self.ready_chunk_builds
+                .retain(|(key, _)| key.coord != coord);
+            self.ready_outdoors.remove(&coord);
+        }
     }
 
     pub fn is_chunk_edited(&self, coord: ChunkCoord) -> bool {
-        self.edited_chunks.contains(&coord)
+        self.authoritative_only || self.edited_chunks.contains(&coord)
     }
 
     pub fn mark_desired(&mut self, coords: impl IntoIterator<Item = ChunkCoord>) {
@@ -297,7 +327,7 @@ impl StreamingState {
         coord: ChunkCoord,
         lod: Lod,
     ) -> bool {
-        if self.inflight_chunks.len() >= MAX_INFLIGHT_CHUNK_TASKS {
+        if self.inflight_chunks.len() >= worker_queue_limit(MAX_INFLIGHT_CHUNK_TASKS) {
             return false;
         }
         let key = ChunkTaskKey {
@@ -358,7 +388,7 @@ impl StreamingState {
         key: ChunkTaskKey,
         task: Task<Option<AsyncChunkPayload>>,
     ) -> bool {
-        if self.inflight_chunks.len() >= MAX_INFLIGHT_CHUNK_TASKS
+        if self.inflight_chunks.len() >= worker_queue_limit(MAX_INFLIGHT_CHUNK_TASKS)
             || self.inflight_chunks.contains_key(&key)
         {
             return false;
@@ -378,7 +408,7 @@ impl StreamingState {
         lod: Lod,
         fixture_tier: scene_kit::FixtureTier,
     ) -> bool {
-        if self.inflight_meshes.len() >= MAX_INFLIGHT_MESH_TASKS
+        if self.inflight_meshes.len() >= worker_queue_limit(MAX_INFLIGHT_MESH_TASKS)
             || self.ready_outdoors.contains_key(&coord)
         {
             return false;
@@ -456,32 +486,13 @@ impl StreamingState {
     }
 
     fn ensure_async_world(&mut self, world: &Sandbox) {
-        let WorldSource::Region(region) = world.worldgen() else {
-            return;
-        };
-        let key = (world.seed(), world.generation_version(), region.features());
-        if self.async_world_key != Some(key) {
-            self.async_world_key = Some(key);
+        if self.authoritative_only || !matches!(world.worldgen(), WorldSource::Region(_)) {
             self.async_world = None;
-            let start = world.player();
-            let pool = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
-            self.async_world_task = Some(pool.spawn(async move {
-                RegionalWorld::load_or_build_cached_with_features(
-                    key.0,
-                    key.1,
-                    key.2,
-                    "local/cache",
-                )
-                .and_then(|r| Sandbox::from_region_at(r, start))
-                .map(Arc::new)
-            }));
-        }
-        if self.async_world.is_none()
-            && let Some(task) = self.async_world_task.as_mut()
-            && let Some(result) = block_on(future::poll_once(task))
-        {
-            self.async_world_task = None;
-            self.async_world = result;
+        } else if !self.async_world.as_deref().is_some_and(|worker| {
+            std::ptr::eq(worker.worldgen(), world.worldgen())
+                && worker.pinned_legacy_building() == world.pinned_legacy_building()
+        }) {
+            self.async_world = Some(world.scenery_snapshot());
         }
     }
 
@@ -498,7 +509,9 @@ impl StreamingState {
         cfg: ChunkBuildConfig,
         active: Option<Point>,
     ) -> bool {
-        if self.inflight_chunk_builds.len() >= MAX_INFLIGHT_CHUNK_TASKS {
+        if self.is_chunk_edited(coord)
+            || self.inflight_chunk_builds.len() >= worker_queue_limit(MAX_INFLIGHT_CHUNK_TASKS)
+        {
             return false;
         }
         let key = ChunkTaskKey {
@@ -510,7 +523,7 @@ impl StreamingState {
             return false;
         }
         self.desired.insert(coord);
-        let pool = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let pool = AsyncComputeTaskPool::get_or_init(crate::streaming::fallback_async_pool);
         let task =
             pool.spawn(async move { build_chunk_cpu(&worker_world, coord, lod, &cfg, active) });
         self.inflight_chunk_builds.insert(key, task);
@@ -533,8 +546,8 @@ impl StreamingState {
     }
 
     fn spawn_missing_resident_chunks(&mut self, world: &Sandbox, radius: i32) {
-        const MAX_INFLIGHT_RESIDENT_CHUNKS: usize = 8;
-        if self.inflight_resident_chunks.len() >= MAX_INFLIGHT_RESIDENT_CHUNKS {
+        let limit = worker_queue_limit(MAX_INFLIGHT_CHUNK_TASKS);
+        if self.inflight_resident_chunks.len() >= limit {
             return;
         }
         let center = world.player().chunk();
@@ -542,10 +555,10 @@ impl StreamingState {
         if missing.is_empty() {
             return;
         }
-        let pool = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let pool = AsyncComputeTaskPool::get_or_init(crate::streaming::fallback_async_pool);
         let worldgen = world.shared_worldgen();
         for coord in missing {
-            if self.inflight_resident_chunks.len() >= MAX_INFLIGHT_RESIDENT_CHUNKS {
+            if self.inflight_resident_chunks.len() >= limit {
                 break;
             }
             if self.inflight_resident_chunks.contains_key(&coord) {
@@ -583,7 +596,10 @@ impl StreamingState {
         let initial_len = self.ready_chunk_builds.len();
         let mut deferred = 0usize;
         while let Some((key, built)) = self.ready_chunk_builds.pop_front() {
-            if key.request_epoch != self.request_epoch || !self.desired.contains(&key.coord) {
+            if key.request_epoch != self.request_epoch
+                || !self.desired.contains(&key.coord)
+                || self.is_chunk_edited(key.coord)
+            {
                 self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(1);
                 continue;
             }
@@ -853,6 +869,10 @@ pub(crate) fn stream_view(
     let active_building = active_building(&expedition.world);
     let focus = expedition.camera_focus.unwrap_or_else(|| ground(player));
     streaming.mark_desired(expedition.world.resident().keys().copied());
+    // Capture edits before polling. A completed stale build must never clear a live dirty flag.
+    for &coord in &expedition.dirty {
+        streaming.mark_chunk_edited(coord);
+    }
     let _ = streaming.poll_completed(started);
     streaming.collect_ready_chunk_builds();
 
@@ -924,13 +944,10 @@ pub(crate) fn stream_view(
     let cfg = async_world.as_ref().map(|_| assets.chunk_config());
     let mut sync_outdoor_spawned = false;
     for &(_, _, coord, lod) in &build {
-        if streaming.inflight_mesh_len() >= MAX_INFLIGHT_MESH_TASKS {
+        if streaming.inflight_mesh_len() >= worker_queue_limit(MAX_INFLIGHT_MESH_TASKS) {
             break;
         }
         let is_dirty = expedition.dirty.contains(&coord);
-        if is_dirty {
-            streaming.mark_chunk_edited(coord);
-        }
         let needs_authoritative = is_dirty || streaming.is_chunk_edited(coord);
         if (needs_authoritative || async_world.is_none()) && sync_outdoor_spawned {
             continue;
@@ -953,9 +970,6 @@ pub(crate) fn stream_view(
     let player_chunk = player.chunk();
     for (_, _, coord, lod) in build {
         let is_dirty = expedition.dirty.contains(&coord);
-        if is_dirty {
-            streaming.mark_chunk_edited(coord);
-        }
         let needs_authoritative = is_dirty || streaming.is_chunk_edited(coord);
         if let (Some(worker_world), Some(cfg)) = (&async_world, &cfg)
             && !needs_authoritative
@@ -1073,9 +1087,10 @@ mod tests {
     #[test]
     fn async_streaming_respects_inflight_bounds_and_epoch_cancellation() {
         let mut state = StreamingState::default();
-        let pool = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let pool = AsyncComputeTaskPool::get_or_init(crate::streaming::fallback_async_pool);
 
-        // Enforce MAX_INFLIGHT_CHUNK_TASKS == 8.
+        let limit = worker_queue_limit(MAX_INFLIGHT_CHUNK_TASKS);
+        assert!((1..=MAX_INFLIGHT_CHUNK_TASKS).contains(&limit));
         for i in 0..12 {
             let coord = ChunkCoord::new(i, 0);
             let key = ChunkTaskKey {
@@ -1085,13 +1100,13 @@ mod tests {
             };
             let task = pool.spawn(async move { None });
             let accepted = state.try_spawn_chunk_future(key, task);
-            if i < MAX_INFLIGHT_CHUNK_TASKS as i32 {
+            if i < limit as i32 {
                 assert!(accepted);
             } else {
                 assert!(!accepted);
             }
         }
-        assert_eq!(state.inflight_chunk_len(), MAX_INFLIGHT_CHUNK_TASKS);
+        assert_eq!(state.inflight_chunk_len(), limit);
 
         // Advance epoch (like F9 restore): clears all pending tasks cleanly.
         state.advance_epoch(1);
@@ -1120,6 +1135,20 @@ mod tests {
             chunk_lod(chunk_distance(west.chunk(), focus), 1.0, None),
             Lod::Near
         );
+    }
+
+    #[test]
+    fn reaching_the_edit_limit_fails_over_to_authoritative_geometry() {
+        let mut state = StreamingState::default();
+        for idx in 0..=MAX_VISITED_CHUNKS {
+            state.mark_chunk_edited(ChunkCoord::new(idx as i32, 0));
+        }
+        assert!(state.authoritative_only);
+        assert!(state.is_chunk_edited(ChunkCoord::new(0, 0)));
+        assert!(state.is_chunk_edited(ChunkCoord::new(MAX_VISITED_CHUNKS as i32, 0)));
+        state.advance_epoch(9);
+        assert!(!state.authoritative_only);
+        assert!(state.async_world().is_none());
     }
 
     #[test]

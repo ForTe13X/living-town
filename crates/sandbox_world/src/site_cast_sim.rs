@@ -1890,6 +1890,355 @@ pub fn evaluate_site_cast(site: SiteCastSite, inputs: SiteSimInputs) -> Vec<Simu
     }
 }
 
+// =============================================================================
+// v50 TWO-ACTOR PHYSICAL PROP HANDOFF STATE MACHINE (ZERO-CLIP + CONSERVED CUSTODY)
+// =============================================================================
+
+/// Minimum required wrist-to-wrist surface clearance (`15 mm`) outside hand capsule radii.
+pub const HANDOFF_MIN_WRIST_CLEARANCE_M: f32 = 0.015;
+/// Minimum required torso-to-torso surface clearance (`150 mm`) outside combined body radii.
+pub const HANDOFF_MIN_TORSO_CLEARANCE_M: f32 = 0.15;
+const HANDOFF_TORSO_RADIUS_M: f32 = 0.24;
+const HANDOFF_HAND_RADIUS_M: f32 = 0.04;
+const HANDOFF_STANCE_DISTANCE_M: f32 = 0.88;
+const HANDOFF_APPROACH_S: f32 = 0.55;
+const HANDOFF_REACH_OUT_S: f32 = 0.45;
+const HANDOFF_TRANSFER_S: f32 = 0.30;
+const HANDOFF_RETRACT_S: f32 = 0.45;
+
+/// Deterministic phases of a synchronized physical prop handoff between two actors.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
+pub enum HandoffPhase {
+    Approach,
+    ReachOut,
+    Transfer,
+    Retract,
+    Complete,
+}
+
+/// Authoritative single-owner custody marker enforcing exact item conservation.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
+pub enum CustodyHolder {
+    Giver,
+    Receiver,
+}
+
+/// Synchronized two-actor physical prop handoff state machine with wrist IK targets,
+/// zero-clip capsule clearance guarantees, and conservation-exact item custody transfer.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct TwoActorHandoffState {
+    pub giver_id: u64,
+    pub receiver_id: u64,
+    pub prop: ActorHeldProp,
+    pub quantity: u32,
+    pub giver_units: u32,
+    pub receiver_units: u32,
+    pub custody: CustodyHolder,
+    pub phase: HandoffPhase,
+    pub phase_elapsed_s: f32,
+    pub total_elapsed_s: f32,
+    pub giver_start_root: [f32; 3],
+    pub receiver_start_root: [f32; 3],
+    pub giver_root: [f32; 3],
+    pub receiver_root: [f32; 3],
+    pub giver_yaw_rad: f32,
+    pub receiver_yaw_rad: f32,
+    pub giver_wrist_world: [f32; 3],
+    pub receiver_wrist_world: [f32; 3],
+    pub prop_world_pos: [f32; 3],
+    pub wrist_clearance_m: f32,
+    pub torso_clearance_m: f32,
+    pub ik_reach_weight_giver: f32,
+    pub ik_reach_weight_receiver: f32,
+    pub transfer_committed: bool,
+    external_stock_applied: bool,
+}
+
+impl TwoActorHandoffState {
+    /// Start a new synchronized two-actor handoff from `giver_id` to `receiver_id`.
+    /// At `t = 0`, `giver_units == quantity` and `receiver_units == 0`.
+    pub fn new(
+        giver_id: u64,
+        receiver_id: u64,
+        prop: ActorHeldProp,
+        quantity: u32,
+        giver_root: [f32; 3],
+        receiver_root: [f32; 3],
+    ) -> Self {
+        let qty = quantity.max(1);
+        let mut st = Self {
+            giver_id,
+            receiver_id,
+            prop,
+            quantity: qty,
+            giver_units: qty,
+            receiver_units: 0,
+            custody: CustodyHolder::Giver,
+            phase: HandoffPhase::Approach,
+            phase_elapsed_s: 0.0,
+            total_elapsed_s: 0.0,
+            giver_start_root: giver_root,
+            receiver_start_root: receiver_root,
+            giver_root,
+            receiver_root,
+            giver_yaw_rad: 0.0,
+            receiver_yaw_rad: PI,
+            giver_wrist_world: giver_root,
+            receiver_wrist_world: receiver_root,
+            prop_world_pos: giver_root,
+            wrist_clearance_m: 0.5,
+            torso_clearance_m: 0.4,
+            ik_reach_weight_giver: 0.0,
+            ik_reach_weight_receiver: 0.0,
+            transfer_committed: false,
+            external_stock_applied: false,
+        };
+        st.recompute_kinematics();
+        st
+    }
+
+    /// Advance the state machine by `dt_s` seconds (deterministic fixed/variable step).
+    pub fn step(&mut self, dt_s: f32) -> HandoffPhase {
+        let mut remaining = if dt_s.is_finite() && dt_s > 0.0 {
+            dt_s
+        } else {
+            0.0
+        };
+        while remaining > 0.0 && self.phase != HandoffPhase::Complete {
+            let phase_dur = match self.phase {
+                HandoffPhase::Approach => HANDOFF_APPROACH_S,
+                HandoffPhase::ReachOut => HANDOFF_REACH_OUT_S,
+                HandoffPhase::Transfer => HANDOFF_TRANSFER_S,
+                HandoffPhase::Retract => HANDOFF_RETRACT_S,
+                HandoffPhase::Complete => 0.0,
+            };
+            let left = (phase_dur - self.phase_elapsed_s).max(0.0);
+            if remaining < left {
+                self.phase_elapsed_s += remaining;
+                self.total_elapsed_s += remaining;
+                remaining = 0.0;
+                // Commit conservation-exact custody transfer at midpoint of Transfer dwell.
+                if self.phase == HandoffPhase::Transfer
+                    && !self.transfer_committed
+                    && self.phase_elapsed_s >= HANDOFF_TRANSFER_S * 0.5
+                {
+                    self.commit_custody_transfer();
+                }
+            } else {
+                self.total_elapsed_s += left;
+                remaining -= left;
+                if self.phase == HandoffPhase::Transfer && !self.transfer_committed {
+                    self.commit_custody_transfer();
+                }
+                self.phase = match self.phase {
+                    HandoffPhase::Approach => HandoffPhase::ReachOut,
+                    HandoffPhase::ReachOut => HandoffPhase::Transfer,
+                    HandoffPhase::Transfer => HandoffPhase::Retract,
+                    HandoffPhase::Retract => HandoffPhase::Complete,
+                    HandoffPhase::Complete => HandoffPhase::Complete,
+                };
+                self.phase_elapsed_s = 0.0;
+            }
+        }
+        self.recompute_kinematics();
+        self.phase
+    }
+
+    fn commit_custody_transfer(&mut self) {
+        if !self.transfer_committed {
+            let moved = self.giver_units;
+            self.giver_units = 0;
+            self.receiver_units = self.receiver_units.saturating_add(moved);
+            self.custody = CustodyHolder::Receiver;
+            self.transfer_committed = true;
+        }
+    }
+
+    /// Idempotently mirror the committed custody transfer onto external authoritative inventory
+    /// counts (`giver_stock`, `receiver_stock`). Returns `true` strictly once on commit.
+    pub fn sync_external_inventory(
+        &mut self,
+        giver_stock: &mut u32,
+        receiver_stock: &mut u32,
+    ) -> bool {
+        if !self.transfer_committed || self.external_stock_applied {
+            return false;
+        }
+        if *giver_stock < self.quantity {
+            return false;
+        }
+        *giver_stock -= self.quantity;
+        *receiver_stock = receiver_stock.saturating_add(self.quantity);
+        self.external_stock_applied = true;
+        true
+    }
+
+    #[inline]
+    pub const fn is_complete(&self) -> bool {
+        matches!(self.phase, HandoffPhase::Complete)
+    }
+
+    /// Strictly verifies conservation of item count and single-holder custody invariant.
+    #[inline]
+    pub const fn conservation_holds(&self) -> bool {
+        let sum_ok = self.giver_units.saturating_add(self.receiver_units) == self.quantity;
+        let holder_ok = match self.custody {
+            CustodyHolder::Giver => self.giver_units == self.quantity && self.receiver_units == 0,
+            CustodyHolder::Receiver => {
+                self.giver_units == 0 && self.receiver_units == self.quantity
+            }
+        };
+        sum_ok && holder_ok
+    }
+
+    /// Verifies zero torso interpenetration and zero wrist/hand mesh clipping.
+    #[inline]
+    pub fn zero_clip_holds(&self) -> bool {
+        self.torso_clearance_m >= HANDOFF_MIN_TORSO_CLEARANCE_M
+            && self.wrist_clearance_m >= HANDOFF_MIN_WRIST_CLEARANCE_M
+    }
+
+    fn recompute_kinematics(&mut self) {
+        let smooth = |u: f32| {
+            let s = u.clamp(0.0, 1.0);
+            s * s * (3.0 - 2.0 * s)
+        };
+        let dx0 = self.receiver_start_root[0] - self.giver_start_root[0];
+        let dz0 = self.receiver_start_root[2] - self.giver_start_root[2];
+        let dist0 = (dx0 * dx0 + dz0 * dz0).sqrt();
+        let (dir_x, dir_z) = if dist0 > 1e-4 {
+            (dx0 / dist0, dz0 / dist0)
+        } else {
+            (1.0, 0.0)
+        };
+        // Right-hand lateral vector perpendicular to giver->receiver axis.
+        let right_x = -dir_z;
+        let right_z = dir_x;
+
+        let mid_x = 0.5 * (self.giver_start_root[0] + self.receiver_start_root[0]);
+        let mid_y = 0.5 * (self.giver_start_root[1] + self.receiver_start_root[1]);
+        let mid_z = 0.5 * (self.giver_start_root[2] + self.receiver_start_root[2]);
+
+        let half_stance = HANDOFF_STANCE_DISTANCE_M * 0.5;
+        let target_giver = [
+            mid_x - dir_x * half_stance,
+            self.giver_start_root[1],
+            mid_z - dir_z * half_stance,
+        ];
+        let target_recv = [
+            mid_x + dir_x * half_stance,
+            self.receiver_start_root[1],
+            mid_z + dir_z * half_stance,
+        ];
+
+        let approach_alpha = match self.phase {
+            HandoffPhase::Approach => smooth(self.phase_elapsed_s / HANDOFF_APPROACH_S),
+            _ => 1.0,
+        };
+        // Enforce safe minimum separation even if start roots were coincident.
+        let cur_dist0 = dist0.max(HANDOFF_STANCE_DISTANCE_M);
+        let safe_giver_start = if dist0 < HANDOFF_STANCE_DISTANCE_M {
+            [
+                mid_x - dir_x * (cur_dist0 * 0.5),
+                self.giver_start_root[1],
+                mid_z - dir_z * (cur_dist0 * 0.5),
+            ]
+        } else {
+            self.giver_start_root
+        };
+        let safe_recv_start = if dist0 < HANDOFF_STANCE_DISTANCE_M {
+            [
+                mid_x + dir_x * (cur_dist0 * 0.5),
+                self.receiver_start_root[1],
+                mid_z + dir_z * (cur_dist0 * 0.5),
+            ]
+        } else {
+            self.receiver_start_root
+        };
+
+        for k in 0..3 {
+            self.giver_root[k] =
+                safe_giver_start[k] + (target_giver[k] - safe_giver_start[k]) * approach_alpha;
+            self.receiver_root[k] =
+                safe_recv_start[k] + (target_recv[k] - safe_recv_start[k]) * approach_alpha;
+        }
+        self.giver_yaw_rad = dir_x.atan2(dir_z);
+        self.receiver_yaw_rad = (-dir_x).atan2(-dir_z);
+
+        let (w_g, w_r) = match self.phase {
+            HandoffPhase::Approach => (0.0, 0.0),
+            HandoffPhase::ReachOut => {
+                let s = smooth(self.phase_elapsed_s / HANDOFF_REACH_OUT_S);
+                (
+                    s,
+                    smooth((self.phase_elapsed_s / HANDOFF_REACH_OUT_S - 0.12) / 0.88),
+                )
+            }
+            HandoffPhase::Transfer => (1.0, 1.0),
+            HandoffPhase::Retract => {
+                let s = 1.0 - smooth(self.phase_elapsed_s / HANDOFF_RETRACT_S);
+                (s, s)
+            }
+            HandoffPhase::Complete => (0.0, 0.0),
+        };
+        self.ik_reach_weight_giver = w_g;
+        self.ik_reach_weight_receiver = w_r;
+
+        // Rest wrist positions (right hand at side/waist) vs synchronized transfer contact targets.
+        let giver_rest_wrist = [
+            self.giver_root[0] + dir_x * 0.14 + right_x * 0.20,
+            self.giver_root[1] + 0.92,
+            self.giver_root[2] + dir_z * 0.14 + right_z * 0.20,
+        ];
+        let recv_rest_wrist = [
+            self.receiver_root[0] - dir_x * 0.14 - right_x * 0.20,
+            self.receiver_root[1] + 0.92,
+            self.receiver_root[2] - dir_z * 0.14 - right_z * 0.20,
+        ];
+
+        // Prop sits between palms with 0.06 m half-offset -> 0.12 m center-to-center >= 0.04 m clearance!
+        let handoff_y = mid_y + 1.08;
+        let prop_half_span = 0.06_f32;
+        let giver_contact = [
+            mid_x - dir_x * prop_half_span,
+            handoff_y,
+            mid_z - dir_z * prop_half_span,
+        ];
+        let recv_contact = [
+            mid_x + dir_x * prop_half_span,
+            handoff_y + 0.015,
+            mid_z + dir_z * prop_half_span,
+        ];
+
+        for k in 0..3 {
+            self.giver_wrist_world[k] =
+                giver_rest_wrist[k] + (giver_contact[k] - giver_rest_wrist[k]) * w_g;
+            self.receiver_wrist_world[k] =
+                recv_rest_wrist[k] + (recv_contact[k] - recv_rest_wrist[k]) * w_r;
+        }
+
+        // Prop rigidly tracks authoritative holder wrist (or exact midpoint during Transfer dwell).
+        self.prop_world_pos = match self.phase {
+            HandoffPhase::Transfer => [mid_x, handoff_y + 0.008, mid_z],
+            _ => match self.custody {
+                CustodyHolder::Giver => self.giver_wrist_world,
+                CustodyHolder::Receiver => self.receiver_wrist_world,
+            },
+        };
+
+        let root_dx = self.receiver_root[0] - self.giver_root[0];
+        let root_dz = self.receiver_root[2] - self.giver_root[2];
+        let root_dist = (root_dx * root_dx + root_dz * root_dz).sqrt();
+        self.torso_clearance_m = root_dist - (2.0 * HANDOFF_TORSO_RADIUS_M);
+
+        let wdx = self.receiver_wrist_world[0] - self.giver_wrist_world[0];
+        let wdy = self.receiver_wrist_world[1] - self.giver_wrist_world[1];
+        let wdz = self.receiver_wrist_world[2] - self.giver_wrist_world[2];
+        let wrist_dist = (wdx * wdx + wdy * wdy + wdz * wdz).sqrt();
+        self.wrist_clearance_m = wrist_dist - (2.0 * HANDOFF_HAND_RADIUS_M);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2084,5 +2433,73 @@ mod tests {
             briefcase_pause_seen,
             "Marcus / castle holiday guest must retain Briefcase during brief IdleRelaxed pauses"
         );
+    }
+
+    #[test]
+    fn v50_two_actor_handoff_preserves_zero_clip_and_conservation_exact_custody() {
+        let mut handoff = TwoActorHandoffState::new(
+            101,
+            202,
+            ActorHeldProp::WovenMarketTote,
+            3,
+            [0.0, 0.0, 0.0],
+            [2.1, 0.0, 0.3],
+        );
+        let mut giver_stock = 5u32;
+        let mut receiver_stock = 1u32;
+        let initial_total = giver_stock + receiver_stock;
+
+        let mut phases_seen = Vec::new();
+        phases_seen.push(handoff.phase);
+        assert!(handoff.conservation_holds());
+        assert!(handoff.zero_clip_holds());
+        assert_eq!(handoff.custody, CustodyHolder::Giver);
+
+        let mut stock_commits = 0usize;
+        for _ in 0..240 {
+            let phase = handoff.step(1.0 / 60.0);
+            if phases_seen.last().copied() != Some(phase) {
+                phases_seen.push(phase);
+            }
+            assert!(
+                handoff.conservation_holds(),
+                "conservation violated in phase {phase:?}: g={} r={} qty={}",
+                handoff.giver_units,
+                handoff.receiver_units,
+                handoff.quantity
+            );
+            assert!(
+                handoff.zero_clip_holds(),
+                "clipping detected in phase {phase:?}: torso={:.3}m wrist={:.3}m",
+                handoff.torso_clearance_m,
+                handoff.wrist_clearance_m
+            );
+            if handoff.sync_external_inventory(&mut giver_stock, &mut receiver_stock) {
+                stock_commits += 1;
+            }
+            assert_eq!(
+                giver_stock + receiver_stock,
+                initial_total,
+                "external inventory conservation violated"
+            );
+        }
+
+        assert!(handoff.is_complete());
+        assert_eq!(
+            phases_seen,
+            vec![
+                HandoffPhase::Approach,
+                HandoffPhase::ReachOut,
+                HandoffPhase::Transfer,
+                HandoffPhase::Retract,
+                HandoffPhase::Complete,
+            ]
+        );
+        assert_eq!(stock_commits, 1);
+        assert_eq!(handoff.custody, CustodyHolder::Receiver);
+        assert_eq!(handoff.giver_units, 0);
+        assert_eq!(handoff.receiver_units, 3);
+        assert_eq!(giver_stock, 2);
+        assert_eq!(receiver_stock, 4);
     }
 }

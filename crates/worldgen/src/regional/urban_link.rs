@@ -190,11 +190,68 @@ impl UrbanAtlas {
                 density: UrbanDensityFitStats::default(),
                 reasons: [0; UrbanRejection::ALL.len()],
             };
-            for anchor in anchors.into_iter().take(limit) {
-                stats.examined_settlements += 1;
-                if let Some(site) = atlas.fit_approaches(world, anchor, &mut stats) {
-                    atlas.insert(site);
-                    stats.activated += 1;
+            let selected: Vec<Settlement> = anchors.into_iter().take(limit).collect();
+            if selected.len() > 1 {
+                use rayon::prelude::*;
+                let optimistic: Vec<(Settlement, Option<UrbanDistrict>, UrbanFitStats)> = selected
+                    .par_iter()
+                    .copied()
+                    .map(|anchor| {
+                        let mut local_stats = UrbanFitStats {
+                            tier,
+                            eligible_settlements: 0,
+                            examined_settlements: 1,
+                            candidates: 0,
+                            evaluated: 0,
+                            ground_fitted: 0,
+                            fitted: 0,
+                            activated: 0,
+                            density: UrbanDensityFitStats::default(),
+                            reasons: [0; UrbanRejection::ALL.len()],
+                        };
+                        let site = atlas.fit_approaches(world, anchor, &mut local_stats);
+                        (anchor, site, local_stats)
+                    })
+                    .collect();
+                let mut accepted_boxes: Vec<(Point, Point)> = Vec::new();
+                for (anchor, cand, local_stats) in optimistic {
+                    let near_accepted = accepted_boxes.iter().any(|&(min, max)| {
+                        let reach = anchor.radius + MAX_FRINGE + 300;
+                        anchor.center.x - reach < max.x
+                            && anchor.center.x + reach > min.x
+                            && anchor.center.y - reach < max.y
+                            && anchor.center.y + reach > min.y
+                    });
+                    if !near_accepted {
+                        stats.examined_settlements += local_stats.examined_settlements;
+                        stats.candidates += local_stats.candidates;
+                        stats.evaluated += local_stats.evaluated;
+                        stats.ground_fitted += local_stats.ground_fitted;
+                        stats.fitted += local_stats.fitted;
+                        for (dst, src) in stats.reasons.iter_mut().zip(local_stats.reasons) {
+                            *dst += src;
+                        }
+                        if let Some(site) = cand {
+                            accepted_boxes.push((site.min, site.max));
+                            atlas.insert(site);
+                            stats.activated += 1;
+                        }
+                    } else {
+                        stats.examined_settlements += 1;
+                        if let Some(site) = atlas.fit_approaches(world, anchor, &mut stats) {
+                            accepted_boxes.push((site.min, site.max));
+                            atlas.insert(site);
+                            stats.activated += 1;
+                        }
+                    }
+                }
+            } else {
+                for anchor in selected {
+                    stats.examined_settlements += 1;
+                    if let Some(site) = atlas.fit_approaches(world, anchor, &mut stats) {
+                        atlas.insert(site);
+                        stats.activated += 1;
+                    }
                 }
             }
             atlas.stats.push(stats);

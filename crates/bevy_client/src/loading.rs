@@ -37,7 +37,7 @@ impl PendingWorldBuild {
     where
         F: FnOnce() -> Result<Expedition, String> + Send + 'static,
     {
-        let pool = AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let pool = AsyncComputeTaskPool::get_or_init(crate::streaming::fallback_async_pool);
         let task = pool.spawn(async move { builder() });
         Self { task: Some(task) }
     }

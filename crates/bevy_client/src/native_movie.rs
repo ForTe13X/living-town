@@ -1086,7 +1086,8 @@ fn cue_to_sound_event_record(c: &SpatialCue) -> SoundEventRecord {
         | Cue::AmbientWind
         | Cue::AmbientDawnBirds
         | Cue::AmbientNightCrickets
-        | Cue::AmbientRain { .. } => (
+        | Cue::AmbientRain { .. }
+        | Cue::AdaptiveMusicBed { .. } => (
             SoundEventKind::AmbientBed,
             FootwearGaitClass::FlatDress,
             AcousticSurfaceKind::OakParquet,
@@ -1133,6 +1134,7 @@ fn is_ambient_bed_cue(cue: Cue) -> bool {
             | Cue::AmbientRain { .. }
             | Cue::AmbientDawnBirds
             | Cue::AmbientNightCrickets
+            | Cue::AdaptiveMusicBed { .. }
     )
 }
 

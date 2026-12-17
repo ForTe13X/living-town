@@ -167,7 +167,7 @@ impl CityBlockStreamingState {
         }
     }
 
-    /// Toggle a live 38-day `98%` Maritime Container Port blockade shock (`F5` / `--port-shock`),
+    /// Toggle a live 38-day `98%` Maritime Container Port blockade shock (backquote in the F1 inspector or `--port-shock`),
     /// propagating real mass-conserving supply depletion straight to the Konbini's `120`-slot
     /// Virtual Atlas bitmask while keeping domestic bakery/orchard inventory stocked!
     pub fn set_port_shock(&mut self, active: bool) {
@@ -259,11 +259,20 @@ fn apply_port_shock_launch(
 fn handle_port_shock_toggle(
     keys: Option<Res<ButtonInput<KeyCode>>>,
     mut state: ResMut<CityBlockStreamingState>,
+    inspector: Option<Res<crate::trajectory_hud::TrajectoryHudState>>,
+    map: Option<Res<crate::region_map_ui::RegionMapState>>,
+    expedition: Option<Res<crate::Expedition>>,
 ) {
+    if !inspector.is_some_and(|s| s.visible)
+        || crate::region_map_ui::is_open(map.as_deref())
+        || expedition.is_some_and(|exp| exp.desk_draft.is_some())
+    {
+        return;
+    }
     let Some(keys) = keys else {
         return;
     };
-    if keys.just_pressed(KeyCode::F5) {
+    if crate::shortcut(&keys) == Some(crate::Shortcut::PortScenario) {
         let next = !state.port_shock_active;
         state.set_port_shock(next);
     }

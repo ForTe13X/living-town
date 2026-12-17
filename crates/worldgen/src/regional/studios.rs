@@ -405,11 +405,19 @@ fn surface(world: &RegionalWorld, p: Point, owner: u32) -> Surface {
             height: 0,
         };
     };
+    if !sample.settlement.is_some_and(|s| s.id == owner) || sample.water {
+        return Surface {
+            terrain: Terrain::Water,
+            buildable: false,
+            clear: false,
+            height: sample.elevation_m,
+        };
+    }
     // Read the underlying regional and district layers directly. Looking up the final
     // tile here would recursively request the neighborhood currently being fitted.
     let tile = world.compose(p, sample, None);
-    let clear = sample.settlement.is_some_and(|s| s.id == owner)
-        && !sample.water
+    let clear = tile.walkable()
+        && tile.feature.is_none()
         && world.site_tile(p, sample.elevation_m).is_none()
         && world
             .farmsteads
@@ -417,9 +425,7 @@ fn surface(world: &RegionalWorld, p: Point, owner: u32) -> Surface {
             .is_none_or(|a| a.tile(p).is_none())
         && world.urban_donor_at(p).is_none()
         && world.tract_donor_at(p).is_none()
-        && world.fringe_donor_at(p).is_none()
-        && tile.walkable()
-        && tile.feature.is_none();
+        && world.fringe_donor_at(p).is_none();
     Surface {
         terrain: tile.terrain,
         buildable: clear
@@ -505,46 +511,74 @@ pub(super) fn fit_block(
     neighborhood: Point,
     units: u8,
 ) -> Option<StudioBuilding> {
-    let mut reserved: BTreeSet<_> = pair.into_iter().flat_map(|p| p.street_route()).collect();
+    let width = (block.rect.max.x - block.rect.min.x + 1) as usize;
+    let height = (block.rect.max.y - block.rect.min.y + 1) as usize;
+    let idx =
+        |p: Point| (p.x - block.rect.min.x) as usize + width * (p.y - block.rect.min.y) as usize;
+    let mut reserved_mask = vec![0u8; width * height];
+    let mut mark_reserved = |p: Point| {
+        if inside(block.rect.min, block.rect.max, p) {
+            reserved_mask[idx(p)] = 1;
+        }
+    };
+    if let Some(p) = pair {
+        for pt in p.street_route() {
+            mark_reserved(pt);
+        }
+    }
     let lots: Vec<_> = world
         .lots_in(district, block, anchor, block.rect.min, block.rect.max)
         .collect();
     // Retain each existing lot, primary approach and any independently entered shop flat.
     for &lot in &lots {
-        reserved.extend(lot.footprint_tiles());
+        for pt in lot.footprint_tiles() {
+            mark_reserved(pt);
+        }
         for d in 1..=24 {
             let p = lot.outward_from_door(d);
             if district.ground(block, p) != Ground::Yard {
                 break;
             }
-            reserved.insert(p);
+            mark_reserved(p);
         }
         if let Some(shop) = world
             .accessible_shop(lot, anchor)
             .or_else(|| world.shop_front_crossing(lot, anchor))
         {
-            reserved.extend(shop.resident_approach);
+            for pt in shop.resident_approach {
+                mark_reserved(pt);
+            }
         }
     }
-    let width = (block.rect.max.x - block.rect.min.x + 1) as usize;
-    let height = (block.rect.max.y - block.rect.min.y + 1) as usize;
-    // Prefix counts make a whole 896 m虏 occupancy test four indexed reads.
+    // Prefix counts make a whole 896 m² occupancy test four indexed reads.
     let mut counts = vec![0i32; width * height];
-    let idx =
-        |p: Point| (p.x - block.rect.min.x) as usize + width * (p.y - block.rect.min.y) as usize;
     for y in block.rect.min.y..block.rect.max.y {
+        let row = (y - block.rect.min.y) as usize * width;
         for x in block.rect.min.x..block.rect.max.x {
-            let p = Point::new(x, y);
-            let k = idx(p);
+            let k = (x - block.rect.min.x) as usize + row;
             counts[k + width + 1] =
-                i32::from(reserved.contains(&p)) + counts[k + width] + counts[k + 1] - counts[k];
+                i32::from(reserved_mask[k]) + counts[k + width] + counts[k + 1] - counts[k];
         }
     }
-    let mut surfaces = FxHashMap::default();
-    let mut get = |p| {
-        *surfaces
-            .entry(p)
-            .or_insert_with(|| surface(world, p, anchor.id))
+    let s_min_x = block.rect.min.x - 2;
+    let s_min_y = block.rect.min.y - 2;
+    let s_w = (block.rect.max.x - block.rect.min.x + 5) as usize;
+    let s_h = (block.rect.max.y - block.rect.min.y + 5) as usize;
+    let mut surface_grid = vec![None::<Surface>; s_w * s_h];
+    let mut get = |p: Point| -> Surface {
+        let gx = p.x - s_min_x;
+        let gy = p.y - s_min_y;
+        if gx >= 0 && (gx as usize) < s_w && gy >= 0 && (gy as usize) < s_h {
+            let gi = gx as usize + s_w * gy as usize;
+            if let Some(s) = surface_grid[gi] {
+                return s;
+            }
+            let s = surface(world, p, anchor.id);
+            surface_grid[gi] = Some(s);
+            s
+        } else {
+            surface(world, p, anchor.id)
+        }
     };
     for e in entrances(block, district, units) {
         let (min, max) = e.site.bounds();
@@ -586,6 +620,21 @@ pub(super) fn fit_block(
         }
         let grade = get(e.site.entrance).height;
         if grade.abs_diff(elevation) > 1 {
+            continue;
+        }
+        // 4-corner fast probe before full 896 m² interior scan (100% bit-exact).
+        let corners_ok = [
+            min,
+            Point::new(max.x - 1, min.y),
+            Point::new(min.x, max.y - 1),
+            Point::new(max.x - 1, max.y - 1),
+        ]
+        .into_iter()
+        .all(|pt| {
+            let s = get(pt);
+            s.buildable && s.height == grade
+        });
+        if !corners_ok {
             continue;
         }
         if points(min, max).all(|p| {

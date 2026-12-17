@@ -132,6 +132,9 @@ impl Fit<'_> {
         let cooler = (program.kind == MarketReceivingKind::Extended).then_some(frontage + 3);
         let cooler_door = cooler.map(|column| at(column, bay));
         let grade = self.grade(dock_door)?;
+        if !(0..frontage).all(|x| self.original_pavement(at(x, bay), grade)) {
+            return None;
+        }
         let mut cells = BTreeMap::new();
         for x in frontage..=rear {
             for y in low..=high {
@@ -185,9 +188,6 @@ impl Fit<'_> {
             None
         };
 
-        if !(0..frontage).all(|x| self.original_pavement(at(x, bay), grade)) {
-            return None;
-        }
         let route: Vec<_> = (bay - 6..=bay + 6).map(|y| at(-2, y)).collect();
         let vehicle_bay = at(-2, bay);
         if !self.street_fits(bay, grade) {

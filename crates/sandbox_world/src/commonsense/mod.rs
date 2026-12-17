@@ -574,6 +574,98 @@ impl Sandbox {
         }
     }
 
+    /// Build one live scene for a menu. Reuse the hard rules for the space,
+    /// weather, media and clothing. The player remains on their own square.
+    pub(crate) fn conversation_scene(
+        &self,
+        partner: StoreyPosition,
+        age: u8,
+        household: bool,
+        friend: bool,
+    ) -> EvalInput<'static> {
+        let here = StoreyPosition {
+            point: self.player(),
+            level: self.player_level(),
+        };
+        let (space, _, occupied) = derive_space_at(self, here, false, &[partner]);
+        let routine = self.agent_routine(AgentId(0));
+        let media = routine.map_or(MediaChannel::None, |r| r.media.channel);
+        let outfit = routine.map_or(ClothingState::Everyday, |r| r.clothing);
+        let diagram = default_diagram();
+        let mut carried = media_base_traits(media).0;
+        for stack in self.inventory() {
+            if stack.quantity > 0 {
+                carried |= diagram.item_traits(stack.item).0;
+            }
+        }
+        let weather = self.weather_at(here.point);
+        let conditions = self.player_conditions();
+        EvalInput {
+            action_is_stationary: true,
+            space,
+            space_occupied_by_other: occupied,
+            garment: diagram.garment_traits(outfit),
+            object_or_media: ObjectTraits(carried),
+            actor_carrying_visible_bag: carried & ObjectTraits::CARRY_BAG != 0,
+            actor_has_media: media != MediaChannel::None,
+            temp_c_tenths: weather.ambient_temp_c_tenths,
+            minute_of_day: self.world_clock().minute_of_day % 1440,
+            weather_precipitating: weather.precipitation_state != PrecipitationState::None
+                || matches!(weather.kind, WeatherKind::Rain | WeatherKind::Storm),
+            actor_wet: conditions.has(ConditionFlags::WET),
+            emergency_active: conditions.any_medical(),
+            actor_is_youth: age < 18,
+            actor_is_retiree: age >= 65,
+            has_household_bond: household,
+            has_friend_present: friend,
+            venue_open_now: self.active_building_kind() == Some(BuildingKind::Shop),
+            ..Default::default()
+        }
+    }
+
+    /// The receiver eats the offered bread where they stand. Do not
+    /// attribute the player's bag or its other contents to the receiver.
+    pub(crate) fn offered_meal_scene(
+        &self,
+        receiver: AgentId,
+        partner: StoreyPosition,
+        working: bool,
+        seated: bool,
+        age: u8,
+    ) -> EvalInput<'static> {
+        let here = StoreyPosition {
+            point: self.player(),
+            level: self.player_level(),
+        };
+        let (space, _, occupied) = derive_space_at(self, partner, false, &[here]);
+        let weather = self.weather_at(partner.point);
+        let conditions = self.agent_conditions(receiver);
+        let outfit = self
+            .agent_routine(receiver)
+            .map_or(ClothingState::Everyday, |r| r.clothing);
+        EvalInput {
+            action: "EatMeal",
+            action_class: ActionClass::ConsumeMeal,
+            action_is_stationary: true,
+            space,
+            space_occupied_by_other: occupied,
+            garment: default_diagram().garment_traits(outfit),
+            object_or_media: default_diagram().item_traits(crate::stock::ItemKind::Bread),
+            temp_c_tenths: weather.ambient_temp_c_tenths,
+            minute_of_day: self.world_clock().minute_of_day % 1440,
+            weather_precipitating: weather.precipitation_state != PrecipitationState::None
+                || matches!(weather.kind, WeatherKind::Rain | WeatherKind::Storm),
+            actor_wet: conditions.has(ConditionFlags::WET),
+            emergency_active: conditions.any_medical(),
+            actor_on_shift: working,
+            actor_seated: seated,
+            actor_is_youth: age < 18,
+            actor_is_retiree: age >= 65,
+            venue_open_now: self.active_building_kind() == Some(BuildingKind::Shop),
+            ..Default::default()
+        }
+    }
+
     /// Construct a candidate `EvalInput` for the player (`AgentId(0)`) before committing a step.
     pub fn build_player_eval_input(
         &self,

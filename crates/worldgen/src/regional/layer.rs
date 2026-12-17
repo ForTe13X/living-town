@@ -313,29 +313,155 @@ impl LayerRegistry {
     }
 
     pub fn tile_at(&self, world: &RegionalWorld, point: Point, elevation_m: u16) -> Option<Tile> {
-        for layer in &self.layers {
-            if let Some(tile) = layer.tile_at(world, point, elevation_m) {
-                return Some(tile);
-            }
+        macro_rules! try_tile {
+            ($($layer:ident),* $(,)?) => {
+                $(
+                    if let Some(tile) = $layer.tile_at(world, point, elevation_m) {
+                        return Some(tile);
+                    }
+                )*
+            };
         }
+        try_tile!(
+            PreservesMarketLayer,
+            AirportLinkLayer,
+            AirportLayer,
+            SubwayLayer,
+            SubwayTransferLayer,
+            AirportCoachLayer,
+            BusLayer,
+            CivicCrossingMarkerLayer,
+            PostalLayer,
+            LivestockFarmLayer,
+            FeedMillLayer,
+            OilseedPressLayer,
+            ConstructionLayer,
+            GrainElevatorLayer,
+            WorksDistrictLayer,
+            ParkingLayer,
+            HighStreetLayer,
+            HallHotelLayer,
+            HotelLayer,
+            MotelLayer,
+            MedicalCampusLayer,
+            MarketReceivingLayer,
+            PublicCourtsLayer,
+            IndustryLayer,
+            CivicLayer,
+            FringeLayer,
+            EstateLayer,
+            TractLayer,
+            UrbanLayer,
+            VenuesV2Layer,
+            NtsMicroLayer,
+            UrbanThirdPlacesLayer,
+            ModularVariantsLayer,
+            SurfaceRailLayer,
+            RuralParcelsLayer,
+            UtilitiesLayer,
+        );
         None
     }
 
     pub fn building_at(&self, world: &RegionalWorld, point: Point) -> Option<Point> {
-        for layer in &self.layers {
-            if let Some(id) = layer.building_at(world, point) {
-                return Some(id);
-            }
+        macro_rules! try_bldg {
+            ($($layer:ident),* $(,)?) => {
+                $(
+                    if let Some(id) = $layer.building_at(world, point) {
+                        return Some(id);
+                    }
+                )*
+            };
         }
+        try_bldg!(
+            PreservesMarketLayer,
+            AirportLinkLayer,
+            AirportLayer,
+            SubwayLayer,
+            SubwayTransferLayer,
+            AirportCoachLayer,
+            BusLayer,
+            CivicCrossingMarkerLayer,
+            PostalLayer,
+            LivestockFarmLayer,
+            FeedMillLayer,
+            OilseedPressLayer,
+            ConstructionLayer,
+            GrainElevatorLayer,
+            WorksDistrictLayer,
+            ParkingLayer,
+            HighStreetLayer,
+            HallHotelLayer,
+            HotelLayer,
+            MotelLayer,
+            MedicalCampusLayer,
+            MarketReceivingLayer,
+            PublicCourtsLayer,
+            IndustryLayer,
+            CivicLayer,
+            FringeLayer,
+            EstateLayer,
+            TractLayer,
+            UrbanLayer,
+            VenuesV2Layer,
+            NtsMicroLayer,
+            UrbanThirdPlacesLayer,
+            ModularVariantsLayer,
+            SurfaceRailLayer,
+            RuralParcelsLayer,
+            UtilitiesLayer,
+        );
         None
     }
 
     pub fn blocks_ground(&self, world: &RegionalWorld, point: Point) -> bool {
-        for layer in &self.layers {
-            if layer.blocks_ground(world, point) {
-                return true;
-            }
+        macro_rules! try_block {
+            ($($layer:ident),* $(,)?) => {
+                $(
+                    if $layer.blocks_ground(world, point) {
+                        return true;
+                    }
+                )*
+            };
         }
+        try_block!(
+            PreservesMarketLayer,
+            AirportLinkLayer,
+            AirportLayer,
+            SubwayLayer,
+            SubwayTransferLayer,
+            AirportCoachLayer,
+            BusLayer,
+            CivicCrossingMarkerLayer,
+            PostalLayer,
+            LivestockFarmLayer,
+            FeedMillLayer,
+            OilseedPressLayer,
+            ConstructionLayer,
+            GrainElevatorLayer,
+            WorksDistrictLayer,
+            ParkingLayer,
+            HighStreetLayer,
+            HallHotelLayer,
+            HotelLayer,
+            MotelLayer,
+            MedicalCampusLayer,
+            MarketReceivingLayer,
+            PublicCourtsLayer,
+            IndustryLayer,
+            CivicLayer,
+            FringeLayer,
+            EstateLayer,
+            TractLayer,
+            UrbanLayer,
+            VenuesV2Layer,
+            NtsMicroLayer,
+            UrbanThirdPlacesLayer,
+            ModularVariantsLayer,
+            SurfaceRailLayer,
+            RuralParcelsLayer,
+            UtilitiesLayer,
+        );
         false
     }
 
