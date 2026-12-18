@@ -19,7 +19,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/charts/kpi-strip-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/charts/kpi-strip-light.svg">
-    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town KPI overview strip: Master Critic verification, 144,000 km2 single-seed region, 1,248 SKUs in 1 GPU draw call, under 60 ms cohort throughput (updated to 140/140 PASS in v52)" width="100%" />
+    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town v52 KPI strip: 140/140 Master Critic (96.21/100, R70 90.7% Net), 59.5 FPS RTX 4090 crowd-4000, 1,248 SKUs across 404 1-draw interiors, 8.89 s cold v300 and 603/603 full-PBR (-161 MiB VRAM)" width="100%" />
   </picture>
 </p>
 
@@ -44,7 +44,7 @@
 
 ## Showcase
 
-Direct Vulkan and DX12 captures from the playable Rust/Bevy client (`0 / 512` stutter, `0` blank frames, `14/14` cross-vendor `u32` PCG shaders, `603/603` full-PBR GLBs, `48 kHz` stereo `acoustics_3d` + `8`-venue doorway DSP + `-8.50 dB` cocktail-party voice ducking + `1.11×` Doppler vehicle pass-by with `0` clipping, **`140 / 140 PASS`** Master Critic). Archived `1440×900` 4-act HD featurettes live on [**Release `showcase-2026-12-14-v46`**](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-14-v46).
+Direct Vulkan and DX12 captures from the playable Rust/Bevy client (`0 / 512` stutter, `0` blank frames, `14/14` cross-vendor `u32` PCG shaders, `603/603` full-PBR GLBs, `48 kHz` stereo `acoustics_3d` + `8`-venue doorway DSP + `-8.50 dB` cocktail-party voice ducking + `1.11×` Doppler vehicle pass-by with `0` clipping, **`140 / 140 PASS`** Master Critic). Full `1440×900` HD featurettes, `v52` dual-GPU CI captures &amp; proof sheet live on [**Release `showcase-2026-12-18-v52`**](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-18-v52).
 
 <table>
   <tr>
@@ -120,7 +120,7 @@ To prevent metric inflation, `v52` tracks an explicit **Report 70 Honest Complet
 | `T5` | Spatial Audio & Acoustic Soundscape | `10%` | `99.0%` | `-5.0%` | **`94.0%`** | `NEAR_COMPLETE` | HRTF elevation pinna notch filtering & multi-room coupled-aperture late-reverb diffraction |
 | `T6` | Streaming, Performance & `SLSAVE01` | `10%` | `99.0%` | `-8.0%` | **`91.0%`** | `NEAR_COMPLETE` | Multi-hour continuous interactive desktop session soak & OS driver-update automatic binary PSO blob invalidation telemetry |
 | `T7` | ArchViz Dev Tooling & Automated Critics | `8%` | `99.0%` | `-6.0%` | **`93.0%`** | `NEAR_COMPLETE` | Windowed OS hardware-cursor DPI scaling visual regression fuzzing across ultrawide/HiDPI aspect ratios |
-| `T8` | Governance, R&D Hygiene & Shipping | `7%` | `97.5%` | `-16.5%` | **`81.0%`** | `STRONG` | `20` immutable legacy report prefixes (disambiguated in `Q-018` `INDEX.md`); next authorized `v52` public release sync |
+| `T8` | Governance, R&D Hygiene & Shipping | `7%` | `97.5%` | `-16.5%` | **`81.0%`** | `STRONG` | `20` immutable legacy report prefixes (disambiguated in `Q-018` `INDEX.md`); periodic R&D archive maintenance |
 
 ---
 
@@ -185,18 +185,19 @@ cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 
 ## Archive
 
 <details>
-<summary><strong><code>v51</code> 12-Panel Proof Sheet &amp; Full HD Video Releases (<code>v51</code> → <code>v7b</code>)</strong></summary>
+<summary><strong><code>v52</code> 12-Panel Proof Sheet &amp; Full HD Video Releases (<code>v52</code> → <code>v7b</code>)</strong></summary>
 
 <br />
 
-![Living Town v51 12-panel proof sheet: Sculpted CC0 v3.2 0.247 m CivicPlaza grounding, HM08 closed-boot footwear, RTX 4090 Crowd-4000 at 55.8 FPS, F12 Housing/Career/Quests-Freight/FACS-Dialogue console, Q-011 multi-room rural cutaways, and Regional Atlas v300](docs/media/showcase-v51-sheet.jpg)
+![Living Town v52 12-panel proof sheet: Q-013 1-draw 1,248-SKU retail, residential and civic cutaways, F12 Co-Op Guilds and Municipal Elections, 4-season crop stages, +3.20 m timber barn hayloft cutaway, 5-actor GroupSocialCircle ArchViz and ISO, and RTX 4090 Crowd-4000 at 59.5 FPS](docs/media/showcase-v52-sheet.jpg)
 
-- **Latest Public Video Release (`v48–v51`, `1440×900`, [`showcase-2026-12-18-v51`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-18-v51)):**
-  [`v48` ZeroClip, Gameplay &amp; `48 kHz` Spatial Stereo 4-Act `86s`](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-18-v51/living-town-v48-gameplay-zeroclip-4act-stereo.mp4) ·
-  [`v51` Dual-GPU CI Capture — RTX 4090 Vulkan](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-18-v51/living-town-v51-dual-gpu-ci-rtx4090-vk.mp4) ·
-  [`v51` Dual-GPU CI Capture — Radeon 8060S DX12](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-18-v51/living-town-v51-dual-gpu-ci-8060s-dx12.mp4) ·
-  [`v51` 12-Panel High-Res Proof Sheet](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-18-v51/showcase-v51-sheet.jpg)
+- **Latest Public Release (`v52`, `1440×900`, [`showcase-2026-12-18-v52`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-18-v52)):**
+  [`v52` Dual-GPU CI Capture — RTX 4090 Vulkan](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-18-v52/living-town-v52-dual-gpu-ci-rtx4090-vk.mp4) ·
+  [`v52` Dual-GPU CI Capture — Radeon 8060S DX12](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-18-v52/living-town-v52-dual-gpu-ci-8060s-dx12.mp4) ·
+  [`v52` 12-Panel High-Res Proof Sheet](https://github.com/ForTe13X/living-town/releases/download/showcase-2026-12-18-v52/showcase-v52-sheet.jpg) ·
+  `v52_critic_140.json` · `v52_completion_metrics.json` · `SHA256SUMS.txt`
 - **Archived Releases:**
+  [`showcase-2026-12-18-v51`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-18-v51) (`v48` `86s` stereo 4-act + `v51`) ·
   [`showcase-2026-12-14-v46`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-14-v46) (`v43–v46`) ·
   [`showcase-2026-12-13-v37`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-13-v37) (`v33–v37`) ·
   [`showcase-2026-12-13`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-13) (`v28–v30`) ·
