@@ -460,6 +460,9 @@ pub struct OuterRuralInteriorPlan {
     pub fixtures: Vec<RotatedFixtureAnchor>,
     /// Populated on all `24` `TimberBarn` interiors: walkable `+3.20 m` hayloft mezzanine & ladder.
     pub hayloft_mezzanine: Option<BarnHayloftMezzaninePlan>,
+    /// Populated on every `FarmlandHomestead` & `RuralGeneralStore` (`v53`): `-2.60 m` stone-vaulted
+    /// root cellar with bidirectional bulkhead stair & cold-storage sockets.
+    pub root_cellar: Option<super::cellar_winter_arch_v53::RootCellarPlan>,
 }
 
 impl OuterRuralInteriorPlan {
@@ -715,6 +718,13 @@ pub struct Q011RuralTownSummary {
     pub hayloft_sat_overlaps: usize,
     pub all_hayloft_ladders_traversable: bool,
     pub crop_plot_count: usize,
+    /// `v53`: `-2.60 m` stone-vaulted root cellars (`48` = `24` homesteads + `24` general stores).
+    pub root_cellar_count: usize,
+    /// `v53`: cold-storage aging-barrel & preserve-jar sockets across all root cellars (`96`).
+    pub root_cellar_storage_socket_count: usize,
+    pub max_root_cellar_socket_error_mm: f32,
+    pub root_cellar_sat_overlaps: usize,
+    pub all_root_cellars_traversable: bool,
 }
 
 /// Lazy-evaluated `Q-011` outer rural village & farmland interior atlas across `24` default towns.
@@ -1633,6 +1643,13 @@ fn build_outer_rural_interior_plan(
     } else {
         None
     };
+    let root_cellar = super::cellar_winter_arch_v53::build_root_cellar_plan(
+        building_id,
+        settlement_id,
+        archetype,
+        &frame,
+        elevation_m,
+    );
 
     OuterRuralInteriorPlan {
         id: building_id,
@@ -1652,6 +1669,7 @@ fn build_outer_rural_interior_plan(
         cells,
         fixtures,
         hayloft_mezzanine,
+        root_cellar,
     }
 }
 
@@ -1937,6 +1955,13 @@ fn compute_q011_summary(
         .map(|b| b.merged_ring3_draw_calls)
         .max()
         .unwrap_or(0);
+    let (
+        root_cellar_count,
+        root_cellar_storage_socket_count,
+        max_root_cellar_socket_error_mm,
+        root_cellar_sat_overlaps,
+        all_root_cellars_traversable,
+    ) = super::cellar_winter_arch_v53::audit_root_cellars(&atlas.rural_interiors);
 
     Q011RuralTownSummary {
         enabled: !atlas.rural_interiors.is_empty(),
@@ -1969,6 +1994,11 @@ fn compute_q011_summary(
         hayloft_sat_overlaps,
         all_hayloft_ladders_traversable,
         crop_plot_count: atlas.crop_plots.len(),
+        root_cellar_count,
+        root_cellar_storage_socket_count,
+        max_root_cellar_socket_error_mm,
+        root_cellar_sat_overlaps,
+        all_root_cellars_traversable,
     }
 }
 

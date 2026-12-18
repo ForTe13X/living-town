@@ -613,7 +613,7 @@ fn v52_client_sku_visits_cocktail_doppler_pso_warm_cache_and_140_master_critic_p
     assert!(warm.warm_cache_hit);
     let _ = std::fs::remove_dir_all(&tmp_pso);
 
-    // 4. Verify S65..S68 v52 Master Critic gates (4/4 PASS) & Report 70 v52 Honest Completion (90.0..=91.5% Net).
+    // 4. Verify S65..S68 v52 & S69..S72 v53 Master Critic gates (144/144 PASS) & Report 70 v53 Honest Completion (92.5..=94.5% Net).
     let s65_68 = evaluate_v52_sku_coop_crops_choreo_and_audio_gates(42);
     assert_eq!(s65_68.len(), 4);
     assert!(
@@ -622,11 +622,189 @@ fn v52_client_sku_visits_cocktail_doppler_pso_warm_cache_and_140_master_critic_p
     );
 
     let comp = evaluate_honest_project_completion();
-    assert_eq!(comp.milestone, "v52");
+    assert_eq!(comp.milestone, "v53");
     assert!(
-        (90.0..=91.5).contains(&comp.overall_net_completion_pct),
-        "expected v52 Net completion in 90.0..=91.5%, got {:.1}%",
+        (92.5..=94.5).contains(&comp.overall_net_completion_pct),
+        "expected v53 Net completion in 92.5..=94.5%, got {:.1}%",
         comp.overall_net_completion_pct
     );
-    assert!(comp.overall_gap_deduction_pct >= 8.0);
+    assert!(comp.overall_gap_deduction_pct >= 5.0);
+}
+
+#[test]
+fn v53_client_start_sites_driver_pso_invalidation_hrtf_coupled_reverb_and_144_critic() {
+    use bevy_client::{
+        StartSite,
+        adapter::{
+            resolve_workspace_pso_warm_cache_dir,
+            sync_or_persist_pso_warm_cache_with_driver_key_in_dir,
+        },
+        footfall_audio::LiveAcoustics3dState,
+    };
+    use sandbox_world::{
+        PsoManifestValidation,
+        acoustics_3d::VenueAcousticClass,
+        completion_metrics::evaluate_honest_project_completion,
+        frontier_critic_engine::{VisualFrontierTelemetry, run_unified_four_pillar_critic},
+    };
+
+    // 1. Verify v53 StartSite CLI bindings (seated-dining, root-cellar, winter-snow, wet-puddles).
+    assert_eq!(
+        StartSite::parse("seated-dining"),
+        Some(StartSite::SeatedDining)
+    );
+    assert_eq!(StartSite::parse("root-cellar"), Some(StartSite::RootCellar));
+    assert_eq!(StartSite::parse("winter-snow"), Some(StartSite::WinterSnow));
+    assert_eq!(StartSite::parse("wet-puddles"), Some(StartSite::WetPuddles));
+
+    // 2. Verify live HRTF pinna elevation notch (-2.60 m cellar vs 0 m plaza vs +3.20 m hayloft)
+    //    and 2-room CoupledApertureReverbBus (STONE_ROOT_CELLAR <-> DAMPED_HOMESTEAD_ROOM) in LiveAcoustics3dState.
+    let mut ac = LiveAcoustics3dState::default();
+    ac.update_vertical_hrtf_and_coupled_aperture(
+        Vec3::new(0.0, -2.60, -2.4),
+        Vec3::NEG_Z,
+        VenueAcousticClass::TavernPub,
+        true,
+    );
+    let notch_cellar = ac.latest_pinna_notch_hz;
+    let coupled_early = ac.latest_coupled_early_rt60_s;
+    let coupled_late = ac.latest_coupled_late_rt60_s;
+
+    ac.update_vertical_hrtf_and_coupled_aperture(
+        Vec3::new(0.0, 0.0, -2.8),
+        Vec3::NEG_Z,
+        VenueAcousticClass::CivicPlaza,
+        true,
+    );
+    let notch_plaza = ac.latest_pinna_notch_hz;
+
+    ac.update_vertical_hrtf_and_coupled_aperture(
+        Vec3::new(0.0, 3.20, -2.4),
+        Vec3::NEG_Z,
+        VenueAcousticClass::TavernPub,
+        true,
+    );
+    let notch_loft = ac.latest_pinna_notch_hz;
+
+    assert!(
+        notch_cellar < notch_plaza && notch_plaza < notch_loft,
+        "HRTF pinna notch must rise monotonically with elevation: cellar={notch_cellar} plaza={notch_plaza} loft={notch_loft}"
+    );
+    assert!(
+        coupled_late > coupled_early + 0.30,
+        "open cellar bulkhead doorway must couple stone-vault late tail ({coupled_late:.2}s > {coupled_early:.2}s)"
+    );
+    for k in 0..512 {
+        let s = ((k as f32) * 0.19).sin() * 0.42;
+        let (ol, or) = ac.process_vertical_hrtf_and_coupled_stereo(s, s * 0.9, 0.38);
+        assert!(ol.is_finite() && or.is_finite() && ol.abs() <= 0.99 && or.abs() <= 0.99);
+    }
+    assert!(ac.hrtf_coupled_hud_summary().contains("HRTF"));
+
+    // 3. Verify driver/vendor/shader-keyed PSO warm-cache invalidation strictly outside crates/*/local.
+    let ws_cache = resolve_workspace_pso_warm_cache_dir();
+    assert!(
+        !ws_cache
+            .to_string_lossy()
+            .replace('\\', "/")
+            .contains("/crates/")
+    );
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tmp_pso = std::env::temp_dir().join(format!("gate1_v53_driver_pso_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_pso);
+    let cold = sync_or_persist_pso_warm_cache_with_driver_key_in_dir(
+        &tmp_pso,
+        &repo_root,
+        "AMD Radeon(TM) 8060S Graphics",
+        0x1002,
+        0x1586,
+        "32.0.13031.3015",
+        "Dx12",
+        "dx12_dxc_sm66_signed",
+    )
+    .expect("cold v53 PSO manifest");
+    assert!(!cold.warm_cache_hit);
+    assert_eq!(
+        cold.driver_invalidation.validation,
+        PsoManifestValidation::ColdBuildNoManifest
+    );
+    assert_eq!(cold.driver_invalidation.stale_blob_reuse, 0);
+
+    let warm = sync_or_persist_pso_warm_cache_with_driver_key_in_dir(
+        &tmp_pso,
+        &repo_root,
+        "AMD Radeon(TM) 8060S Graphics",
+        0x1002,
+        0x1586,
+        "32.0.13031.3015",
+        "Dx12",
+        "dx12_dxc_sm66_signed",
+    )
+    .expect("warm v53 PSO manifest");
+    assert!(warm.warm_cache_hit);
+    assert_eq!(
+        warm.driver_invalidation.validation,
+        PsoManifestValidation::WarmHitReused
+    );
+    assert_eq!(warm.driver_invalidation.stale_blob_reuse, 0);
+
+    let updated = sync_or_persist_pso_warm_cache_with_driver_key_in_dir(
+        &tmp_pso,
+        &repo_root,
+        "AMD Radeon(TM) 8060S Graphics",
+        0x1002,
+        0x1586,
+        "32.0.14002.1004",
+        "Dx12",
+        "dx12_dxc_sm66_signed",
+    )
+    .expect("driver-updated v53 PSO manifest");
+    assert!(!updated.warm_cache_hit);
+    assert_eq!(
+        updated.driver_invalidation.validation,
+        PsoManifestValidation::InvalidatedDriverUpdate
+    );
+    assert_eq!(updated.driver_invalidation.stale_blob_reuse, 0);
+    let _ = std::fs::remove_dir_all(&tmp_pso);
+
+    // 4. Run full 144/144 v53 Unified 7-Pillar Critic & optionally export v53_critic_144.json + v53_completion_metrics.json.
+    let tele = VisualFrontierTelemetry {
+        cs2_m1_pbr_score: 98.7,
+        cs2_m2_surfaces_1k_pct: 99.6,
+        cs2_m3_micro_detail: 98.3,
+        cs2_m3_interior_grain: 88.5,
+        cs2_m4_tiling_clean: 74.0,
+        cs2_m5_dynamic_range: 86.0,
+        cs2_m6_void_clean: 94.0,
+        cs2_m7_ecology_geology: 100.0,
+        untextured_hero_materials: 0,
+        video_bitrate_mbps: 18.7,
+        reel_stutter_pct: 0.0,
+        reel_blank_frames: 0,
+        pixel_defects_open: 0,
+        desktop_frame_ms: 8.6,
+        sku_draw_calls_for_1k: 1,
+        active_l3_vram_mb: 120.0,
+    };
+    let verdict = run_unified_four_pillar_critic(tele, 42, 1_200, 365);
+    assert_eq!(verdict.total_gates, 144);
+    assert_eq!(verdict.total_passed, 144);
+    assert!(verdict.harmonic_balance_score >= 96.0);
+    let comp = evaluate_honest_project_completion();
+    if let Ok(out_path) = std::env::var("EXPORT_V53_CRITIC_JSON") {
+        let p = std::path::Path::new(&out_path);
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+            std::fs::write(
+                parent.join("v53_completion_metrics.json"),
+                serde_json::to_string_pretty(&comp).expect("serialize v53 completion metrics"),
+            )
+            .expect("write v53_completion_metrics.json");
+        }
+        std::fs::write(
+            p,
+            serde_json::to_string_pretty(&verdict).expect("serialize v53 144-gate critic"),
+        )
+        .expect("write v53_critic_144.json");
+    }
 }

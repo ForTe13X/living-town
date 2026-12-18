@@ -1145,16 +1145,60 @@ fn emit_ring2_buildings(
                     _ => color([0.65, 0.60, 0.50], 0.94 + 0.08 * ((key >> 2) & 1) as f32),
                 };
                 let roof_tint = color([0.34, 0.30, 0.28], 1.0);
-                batch.box_at(
-                    Vec3::new(cx_local, base_y + h * 0.5, cz_local),
-                    Vec3::new(sx, h, sz),
-                    wall_tint,
-                );
-                batch.box_at(
-                    Vec3::new(cx_local, base_y + h + 0.22, cz_local),
-                    Vec3::new(sx + 0.25, 0.44, sz + 0.25),
-                    roof_tint,
-                );
+                if plan.storeys >= 4 && sx >= 5.0 && sz >= 5.0 {
+                    let podium_h = (h * (2.0 / storeys)).clamp(5.2, 6.8);
+                    let shaft_h = (h - podium_h).max(2.6);
+                    let podium_tint = color(
+                        [
+                            (wall_tint[0] * 1.10).min(0.92),
+                            (wall_tint[1] * 1.08).min(0.90),
+                            (wall_tint[2] * 1.06).min(0.86),
+                        ],
+                        1.0,
+                    );
+                    batch.box_at(
+                        Vec3::new(cx_local, base_y + podium_h * 0.5, cz_local),
+                        Vec3::new(sx, podium_h, sz),
+                        podium_tint,
+                    );
+                    batch.box_at(
+                        Vec3::new(cx_local, base_y + podium_h + 0.14, cz_local),
+                        Vec3::new(sx + 0.28, 0.28, sz + 0.28),
+                        roof_tint,
+                    );
+                    let shaft_sx = (sx * 0.76).max(3.6);
+                    let shaft_sz = (sz * 0.76).max(3.6);
+                    batch.box_at(
+                        Vec3::new(cx_local, base_y + podium_h + shaft_h * 0.5, cz_local),
+                        Vec3::new(shaft_sx, shaft_h, shaft_sz),
+                        wall_tint,
+                    );
+                    batch.box_at(
+                        Vec3::new(cx_local, base_y + h + 0.22, cz_local),
+                        Vec3::new(shaft_sx + 0.28, 0.44, shaft_sz + 0.28),
+                        roof_tint,
+                    );
+                    batch.box_at(
+                        Vec3::new(cx_local, base_y + h + 0.94, cz_local),
+                        Vec3::new(
+                            (shaft_sx * 0.46).clamp(1.8, 4.4),
+                            1.05,
+                            (shaft_sz * 0.44).clamp(1.8, 3.8),
+                        ),
+                        podium_tint,
+                    );
+                } else {
+                    batch.box_at(
+                        Vec3::new(cx_local, base_y + h * 0.5, cz_local),
+                        Vec3::new(sx, h, sz),
+                        wall_tint,
+                    );
+                    batch.box_at(
+                        Vec3::new(cx_local, base_y + h + 0.22, cz_local),
+                        Vec3::new(sx + 0.25, 0.44, sz + 0.25),
+                        roof_tint,
+                    );
+                }
             }
             if region.features().non_grid_towns {
                 use worldgen::design::RoofGrammar;
@@ -1200,6 +1244,15 @@ fn emit_ring2_buildings(
                         rot,
                         rim_tint,
                     );
+                    let storeys = spec.storeys.clamp(1, 10);
+                    let sh = h / storeys as f32;
+                    let has_setback_tier = storeys >= 5;
+                    let lower_storeys = if has_setback_tier {
+                        storeys - 2
+                    } else {
+                        storeys
+                    };
+                    let lower_h = lower_storeys as f32 * sh;
                     let w_bot = mul_c(spec.wall_tint, 0.72);
                     let w_top = mul_c(spec.wall_tint, 0.98);
                     // Tuck wall shaft slightly into adjacent corners & cornice rim (`v12b`) to seal hairline AA seams.
@@ -1210,21 +1263,61 @@ fn emit_ring2_buildings(
                         (pt(hw, 0.0, hd + pad), pt(hw, 0.0, -hd - pad)),
                         (pt(-hw, 0.0, -hd - pad), pt(-hw, 0.0, hd + pad)),
                     ] {
-                        let dy = Vec3::Y * (h + 0.06);
+                        let dy = Vec3::Y * (lower_h + 0.06);
                         batch.face_colors(
                             [a, b_pt, b_pt + dy, a + dy],
                             [w_bot, w_bot, w_top, w_top],
                         );
                     }
-                    batch.oriented_box(
-                        center + Vec3::Y * 0.44,
-                        Vec3::new(sx + 0.12, 0.88, sz + 0.12),
-                        rot,
-                        mul_c(spec.wall_tint, 0.62),
-                    );
+                    // Articulated ground-floor commercial/lobby podium (`0..sh`) + projecting stone belt-course on `storeys >= 3`.
+                    if storeys >= 3 {
+                        batch.oriented_box(
+                            center + Vec3::Y * (sh * 0.5),
+                            Vec3::new(sx + 0.16, sh, sz + 0.16),
+                            rot,
+                            mul_c(spec.wall_tint, 0.56),
+                        );
+                        batch.oriented_box(
+                            center + Vec3::Y * sh,
+                            Vec3::new(sx + 0.34, 0.22, sz + 0.34),
+                            rot,
+                            spec.trim_tint,
+                        );
+                    } else {
+                        batch.oriented_box(
+                            center + Vec3::Y * 0.44,
+                            Vec3::new(sx + 0.12, 0.88, sz + 0.12),
+                            rot,
+                            mul_c(spec.wall_tint, 0.62),
+                        );
+                    }
+                    // `0.74x` setback upper tier (`lower_h..h`) for `5+`F buildings (`0` extra draw calls).
+                    let up_hw = hw * 0.74;
+                    let up_hd = hd * 0.74;
+                    let up_sx = up_hw * 2.0;
+                    let up_sz = up_hd * 2.0;
+                    if has_setback_tier {
+                        let upper_h = (h - lower_h).max(sh);
+                        batch.oriented_box(
+                            center + Vec3::Y * (lower_h + 0.10),
+                            Vec3::new(sx + 0.36, 0.24, sz + 0.36),
+                            rot,
+                            spec.trim_tint,
+                        );
+                        batch.oriented_box(
+                            center + Vec3::Y * (lower_h + 0.24),
+                            Vec3::new((sx - 0.12).max(1.0), 0.10, (sz - 0.12).max(1.0)),
+                            rot,
+                            color([0.18, 0.20, 0.23], 1.0),
+                        );
+                        batch.oriented_box(
+                            center + Vec3::Y * (lower_h + upper_h * 0.5),
+                            Vec3::new(up_sx, upper_h + 0.08, up_sz),
+                            rot,
+                            mul_c(spec.wall_tint, 0.94),
+                        );
+                    }
                     // Per-storey divided dark-slate window rhythms & horizontal stringcourse bars.
-                    let storeys = spec.storeys.clamp(1, 10);
-                    let sh = h / storeys as f32;
                     let faces = [
                         (0usize, std::f32::consts::FRAC_PI_2, hw, sz),
                         (1, -std::f32::consts::FRAC_PI_2, hw, sz),
@@ -1237,25 +1330,48 @@ fn emit_ring2_buildings(
                             continue;
                         }
                         let frot = rot * Quat::from_rotation_y(yaw);
-                        let cols = ((span - 0.9) / 2.55).floor().clamp(1.0, 8.0) as usize;
-                        let step_x = (span - 0.9) / cols as f32;
-                        let win_w = (step_x * 0.54).clamp(0.75, 1.38);
-                        let win_h = (sh * 0.46).clamp(0.92, 1.48);
-                        let fp = |lx: f32, ly: f32, lz: f32| {
-                            center + frot * Vec3::new(lx, ly, depth_off + lz)
-                        };
                         for st in 0..storeys {
+                            let on_upper = has_setback_tier && st >= lower_storeys;
+                            let tier_span = if on_upper { span * 0.74 } else { span };
+                            let tier_depth = if on_upper {
+                                depth_off * 0.74 + 0.04
+                            } else if st == 0 && storeys >= 3 {
+                                depth_off + 0.08
+                            } else {
+                                depth_off
+                            };
+                            if tier_span < 1.8 {
+                                continue;
+                            }
+                            let cols = ((tier_span - 0.9) / 2.45).floor().clamp(1.0, 8.0) as usize;
+                            let step_x = (tier_span - 0.9) / cols as f32;
+                            let win_w = if st == 0 && storeys >= 3 {
+                                (step_x * 0.70).clamp(0.95, 1.72)
+                            } else {
+                                (step_x * 0.56).clamp(0.75, 1.42)
+                            };
+                            let win_h = if st == 0 && storeys >= 3 {
+                                (sh * 0.62).clamp(1.20, 1.90)
+                            } else {
+                                (sh * 0.48).clamp(0.94, 1.52)
+                            };
+                            let fp = |lx: f32, ly: f32, lz: f32| {
+                                center + frot * Vec3::new(lx, ly, tier_depth + lz)
+                            };
                             let wy = st as f32 * sh + sh * 0.54;
-                            if st > 0 && st.is_multiple_of(2) {
+                            if st > 1
+                                && (storeys >= 3 || st.is_multiple_of(2))
+                                && st != lower_storeys
+                            {
                                 batch.oriented_box(
                                     fp(0.0, st as f32 * sh + 0.04, 0.07),
-                                    Vec3::new(span + 0.14, 0.14, 0.14),
+                                    Vec3::new(tier_span + 0.14, 0.13, 0.14),
                                     frot,
                                     band_trim,
                                 );
                             }
                             for c in 0..cols {
-                                let lx = -(span - 0.9) * 0.5 + (c as f32 + 0.5) * step_x;
+                                let lx = -(tier_span - 0.9) * 0.5 + (c as f32 + 0.5) * step_x;
                                 let wi = ((b.style_hash as usize)
                                     .wrapping_add(side * 11)
                                     .wrapping_add(st as usize * 19)
@@ -1277,13 +1393,23 @@ fn emit_ring2_buildings(
                             }
                         }
                     }
-                    // Projecting cornice rim + simplified roof grammar matching Ring-1 silhouettes.
+                    // Projecting cornice rim + dark slate roof slab + penthouse matching Ring-1 silhouettes.
+                    let top_sx = if has_setback_tier { up_sx } else { sx };
+                    let top_sz = if has_setback_tier { up_sz } else { sz };
                     batch.oriented_box(
-                        center + Vec3::Y * (h + 0.16),
-                        Vec3::new(sx + 0.30, 0.34, sz + 0.30),
+                        center + Vec3::Y * (h + 0.14),
+                        Vec3::new(top_sx + 0.36, 0.26, top_sz + 0.36),
                         rot,
                         spec.trim_tint,
                     );
+                    if storeys >= 3 {
+                        batch.oriented_box(
+                            center + Vec3::Y * (h + 0.29),
+                            Vec3::new((top_sx - 0.10).max(0.8), 0.10, (top_sz - 0.10).max(0.8)),
+                            rot,
+                            color([0.17, 0.19, 0.22], 1.0),
+                        );
+                    }
                     let ch = spec.crown_h.max(0.45);
                     match spec.roof_grammar {
                         RoofGrammar::Gable | RoofGrammar::StandingSeamGable => {

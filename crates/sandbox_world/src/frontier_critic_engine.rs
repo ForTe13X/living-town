@@ -4256,6 +4256,386 @@ fn evaluate_v52_sku_coop_crops_choreo_and_audio_gates_with_world(
     ]
 }
 
+/// Evaluate `v53` Priority `2 -> 1 -> 3` convergence gates (`S69`–`S72`, total Master Critic gates `144`):
+/// - `S69`: Continuous OGC cloth-to-held-prop contact (`>= +4.0 mm`, `0` body push-through, `<= 0.10 ms`)
+///   + seated `4`-course `SeatedMultiCourseDiningSession` (`0` collisions, conserved ledger)
+/// - `S70`: Inter-town trade treaties & rival guild embargoes (`28`-day `24`-town balance) + driver-update
+///   PSO invalidation (`0` stale-blob reuse) + `14,400`-tick (`4 h`) long-haul session soak
+/// - `S71`: `48` `-2.60 m` root cellars (`96` sockets, `0.000 mm`, `0` SAT, `G6` exact) + winter snow-drift
+///   + wet puddle reflection profiles + engine-wide slim walls & articulated high-rise massing
+/// - `S72`: HRTF pinna elevation notch (`-40 deg < 0 deg < +45 deg`) + coupled-aperture dual-slope reverb
+///   + multi-aspect HiDPI layout spec
+pub fn evaluate_v53_dining_treaties_cellars_and_hrtf_gates(seed: u64) -> Vec<CriticCheckItem> {
+    let w300 = worldgen::regional::RegionalWorld::new_v2(seed).expect("v300 regional world");
+    evaluate_v53_dining_treaties_cellars_and_hrtf_gates_with_world(seed, &w300)
+}
+
+fn evaluate_v53_dining_treaties_cellars_and_hrtf_gates_with_world(
+    seed: u64,
+    w300: &worldgen::regional::RegionalWorld,
+) -> Vec<CriticCheckItem> {
+    use crate::acoustics_3d::{
+        CoupledApertureReverbBus, CoupledRoomSpec, measure_pinna_notch_hz_by_band_energy,
+    };
+    use crate::dining_v53::{DinerSeatInput, DiningVenueKind, SeatedMultiCourseDiningSession};
+    use crate::hidpi_layout_v53::multi_aspect_hidpi_layout_matrix;
+    use crate::intertown_v53::simulate_28day_intertown_treaties_and_embargoes;
+    use crate::pso_soak_v53::{
+        LONG_HAUL_MIN_TICKS, simulate_driver_update_pso_invalidation_sequence,
+        simulate_long_haul_session_soak,
+    };
+    use crate::zeroclip_v14::{
+        CapsuleSdf, HeldPropClothCapsule, HeldPropContactKind, OGC_HELD_PROP_MAX_SOLVE_MS,
+        OGC_HELD_PROP_MIN_CLEARANCE_M, Vec3 as ZVec3, solve_ogc_cloth_held_prop_contact,
+    };
+    use worldgen::{HighRiseMassingProfile, WetWeatherPuddleProfile, WinterSnowDriftProfile};
+
+    let crate_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = crate_root.join("../..");
+
+    // ---------------- S69: OGC held-prop cloth contact + 4-course seated dining ----------------
+    let body = [
+        CapsuleSdf {
+            a: ZVec3::new(0.0, 0.0, 0.86),
+            b: ZVec3::new(0.0, 0.0, 1.38),
+            radius: 0.145,
+        },
+        CapsuleSdf {
+            a: ZVec3::new(0.0, 0.0, 0.56),
+            b: ZVec3::new(0.0, 0.0, 0.86),
+            radius: 0.152,
+        },
+    ];
+    let forearms = [
+        CapsuleSdf {
+            a: ZVec3::new(-0.22, -0.06, 1.08),
+            b: ZVec3::new(-0.14, -0.26, 0.96),
+            radius: 0.042,
+        },
+        CapsuleSdf {
+            a: ZVec3::new(0.22, -0.06, 1.08),
+            b: ZVec3::new(0.14, -0.26, 0.96),
+            radius: 0.042,
+        },
+    ];
+    let rest: Vec<ZVec3> = (0..24)
+        .map(|i| {
+            ZVec3::new(
+                -0.15 + (i % 6) as f32 * 0.06,
+                -0.154,
+                0.72 + (i / 6) as f32 * 0.13,
+            )
+        })
+        .collect();
+    let bubbles = vec![0.035_f32; rest.len()];
+    let mut ogc_min_clr = f32::INFINITY;
+    let mut ogc_pen = 0_usize;
+    let mut ogc_all_c1 = true;
+    let mut ogc_max_ms = 0.0_f64;
+    for kind in HeldPropContactKind::ALL {
+        let mut verts = rest.clone();
+        let mut vels = vec![ZVec3::ZERO; rest.len()];
+        let mut prev = ZVec3::new(0.0, -0.44, 0.96);
+        for frame in 0..36 {
+            let ph = frame as f32 / 35.0 * std::f32::consts::PI;
+            let cur = ZVec3::new(
+                0.02 * ph.cos(),
+                -0.44 + 0.21 * ph.sin(),
+                0.96 + 0.05 * (ph * 2.0).cos(),
+            );
+            let prop = HeldPropClothCapsule::from_hand_sweep(kind, prev, cur, ZVec3::X);
+            let rep = solve_ogc_cloth_held_prop_contact(
+                &mut verts,
+                &mut vels,
+                &rest,
+                &bubbles,
+                &body,
+                &forearms,
+                &[prop],
+                1.0 / 60.0,
+            );
+            ogc_min_clr = ogc_min_clr.min(rep.min_cloth_to_prop_clearance_m);
+            ogc_pen += rep.body_inward_penetrations;
+            ogc_all_c1 &= rep.c1_velocity_damped;
+            ogc_max_ms = ogc_max_ms.max(rep.solve_time_ms);
+            prev = cur;
+        }
+    }
+    let ogc_ok = ogc_min_clr >= OGC_HELD_PROP_MIN_CLEARANCE_M
+        && ogc_pen == 0
+        && ogc_all_c1
+        && ogc_max_ms <= OGC_HELD_PROP_MAX_SOLVE_MS;
+
+    let diners = |n: usize| -> Vec<DinerSeatInput> {
+        (0..n)
+            .map(|i| DinerSeatInput {
+                actor_id: 7_000 + i as u64,
+                age_years: 27.0 + i as f32 * 13.0,
+                initial_satiety: 32,
+                initial_morale: 54,
+                wallet_cents: 6_000,
+            })
+            .collect()
+    };
+    let tavern = SeatedMultiCourseDiningSession::new(
+        DiningVenueKind::OakAndBrassTavern,
+        42,
+        [0.0, 0.253, 0.0],
+        0.2,
+        diners(4),
+    )
+    .map(|s| s.simulate_full_service(30.0));
+    let home = SeatedMultiCourseDiningSession::new(
+        DiningVenueKind::ResidentialHome,
+        43,
+        [6.0, 0.0, 2.0],
+        0.0,
+        diners(2),
+    )
+    .map(|s| s.simulate_full_service(30.0));
+    let dining_ok = tavern
+        .as_ref()
+        .is_some_and(|r| r.passed && r.courses_completed == 4)
+        && home
+            .as_ref()
+            .is_some_and(|r| r.passed && r.courses_completed == 4);
+    let s69_ok = ogc_ok && dining_ok;
+    let s69_score = if s69_ok { 99.3 } else { 32.0 };
+    let (t_wrist, t_thigh, t_chin, t_coll, t_items, t_cents) =
+        tavern
+            .as_ref()
+            .map_or((0.0, 0.0, 0.0, usize::MAX, false, false), |r| {
+                (
+                    r.min_wrist_to_table_clearance_m,
+                    r.min_thigh_to_table_apron_clearance_m,
+                    r.min_utensil_to_chin_clearance_m,
+                    r.collisions,
+                    r.item_conservation_exact,
+                    r.cent_conservation_exact,
+                )
+            });
+
+    // ---------------- S70: treaties/embargoes + PSO invalidation + long-haul soak ----------------
+    let trade = simulate_28day_intertown_treaties_and_embargoes(seed);
+    let pso = simulate_driver_update_pso_invalidation_sequence();
+    let soak = simulate_long_haul_session_soak(seed, LONG_HAUL_MIN_TICKS);
+    let s70_ok = trade.passed && pso.passed && soak.passed;
+    let s70_score = if s70_ok { 99.2 } else { 32.0 };
+
+    // ---------------- S71: root cellars + snow/puddle + slim walls + high-rise massing ----------------
+    let t_q011 = std::time::Instant::now();
+    let q011 = w300.q011_rural_interior_summary();
+    let q011_s = t_q011.elapsed().as_secs_f64();
+    ensure_frozen_v215_reference_cached(&repo_root);
+    let g6 = reference_atlas_hash(&repo_root.join("local/cache/atlas-42-v215.bin"));
+    let cellars_ok = q011.root_cellar_count == 48
+        && q011.root_cellar_storage_socket_count == 96
+        && q011.max_root_cellar_socket_error_mm < 0.001
+        && q011.root_cellar_sat_overlaps == 0
+        && q011.all_root_cellars_traversable
+        && q011.pairwise_obb_overlaps == 0
+        && q011_s < 10.0
+        && g6 == "3717faedb8f96c1d";
+    let winter = WinterSnowDriftProfile::evaluate(22, -7.0, 0.65, 32.0, false, seed);
+    let melt_ok = [110_u16, 200, 290].iter().all(|&d| {
+        let p = WinterSnowDriftProfile::evaluate(d, 15.0, 0.5, 32.0, false, seed);
+        !p.active && p.roof_snow_cap_thickness_m == 0.0 && p.windward_eave_drift_height_m == 0.0
+    });
+    let snow_ok = winter.active
+        && winter.roof_snow_cap_thickness_m > 0.03
+        && winter.windward_eave_drift_height_m > winter.ground_snow_depth_m
+        && winter.footpath_trench_cleared_width_m > 1.0
+        && melt_ok;
+    let wet = WetWeatherPuddleProfile::evaluate(0.75, 0.0, 10.0, 0.25);
+    let dry = WetWeatherPuddleProfile::evaluate(0.0, 60.0, 18.0, 0.9);
+    let puddle_ok = wet.coverage_01 > 0.5
+        && (wet.micro_roughness - 0.045).abs() < 1.0e-6
+        && (wet.water_fresnel_f0 - 0.02).abs() < 1.0e-6
+        && wet.planar_reflection_weight_01 > 0.3
+        && dry.coverage_01 == 0.0;
+    let walls = w300.architectural_wall_audit();
+    let world_massing = w300.high_rise_massing_profiles();
+    let mut canonical_tall = 0_usize;
+    let mut canonical_articulated = 0_usize;
+    for storeys in 4..=24_u8 {
+        for style in 0..8_u64 {
+            canonical_tall += 1;
+            if HighRiseMassingProfile::for_footprint(
+                u64::from(storeys) * 31 + style,
+                storeys,
+                18.0 + style as f32,
+                14.0,
+                style.wrapping_mul(0x9e37_79b9),
+            )
+            .is_articulated_three_tier()
+            {
+                canonical_articulated += 1;
+            }
+        }
+    }
+    let massing_ok = !world_massing.is_empty()
+        && world_massing
+            .iter()
+            .all(HighRiseMassingProfile::is_articulated_three_tier)
+        && canonical_articulated == canonical_tall;
+    let s71_ok = cellars_ok && snow_ok && puddle_ok && walls.all_slim && massing_ok;
+    let s71_score = if s71_ok { 99.4 } else { 32.0 };
+
+    // ---------------- S72: HRTF pinna notch + coupled-aperture reverb + HiDPI ----------------
+    let f_m40 = measure_pinna_notch_hz_by_band_energy(-40.0);
+    let f_0 = measure_pinna_notch_hz_by_band_energy(0.0);
+    let f_p45 = measure_pinna_notch_hz_by_band_energy(45.0);
+    let hrtf_ok = f_m40 < f_0
+        && f_0 < f_p45
+        && (6_200.0..=10_800.0).contains(&f_m40)
+        && (6_200.0..=10_800.0).contains(&f_p45);
+    let mut cellar_bus = CoupledApertureReverbBus::new(
+        CoupledRoomSpec::STONE_ROOT_CELLAR,
+        CoupledRoomSpec::DAMPED_HOMESTEAD_ROOM,
+        0.9,
+    );
+    let cellar_ir = cellar_bus.render_impulse_response_48k(3.0, Some(1.6));
+    let mut cath_bus = CoupledApertureReverbBus::new(
+        CoupledRoomSpec::CATHEDRAL_HALL,
+        CoupledRoomSpec::DAMPED_HOMESTEAD_ROOM,
+        2.1,
+    );
+    let cath_ir = cath_bus.render_impulse_response_48k(3.5, None);
+    let reverb_ok = [&cellar_ir, &cath_ir].iter().all(|r| {
+        r.dual_slope_detected
+            && r.clipped_samples == 0
+            && r.nan_or_denormal_samples == 0
+            && r.max_sample_step < 0.08
+    });
+    let hidpi = multi_aspect_hidpi_layout_matrix();
+    let hidpi_ok = hidpi.len() == 40 && hidpi.iter().all(|l| l.fits_viewport && l.legible);
+    let s72_ok = hrtf_ok && reverb_ok && hidpi_ok;
+    let s72_score = if s72_ok { 99.3 } else { 32.0 };
+
+    vec![
+        CriticCheckItem {
+            id: "S69",
+            label: "v53 Continuous OGC Cloth-to-Held-Prop Contact + Seated 4-Course Dining Choreography",
+            score_0_100: s69_score,
+            passed: s69_ok,
+            evidence: format!(
+                "ogc=(5 props, min_clr={:.4}m, body_pen={}, c1={}, max_solve={:.4}ms), dining_4=(wrist={:.3}m, thigh={:.3}m, chin={:.3}m, collisions={}, items={}, cents={}), home_2={}",
+                ogc_min_clr,
+                ogc_pen,
+                ogc_all_c1,
+                ogc_max_ms,
+                t_wrist,
+                t_thigh,
+                t_chin,
+                t_coll,
+                t_items,
+                t_cents,
+                home.as_ref().is_some_and(|r| r.passed)
+            ),
+            remediation: (!s69_ok).then(|| {
+                "Enforce >=4mm OGC held-prop clearance with 0 body push-through and 0-collision conserved 4-course dining"
+                    .into()
+            }),
+        },
+        CriticCheckItem {
+            id: "S70",
+            label: "v53 Inter-Town Treaties & Rival Embargoes (28d/24 towns) + Driver PSO Invalidation + 4h Soak",
+            score_0_100: s70_score,
+            passed: s70_ok,
+            evidence: format!(
+                "trade=(treaties={} ({}/3 kinds), embargoes={}/{} arbitrated, price={}..{}bps, solvency={:.1}%, gini={:.3}, tariff_escrow={}c conserved={}, slsave01={}, utterances={}), pso=(rebuilds={}, stale_reuse={}), soak=({} ticks/{:.1}h, checkpoints={}/{}, entity_drift={}, cent_drift={}, bytes {}->{})",
+                trade.treaties_signed,
+                trade.treaty_kinds_covered,
+                trade.embargoes_arbitrated,
+                trade.embargoes_declared,
+                trade.min_price_index_bps,
+                trade.max_price_index_bps,
+                trade.household_solvency_pct,
+                trade.gini_coefficient,
+                trade.cross_town_tariff_cents_collected,
+                trade.escrow_cents_conserved,
+                trade.slsave01_round_trip_exact,
+                trade.provenanced_utterance_count,
+                pso.final_rebuild_counter,
+                pso.total_stale_blob_reuse,
+                soak.accelerated_ticks,
+                soak.equivalent_session_hours,
+                soak.checkpoint_state_digest_matches,
+                soak.checkpoints,
+                soak.entity_drift,
+                soak.cent_ledger_drift,
+                soak.initial_save_bytes,
+                soak.max_save_bytes
+            ),
+            remediation: (!s70_ok).then(|| {
+                "Verify conserved 24-town treaties/embargoes (gini<=0.34), 0 stale PSO reuse, and 14,400-tick 0-drift soak"
+                    .into()
+            }),
+        },
+        CriticCheckItem {
+            id: "S71",
+            label: "v53 48 -2.60 m Root Cellars (G6 exact) + Winter Snow-Drifts + Wet Puddles + Slim Walls & High-Rise Massing",
+            score_0_100: s71_score,
+            passed: s71_ok,
+            evidence: format!(
+                "cellars=({} @ -2.60m, sockets={}, err={:.3}mm, ovlp={}, stairs_ok={}, q011={:.2}s, G6={}), snow=(roof={:.3}m, drift={:.3}m, melt0={}), puddle=(cov={:.2}, rough={:.3}, F0={:.2}, planar={:.2}), walls=(ext {:.2}..{:.2}m, int {:.2}..{:.2}m, n={}), massing=(world={}, canonical={}/{})",
+                q011.root_cellar_count,
+                q011.root_cellar_storage_socket_count,
+                q011.max_root_cellar_socket_error_mm,
+                q011.root_cellar_sat_overlaps,
+                q011.all_root_cellars_traversable,
+                q011_s,
+                g6,
+                winter.roof_snow_cap_thickness_m,
+                winter.windward_eave_drift_height_m,
+                melt_ok,
+                wet.coverage_01,
+                wet.micro_roughness,
+                wet.water_fresnel_f0,
+                wet.planar_reflection_weight_01,
+                walls.min_exterior_m,
+                walls.max_exterior_m,
+                walls.min_partition_m,
+                walls.max_partition_m,
+                walls.rotated_interiors_checked
+                    + walls.rural_interiors_checked
+                    + walls.sku_interiors_checked,
+                world_massing.len(),
+                canonical_articulated,
+                canonical_tall
+            ),
+            remediation: (!s71_ok).then(|| {
+                "Verify 48 -2.60m cellars (96 sockets, 0 SAT), seasonal snow/puddle profiles, slim 0.18-0.22/0.10-0.12m walls, and 3-tier massing"
+                    .into()
+            }),
+        },
+        CriticCheckItem {
+            id: "S72",
+            label: "v53 HRTF Pinna Elevation Notch + Coupled-Aperture Dual-Slope Reverb + Multi-Aspect HiDPI Layout",
+            score_0_100: s72_score,
+            passed: s72_ok,
+            evidence: format!(
+                "notch=(-40deg {:.0}Hz < 0deg {:.0}Hz < +45deg {:.0}Hz), cellar_ir=(early={:.2}s, late={:.2}s, step={:.4}, clip={}), cathedral_ir=(early={:.2}s, late={:.2}s, clip={}), hidpi={}/40",
+                f_m40,
+                f_0,
+                f_p45,
+                cellar_ir.early_decay_rt60_s,
+                cellar_ir.late_decay_rt60_s,
+                cellar_ir.max_sample_step,
+                cellar_ir.clipped_samples,
+                cath_ir.early_decay_rt60_s,
+                cath_ir.late_decay_rt60_s,
+                cath_ir.clipped_samples,
+                hidpi.iter().filter(|l| l.fits_viewport && l.legible).count()
+            ),
+            remediation: (!s72_ok).then(|| {
+                "Verify monotonic pinna notch shift, click-free dual-slope coupled reverb, and 40/40 HiDPI layouts"
+                    .into()
+            }),
+        },
+    ]
+}
+
 /// Execute the complete `v39` 50-gate 7-Pillar Master Critic audit on real simulated worlds,
 /// populations, cities, deterministic physics solvers, biomechanical rigs, and seamless horizons.
 pub fn run_unified_four_pillar_critic(
@@ -4501,6 +4881,8 @@ pub fn run_unified_fifty_gate_critic(
     ));
     seamless_checks
         .extend(evaluate_v52_sku_coop_crops_choreo_and_audio_gates_with_world(seed, &w300_shared));
+    seamless_checks
+        .extend(evaluate_v53_dining_treaties_cellars_and_hrtf_gates_with_world(seed, &w300_shared));
     let seamless_passed = seamless_checks.iter().filter(|c| c.passed).count();
     let seamless_world_mean =
         seamless_checks.iter().map(|c| c.score_0_100).sum::<f32>() / seamless_checks.len() as f32;
@@ -4777,7 +5159,7 @@ mod tests {
         assert_eq!(sha256_hex_prefix16(b"abc"), "ba7816bf8f01cfea");
         assert!(
             verdict.all_38_gates_passed,
-            "Expected all 140 gates PASS: passed={}/{}, anim={:#?}, seamless={:#?}",
+            "Expected all 144 gates PASS: passed={}/{}, anim={:#?}, seamless={:#?}",
             verdict.total_passed,
             verdict.total_gates,
             verdict.animation.checks,
@@ -4809,8 +5191,18 @@ mod tests {
                 .find(|c| c.id == "S68")
                 .map(|c| &c.evidence),
         );
-        assert_eq!(verdict.total_gates, 140);
-        assert_eq!(verdict.total_passed, 140);
+        assert_eq!(verdict.total_gates, 144);
+        assert_eq!(verdict.total_passed, 144);
+        for id in ["S69", "S70", "S71", "S72"] {
+            println!(
+                "V53_CRITIC_{id} {:?}",
+                verdict
+                    .seamless_checks
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| &c.evidence)
+            );
+        }
         assert!(verdict.harmonic_balance_score >= 95.0);
     }
 

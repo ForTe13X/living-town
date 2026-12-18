@@ -8,6 +8,38 @@ pub use acoustics_3d::{
     DopplerPassbyParams, DopplerVehicleKind, DopplerVehiclePassbyClip,
     synthesize_doppler_vehicle_passby_48k,
 };
+pub use acoustics_3d::{
+    CoupledApertureReverbBus, CoupledReverbRender, CoupledRoomSpec, HRTF_PINNA_ELEVATION_RANGE_DEG,
+    HRTF_PINNA_NOTCH_RANGE_HZ, HrtfPinnaElevationFilter, HrtfPinnaRender,
+    apply_hrtf_elevation_pinna_notch_48k, elevation_deg_from_vertical_offset,
+    measure_pinna_notch_hz_by_band_energy, pinna_notch_center_hz,
+};
+pub mod dining_v53;
+pub use dining_v53::{
+    DINING_MIN_THIGH_TO_APRON_CLEARANCE_M, DINING_MIN_UTENSIL_TO_CHIN_CLEARANCE_M,
+    DINING_MIN_WRIST_TO_TABLE_CLEARANCE_M, DinerSeatInput, DiningChoreographyFrame,
+    DiningCourseStage, DiningServiceLedger, DiningServicePhase, DiningVenueKind, SeatedDinerPose,
+    SeatedDiningServiceReport, SeatedMultiCourseDiningSession, UtensilGripKind,
+    evaluate_savoring_facs_24,
+};
+pub mod hidpi_layout_v53;
+pub use hidpi_layout_v53::{
+    HiDpiPanelLayout, evaluate_multi_aspect_hidpi_layout, multi_aspect_hidpi_layout_matrix,
+};
+pub mod intertown_v53;
+pub use intertown_v53::{
+    EmbargoCause, EmbargoSettlementOutcome, EmbargoStatus, InterTownDiplomacyUtterance,
+    InterTownEconomy28DayTelemetry, InterTownTradeTreaty, InterTownTradeTreatyKind,
+    RivalGuildEmbargoState, compose_intertown_diplomacy_utterance,
+    simulate_28day_intertown_treaties_and_embargoes,
+};
+pub mod pso_soak_v53;
+pub use pso_soak_v53::{
+    LONG_HAUL_MIN_TICKS, LongHaulSessionSoakReport, PsoDriverCacheKey, PsoDriverManifest,
+    PsoInvalidationOutcome, PsoManifestValidation,
+    simulate_driver_update_pso_invalidation_sequence, simulate_long_haul_session_soak,
+    validate_or_invalidate_driver_pso_manifest,
+};
 pub mod actions;
 pub mod agents;
 pub mod ai;
@@ -152,6 +184,10 @@ mod p0_tests;
 #[cfg(test)]
 mod tests;
 pub mod zeroclip_v14;
+pub use zeroclip_v14::{
+    HeldPropClothCapsule, HeldPropContactKind, OGC_HELD_PROP_MAX_SOLVE_MS,
+    OGC_HELD_PROP_MIN_CLEARANCE_M, OgcHeldPropContactReport, solve_ogc_cloth_held_prop_contact,
+};
 
 pub use save::{SAVE_SCHEMA_VERSION, SaveError};
 use std::collections::{BTreeMap, BTreeSet};

@@ -33,6 +33,11 @@ use crate::resident_dna::ResidentDNA;
 use crate::weather::WeatherKind as SimWeatherKind;
 
 pub const DEFAULT_LLAMA_SERVER_URL: &str = "http://127.0.0.1:8089/v1/chat/completions";
+
+/// `v53`: provenanced inter-town diplomat / merchant treaty & embargo dialogue composer.
+pub use crate::intertown_v53::{
+    InterTownDiplomacyUtterance, compose_intertown_diplomacy_utterance,
+};
 const SLM_CACHE_TTL_TICKS: u64 = 16;
 const SLM_MAX_INFLIGHT: usize = 4;
 const SLM_MAX_CACHE_ENTRIES: usize = 128;

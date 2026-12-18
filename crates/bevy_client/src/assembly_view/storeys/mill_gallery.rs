@@ -178,12 +178,43 @@ impl MillScene {
                             .is_some()
                     }) =>
                 {
+                    let part_tint = color([0.46, 0.41, 0.36], 1.);
+                    let poche = color([0.17, 0.18, 0.20], 1.);
+                    self.plain
+                        .horizontal(at, Vec2::ONE, color([0.39, 0.37, 0.35], 1.));
                     self.plain.surface_box(
                         at + Vec3::Y * 0.23,
-                        Vec3::new(1., 0.46, 1.),
-                        color([0.39, 0.34, 0.30], 1.),
+                        Vec3::new(0.11, 0.46, 0.11),
+                        part_tint,
                         Surface::Concrete,
                     );
+                    self.plain.surface_box(
+                        at + Vec3::Y * 0.48,
+                        Vec3::new(0.124, 0.04, 0.124),
+                        poche,
+                        Surface::Concrete,
+                    );
+                    for (x, z) in SIDES {
+                        if matches!(
+                            floor.cell(Point::new(c.point.x + x, c.point.y + z)),
+                            Some(FloorCellKind::Wall | FloorCellKind::Door)
+                        ) {
+                            let axis = Vec3::new(x as f32, 0., z as f32);
+                            let arm_sz = Vec3::new(0.11, 0.46, 0.11) + axis.abs() * 0.39;
+                            self.plain.surface_box(
+                                at + axis * 0.25 + Vec3::Y * 0.23,
+                                arm_sz,
+                                part_tint,
+                                Surface::Concrete,
+                            );
+                            self.plain.surface_box(
+                                at + axis * 0.25 + Vec3::Y * 0.48,
+                                Vec3::new(arm_sz.x + 0.014, 0.04, arm_sz.z + 0.014),
+                                poche,
+                                Surface::Concrete,
+                            );
+                        }
+                    }
                 }
                 FloorCellKind::Wall => {
                     // The masonry occupies a full ground cell. The concrete

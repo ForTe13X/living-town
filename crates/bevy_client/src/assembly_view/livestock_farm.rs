@@ -347,12 +347,65 @@ pub(super) fn attach(
         match region.livestock_farm_at(p).map(|(_, r)| r) {
             Some(LivestockTile::Wall) => {
                 skin_tile(&mut siding, &mut outside, farm, p, base, false);
+                let wall_tint = color([0.52, 0.49, 0.42], 1.);
+                let poche = color([0.17, 0.18, 0.20], 1.);
                 low.surface_box(
-                    base + Vec3::Y * 0.17,
-                    Vec3::new(1., 0.34, 1.),
-                    color([0.52, 0.49, 0.42], 1.),
-                    Surface::Siding,
+                    base + Vec3::Y * 0.02,
+                    Vec3::new(1., 0.04, 1.),
+                    color([0.46, 0.44, 0.39], 1.),
+                    Surface::FarmConcrete,
                 );
+                let mut any_outer = false;
+                for (dx, dz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+                    let adj = Point::new(p.x + dx, p.y + dz);
+                    if !farm.building.tiles.contains(&adj) {
+                        any_outer = true;
+                        let n = Vec3::new(dx as f32, 0., dz as f32);
+                        let sz = Vec3::new(
+                            if dx != 0 { 0.20 } else { 1.0 },
+                            0.34,
+                            if dz != 0 { 0.20 } else { 1.0 },
+                        );
+                        low.surface_box(
+                            base + n * 0.40 + Vec3::Y * 0.17,
+                            sz,
+                            wall_tint,
+                            Surface::Siding,
+                        );
+                        low.surface_box(
+                            base + n * 0.40 + Vec3::Y * 0.358,
+                            Vec3::new(sz.x + 0.016, 0.036, sz.z + 0.016),
+                            poche,
+                            Surface::Concrete,
+                        );
+                    } else if matches!(
+                        region.livestock_farm_at(adj).map(|(_, r)| r),
+                        Some(LivestockTile::Wall | LivestockTile::Door | LivestockTile::Gate)
+                    ) {
+                        let axis = Vec3::new(dx as f32, 0., dz as f32);
+                        let arm_sz = Vec3::new(0.11, 0.34, 0.11) + axis.abs() * 0.39;
+                        low.surface_box(
+                            base + axis * 0.25 + Vec3::Y * 0.17,
+                            arm_sz,
+                            wall_tint,
+                            Surface::Siding,
+                        );
+                        low.surface_box(
+                            base + axis * 0.25 + Vec3::Y * 0.358,
+                            Vec3::new(arm_sz.x + 0.014, 0.036, arm_sz.z + 0.014),
+                            poche,
+                            Surface::Concrete,
+                        );
+                    }
+                }
+                if !any_outer {
+                    low.surface_box(
+                        base + Vec3::Y * 0.17,
+                        Vec3::new(0.11, 0.34, 0.11),
+                        wall_tint,
+                        Surface::Siding,
+                    );
+                }
             }
             Some(LivestockTile::Door) => {
                 skin_tile(&mut siding, &mut outside, farm, p, base, true);

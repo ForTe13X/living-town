@@ -4,6 +4,11 @@
 use bevy::prelude::*;
 use bevy::render::renderer::{RenderAdapterInfo, RenderInstance};
 use bevy::render::settings::{Backends, Dx12Compiler, WgpuFeatures, WgpuSettings};
+use sandbox_world::{
+    PsoDriverCacheKey, PsoDriverManifest, PsoInvalidationOutcome,
+    pso_soak_v53::{PSO_BACKEND_DX12, PSO_BACKEND_METAL, PSO_BACKEND_VULKAN},
+    validate_or_invalidate_driver_pso_manifest,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -34,13 +39,16 @@ pub struct PsoWarmCacheManifest {
     pub warm_reload_hits: u64,
 }
 
-/// Live Bevy resource tracking startup PSO warm-cache persistence & warm-hit reload status.
+/// Live Bevy resource tracking startup PSO warm-cache persistence, driver-keyed invalidation,
+/// and warm-hit reload status (`0` stale-blob reuse across driver/device/backend/shader updates).
 #[derive(Resource, Clone, Debug, PartialEq, Eq)]
 pub struct PsoWarmCacheState {
     pub cache_dir: PathBuf,
     pub manifest_path: PathBuf,
+    pub driver_manifest_path: PathBuf,
     pub warm_cache_hit: bool,
     pub manifest: PsoWarmCacheManifest,
+    pub driver_invalidation: PsoInvalidationOutcome,
 }
 
 /// Canonical workspace-root PSO warm-cache directory (`<repo_root>/local/cache/pso_warm_cache`).
@@ -126,13 +134,84 @@ pub fn collect_canonical_pso_shader_entries(repo_root: &Path) -> Vec<PsoWarmCach
     entries
 }
 
+fn derive_driver_build_hash(driver_signature: &str, compiler_signature: &str) -> u64 {
+    let mut h = blake3::Hasher::new();
+    h.update(b"sl_driver_build_v53:");
+    h.update(driver_signature.as_bytes());
+    h.update(b"|");
+    h.update(compiler_signature.as_bytes());
+    let bytes = h.finalize();
+    u64::from_le_bytes([
+        bytes.as_bytes()[0],
+        bytes.as_bytes()[1],
+        bytes.as_bytes()[2],
+        bytes.as_bytes()[3],
+        bytes.as_bytes()[4],
+        bytes.as_bytes()[5],
+        bytes.as_bytes()[6],
+        bytes.as_bytes()[7],
+    ])
+}
+
+fn backend_tag_from_name(backend: &str) -> u8 {
+    let low = backend.to_ascii_lowercase();
+    if low.contains("dx12") {
+        PSO_BACKEND_DX12
+    } else if low.contains("metal") {
+        PSO_BACKEND_METAL
+    } else {
+        PSO_BACKEND_VULKAN
+    }
+}
+
 /// Persist or reload a deterministic cross-driver (`Dx12` / `Vulkan`) PSO warm-cache manifest
-/// inside `cache_dir`. Returns `PsoWarmCacheState` with `warm_cache_hit = true` when an existing
-/// on-disk manifest matches `(adapter_name, backend, compiler_signature, combined_blake3_hex)`.
+/// inside `cache_dir`, coupled with `v53` [`PsoDriverCacheKey`] validation & automatic stale-driver
+/// invalidation (`stale_blob_reuse == 0`).
 pub fn sync_or_persist_pso_warm_cache_in_dir(
     cache_dir: &Path,
     repo_root: &Path,
     adapter_name: &str,
+    backend: &str,
+    compiler_signature: &str,
+) -> std::io::Result<PsoWarmCacheState> {
+    let vendor_id = if is_amd_radeon_name(adapter_name) {
+        0x1002
+    } else if adapter_name.to_ascii_lowercase().contains("nvidia")
+        || adapter_name.to_ascii_lowercase().contains("rtx")
+    {
+        0x10DE
+    } else {
+        0x8086
+    };
+    let dev_digest = blake3::hash(adapter_name.as_bytes());
+    let device_id = u32::from_le_bytes([
+        dev_digest.as_bytes()[0],
+        dev_digest.as_bytes()[1],
+        dev_digest.as_bytes()[2],
+        dev_digest.as_bytes()[3],
+    ]);
+    sync_or_persist_pso_warm_cache_with_driver_key_in_dir(
+        cache_dir,
+        repo_root,
+        adapter_name,
+        vendor_id,
+        device_id,
+        adapter_name,
+        backend,
+        compiler_signature,
+    )
+}
+
+/// Full hardware-keyed (`vendor_id`, `device_id`, `driver_info`, `backend`, WESL shader tree)
+/// PSO warm-cache validator & persister (`<repo>/local/cache/pso_warm_cache/`, `CRATE_LOCAL_DIRS = 0`).
+#[allow(clippy::too_many_arguments)]
+pub fn sync_or_persist_pso_warm_cache_with_driver_key_in_dir(
+    cache_dir: &Path,
+    repo_root: &Path,
+    adapter_name: &str,
+    vendor_id: u32,
+    device_id: u32,
+    driver_signature: &str,
     backend: &str,
     compiler_signature: &str,
 ) -> std::io::Result<PsoWarmCacheState> {
@@ -164,11 +243,48 @@ pub fn sync_or_persist_pso_warm_cache_in_dir(
     }
     let combined_blake3_hex = combined_hasher.finalize().to_hex().to_string();
 
-    let file_name = format!(
-        "pso_warm_{}_{}.json",
-        sanitize_driver_slug(backend),
-        sanitize_driver_slug(adapter_name)
+    let shader_pairs: Vec<(&str, &str)> = entries
+        .iter()
+        .map(|e| (e.shader_rel_path.as_str(), e.blake3_hex.as_str()))
+        .collect();
+    let live_driver_key = PsoDriverCacheKey {
+        vendor_id,
+        device_id,
+        driver_build_hash: derive_driver_build_hash(driver_signature, compiler_signature),
+        backend_tag: backend_tag_from_name(backend),
+        shader_tree_blake3: PsoDriverCacheKey::hash_shader_tree(&shader_pairs),
+    };
+    let pipeline_labels: Vec<&str> = entries.iter().map(|e| e.pipeline_key.as_str()).collect();
+
+    let slug_back = sanitize_driver_slug(backend);
+    let slug_adap = sanitize_driver_slug(adapter_name);
+    let driver_manifest_path =
+        cache_dir.join(format!("pso_driver_manifest_{slug_back}_{slug_adap}.json"));
+    let stored_driver_manifest: Option<PsoDriverManifest> =
+        match std::fs::read_to_string(&driver_manifest_path) {
+            Ok(raw) => Some(serde_json::from_str::<PsoDriverManifest>(&raw).unwrap_or(
+                PsoDriverManifest {
+                    manifest_version: 0,
+                    key: PsoDriverCacheKey::default(),
+                    key_digest: [0_u8; 32],
+                    entries: Vec::new(),
+                    rebuild_counter: 0,
+                },
+            )),
+            Err(_) => None,
+        };
+    let driver_invalidation = validate_or_invalidate_driver_pso_manifest(
+        stored_driver_manifest.as_ref(),
+        &live_driver_key,
+        &pipeline_labels,
     );
+    let serialized_drv = serde_json::to_string_pretty(&driver_invalidation.manifest)
+        .map_err(std::io::Error::other)?;
+    let drv_tmp = driver_manifest_path.with_extension("json.tmp");
+    std::fs::write(&drv_tmp, serialized_drv.as_bytes())?;
+    std::fs::rename(&drv_tmp, &driver_manifest_path)?;
+
+    let file_name = format!("pso_warm_{slug_back}_{slug_adap}.json");
     let manifest_path = cache_dir.join(file_name);
 
     let existing = std::fs::read_to_string(&manifest_path)
@@ -177,7 +293,8 @@ pub fn sync_or_persist_pso_warm_cache_in_dir(
     let (warm_cache_hit, warm_reload_hits) = match existing {
         Some(prev)
             if prev.schema_version == PSO_WARM_CACHE_SCHEMA_VERSION
-                && prev.combined_blake3_hex == combined_blake3_hex =>
+                && prev.combined_blake3_hex == combined_blake3_hex
+                && !driver_invalidation.validation.is_invalidation() =>
         {
             (true, prev.warm_reload_hits.saturating_add(1))
         }
@@ -201,8 +318,10 @@ pub fn sync_or_persist_pso_warm_cache_in_dir(
     Ok(PsoWarmCacheState {
         cache_dir: cache_dir.to_path_buf(),
         manifest_path,
+        driver_manifest_path,
         warm_cache_hit,
         manifest,
+        driver_invalidation,
     })
 }
 
@@ -552,10 +671,14 @@ fn verify_startup_adapter(
         };
         let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
         let cache_dir = resolve_workspace_pso_warm_cache_dir();
-        if let Ok(warm_state) = sync_or_persist_pso_warm_cache_in_dir(
+        let driver_sig = format!("{}|{}|{}", info.name, info.driver, info.driver_info);
+        if let Ok(warm_state) = sync_or_persist_pso_warm_cache_with_driver_key_in_dir(
             &cache_dir,
             &repo_root,
             &info.name,
+            info.vendor,
+            info.device,
+            &driver_sig,
             &backend_str,
             compiler_sig,
         ) {

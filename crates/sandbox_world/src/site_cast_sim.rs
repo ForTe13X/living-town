@@ -23,9 +23,14 @@ use serde::Serialize;
 
 use crate::alpine_pilgrimage::AlpinePilgrimageReport;
 use crate::city_block_slice::KonbiniLiveShelfState;
+pub use crate::dining_v53::{
+    DinerSeatInput, DiningCourseStage, DiningVenueKind, SeatedMultiCourseDiningSession,
+    UtensilGripKind,
+};
 use crate::inhabitants::{Activity, Temperament};
 use crate::physics_kinetics::sample_switchback_kcc_pose;
 use crate::resident_dna::{DNA_REFERENCE_YEAR, ResidentDNA};
+pub use crate::zeroclip_v14::{HeldPropClothCapsule, HeldPropContactKind};
 pub use worldgen::regional::plaza_elevation::{
     CAFE_PATIO_SLAB_RAISE_M, CIVIC_PLAZA_MASONRY_SLAB_Y, CIVIC_PLAZA_OCTAGON_APRON_Y,
     CIVIC_PLAZA_OUTER_STEP_Y, CIVIC_PLAZA_PLANTER_RIM_Y, CIVIC_PLAZA_TERRACE_STEP_Y,

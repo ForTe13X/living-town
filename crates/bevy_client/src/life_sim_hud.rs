@@ -191,6 +191,10 @@ pub struct GameplayHudSnapshot {
     pub elections_concluded: u32,
     pub active_ordinance_short: &'static str,
     pub pacing_short: String,
+    // `v53` Inter-Town Treaties, Rival Embargoes & HRTF/Coupled Reverb telemetry
+    pub intertown_treaties_active: usize,
+    pub embargoes_settled: usize,
+    pub hrtf_coupled_summary: String,
 }
 
 impl Default for GameplayHudSnapshot {
@@ -254,6 +258,9 @@ impl Default for GameplayHudSnapshot {
             elections_concluded: 0,
             active_ordinance_short: "None",
             pacing_short: "Balanced 1.00x".to_string(),
+            intertown_treaties_active: 0,
+            embargoes_settled: 0,
+            hrtf_coupled_summary: "HRTF +0deg->7.9kHz | Coupled 0.42s".to_string(),
         }
     }
 }
@@ -1234,6 +1241,8 @@ pub fn snapshot_q004_gameplay_hud(
         f32::from(gl.pacing.difficulty_pressure_bps) / 10_000.0,
         f32::from(gl.pacing.reward_pacing_bps) / 10_000.0
     );
+    let intertown_treaties_active = world.active_intertown_treaties().count();
+    let embargoes_settled = gl.guild_embargoes.iter().filter(|e| e.settled).count();
 
     let (dlg_npc, dlg_stage, dlg_turn, dlg_prov, dlg_snippet) = if let Some(dlg) = active_dialogue {
         let last = dlg.history.last();
@@ -1335,7 +1344,9 @@ pub fn snapshot_q004_gameplay_hud(
         || (snap.coop_escrow_total_usd - coop_escrow_total_usd).abs() > 0.005
         || snap.elections_concluded != elections_concluded
         || snap.active_ordinance_short != active_ordinance_short
-        || snap.pacing_short != pacing_short;
+        || snap.pacing_short != pacing_short
+        || snap.intertown_treaties_active != intertown_treaties_active
+        || snap.embargoes_settled != embargoes_settled;
 
     if changed {
         snap.cash_usd = cash_usd;
@@ -1381,6 +1392,8 @@ pub fn snapshot_q004_gameplay_hud(
         snap.elections_concluded = elections_concluded;
         snap.active_ordinance_short = active_ordinance_short;
         snap.pacing_short = pacing_short;
+        snap.intertown_treaties_active = intertown_treaties_active;
+        snap.embargoes_settled = embargoes_settled;
         snap.next_commission = gl
             .active_commissions
             .iter()
@@ -1762,8 +1775,9 @@ fn refresh_life_sim_hud(
     acoustics: Option<Res<LiveAcoustics3dState>>,
     expedition: Option<Res<Expedition>>,
     hud: Option<Res<crate::HudVisibility>>,
-    mut root_q: Query<&mut Visibility, With<LifeSimHudRoot>>,
-    mut text_q: Query<(&LifeHudText, &mut Text, &mut Node)>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    mut root_q: Query<(&mut Visibility, &mut Node), With<LifeSimHudRoot>>,
+    mut text_q: Query<(&LifeHudText, &mut Text, &mut Node), Without<LifeSimHudRoot>>,
     mut cell_q: Query<(&LifeGaugeCell, &mut BackgroundColor)>,
 ) {
     let clean = hud.is_some_and(|s| s.0 == Visibility::Hidden)
@@ -1775,19 +1789,33 @@ fn refresh_life_sim_hud(
     } else {
         Visibility::Hidden
     };
-    for mut vis in &mut root_q {
+    let right_margin_px = windows.single().map_or(16.0, |win| {
+        let layout = sandbox_world::evaluate_multi_aspect_hidpi_layout(
+            win.physical_width(),
+            win.physical_height(),
+            win.scale_factor(),
+        );
+        layout.safe_column[0] + 16.0
+    });
+    for (mut vis, mut node) in &mut root_q {
         vis.set_if_neq(target_vis);
+        let desired_right = px(right_margin_px);
+        if node.right != desired_right {
+            node.right = desired_right;
+        }
     }
 
     if let Some(ac) = acoustics.as_deref() {
         let st = ac.latest_state;
         let music_str = ac.music_hud_summary();
+        let hrtf_str = ac.hrtf_coupled_hud_summary();
         let gs = &mut state.gameplay_snap;
         if gs.acoustics_room_label != ac.active_room_label
             || (gs.acoustics_rt60_sabine_s - ac.active_preset.rt60_s).abs() > 0.015
             || (gs.acoustics_occlusion_db - st.occlusion_db).abs() > 0.25
             || gs.acoustics_wall_hits != st.wall_hits
             || gs.music_mix_summary != music_str
+            || gs.hrtf_coupled_summary != hrtf_str
         {
             gs.acoustics_room_label = ac.active_room_label.clone();
             gs.acoustics_rt60_sabine_s = ac.active_preset.rt60_s;
@@ -1796,6 +1824,7 @@ fn refresh_life_sim_hud(
             gs.acoustics_enclosure_01 = ac.active_preset.enclosure_factor;
             gs.acoustics_wall_hits = st.wall_hits;
             gs.music_mix_summary = music_str;
+            gs.hrtf_coupled_summary = hrtf_str;
             state.dirty = true;
         }
     }
@@ -2062,21 +2091,23 @@ fn refresh_life_sim_hud(
                     Color::srgb(0.24, 0.86, 0.56)
                 },
                 format!(
-                    "Q: {} | {} | CoOp {}/3 (${:.0}) Ord:{} | {}",
-                    truncate_hud_ascii(&gs.active_quest_label, 16),
+                    "Q: {} | {} | CoOp {}/3 (${:.0}) Ord:{} | Trty:{} Emb:{} | {}",
+                    truncate_hud_ascii(&gs.active_quest_label, 14),
                     gs.crisis_summary,
                     gs.coop_guilds_enrolled,
                     gs.coop_escrow_total_usd,
                     gs.active_ordinance_short,
+                    gs.intertown_treaties_active,
+                    gs.embargoes_settled,
                     gs.pacing_short
                 ),
                 dlg_line,
                 format!(
-                    "Room estimate · {}   RT60 {:.2}s   Occlusion {:.1}dB   Music {}",
+                    "{} · RT60 {:.2}s · Occ {:.1}dB · {}",
                     gs.acoustics_room_label,
                     gs.acoustics_rt60_sabine_s,
                     gs.acoustics_occlusion_db,
-                    gs.music_mix_summary
+                    gs.hrtf_coupled_summary
                 ),
                 "Keys: [V] ISO/ArchViz | [F5] Save | [F9] Load | [F10] Reopen | [F11] Buy bread | [U] Offer | [F12] Journal"
                     .to_string(),

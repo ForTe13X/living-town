@@ -49,6 +49,16 @@ pub use furnishing::{
     affordance_for_transit_seat,
 };
 pub use regional::{
+    ARCH_EXTERIOR_WALL_RANGE_M, ARCH_EXTERIOR_WALL_THICKNESS_M, ARCH_INTERIOR_PARTITION_RANGE_M,
+    ARCH_INTERIOR_PARTITION_THICKNESS_M, ArchitecturalWallAudit, ArchitecturalWallSpec,
+    BulkheadCellarStairLink, CellarVerticalTraversalPath, HIGHRISE_ROOFTOP_PENTHOUSE_ASSET,
+    HighRiseMassingProfile, PUDDLE_WATER_FRESNEL_F0, PUDDLE_WATER_MICRO_ROUGHNESS,
+    ROOT_CELLAR_FLOOR_ELEVATION_M, ROOT_CELLAR_LEVEL, ROOT_CELLAR_STAIR_RISERS,
+    ROOT_CELLAR_VAULT_CROWN_HEIGHT_M, RootCellarPlan, RootCellarStorageKind,
+    RootCellarStorageSocket, WetWeatherPuddleProfile, WinterSnowDriftProfile,
+    is_winter_calendar_day,
+};
+pub use regional::{
     AgriculturalCustodySocket, AgriculturalSocketRole, BARN_HAYLOFT_MEZZANINE_ELEVATION_M,
     BarnHayloftMezzaninePlan, BarnVerticalTraversalPath, BridgeCrossing, BridgeSpan,
     ChunkStreamingBatchView, CivicSite, CivicTile, CropGrowthStage, CropStageVisualProfile,

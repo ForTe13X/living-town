@@ -222,15 +222,15 @@ impl ChunkEstate {
             }
             EstateTile::Planting => {
                 let height = 0.48 + unit(between) * 0.28;
-                details.tapered(base, Vec3::new(0.91, height, 0.86), 0.52, self.skin.leaf);
-                if lod == Lod::Near {
-                    details.tapered(
-                        base + Vec3::Y * height * 0.48,
-                        Vec3::new(0.71, height * 0.61, 0.73),
-                        0.28,
-                        tone(self.skin.leaf, 1.16),
-                    );
-                }
+                super::civic::emit_botanical_shrub(
+                    details,
+                    base,
+                    0.46,
+                    height,
+                    self.skin.leaf,
+                    lod,
+                    between,
+                );
             }
             _ => {}
         }

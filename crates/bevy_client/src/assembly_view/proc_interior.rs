@@ -926,7 +926,7 @@ fn build_proc_interior_meshes(
     let wf = w as f32;
     let df = d as f32;
     let ceil_h = interior.shell.ceiling_h_m;
-    let wall_t = interior.shell.wall_thickness_m.clamp(0.22, 0.46);
+    let wall_t = interior.shell.wall_thickness_m.clamp(0.18, 0.22);
     let is_arch_vault = interior.shell.shell_id.contains("railway_arch");
 
     // Lithology-driven architectural PBR palette!

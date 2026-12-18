@@ -200,6 +200,7 @@ pub(crate) use hotel::{HotelCutaway, HotelLayout};
 pub(in crate::assembly_view) use inhabited::stock::Furnishings;
 #[cfg_attr(not(feature = "demos"), allow(unused_imports))]
 pub(crate) use motel::{active_section as motel_section, shadows as motel_shadows};
+pub(crate) use non_grid::point_inside_q022_crop_or_civic_sku_footprint;
 pub(in crate::assembly_view) use occlusion::exterior_blocks_actor;
 #[cfg(test)]
 pub(in crate::assembly_view) use occlusion::orthographic_occlusion_view;

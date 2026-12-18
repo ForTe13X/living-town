@@ -475,7 +475,7 @@ pub(super) fn attach(
             }
         }
         if role == OilseedTile::Wall {
-            let h = if exterior { 0.28 } else { 0.82 };
+            let h = if exterior { 0.34 } else { 0.82 };
             let wall = color(
                 if exterior {
                     [0.57, 0.49, 0.40]
@@ -484,19 +484,81 @@ pub(super) fn attach(
                 },
                 1.,
             );
+            let poche = color([0.17, 0.18, 0.20], 1.);
+            let skirt = color([0.35, 0.43, 0.37], 1.);
             cut.surface_box(
-                base + Vec3::Y * (h * 0.5),
-                Vec3::new(1., h, 1.),
-                wall,
-                Surface::UpperLimewash,
+                base + Vec3::Y * 0.02,
+                Vec3::new(1., 0.04, 1.),
+                color([0.50, 0.48, 0.43], 1.),
+                Surface::Concrete,
             );
-            if !exterior {
+            if exterior {
+                for (dx, dz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+                    let adj = Point::new(point.x + dx, point.y + dz);
+                    if !region
+                        .oilseed_at(adj)
+                        .is_some_and(|(other, t)| other.id == site.id && t.is_building())
+                    {
+                        let n = Vec3::new(dx as f32, 0., dz as f32);
+                        let sz = Vec3::new(
+                            if dx != 0 { 0.20 } else { 1.0 },
+                            h,
+                            if dz != 0 { 0.20 } else { 1.0 },
+                        );
+                        cut.surface_box(
+                            base + n * 0.40 + Vec3::Y * (h * 0.5),
+                            sz,
+                            wall,
+                            Surface::UpperLimewash,
+                        );
+                        cut.surface_box(
+                            base + n * 0.40 + Vec3::Y * (h + 0.021),
+                            Vec3::new(sz.x + 0.016, 0.042, sz.z + 0.016),
+                            poche,
+                            Surface::Concrete,
+                        );
+                    }
+                }
+            } else {
                 cut.surface_box(
-                    base + Vec3::Y * (h - 0.06),
-                    Vec3::new(1.005, 0.11, 1.005),
-                    color([0.35, 0.43, 0.37], 1.),
-                    Surface::Siding,
+                    base + Vec3::Y * (h * 0.5),
+                    Vec3::new(0.11, h, 0.11),
+                    wall,
+                    Surface::UpperLimewash,
                 );
+                cut.surface_box(
+                    base + Vec3::Y * (h + 0.021),
+                    Vec3::new(0.124, 0.042, 0.124),
+                    poche,
+                    Surface::Concrete,
+                );
+                for (dx, dz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+                    let adj = Point::new(point.x + dx, point.y + dz);
+                    if region.oilseed_at(adj).is_some_and(|(other, t)| {
+                        other.id == site.id && matches!(t, OilseedTile::Wall | OilseedTile::Door)
+                    }) {
+                        let axis = Vec3::new(dx as f32, 0., dz as f32);
+                        let arm_sz = Vec3::new(0.11, h, 0.11) + axis.abs() * 0.39;
+                        cut.surface_box(
+                            base + axis * 0.25 + Vec3::Y * (h * 0.5),
+                            arm_sz,
+                            wall,
+                            Surface::UpperLimewash,
+                        );
+                        cut.surface_box(
+                            base + axis * 0.25 + Vec3::Y * 0.052,
+                            Vec3::new(arm_sz.x + 0.016, 0.105, arm_sz.z + 0.016),
+                            skirt,
+                            Surface::Siding,
+                        );
+                        cut.surface_box(
+                            base + axis * 0.25 + Vec3::Y * (h + 0.021),
+                            Vec3::new(arm_sz.x + 0.014, 0.042, arm_sz.z + 0.014),
+                            poche,
+                            Surface::Concrete,
+                        );
+                    }
+                }
             }
         }
     }

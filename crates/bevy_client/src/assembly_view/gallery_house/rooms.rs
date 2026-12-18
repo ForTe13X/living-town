@@ -286,9 +286,13 @@ pub(in super::super) fn interior(
     }
     let cover = |mesh: &mut Batch, p| {
         let at = ground(p) + to_local;
-        // The horizontal section conceals the neighbour all the way to its perimeter.
-        // Its low cut height leaves the player visible in a narrow hall.
-        mesh.box_at(at + Vec3::Y * 0.19, Vec3::new(1., 0.38, 1.), roof);
+        // Thin dark section-cut cover concealing the unopened neighbor unit to its perimeter.
+        mesh.horizontal(at, Vec2::ONE, roof);
+        mesh.box_at(
+            at + Vec3::Y * 0.36,
+            Vec3::new(1., 0.045, 1.),
+            color([0.19, 0.20, 0.22], 1.),
+        );
     };
     for c in &floor.cells {
         let p = c.point;
@@ -337,7 +341,25 @@ pub(in super::super) fn interior(
                 cover(mesh, p);
                 continue;
             }
-            mesh.box_at(at + Vec3::Y * 0.15, Vec3::new(1., 0.30, 1.), f.stone);
+            mesh.horizontal(at, Vec2::ONE, f.stone);
+            let poche = color([0.17, 0.18, 0.20], 1.);
+            mesh.box_at(at + Vec3::Y * 0.15, Vec3::new(0.11, 0.30, 0.11), f.stone);
+            mesh.box_at(at + Vec3::Y * 0.32, Vec3::new(0.124, 0.04, 0.124), poche);
+            for (sdx, sdy) in SIDES {
+                if matches!(
+                    floor.cell(Point::new(p.x + sdx, p.y + sdy)),
+                    Some(FloorCellKind::Wall | FloorCellKind::Door)
+                ) {
+                    let axis = Vec3::new(sdx as f32, 0., sdy as f32);
+                    let arm_sz = Vec3::new(0.11, 0.30, 0.11) + axis.abs() * 0.39;
+                    mesh.box_at(at + axis * 0.25 + Vec3::Y * 0.15, arm_sz, f.stone);
+                    mesh.box_at(
+                        at + axis * 0.25 + Vec3::Y * 0.32,
+                        Vec3::new(arm_sz.x + 0.014, 0.04, arm_sz.z + 0.014),
+                        poche,
+                    );
+                }
+            }
             for side in exposed {
                 let (dx, dy) = SIDES[side];
                 let inward = step(p, side);

@@ -158,9 +158,15 @@ fn sync(
     mut layer_q: Query<(&mut Transform, &mut Visibility), With<RainStreakLayer>>,
 ) {
     let world = &expedition.world;
-    let weather = lighting
-        .as_deref()
-        .map_or_else(|| world.weather().kind, |l| l.weather_kind);
+    let weather = if crate::assembly_view::non_grid::weather_showcase_override()
+        == crate::assembly_view::non_grid::WEATHER_SHOWCASE_WET_PUDDLES
+    {
+        WeatherKind::Rain
+    } else {
+        lighting
+            .as_deref()
+            .map_or_else(|| world.weather().kind, |l| l.weather_kind)
+    };
     let visible = should_render_rain(
         weather,
         world.player_level(),

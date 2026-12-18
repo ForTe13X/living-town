@@ -654,22 +654,22 @@ pub(super) fn build_archviz_shell(
                     );
                 }
             } else {
-                // Interior partition post + thin arms connecting adjacent Wall/Door cells.
+                // Interior partition post + thin 0.11 m arms connecting adjacent Wall/Door cells.
                 shell.surface_box(
                     at + Vec3::Y * (height * 0.5),
-                    Vec3::new(0.20, height, 0.20),
+                    Vec3::new(0.11, height, 0.11),
                     wall_tint,
                     wall_surface,
                 );
                 shell.surface_box(
                     at + Vec3::Y * 0.052,
-                    Vec3::new(0.23, 0.105, 0.23),
+                    Vec3::new(0.132, 0.105, 0.132),
                     trim_tint,
                     Surface::Oak,
                 );
                 shell.surface_box(
                     at + Vec3::Y * (height - 0.095),
-                    Vec3::new(0.24, 0.075, 0.24),
+                    Vec3::new(0.138, 0.075, 0.138),
                     crown_tint,
                     Surface::ClinicalPlaster,
                 );
@@ -679,9 +679,9 @@ pub(super) fn build_archviz_shell(
                         Some(FloorCellKind::Wall | FloorCellKind::Door)
                     ) {
                         let axis = Vec3::new(dx as f32, 0.0, dy as f32);
-                        let arm_size = Vec3::new(0.20, height, 0.20) + axis.abs() * 0.30;
-                        let trim_arm = Vec3::new(0.23, 0.105, 0.23) + axis.abs() * 0.30;
-                        let crown_arm = Vec3::new(0.24, 0.075, 0.24) + axis.abs() * 0.30;
+                        let arm_size = Vec3::new(0.11, height, 0.11) + axis.abs() * 0.39;
+                        let trim_arm = Vec3::new(0.132, 0.105, 0.132) + axis.abs() * 0.39;
+                        let crown_arm = Vec3::new(0.138, 0.075, 0.138) + axis.abs() * 0.39;
                         let arm_pos = at + axis * 0.25;
                         shell.surface_box(
                             arm_pos + Vec3::Y * (height * 0.5),
@@ -714,14 +714,14 @@ pub(super) fn build_archviz_shell(
         let at = (center(edge.a) + center(edge.b)) * 0.5;
         let along_z = edge.a.x == edge.b.x;
         let cross = if along_z {
-            Vec3::new(1.0, 0.0, 0.14)
+            Vec3::new(1.0, 0.0, 0.11)
         } else {
-            Vec3::new(0.14, 0.0, 1.0)
+            Vec3::new(0.11, 0.0, 1.0)
         };
         let trim_cross = if along_z {
-            Vec3::new(1.0, 0.0, 0.17)
+            Vec3::new(1.0, 0.0, 0.132)
         } else {
-            Vec3::new(0.17, 0.0, 1.0)
+            Vec3::new(0.132, 0.0, 1.0)
         };
         let mut wall_panel = |low: f32, high: f32| {
             shell.surface_box(

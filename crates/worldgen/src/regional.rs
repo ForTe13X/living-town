@@ -164,7 +164,18 @@ pub use rural_village_v3::{
     HayloftSafetyRailSpan, OuterRuralArchetype, OuterRuralCropPlot, OuterRuralInteriorPlan,
     OuterRuralVillageAtlas, Q011RuralTownSummary, TownStreamingBatchDescriptor, VerticalLadderLink,
 };
+pub mod cellar_winter_arch_v53;
 pub mod default_town_sku_v3;
+pub use cellar_winter_arch_v53::{
+    ARCH_EXTERIOR_WALL_RANGE_M, ARCH_EXTERIOR_WALL_THICKNESS_M, ARCH_INTERIOR_PARTITION_RANGE_M,
+    ARCH_INTERIOR_PARTITION_THICKNESS_M, ArchitecturalWallAudit, ArchitecturalWallSpec,
+    BulkheadCellarStairLink, CellarVerticalTraversalPath, HIGHRISE_ROOFTOP_PENTHOUSE_ASSET,
+    HighRiseMassingProfile, PUDDLE_WATER_FRESNEL_F0, PUDDLE_WATER_MICRO_ROUGHNESS,
+    ROOT_CELLAR_FLOOR_ELEVATION_M, ROOT_CELLAR_LEVEL, ROOT_CELLAR_STAIR_RISERS,
+    ROOT_CELLAR_VAULT_CROWN_HEIGHT_M, RootCellarPlan, RootCellarStorageKind,
+    RootCellarStorageSocket, WetWeatherPuddleProfile, WinterSnowDriftProfile,
+    is_winter_calendar_day,
+};
 pub use default_town_sku_v3::{
     CustodyTier, DefaultTownInteriorClass, DefaultTownSkuAtlas, Q013_ATLAS_COLS, Q013_ATLAS_ROWS,
     Q013_MAX_SKU_ATLAS_VRAM_MIB, Q013_SHARED_SKU_ATLAS_VRAM_MIB, Q013_SKUS_PER_DOMAIN,

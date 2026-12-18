@@ -176,6 +176,26 @@ pub(crate) fn build_chunk_cpu(
                 }
             });
         }
+        if region.features().pcg_v2 {
+            plans.retain(|plan| {
+                if ng_pinned == Some(plan.id) {
+                    return true;
+                }
+                let overlaps_q011 = plan.tiles.iter().any(|&t| {
+                    super::non_grid::point_inside_q022_crop_or_civic_sku_footprint(
+                        t,
+                        region,
+                        t.chunk(),
+                    )
+                });
+                if overlaps_q011 {
+                    ng_suppressed_ids.insert(plan.id);
+                    false
+                } else {
+                    true
+                }
+            });
+        }
     }
     let compounds: Vec<_> = match world.worldgen() {
         WorldSource::Region(region) => region
@@ -467,8 +487,55 @@ pub(crate) fn build_chunk_cpu(
     for z in 0..CHUNK_SIZE {
         for x in 0..CHUNK_SIZE {
             let point = Point::new(origin.x + x, origin.y + z);
+            let inside_open_cutaway = matches!(
+                world.worldgen(),
+                WorldSource::Region(region) if region.features().pcg_v2 && (-1..=1).any(|dz| {
+                    (-1..=1).any(|dx| {
+                        let nc = ChunkCoord::new(coord.x + dx, coord.y + dz);
+                        let bv = region.chunk_streaming_batch_view(nc);
+                        if super::non_grid::point_inside_open_root_cellar_cutaway(
+                            point,
+                            world.player(),
+                            &bv,
+                            lod,
+                        ) {
+                            return true;
+                        }
+                        if lod == Lod::Near {
+                            let pl = world.player();
+                            let wx = f64::from(point.x) + 0.5;
+                            let wz = f64::from(point.y) + 0.5;
+                            for urb in &bv.rotated_interiors {
+                                let d = (f64::from(pl.x) - urb.frame.obb.center[0])
+                                    .hypot(f64::from(pl.y) - urb.frame.obb.center[1]);
+                                if d <= 26.0 {
+                                    let loc = urb.frame.world_to_local([wx, wz]);
+                                    if loc[0].abs() <= urb.frame.obb.half_extents[0] + 0.14
+                                        && loc[1].abs() <= urb.frame.obb.half_extents[1] + 0.14
+                                    {
+                                        return true;
+                                    }
+                                }
+                            }
+                        }
+                        false
+                    })
+                })
+            );
+            if inside_open_cutaway {
+                continue;
+            }
             let ng_bldg_id = world.worldgen().building_id_at(point);
             let raw_terrain = world.tile(point).terrain;
+            if pcg_v2 && ng_bldg_id.is_some_and(|id| ng_suppressed_ids.contains(&id)) {
+                let backing = Tile {
+                    terrain: Terrain::Grass,
+                    feature: None,
+                    ..world.tile(point)
+                };
+                geom.tile(world, point, backing, None, None, kit);
+                continue;
+            }
             if has_megaprojects
                 && let WorldSource::Region(region) = world.worldgen()
                 && (ng_bldg_id.is_some_and(|id| ng_suppressed_ids.contains(&id))
@@ -1092,8 +1159,16 @@ pub(crate) fn build_chunk_cpu(
     {
         let pre_site_foundation = geom.foundation.positions.len();
         let pre_site_signs = geom.foundation.diegetic_signs.len();
+        let pre_site_outdoor_imports = geom.outdoor_imports.len();
         if region.features().urban_planning_v1 {
-            super::third_places::emit_chunk_open_plazas(&mut geom.foundation, world, region, coord);
+            super::third_places::emit_chunk_open_plazas(
+                &mut geom.foundation,
+                &mut geom.outdoor_imports,
+                world,
+                region,
+                coord,
+                lod,
+            );
         }
         if region.features().modular_variants_v1 {
             super::modular_venues::emit_chunk_open_variants(
@@ -1136,6 +1211,10 @@ pub(crate) fn build_chunk_cpu(
             }
             for sign in &mut geom.foundation.diegetic_signs[pre_site_signs..] {
                 sign.position.y += sample_cross_chunk_y(sign.position.x, sign.position.z);
+            }
+            for imp in &mut geom.outdoor_imports[pre_site_outdoor_imports..] {
+                imp.pose.translation.y +=
+                    sample_cross_chunk_y(imp.pose.translation.x, imp.pose.translation.z);
             }
         }
     }
@@ -2178,13 +2257,18 @@ pub(super) fn non_grid_mask_bitset_padded(
         Vec::new()
     };
     let q011_view = f.pcg_v2.then(|| region.chunk_streaming_batch_view(coord));
-    let has_q011 = q011_view.as_ref().is_some_and(|v| {
-        !v.rural_interiors.is_empty()
-            || !v.rural_lanes.is_empty()
-            || !v.rotated_interiors.is_empty()
-    }) || (f.pcg_v2
-        && (!region.outer_rural_crop_plots_in_chunk(coord).is_empty()
-            || !region.sku_atlas_batches_in_chunk(coord).is_empty()));
+    let has_q011 = f.pcg_v2
+        && (-1..=1).any(|dz| {
+            (-1..=1).any(|dx| {
+                let nc = ChunkCoord::new(coord.x + dx, coord.y + dz);
+                let v = region.chunk_streaming_batch_view(nc);
+                !v.rural_interiors.is_empty()
+                    || !v.rural_lanes.is_empty()
+                    || !v.rotated_interiors.is_empty()
+                    || !region.outer_rural_crop_plots_in_chunk(nc).is_empty()
+                    || !region.sku_atlas_batches_in_chunk(nc).is_empty()
+            })
+        });
     let has_mega = f.megaprojects && !region.megaprojects_in_chunk(coord).is_empty();
     let has_nts = (f.nts_micro && !region.nts_micro_units().is_empty())
         || (f.urban_planning_v1 && !region.third_places().is_empty())
@@ -2375,8 +2459,56 @@ fn draw_non_grid_town_overlay(
     };
 
     {
+        let mut interior_cutaway_obbs: Vec<worldgen::OrientedBox> = Vec::new();
+        if region.features().pcg_v2 {
+            for dz in -2..=2 {
+                for dx in -2..=2 {
+                    let nc = ChunkCoord::new(coord.x + dx, coord.y + dz);
+                    let bv = region.chunk_streaming_batch_view(nc);
+                    for urb in &bv.rotated_interiors {
+                        interior_cutaway_obbs.push(urb.frame.obb);
+                        if let Some(p_obb) = urb.patio_obb {
+                            interior_cutaway_obbs.push(p_obb);
+                        }
+                    }
+                    for rur in &bv.rural_interiors {
+                        interior_cutaway_obbs.push(rur.frame.obb);
+                        if let Some(p_obb) = rur.porch_obb {
+                            interior_cutaway_obbs.push(p_obb);
+                        }
+                    }
+                    for sb in region.sku_atlas_batches_in_chunk(nc) {
+                        if sb.interior_class == worldgen::DefaultTownInteriorClass::CivicInterior
+                            && (sb.building_id & 0xFFFF_FFFF) == 0xC171_C001
+                        {
+                            interior_cutaway_obbs.push(worldgen::OrientedBox {
+                                center: [
+                                    f64::from(sb.anchor_tile.x) + 0.5,
+                                    f64::from(sb.anchor_tile.y) + 0.5,
+                                ],
+                                half_extents: [7.0, 5.0],
+                                angle_rad: 0.0,
+                            });
+                        }
+                    }
+                }
+            }
+        }
         for parcel in region.non_grid_parcels_in_chunk(coord) {
             if super::non_grid::parcel_owner_chunk(&parcel) != coord {
+                continue;
+            }
+            let inflated_parcel = worldgen::OrientedBox {
+                half_extents: [
+                    parcel.obb.half_extents[0] * 1.10,
+                    parcel.obb.half_extents[1] * 1.10,
+                ],
+                ..parcel.obb
+            };
+            if interior_cutaway_obbs
+                .iter()
+                .any(|iobb| worldgen::obb_overlaps_sat(inflated_parcel, *iobb, 3.5))
+            {
                 continue;
             }
             let cx = (parcel.obb.center[0] - ox) as f32;
@@ -2448,18 +2580,23 @@ fn draw_non_grid_town_overlay(
                     yard_tint
                 };
                 let y_off = (parcel.id % 5) as f32 * 0.0006;
-                let turf_batch = if geom.habitat_trees {
-                    geom.ground_surfaces.with(Surface::CutTurf)
-                } else {
-                    &mut geom.decor
-                };
-                turf_batch.surface_oriented_box(
-                    center + Vec3::Y * y_off,
-                    Vec3::new(hw * 2.10, 0.016, hd * 2.10),
-                    rot,
-                    turf_tint,
-                    Surface::Grass,
-                );
+                // Only emit flat `y = 0.018` `2.10x` turf slabs on flat worlds; when 3D `geom.relief`
+                // is active, `TerrainSurface` already renders continuous contoured `CutTurf` without
+                // hovering flat `y = 0.018` planes over downhill valley cutaways.
+                if geom.relief.is_none() {
+                    let turf_batch = if geom.habitat_trees {
+                        geom.ground_surfaces.with(Surface::CutTurf)
+                    } else {
+                        &mut geom.decor
+                    };
+                    turf_batch.surface_oriented_box(
+                        center + Vec3::Y * y_off,
+                        Vec3::new(hw * 2.10, 0.016, hd * 2.10),
+                        rot,
+                        turf_tint,
+                        Surface::Grass,
+                    );
+                }
                 // Velora Ep. 9 (`P1`/`P2`) interior central park gravel walkways, pergolas, benches & pond.
                 let open_court = lod != Lod::Far
                     && hw >= 5.6

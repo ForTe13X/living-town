@@ -8,10 +8,10 @@
 //! and `Nightlife` (pub, cocktail lounge, jazz club, cabaret theater, nightclub).
 
 use std::collections::HashMap;
-use std::f32::consts::FRAC_PI_4;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
+use crate::Lod;
 use bevy::prelude::*;
 use sandbox_world::Sandbox;
 use worldgen::{
@@ -344,7 +344,6 @@ impl Pen<'_> {
             1.16,
             pot,
         );
-        // Sculpted flared terracotta/stone planter lip collar & dark potting soil cap.
         self.rect(
             x - r * 1.16,
             x + r * 1.16,
@@ -365,84 +364,22 @@ impl Pen<'_> {
         );
         self.mesh.tapered(
             self.base + Vec3::new(x, y0 + ph + 0.04, z),
-            Vec3::new(0.11, h * 0.56, 0.11),
+            Vec3::new(0.10, h * 0.44, 0.10),
             0.55,
             bark,
         );
-        // 7 staggered organic foliage puffs giving a fuller rounded silhouette (`v10b`).
-        for &(ox, oy, oz, sx, sy, yaw, c) in &[
-            (
-                0.0_f32,
-                0.44_f32,
-                0.0_f32,
-                2.35_f32,
-                0.30_f32,
-                0.15_f32,
-                color([0.14, 0.34, 0.18], 1.0),
-            ),
-            (
-                -0.46,
-                0.54,
-                0.34,
-                1.65,
-                0.28,
-                0.68,
-                color([0.19, 0.43, 0.22], 1.0),
-            ),
-            (
-                0.48,
-                0.52,
-                -0.30,
-                1.62,
-                0.28,
-                -0.52,
-                color([0.18, 0.41, 0.21], 1.0),
-            ),
-            (
-                0.36,
-                0.60,
-                0.40,
-                1.48,
-                0.26,
-                FRAC_PI_4,
-                color([0.23, 0.49, 0.25], 1.0),
-            ),
-            (
-                -0.38,
-                0.62,
-                -0.34,
-                1.44,
-                0.26,
-                1.24,
-                color([0.22, 0.47, 0.24], 1.0),
-            ),
-            (
-                0.06,
-                0.78,
-                0.08,
-                1.56,
-                0.28,
-                0.42,
-                color([0.29, 0.56, 0.28], 1.0),
-            ),
-            (
-                -0.08,
-                0.94,
-                -0.06,
-                0.98,
-                0.24,
-                1.05,
-                color([0.36, 0.63, 0.33], 1.0),
-            ),
-        ] {
-            self.mesh.surface_oriented_box(
-                self.base + Vec3::new(x + ox * r, y0 + ph + h * oy, z + oz * r),
-                Vec3::new(r * sx, h * sy, r * sx * 0.92),
-                Quat::from_rotation_y(yaw),
-                c,
-                Surface::Concrete,
-            );
-        }
+        let key = (x.to_bits() as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add((z.to_bits() as u64).rotate_left(17));
+        super::civic::emit_botanical_shrub(
+            self.mesh,
+            self.base + Vec3::new(x, y0 + ph + h * 0.22, z),
+            (r * 1.65).max(0.36),
+            (h * 0.74).max(0.55),
+            color([0.23, 0.47, 0.25], 1.0),
+            Lod::Mid,
+            key,
+        );
     }
 
     fn pendant(&mut self, x: f32, y: f32, y_top: f32, z: f32, r: f32, shade: Tint, glow: Tint) {
@@ -971,6 +908,15 @@ pub(super) fn build_variant_geometry(
         tier,
         theme,
     );
+    if tier.shell == ShellKind::SetbackTower {
+        let shaft_levels = storeys.saturating_sub(4).max(3);
+        let h_top = 6.8 + f32::from(shaft_levels) * 3.1 + 6.4;
+        output.exterior_imports.push(ImportedFixture {
+            path: worldgen::HIGHRISE_ROOFTOP_PENTHOUSE_ASSET,
+            pose: Transform::from_translation(to_world(Vec3::new(w * 0.5, h_top + 0.38, d * 0.5)))
+                .with_rotation(frot),
+        });
+    }
     build_cutaway_interior(&mut output.cutaway, base, w, d, facing, theme, &modules);
 
     // Zero-drift imported GLBs bound declaratively inside `modules.ron` (transformed cleanly by
@@ -1884,7 +1830,6 @@ fn build_exterior_shell(
             let shaft_levels = storeys.saturating_sub(4).max(3);
             let h_shaft = h_pod + f32::from(shaft_levels) * 3.1;
             let h_top = h_shaft + 6.4;
-            let glass = glow;
             p.rect(-0.85, w + 0.85, -FLOOR, 0.22, -0.85, d + 2.85, stone);
             // 2-storey colonnaded travertine & brass podium base.
             p.rect(0.0, w, 0.22, h_pod, 0.0, d, wall);
@@ -1901,29 +1846,81 @@ fn build_exterior_shell(
             p.upper_window_band(w, d, 3.65, theme);
             p.fascia_sign(w, d, 3.30, theme);
             p.awning(w, d, 3.12, theme);
-            // Main recessed glass-and-limestone mid-rise tower shaft.
+            // Main recessed glass-and-limestone mid-rise tower shaft with 4-sided Surface::FacadeGlass.
             let ins1 = 1.85_f32;
-            p.rect(ins1, w - ins1, h_pod, h_shaft, ins1, d - ins1, glass);
+            let shaft_core = scale_tint(wall, 0.72);
+            let curtain_glass = color([0.20, 0.33, 0.40], 0.96);
+            p.rect(ins1, w - ins1, h_pod, h_shaft, ins1, d - ins1, shaft_core);
+            p.facade_glass_south(
+                ins1 + 0.18,
+                w - ins1 - 0.18,
+                h_pod + 0.24,
+                h_shaft - 0.18,
+                d - ins1 + 0.04,
+                curtain_glass,
+            );
+            p.facade_glass_south(
+                ins1 + 0.18,
+                w - ins1 - 0.18,
+                h_pod + 0.24,
+                h_shaft - 0.18,
+                ins1 - 0.04,
+                curtain_glass,
+            );
+            p.facade_glass_east(
+                w - ins1 + 0.04,
+                h_pod + 0.24,
+                h_shaft - 0.18,
+                ins1 + 0.18,
+                d - ins1 - 0.18,
+                curtain_glass,
+            );
+            p.facade_glass_east(
+                ins1 - 0.04,
+                h_pod + 0.24,
+                h_shaft - 0.18,
+                ins1 + 0.18,
+                d - ins1 - 0.18,
+                curtain_glass,
+            );
             let piers = 5usize;
             for i in 0..=piers {
                 let px = ins1 + i as f32 * ((w - 2.0 * ins1) / piers as f32);
                 let pz = ins1 + i as f32 * ((d - 2.0 * ins1) / piers as f32);
                 p.rect(
-                    px - 0.28,
-                    px + 0.28,
+                    px - 0.24,
+                    px + 0.24,
                     h_pod,
                     h_shaft + 0.35,
-                    d - ins1 - 0.18,
-                    d - ins1 + 0.18,
+                    d - ins1 - 0.16,
+                    d - ins1 + 0.16,
                     wall,
                 );
                 p.rect(
-                    w - ins1 - 0.18,
-                    w - ins1 + 0.18,
+                    px - 0.24,
+                    px + 0.24,
                     h_pod,
                     h_shaft + 0.35,
-                    pz - 0.28,
-                    pz + 0.28,
+                    ins1 - 0.16,
+                    ins1 + 0.16,
+                    wall,
+                );
+                p.rect(
+                    w - ins1 - 0.16,
+                    w - ins1 + 0.16,
+                    h_pod,
+                    h_shaft + 0.35,
+                    pz - 0.24,
+                    pz + 0.24,
+                    wall,
+                );
+                p.rect(
+                    ins1 - 0.16,
+                    ins1 + 0.16,
+                    h_pod,
+                    h_shaft + 0.35,
+                    pz - 0.24,
+                    pz + 0.24,
                     wall,
                 );
             }
@@ -1939,35 +1936,53 @@ fn build_exterior_shell(
                     trim,
                 );
             }
-            // Landscaped setback terrace hedges + champagne-gold upper penthouse crown.
+            // Landscaped setback terrace botanical shrubs + mullioned setback crown.
             let hedge = color([0.22, 0.45, 0.25], 1.0);
-            p.rect(
-                0.45,
-                w - 0.45,
-                h_pod + 0.30,
-                h_pod + 0.92,
-                d - 1.25,
-                d - 0.45,
-                hedge,
-            );
-            p.rect(
-                w - 1.25,
-                w - 0.45,
-                h_pod + 0.30,
-                h_pod + 0.92,
-                0.45,
-                d - 0.45,
-                hedge,
-            );
+            for hi in 0..4 {
+                let hx = 1.45 + hi as f32 * ((w - 2.90) / 3.0);
+                super::civic::emit_botanical_shrub(
+                    p.mesh,
+                    p.base + Vec3::new(hx, h_pod + 0.32, d - 0.85),
+                    0.52,
+                    0.64,
+                    hedge,
+                    Lod::Mid,
+                    0x5E7B_AC00 + hi as u64,
+                );
+            }
             let ins2 = 3.65_f32;
-            p.rect(
-                ins2,
-                w - ins2,
-                h_shaft,
-                h_top,
-                ins2,
-                d - ins2,
-                color([0.96, 0.84, 0.56], 1.0),
+            p.rect(ins2, w - ins2, h_shaft, h_top, ins2, d - ins2, wall);
+            p.facade_glass_south(
+                ins2 + 0.22,
+                w - ins2 - 0.22,
+                h_shaft + 0.28,
+                h_top - 0.32,
+                d - ins2 + 0.04,
+                curtain_glass,
+            );
+            p.facade_glass_south(
+                ins2 + 0.22,
+                w - ins2 - 0.22,
+                h_shaft + 0.28,
+                h_top - 0.32,
+                ins2 - 0.04,
+                curtain_glass,
+            );
+            p.facade_glass_east(
+                w - ins2 + 0.04,
+                h_shaft + 0.28,
+                h_top - 0.32,
+                ins2 + 0.22,
+                d - ins2 - 0.22,
+                curtain_glass,
+            );
+            p.facade_glass_east(
+                ins2 - 0.04,
+                h_shaft + 0.28,
+                h_top - 0.32,
+                ins2 + 0.22,
+                d - ins2 - 0.22,
+                curtain_glass,
             );
             p.rect(
                 ins2 - 0.18,
@@ -1976,24 +1991,6 @@ fn build_exterior_shell(
                 h_top + 0.38,
                 ins2 - 0.18,
                 d - ins2 + 0.18,
-                accent,
-            );
-            p.rect(
-                ins2 + 0.35,
-                w - ins2 - 0.35,
-                h_top + 0.32,
-                h_top + 1.45,
-                ins2 + 0.35,
-                d - ins2 - 0.35,
-                trim,
-            );
-            p.rect(
-                ins2 + 0.25,
-                w - ins2 - 0.25,
-                h_top + 1.42,
-                h_top + 1.66,
-                ins2 + 0.25,
-                d - ins2 - 0.25,
                 accent,
             );
             for i in 0..=3 {
@@ -2040,8 +2037,8 @@ fn build_cutaway_interior(
     let walnut = color([0.36, 0.23, 0.14], 1.0);
     let iron = color([0.14, 0.15, 0.17], 1.0);
     let marble = color([0.93, 0.91, 0.88], 1.0);
-    let poche = color([0.16, 0.15, 0.15], 1.0);
-    let wt = 0.28_f32;
+    let poche = color([0.17, 0.18, 0.20], 1.0);
+    let wt = 0.20_f32;
     let h_back = 3.38_f32;
     let h_front = 0.78_f32;
     let dx0 = w * 0.5 - 0.95;

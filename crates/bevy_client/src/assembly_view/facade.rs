@@ -978,7 +978,7 @@ impl BuildingGeometry {
                     } else {
                         let detail = visual_sample(world.seed(), point);
                         wall_tile(&mut output.exterior.ground, base, outer, wall, lod, detail);
-                        low_wall(&mut output.cutaway, base, wall);
+                        low_wall(&mut output.cutaway, base, outer, wall);
                     }
                 }
                 Some(Feature::Door) => {
@@ -1631,6 +1631,49 @@ impl BuildingGeometry {
             surface_tops,
             &mut output,
         );
+        if lod == Lod::Near && plan.kind == BuildingKind::Apartment && plan.storeys >= 3 {
+            let top_points: Vec<Point> = plan
+                .resolved_storeys
+                .as_deref()
+                .and_then(|rs| {
+                    let top_lvl = i8::try_from(plan.storeys - 1).ok()?;
+                    let f = rs.floor(top_lvl)?;
+                    (!f.cells.is_empty()).then(|| f.cells.iter().map(|c| c.point).collect())
+                })
+                .unwrap_or_else(|| plan.tiles.clone());
+            if top_points.len() >= 15 {
+                let min_x = top_points.iter().map(|p| p.x).min().unwrap_or(0);
+                let max_x = top_points.iter().map(|p| p.x).max().unwrap_or(0);
+                let min_y = top_points.iter().map(|p| p.y).min().unwrap_or(0);
+                let max_y = top_points.iter().map(|p| p.y).max().unwrap_or(0);
+                if (max_x - min_x) >= 4 && (max_y - min_y) >= 3 {
+                    let cx = top_points.iter().map(|p| p.x as f32).sum::<f32>()
+                        / top_points.len() as f32;
+                    let cy = top_points.iter().map(|p| p.y as f32).sum::<f32>()
+                        / top_points.len() as f32;
+                    if let Some(&anchor) = top_points.iter().min_by(|a, b| {
+                        let da = (a.x as f32 - cx).powi(2) + (a.y as f32 - cy).powi(2);
+                        let db = (b.x as f32 - cx).powi(2) + (b.y as f32 - cy).powi(2);
+                        da.total_cmp(&db)
+                    }) && anchor.chunk() == coord
+                    {
+                        let roof_y = FLOOR + bounds.wall_top;
+                        let yaw = if (max_x - min_x) >= (max_y - min_y) {
+                            0.0
+                        } else {
+                            FRAC_PI_2
+                        };
+                        output.exterior_imports.push(ImportedFixture {
+                            path: worldgen::HIGHRISE_ROOFTOP_PENTHOUSE_ASSET,
+                            pose: Transform::from_translation(
+                                ground(anchor) - origin + Vec3::Y * roof_y,
+                            )
+                            .with_rotation(Quat::from_rotation_y(yaw)),
+                        });
+                    }
+                }
+            }
+        }
         output
     }
 
@@ -1793,7 +1836,7 @@ pub(in crate::assembly_view) fn cutaway_partition(
     ];
     let tint = color(plaster_rgb, 0.94);
     let skirt = color([0.87, 0.84, 0.79], 0.98);
-    let cap = color(facade.skin, 0.44);
+    let cap = color([0.17, 0.18, 0.20], 0.98);
     let center = base + Vec3::Y * (HALF_WALL_H * 0.5);
     let skirt_center = base + Vec3::Y * (SKIRT_H * 0.5);
     let cap_center = base + Vec3::Y * (HALF_WALL_H + CAP_H * 0.5);
@@ -1804,9 +1847,9 @@ pub(in crate::assembly_view) fn cutaway_partition(
             for (index, (dx, dy)) in SIDES.into_iter().enumerate() {
                 if outer[index] && neighbor(-dx, -dy) == Some(FloorCellKind::Wall) {
                     let axis = Vec3::new(dx as f32, 0.0, dy as f32);
-                    let size = Vec3::new(0.18, HALF_WALL_H, 0.18) + axis.abs() * 0.74;
-                    let skirt_size = Vec3::new(0.202, SKIRT_H, 0.202) + axis.abs() * 0.74;
-                    let cap_size = Vec3::new(0.194, CAP_H, 0.194) + axis.abs() * 0.74;
+                    let size = Vec3::new(0.11, HALF_WALL_H, 0.11) + axis.abs() * 0.79;
+                    let skirt_size = Vec3::new(0.130, SKIRT_H, 0.130) + axis.abs() * 0.79;
+                    let cap_size = Vec3::new(0.124, CAP_H, 0.124) + axis.abs() * 0.79;
                     batch.surface_box(center - axis * 0.04, size, tint, Surface::UpperLimewash);
                     batch.surface_box(skirt_center - axis * 0.04, skirt_size, skirt, Surface::Oak);
                     batch.surface_box(cap_center - axis * 0.04, cap_size, cap, Surface::Concrete);
@@ -1818,19 +1861,19 @@ pub(in crate::assembly_view) fn cutaway_partition(
 
     batch.surface_box(
         center,
-        Vec3::new(0.18, HALF_WALL_H, 0.18),
+        Vec3::new(0.11, HALF_WALL_H, 0.11),
         tint,
         Surface::UpperLimewash,
     );
     batch.surface_box(
         skirt_center,
-        Vec3::new(0.202, SKIRT_H, 0.202),
+        Vec3::new(0.130, SKIRT_H, 0.130),
         skirt,
         Surface::Oak,
     );
     batch.surface_box(
         cap_center,
-        Vec3::new(0.194, CAP_H, 0.194),
+        Vec3::new(0.124, CAP_H, 0.124),
         cap,
         Surface::Concrete,
     );
@@ -1840,9 +1883,9 @@ pub(in crate::assembly_view) fn cutaway_partition(
             Some(FloorCellKind::Wall | FloorCellKind::Door)
         ) {
             let axis = Vec3::new(dx as f32, 0.0, dy as f32);
-            let size = Vec3::new(0.18, HALF_WALL_H, 0.18) + axis.abs() * 0.32;
-            let skirt_size = Vec3::new(0.202, SKIRT_H, 0.202) + axis.abs() * 0.32;
-            let cap_size = Vec3::new(0.194, CAP_H, 0.194) + axis.abs() * 0.32;
+            let size = Vec3::new(0.11, HALF_WALL_H, 0.11) + axis.abs() * 0.39;
+            let skirt_size = Vec3::new(0.130, SKIRT_H, 0.130) + axis.abs() * 0.39;
+            let cap_size = Vec3::new(0.124, CAP_H, 0.124) + axis.abs() * 0.39;
             batch.surface_box(center + axis * 0.25, size, tint, Surface::UpperLimewash);
             batch.surface_box(skirt_center + axis * 0.25, skirt_size, skirt, Surface::Oak);
             batch.surface_box(cap_center + axis * 0.25, cap_size, cap, Surface::Concrete);
@@ -2214,18 +2257,29 @@ impl RegionalFacade {
                     && storey == 0;
                 let shop_window =
                     storey == 0 && storefront.is_some() && self.gallery_house.is_none();
+                let multi_storey_articulated =
+                    self.storeys >= 3 && tower.is_none() && self.kind != BuildingKind::Workshop;
+                let podium_glazed = storey == 0
+                    && multi_storey_articulated
+                    && storefront.is_none()
+                    && retail.is_none()
+                    && !corner
+                    && !door
+                    && self.gallery_house.is_none();
                 let regular = !corner
                     && (display
+                        || podium_glazed
+                        || (multi_storey_articulated && storey >= 1 && !door)
                         || ((self.kind != BuildingKind::Workshop || storey == 0)
                             && axis.rem_euclid(self.cadence) == 0
                             && !door));
                 let window = (tower.is_none()
                     && (shop_window || (regular && (storey != 0 || storefront.is_none()))))
                 .then(|| {
-                    if storey == 0 && retail.is_some() {
+                    if storey == 0 && (retail.is_some() || (podium_glazed && street)) {
                         Opening::retail(bottom)
                     } else {
-                        self.opening(bottom, display || shop_window)
+                        self.opening(bottom, display || shop_window || podium_glazed)
                     }
                 });
                 let wall = if shop_window {
@@ -2272,6 +2326,18 @@ impl RegionalFacade {
                         self.frame,
                     );
                 }
+                if storey == 0
+                    && multi_storey_articulated
+                    && storefront.is_none()
+                    && lod != Lod::Far
+                {
+                    face.panel(
+                        face.outward_detail(batch),
+                        Vec3::new(0.0, bottom + height - 0.11, -0.528),
+                        Vec2::new(1.0, 0.16),
+                        self.frame,
+                    );
+                }
                 if let Some(opening) = window {
                     opening.fit(batch, &face, point, lod, self.frame, self.glazing);
                     if display && self.window_boxes.contains(&point) {
@@ -2282,12 +2348,48 @@ impl RegionalFacade {
                             lod,
                             self.school == Some(worldgen::design::DesignSchool::ArtsAndCrafts),
                         );
+                    } else if multi_storey_articulated
+                        && storey >= 1
+                        && storey + 1 < self.storeys
+                        && lod != Lod::Far
+                        && (axis + i32::from(storey)).rem_euclid(2) == 0
+                    {
+                        let detail = face.outward_detail(batch);
+                        let iron = color([0.16, 0.16, 0.18], 1.0);
+                        let sill_y = opening.center - opening.height * 0.5 - 0.03;
+                        let at_b = |lx: f32, ly: f32, lz: f32| {
+                            face.base + face.rotation * Vec3::new(lx, ly, lz)
+                        };
+                        detail.surface_oriented_box(
+                            at_b(0.0, sill_y, -0.565),
+                            Vec3::new(opening.width + 0.14, 0.055, 0.13),
+                            face.rotation,
+                            self.frame,
+                            Surface::TowerDressedStone,
+                        );
+                        detail.surface_oriented_box(
+                            at_b(0.0, sill_y + 0.52, -0.618),
+                            Vec3::new(opening.width + 0.12, 0.026, 0.026),
+                            face.rotation,
+                            iron,
+                            Surface::Concrete,
+                        );
+                        for bx in [-0.30, -0.15, 0.0, 0.15, 0.30] {
+                            detail.surface_oriented_box(
+                                at_b(bx, sill_y + 0.27, -0.618),
+                                Vec3::new(0.018, 0.48, 0.018),
+                                face.rotation,
+                                iron,
+                                Surface::Concrete,
+                            );
+                        }
                     }
                 }
             }
             if storeys == self.storeys
                 && lod != Lod::Far
-                && matches!(self.finish, Surface::Brick | Surface::StripBrick)
+                && (self.storeys >= 3
+                    || matches!(self.finish, Surface::Brick | Surface::StripBrick))
                 && matches!(
                     self.kind,
                     BuildingKind::Shop | BuildingKind::Civic | BuildingKind::Apartment
@@ -2395,23 +2497,23 @@ impl RegionalFacade {
             0.94,
         );
         let skirt = color([0.87, 0.84, 0.79], 0.98);
-        let cap = color(self.skin, 0.44);
+        let cap = color([0.17, 0.18, 0.20], 0.98);
         if !outer.into_iter().any(|edge| edge) {
             batch.surface_box(
                 base + Vec3::Y * (EXT_WALL_H * 0.5),
-                Vec3::new(1.0, EXT_WALL_H, 0.18),
+                Vec3::new(1.0, EXT_WALL_H, 0.11),
                 plaster,
                 Surface::UpperLimewash,
             );
             batch.surface_box(
                 base + Vec3::Y * (SKIRT_H * 0.5),
-                Vec3::new(1.0, SKIRT_H, 0.202),
+                Vec3::new(1.0, SKIRT_H, 0.130),
                 skirt,
                 Surface::Oak,
             );
             batch.surface_box(
                 base + Vec3::Y * (EXT_WALL_H + CAP_H * 0.5),
-                Vec3::new(1.0, CAP_H, 0.196),
+                Vec3::new(1.0, CAP_H, 0.124),
                 cap,
                 Surface::Concrete,
             );

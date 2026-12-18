@@ -64,31 +64,31 @@ impl TowerSkin {
         let key = visual_sample(seed ^ TOWER_SALT, plan.id);
         let (stone, metal, panes, cornice) = match key % 3 {
             0 => (
-                [0.72, 0.68, 0.57],
-                [0.43, 0.49, 0.50],
-                [0.23, 0.40, 0.45],
-                [0.79, 0.77, 0.69],
+                [0.78, 0.73, 0.63],
+                [0.68, 0.63, 0.55],
+                [0.18, 0.31, 0.37],
+                [0.85, 0.81, 0.72],
             ),
             1 => (
-                [0.60, 0.44, 0.34],
-                [0.53, 0.48, 0.43],
-                [0.24, 0.34, 0.38],
-                [0.83, 0.72, 0.58],
+                [0.69, 0.51, 0.39],
+                [0.63, 0.54, 0.46],
+                [0.19, 0.30, 0.35],
+                [0.86, 0.76, 0.63],
             ),
             _ => (
-                [0.61, 0.68, 0.64],
-                [0.47, 0.54, 0.51],
-                [0.19, 0.37, 0.41],
-                [0.74, 0.79, 0.72],
+                [0.74, 0.72, 0.66],
+                [0.64, 0.62, 0.57],
+                [0.17, 0.32, 0.37],
+                [0.82, 0.80, 0.73],
             ),
         };
         Some(Self {
             storeys: plan.storeys,
-            podium: mix_color(wall.color, stone, 0.74),
-            shaft: mix_color(wall.color, metal, 0.85),
+            podium: mix_color(wall.color, stone, 0.78),
+            shaft: mix_color(wall.color, metal, 0.84),
             glass: mix_color(door.color, panes, 0.90),
-            trim: mix_color(wall.accent, cornice, 0.84),
-            shade: mix_color(wall.accent, [0.18, 0.24, 0.26], 0.85),
+            trim: mix_color(wall.accent, cornice, 0.86),
+            shade: mix_color(wall.accent, [0.19, 0.23, 0.26], 0.85),
             cadence: if key & 8 == 0 { 2 } else { 3 },
         })
     }

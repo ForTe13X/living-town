@@ -1504,6 +1504,91 @@ pub fn archviz_camera_pose(expedition: &Expedition, cam_anchor: Vec3) -> Transfo
                 return Transform::from_translation(eye).with_rotation(rot);
             }
         }
+        if !expedition.force_exterior
+            && let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
+            && region.features().pcg_v2
+        {
+            let p0 = expedition.world.player();
+            if let Some(urb) = region
+                .urban_ribbon_atlas()
+                .interiors()
+                .iter()
+                .filter(|u| u.archetype == worldgen::RotatedInteriorArchetype::OakAndBrassTavern)
+                .filter_map(|u| {
+                    let d = (f64::from(p0.x) - u.frame.obb.center[0])
+                        .hypot(f64::from(p0.y) - u.frame.obb.center[1]);
+                    (d <= 18.0).then_some((d, u))
+                })
+                .min_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|(_, u)| u)
+            {
+                let cols = urb.grid_cols.max(1);
+                let rows = urb.grid_rows.max(1);
+                let dining_cell = urb.cells.iter().filter(|c| c.passable).min_by(|a, b| {
+                    let da = (a.local_x as f32 - cols as f32 * 0.5).powi(2)
+                        + (a.local_z as f32 - rows as f32 * 0.5).powi(2);
+                    let db = (b.local_x as f32 - cols as f32 * 0.5).powi(2)
+                        + (b.local_z as f32 - rows as f32 * 0.5).powi(2);
+                    da.total_cmp(&db)
+                });
+                let (twx, twz) = dining_cell
+                    .map(|c| (c.world_center[0], c.world_center[1]))
+                    .unwrap_or((urb.frame.obb.center[0], urb.frame.obb.center[1]));
+                let ro_pt = expedition.render_origin;
+                let phx = urb.frame.obb.half_extents[0] + 0.5;
+                let phz = urb.frame.obb.half_extents[1] + 0.5;
+                let mut max_ty = f32::NEG_INFINITY;
+                for gz in 0..=4 {
+                    let fz = -phz + (gz as f64 / 4.0) * (2.0 * phz);
+                    for gx in 0..=4 {
+                        let fx = -phx + (gx as f64 / 4.0) * (2.0 * phx);
+                        let wpt = urb.frame.local_to_world([fx, fz]);
+                        let ty = assembly_view::terrain_y(
+                            &expedition.world,
+                            ro_pt,
+                            (wpt[0] - f64::from(ro_pt.x)) as f32,
+                            (wpt[1] - f64::from(ro_pt.y)) as f32,
+                        );
+                        max_ty = max_ty.max(ty);
+                    }
+                }
+                if !max_ty.is_finite() {
+                    max_ty = assembly_view::terrain_y(
+                        &expedition.world,
+                        ro_pt,
+                        (twx - f64::from(ro_pt.x)) as f32,
+                        (twz - f64::from(ro_pt.y)) as f32,
+                    );
+                }
+                let floor_y = max_ty + 0.37;
+                let tloc = urb.frame.world_to_local([twx, twz]);
+                let hx = (urb.frame.obb.half_extents[0] - 0.55).max(1.2);
+                let hz = (urb.frame.obb.half_extents[1] - 0.55).max(1.2);
+                let eye_w = urb.frame.local_to_world([
+                    (tloc[0] + 2.15).clamp(-hx, hx),
+                    (tloc[1] - 2.35).clamp(-hz, hz),
+                ]);
+                let eye = Vec3::new(
+                    eye_w[0] as f32 - render_offset.x,
+                    floor_y + 1.62,
+                    eye_w[1] as f32 - render_offset.z,
+                );
+                let target = Vec3::new(
+                    twx as f32 - render_offset.x,
+                    floor_y + 0.84,
+                    twz as f32 - render_offset.z,
+                );
+                let delta = target - eye;
+                let auto_yaw = (-delta.x).atan2(-delta.z);
+                let auto_pitch = (delta.y / Vec2::new(delta.x, delta.z).length().max(0.25)).atan();
+                let yaw = expedition
+                    .archviz_yaw_deg
+                    .map_or(auto_yaw, |d| d.to_radians())
+                    + orbit_rad;
+                let rot = Quat::from_euler(EulerRot::YXZ, yaw, auto_pitch, 0.0);
+                return Transform::from_translation(eye).with_rotation(rot);
+            }
+        }
         let base_yaw = if let Some(yaw_deg) = expedition.archviz_yaw_deg {
             yaw_deg.to_radians() + orbit_rad
         } else if let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
@@ -1710,6 +1795,10 @@ pub enum StartSite {
     OuterRuralCrops,
     DefaultTownSkuInterior(worldgen::DefaultTownInteriorClass),
     CivicGroupCircle,
+    SeatedDining,
+    RootCellar,
+    WinterSnow,
+    WetPuddles,
 }
 
 impl StartSite {
@@ -1840,6 +1929,18 @@ impl StartSite {
             }
             "civic-group-circle" => {
                 return Some(Self::CivicGroupCircle);
+            }
+            "seated-dining" => {
+                return Some(Self::SeatedDining);
+            }
+            "root-cellar" => {
+                return Some(Self::RootCellar);
+            }
+            "winter-snow" => {
+                return Some(Self::WinterSnow);
+            }
+            "wet-puddles" => {
+                return Some(Self::WetPuddles);
             }
             other
                 if assembly_view::proc_interior::ProcInteriorPreset::from_visit_name(other)
@@ -1986,6 +2087,12 @@ impl StartSite {
         venues_v2: bool,
         non_grid_towns: bool,
     ) -> Option<Sandbox> {
+        let weather_mode = match self {
+            Self::WinterSnow => assembly_view::non_grid::WEATHER_SHOWCASE_WINTER_SNOW,
+            Self::WetPuddles => assembly_view::non_grid::WEATHER_SHOWCASE_WET_PUDDLES,
+            _ => assembly_view::non_grid::WEATHER_SHOWCASE_AUTO,
+        };
+        assembly_view::non_grid::set_weather_showcase_override(weather_mode);
         let trip = VisitRegion::new(seed, pcg_v2, venues_v2, non_grid_towns);
         match self {
             Self::R2Venue(_) | Self::CivicVenue(_) => {
@@ -2758,6 +2865,142 @@ impl StartSite {
                     .spawn_point;
                 Sandbox::from_region_at(region, spawn_pt)
             }),
+            Self::SeatedDining => {
+                VisitRegion::new(seed, true, venues_v2, true).enter(VisitMap::Ordinary, |region| {
+                    let start = region.spawn();
+                    let target = region
+                        .urban_ribbon_atlas()
+                        .interiors()
+                        .iter()
+                        .filter(|u| {
+                            u.archetype == worldgen::RotatedInteriorArchetype::OakAndBrassTavern
+                        })
+                        .min_by_key(|u| {
+                            let cx = u.frame.obb.center[0].round() as i32;
+                            let cz = u.frame.obb.center[1].round() as i32;
+                            let mut grid_bldg = 0_usize;
+                            for dz in (-18..=18).step_by(3) {
+                                for dx in (-18..=18).step_by(3) {
+                                    if region
+                                        .building_id_at(Point::new(cx + dx, cz + dz))
+                                        .is_some()
+                                    {
+                                        grid_bldg += 1;
+                                    }
+                                }
+                            }
+                            let pc = Point::new(cx, cz).chunk();
+                            let mut se_tall = 0_usize;
+                            for cdz in -1..=2 {
+                                for cdx in -1..=2 {
+                                    for b in region.non_grid_buildings_in_chunk(ChunkCoord::new(
+                                        pc.x + cdx,
+                                        pc.y + cdz,
+                                    )) {
+                                        let fdx = b.obb.center[0] - u.frame.obb.center[0];
+                                        let fdz = b.obb.center[1] - u.frame.obb.center[1];
+                                        if b.storeys >= 3
+                                            && fdx >= -6.0
+                                            && fdz >= -6.0
+                                            && fdx.hypot(fdz) <= 38.0
+                                        {
+                                            se_tall += usize::from(b.storeys);
+                                        }
+                                    }
+                                }
+                            }
+                            (
+                                grid_bldg,
+                                se_tall,
+                                cx.abs_diff(start.x) + cz.abs_diff(start.y),
+                                u.id,
+                            )
+                        })
+                        .map(|u| {
+                            let apron = u
+                                .frame
+                                .local_to_world([0.0, -(u.frame.obb.half_extents[1] + 0.6)]);
+                            Point::new(apron[0].round() as i32, apron[1].round() as i32)
+                        })?;
+                    Sandbox::from_region_near_outdoor(region, target, 8)
+                })
+            }
+            Self::RootCellar => VisitRegion::new(seed, true, venues_v2, non_grid_towns).enter(
+                VisitMap::Ordinary,
+                |region| {
+                    let start = region.spawn();
+                    let target = region
+                        .outer_rural_village_atlas()
+                        .rural_interiors()
+                        .iter()
+                        .filter(|p| {
+                            p.archetype == worldgen::OuterRuralArchetype::FarmlandHomestead
+                                && p.root_cellar.is_some()
+                        })
+                        .min_by_key(|p| {
+                            let cx_i = p.frame.obb.center[0].round() as i32;
+                            let cz_i = p.frame.obb.center[1].round() as i32;
+                            let mut nearby_bldg = 0_usize;
+                            let mut min_h = i32::MAX;
+                            let mut max_h = i32::MIN;
+                            for sz in (-20..=20).step_by(4) {
+                                for sx in (-20..=20).step_by(4) {
+                                    let sp = Point::new(cx_i + sx, cz_i + sz);
+                                    if region.building_id_at(sp).is_some() {
+                                        nearby_bldg += 1;
+                                    }
+                                    let h = region.height_cm(sp);
+                                    min_h = min_h.min(h);
+                                    max_h = max_h.max(h);
+                                }
+                            }
+                            let slope_bucket = ((max_h - min_h).max(0) / 70) as usize;
+                            (
+                                nearby_bldg,
+                                slope_bucket,
+                                cx_i.abs_diff(start.x) + cz_i.abs_diff(start.y),
+                                p.id,
+                            )
+                        })
+                        .and_then(|p| {
+                            let rc = p.root_cellar.as_ref()?;
+                            Some(Point::new(
+                                rc.cellar_obb.center[0].round() as i32,
+                                rc.cellar_obb.center[1].round() as i32,
+                            ))
+                        })?;
+                    Sandbox::from_region_near_outdoor(region, target, 12)
+                },
+            ),
+            Self::WinterSnow => {
+                // Frame exterior pitched roofs with snow-caps, windward eave snow-drifts & cleared `1.20 m` stone footpath trench (> 36 m from center so full gable roof renders, or right at compound approach!).
+                VisitRegion::new(seed, true, venues_v2, true).enter(VisitMap::Ordinary, |region| {
+                    let start = region.spawn();
+                    let target = region
+                        .outer_rural_village_atlas()
+                        .rural_interiors()
+                        .iter()
+                        .filter(|p| p.archetype == worldgen::OuterRuralArchetype::FarmlandHomestead)
+                        .min_by_key(|p| {
+                            let cx_i = p.frame.obb.center[0].round() as i32;
+                            let cz_i = p.frame.obb.center[1].round() as i32;
+                            (cx_i.abs_diff(start.x) + cz_i.abs_diff(start.y), p.id)
+                        })
+                        .map(|p| {
+                            let approach = p
+                                .frame
+                                .local_to_world([0.0, -(p.frame.obb.half_extents[1] + 5.0)]);
+                            Point::new(approach[0].round() as i32, approach[1].round() as i32)
+                        })?;
+                    Sandbox::from_region_near_outdoor(region, target, 8)
+                })
+            }
+            Self::WetPuddles => trip.enter(VisitMap::ThirdPlaces, |region| {
+                let spawn_pt = region
+                    .first_third_place(worldgen::regional::ThirdPlaceKind::CivicPlaza)?
+                    .spawn_point;
+                Sandbox::from_region_at(region, spawn_pt)
+            }),
         }
     }
 }
@@ -2780,6 +3023,7 @@ pub struct Options {
     pub life_hud_resident_idx: usize,
     pub gameplay_panel: bool,
     pub gameplay_panel_section: usize,
+    pub gameplay_panel_diplomacy: bool,
     pub follow_resident: bool,
     pub port_shock: bool,
     pub cinema_scope: bool,
@@ -2931,6 +3175,7 @@ impl Options {
             life_hud_resident_idx: 0,
             gameplay_panel: false,
             gameplay_panel_section: 0,
+            gameplay_panel_diplomacy: false,
             follow_resident: false,
             port_shock: false,
             cinema_scope: false,
@@ -3096,11 +3341,25 @@ impl Options {
                     options.gameplay_panel = true;
                     if let Some(next) = iter.peek()
                         && !next.starts_with('-')
-                        && let Ok(idx) = next.parse::<usize>()
                     {
-                        let _ = iter.next();
-                        options.gameplay_panel_section = idx % gameplay_panel::SECTION_COUNT;
+                        if next.eq_ignore_ascii_case("treaties")
+                            || next.eq_ignore_ascii_case("diplomacy")
+                        {
+                            let _ = iter.next();
+                            options.gameplay_panel_section = 4;
+                            options.gameplay_panel_diplomacy = true;
+                        } else if let Ok(idx) = next.parse::<usize>() {
+                            let _ = iter.next();
+                            options.gameplay_panel_section = idx % gameplay_panel::SECTION_COUNT;
+                        }
                     }
+                }
+                "--gameplay-panel-treaties" => {
+                    options.gameplay_panel = true;
+                    options.gameplay_panel_section = 4;
+                    options.gameplay_panel_diplomacy = true;
+                    options.life_hud = true;
+                    options.life_hud_tab = 4;
                 }
                 "--inspect-resident" => {
                     options.life_hud = true;
@@ -4491,6 +4750,9 @@ pub fn run_sandbox(options: Options) -> AppExit {
     app.insert_resource(character_cast::CivicGroupCircleLaunch(
         options.starting_site() == Some(StartSite::CivicGroupCircle),
     ));
+    app.insert_resource(character_cast::SeatedDiningShowcaseLaunch(
+        options.starting_site() == Some(StartSite::SeatedDining),
+    ));
     app.insert_resource(trajectory_hud::TrajectoryHudLaunch {
         open_on_start: options.trajectory_hud,
         initial_spotlight: options.trajectory_spotlight,
@@ -4509,6 +4771,7 @@ pub fn run_sandbox(options: Options) -> AppExit {
         open_on_start: options.gameplay_panel,
         initial_section: options.gameplay_panel_section,
         seed_showcase_state: options.gameplay_panel && !options.resume,
+        open_diplomacy_subpage: options.gameplay_panel_diplomacy,
     });
     app.insert_resource(city_block_indirect::PortShockLaunch {
         active_on_start: options.port_shock,

@@ -379,3 +379,120 @@ fn probe_v52_rural_glbs_group_circle_micro_wrinkles_and_day_of_year_cli() {
         );
     }
 }
+
+#[test]
+fn probe_v53_bespoke_glbs_slim_walls_highrise_dining_cellar_and_ogc_held_prop() {
+    use sandbox_world::{
+        DinerSeatInput, DiningVenueKind, HeldPropClothCapsule, HeldPropContactKind,
+        OGC_HELD_PROP_MIN_CLEARANCE_M, SeatedMultiCourseDiningSession,
+        solve_ogc_cloth_held_prop_contact,
+        zeroclip_v14::{CapsuleSdf, Vec3 as ZVec3},
+    };
+    use worldgen::{
+        ArchitecturalWallSpec, HIGHRISE_ROOFTOP_PENTHOUSE_ASSET, HighRiseMassingProfile,
+        ROOT_CELLAR_FLOOR_ELEVATION_M, WetWeatherPuddleProfile, WinterSnowDriftProfile,
+    };
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for v53_glb in [
+        "assets/kits/models/urban_plaza_linden_tree.glb",
+        "assets/kits/models/highrise_rooftop_penthouse_hvac.glb",
+        "assets/kits/models/dining_porcelain_place_setting.glb",
+        "assets/kits/models/dining_copper_soup_tureen.glb",
+        "assets/kits/models/dining_artisan_pastry_stand.glb",
+        "assets/kits/models/dining_carafe_and_teacups.glb",
+        "assets/kits/models/cellar_oak_aging_barrel_rack.glb",
+        "assets/kits/models/cellar_preserve_jar_crate.glb",
+    ] {
+        assert!(
+            repo_root.join(v53_glb).is_file(),
+            "missing bespoke v53 CC0 GLB: {v53_glb}"
+        );
+    }
+
+    // 1. Engine-wide slim cutaway wall contract (0.18..0.22 m exterior, 0.10..0.12 m partition).
+    assert!(ArchitecturalWallSpec::SLIM_DEFAULT.is_slim_architectural());
+    assert!((ROOT_CELLAR_FLOOR_ELEVATION_M - (-2.60)).abs() < 1e-4);
+
+    // 2. High-rise 3-part base/shaft/crown massing + HVAC penthouse across 4..12F towers.
+    for storeys in [4_u8, 6, 8, 12] {
+        let hr = HighRiseMassingProfile::for_footprint(
+            100 + u64::from(storeys),
+            storeys,
+            18.0,
+            14.0,
+            42,
+        );
+        assert!(hr.is_articulated_three_tier());
+        assert_eq!(hr.rooftop_asset, HIGHRISE_ROOFTOP_PENTHOUSE_ASSET);
+    }
+
+    // 3. Winter snow-drift & wet-weather puddle profiles.
+    let snow = WinterSnowDriftProfile::evaluate(15, -3.5, 0.72, 24.0, true, 42);
+    assert!(
+        snow.active
+            && snow.roof_snow_cap_thickness_m > 0.05
+            && snow.windward_eave_drift_height_m > 0.05
+    );
+    let puddle = WetWeatherPuddleProfile::evaluate(0.82, 0.15, 11.5, 0.25);
+    assert!(puddle.coverage_01 > 0.15);
+
+    // 4. 4-Course SeatedMultiCourseDiningSession + OGC Held-Prop Cloth Contact (>= +4.0 mm clearance).
+    let seats: Vec<DinerSeatInput> = (0..4_u64)
+        .map(|i| DinerSeatInput {
+            actor_id: 30_201 + i,
+            age_years: 30.0 + (i as f32) * 7.0,
+            initial_satiety: 35,
+            initial_morale: 65,
+            wallet_cents: 12_500,
+        })
+        .collect();
+    let dining = SeatedMultiCourseDiningSession::new(
+        DiningVenueKind::OakAndBrassTavern,
+        30_299,
+        [0.0, 0.0, 0.0],
+        0.0,
+        seats,
+    )
+    .expect("4-diner tavern session");
+    let report = dining.simulate_full_service(30.0);
+    assert_eq!(report.courses_completed, 4);
+    assert_eq!(report.collisions, 0);
+    assert!(report.passed);
+
+    let body = [CapsuleSdf {
+        a: ZVec3::new(0.0, 0.0, 0.56),
+        b: ZVec3::new(0.0, 0.0, 1.38),
+        radius: 0.148,
+    }];
+    let forearm = [CapsuleSdf {
+        a: ZVec3::new(0.20, -0.06, 1.08),
+        b: ZVec3::new(0.14, -0.26, 0.96),
+        radius: 0.042,
+    }];
+    let rest = vec![
+        ZVec3::new(0.0, -0.155, 0.96),
+        ZVec3::new(0.04, -0.155, 0.94),
+    ];
+    let mut verts = rest.clone();
+    let mut vels = vec![ZVec3::ZERO; 2];
+    let bubbles = vec![0.035_f32; 2];
+    let prop = HeldPropClothCapsule::from_hand_sweep(
+        HeldPropContactKind::CopperSoupTureen,
+        ZVec3::new(0.0, -0.34, 0.96),
+        ZVec3::new(0.0, -0.22, 0.96),
+        ZVec3::X,
+    );
+    let ogc = solve_ogc_cloth_held_prop_contact(
+        &mut verts,
+        &mut vels,
+        &rest,
+        &bubbles,
+        &body,
+        &forearm,
+        &[prop],
+        1.0 / 60.0,
+    );
+    assert_eq!(ogc.body_inward_penetrations, 0);
+    assert!(ogc.min_cloth_to_prop_clearance_m >= OGC_HELD_PROP_MIN_CLEARANCE_M);
+}

@@ -401,17 +401,63 @@ fn rooftop_exhaust(batch: &mut Batch, deck: Vec3, style: &Style) {
     );
 }
 
-pub(super) fn low_wall(batch: &mut Batch, base: Vec3, style: &Style) {
+pub(super) fn low_wall(batch: &mut Batch, base: Vec3, outer: [bool; 4], style: &Style) {
+    let wall_tint = color(style.color, 0.88);
+    let poche_cap = color([0.17, 0.18, 0.20], 1.0);
+    let skirt_tint = color([0.64, 0.49, 0.33], 1.0);
+    // Full-cell floor seal beneath slimmed cutaway walls (0 foundation gaps).
     batch.surface_box(
-        base + Vec3::Y * 0.36,
-        Vec3::new(1.0, 0.72, 1.0),
-        color(style.color, 0.88),
-        Surface::Slate,
+        base + Vec3::Y * 0.018,
+        Vec3::new(1.0, 0.036, 1.0),
+        color(style.color, 0.62),
+        Surface::Concrete,
     );
-    batch.surface_box(
-        base + Vec3::Y * 0.75,
-        Vec3::new(1.01, 0.06, 1.01),
-        color(style.accent, 0.56),
-        Surface::Slate,
-    );
+    if !outer.into_iter().any(|edge| edge) {
+        batch.surface_box(
+            base + Vec3::Y * 0.36,
+            Vec3::new(1.0, 0.72, 0.11),
+            wall_tint,
+            Surface::Slate,
+        );
+        batch.surface_box(
+            base + Vec3::Y * 0.052,
+            Vec3::new(1.0, 0.105, 0.128),
+            skirt_tint,
+            Surface::Oak,
+        );
+        batch.surface_box(
+            base + Vec3::Y * 0.741,
+            Vec3::new(1.0, 0.042, 0.124),
+            poche_cap,
+            Surface::Concrete,
+        );
+        return;
+    }
+    for (side, edge) in outer.into_iter().enumerate() {
+        if edge {
+            let rotation = Quat::from_rotation_y(-FRAC_PI_2 * side as f32);
+            let width = if side % 2 == 0 { 1.0 } else { 0.98 };
+            batch.surface_oriented_box(
+                base + rotation * Vec3::new(0.0, 0.36, -0.40),
+                Vec3::new(width, 0.72, 0.20),
+                rotation,
+                wall_tint,
+                Surface::Slate,
+            );
+            batch.surface_oriented_box(
+                base + rotation * Vec3::new(0.0, 0.052, -0.292),
+                Vec3::new(width, 0.105, 0.018),
+                rotation,
+                skirt_tint,
+                Surface::Oak,
+            );
+            batch.surface_oriented_box(
+                base + rotation * Vec3::new(0.0, 0.741, -0.40),
+                Vec3::new(width, 0.042, 0.216),
+                rotation,
+                poche_cap,
+                Surface::Concrete,
+            );
+        }
+    }
 }

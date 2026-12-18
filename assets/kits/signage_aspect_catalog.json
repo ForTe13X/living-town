@@ -1,0 +1,959 @@
+{
+  "schema_version": 1,
+  "generator": "Survival Lab v53 T4 Legacy Signage Aspect-Ratio & Vitreous Enamel Normalizer",
+  "signage_count": 34,
+  "entries": [
+    {
+      "model": "kits/models/airport175-checkin-sign.glb",
+      "triangles": 92,
+      "verts_per_tri": 1.533,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        2.3,
+        0.3,
+        0.0535
+      ],
+      "material": "Silk-screened terminal lettering",
+      "texture_uri": "../shared_pbr/emb_4a87c592a28b.ktx2",
+      "texture_px": [
+        1024,
+        128
+      ],
+      "texture_aspect_ratio": 8.0,
+      "face_width_m": 2.258,
+      "face_height_m": 0.262,
+      "physical_aspect_ratio": 8.6183,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.0773,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/airport175-claim-sign.glb",
+      "triangles": 92,
+      "verts_per_tri": 1.533,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        2.3,
+        0.3,
+        0.0535
+      ],
+      "material": "Silk-screened terminal lettering",
+      "texture_uri": "../shared_pbr/emb_aea07238998b.ktx2",
+      "texture_px": [
+        1024,
+        128
+      ],
+      "texture_aspect_ratio": 8.0,
+      "face_width_m": 2.258,
+      "face_height_m": 0.262,
+      "physical_aspect_ratio": 8.6183,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.0773,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/airport175-gates-sign.glb",
+      "triangles": 92,
+      "verts_per_tri": 1.533,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        2.3,
+        0.3,
+        0.0535
+      ],
+      "material": "Silk-screened terminal lettering",
+      "texture_uri": "../shared_pbr/emb_8c160ed4a6f6.ktx2",
+      "texture_px": [
+        1024,
+        128
+      ],
+      "texture_aspect_ratio": 8.0,
+      "face_width_m": 2.258,
+      "face_height_m": 0.262,
+      "physical_aspect_ratio": 8.6183,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.0773,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/bank149-forms-plaque.glb",
+      "triangles": 116,
+      "verts_per_tri": 0.905,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.454,
+        0.111,
+        0.015
+      ],
+      "material": "Printed enamel face",
+      "texture_uri": "../shared_pbr/emb_ed686626991c.ktx2",
+      "texture_px": [
+        256,
+        64
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 0.44,
+      "face_height_m": 0.106,
+      "physical_aspect_ratio": 4.1509,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.0377,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/bank149-teller-plaque.glb",
+      "triangles": 116,
+      "verts_per_tri": 0.905,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.454,
+        0.111,
+        0.015
+      ],
+      "material": "Printed enamel face",
+      "texture_uri": "../shared_pbr/emb_3e61bead966d.ktx2",
+      "texture_px": [
+        256,
+        64
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 0.44,
+      "face_height_m": 0.106,
+      "physical_aspect_ratio": 4.1509,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.0377,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/construction193-precast-sign.glb",
+      "triangles": 212,
+      "verts_per_tri": 1.288,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        1.79,
+        0.374,
+        0.053
+      ],
+      "material": "site-precast",
+      "texture_uri": "../shared_pbr/emb_c732f4afe2d5.ktx2",
+      "texture_px": [
+        512,
+        128
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 1.74,
+      "face_height_m": 0.336,
+      "physical_aspect_ratio": 5.1786,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.2947,
+      "vitreous_enamel_pbr_polished": false
+    },
+    {
+      "model": "kits/models/construction193-sign.glb",
+      "triangles": 212,
+      "verts_per_tri": 1.288,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        1.79,
+        0.374,
+        0.053
+      ],
+      "material": "site-recovery",
+      "texture_uri": "../shared_pbr/emb_a8b862515cdd.ktx2",
+      "texture_px": [
+        512,
+        128
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 1.74,
+      "face_height_m": 0.336,
+      "physical_aspect_ratio": 5.1786,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.2947,
+      "vitreous_enamel_pbr_polished": false
+    },
+    {
+      "model": "kits/models/emergency84-fascia.glb",
+      "triangles": 116,
+      "verts_per_tri": 0.905,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        3.49,
+        0.543,
+        0.0505
+      ],
+      "material": "Original emergency sign enamel",
+      "texture_uri": "../shared_pbr/emb_7fe7b703c6b0.ktx2",
+      "texture_px": [
+        1024,
+        128
+      ],
+      "texture_aspect_ratio": 8.0,
+      "face_width_m": 3.45,
+      "face_height_m": 0.526,
+      "physical_aspect_ratio": 6.5589,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 0.8199,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/highstreet100-hardware-sign.glb",
+      "triangles": 104,
+      "verts_per_tri": 1.125,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.976,
+        0.366,
+        0.063
+      ],
+      "material": "Original hardware trade graphic",
+      "texture_uri": "../shared_pbr/emb_2363dfd21186.ktx2",
+      "texture_px": [
+        512,
+        256
+      ],
+      "texture_aspect_ratio": 2.0,
+      "face_width_m": 0.943,
+      "face_height_m": 0.329,
+      "physical_aspect_ratio": 2.8663,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.4331,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/home-activity-board-0.glb",
+      "triangles": 116,
+      "verts_per_tri": 0.905,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.941,
+        0.613,
+        0.0435
+      ],
+      "material": "Pinned original desk notices",
+      "texture_uri": "../shared_pbr/emb_4bb50bfac2af.ktx2",
+      "texture_px": [
+        512,
+        256
+      ],
+      "texture_aspect_ratio": 2.0,
+      "face_width_m": 0.902,
+      "face_height_m": 0.571,
+      "physical_aspect_ratio": 1.5797,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 0.7899,
+      "vitreous_enamel_pbr_polished": false
+    },
+    {
+      "model": "kits/models/home-activity-board-1.glb",
+      "triangles": 116,
+      "verts_per_tri": 0.905,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.941,
+        0.613,
+        0.0435
+      ],
+      "material": "Pinned original desk notices",
+      "texture_uri": "../shared_pbr/emb_018d9b9f77ea.ktx2",
+      "texture_px": [
+        512,
+        256
+      ],
+      "texture_aspect_ratio": 2.0,
+      "face_width_m": 0.902,
+      "face_height_m": 0.571,
+      "physical_aspect_ratio": 1.5797,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 0.7899,
+      "vitreous_enamel_pbr_polished": false
+    },
+    {
+      "model": "kits/models/home-activity-piano-print-0.glb",
+      "triangles": 116,
+      "verts_per_tri": 1.405,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.572,
+        0.376,
+        0.0295
+      ],
+      "material": "Deep figured frame",
+      "texture_uri": "../shared_pbr/emb_ed5bac91cf0b.ktx2",
+      "texture_px": [
+        512,
+        256
+      ],
+      "texture_aspect_ratio": 2.0,
+      "face_width_m": 0.572,
+      "face_height_m": 0.376,
+      "physical_aspect_ratio": 1.5213,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 0.7607,
+      "vitreous_enamel_pbr_polished": false
+    },
+    {
+      "model": "kits/models/home-activity-piano-print-1.glb",
+      "triangles": 412,
+      "verts_per_tri": 1.204,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.6085,
+        0.302,
+        0.0305
+      ],
+      "material": "Deep figured frame",
+      "texture_uri": "../shared_pbr/emb_ed5bac91cf0b.ktx2",
+      "texture_px": [
+        512,
+        256
+      ],
+      "texture_aspect_ratio": 2.0,
+      "face_width_m": 0.301,
+      "face_height_m": 0.234,
+      "physical_aspect_ratio": 1.2863,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 0.6431,
+      "vitreous_enamel_pbr_polished": false
+    },
+    {
+      "model": "kits/models/nursing-noticeboard.glb",
+      "triangles": 116,
+      "verts_per_tri": 0.905,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.877,
+        0.606,
+        0.035
+      ],
+      "material": "Pinned typed notices on cork",
+      "texture_uri": "../shared_pbr/emb_3066d836a069.ktx2",
+      "texture_px": [
+        512,
+        256
+      ],
+      "texture_aspect_ratio": 2.0,
+      "face_width_m": 0.818,
+      "face_height_m": 0.534,
+      "physical_aspect_ratio": 1.5318,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 0.7659,
+      "vitreous_enamel_pbr_polished": false
+    },
+    {
+      "model": "kits/models/oilseed192-sign.glb",
+      "triangles": 116,
+      "verts_per_tri": 0.905,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        1.74,
+        0.32,
+        0.044
+      ],
+      "material": "Works enamel label",
+      "texture_uri": "../shared_pbr/emb_587b89f776ae.ktx2",
+      "texture_px": [
+        512,
+        128
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 1.7,
+      "face_height_m": 0.296,
+      "physical_aspect_ratio": 5.7432,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.4358,
+      "vitreous_enamel_pbr_polished": false
+    },
+    {
+      "model": "kits/models/postal185-plaque.glb",
+      "triangles": 256,
+      "verts_per_tri": 1.246,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.944,
+        0.286,
+        0.064
+      ],
+      "material": "Prairie Post plaque vitreous legend",
+      "texture_uri": "../shared_pbr/emb_881969611dc0.ktx2",
+      "texture_px": [
+        512,
+        128
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 0.871,
+      "face_height_m": 0.224,
+      "physical_aspect_ratio": 3.8884,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 0.9721,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/postal186-noticeboard-deco.glb",
+      "triangles": 296,
+      "verts_per_tri": 1.203,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.92,
+        0.478,
+        0.05
+      ],
+      "material": "Printed civic notice",
+      "texture_uri": "../shared_pbr/emb_8e5cc378e3f6.ktx2",
+      "texture_px": [
+        512,
+        256
+      ],
+      "texture_aspect_ratio": 2.0,
+      "face_width_m": 0.845,
+      "face_height_m": 0.403,
+      "physical_aspect_ratio": 2.0968,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.0484,
+      "vitreous_enamel_pbr_polished": false
+    },
+    {
+      "model": "kits/models/postal186-noticeboard.glb",
+      "triangles": 104,
+      "verts_per_tri": 1.346,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.92,
+        0.478,
+        0.0415
+      ],
+      "material": "Printed civic notice",
+      "texture_uri": "../shared_pbr/emb_db19e2d6c4e1.ktx2",
+      "texture_px": [
+        512,
+        256
+      ],
+      "texture_aspect_ratio": 2.0,
+      "face_width_m": 0.845,
+      "face_height_m": 0.403,
+      "physical_aspect_ratio": 2.0968,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.0484,
+      "vitreous_enamel_pbr_polished": false
+    },
+    {
+      "model": "kits/models/postal191-staff-delivery.glb",
+      "triangles": 116,
+      "verts_per_tri": 0.905,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.45,
+        0.114,
+        0.019
+      ],
+      "material": "Staff delivery enamel",
+      "texture_uri": "../shared_pbr/emb_a0e51e0b1e4b.ktx2",
+      "texture_px": [
+        512,
+        128
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 0.438,
+      "face_height_m": 0.103,
+      "physical_aspect_ratio": 4.2524,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.0631,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/pottery-glaze-board.glb",
+      "triangles": 420,
+      "verts_per_tri": 1.233,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.86,
+        0.646,
+        0.075
+      ],
+      "material": "Waxed maple, cross-grain edges",
+      "texture_uri": "../shared_pbr/emb_ed5bac91cf0b.ktx2",
+      "texture_px": [
+        512,
+        256
+      ],
+      "texture_aspect_ratio": 2.0,
+      "face_width_m": 0.86,
+      "face_height_m": 0.646,
+      "physical_aspect_ratio": 1.3313,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 0.6656,
+      "vitreous_enamel_pbr_polished": false
+    },
+    {
+      "model": "kits/models/print190-plaque.glb",
+      "triangles": 228,
+      "verts_per_tri": 1.18,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.794,
+        0.224,
+        0.041
+      ],
+      "material": "sign",
+      "texture_uri": "../shared_pbr/emb_454122de5c31.ktx2",
+      "texture_px": [
+        512,
+        128
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 0.772,
+      "face_height_m": 0.207,
+      "physical_aspect_ratio": 3.7295,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 0.9324,
+      "vitreous_enamel_pbr_polished": false
+    },
+    {
+      "model": "kits/models/retail-sign-books-0.glb",
+      "triangles": 152,
+      "verts_per_tri": 1.125,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        4.12,
+        0.93,
+        0.268
+      ],
+      "material": "Printed enamel",
+      "texture_uri": "../shared_pbr/emb_a1e245ef5bd7.ktx2",
+      "texture_px": [
+        1024,
+        256
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 4.04,
+      "face_height_m": 0.896,
+      "physical_aspect_ratio": 4.5089,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.1272,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/retail-sign-books-1.glb",
+      "triangles": 152,
+      "verts_per_tri": 1.125,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        4.12,
+        0.93,
+        0.268
+      ],
+      "material": "Printed enamel",
+      "texture_uri": "../shared_pbr/emb_84a762356239.ktx2",
+      "texture_px": [
+        1024,
+        256
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 4.04,
+      "face_height_m": 0.896,
+      "physical_aspect_ratio": 4.5089,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.1272,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/retail-sign-clothing-0.glb",
+      "triangles": 152,
+      "verts_per_tri": 1.125,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        4.12,
+        0.93,
+        0.268
+      ],
+      "material": "Printed enamel",
+      "texture_uri": "../shared_pbr/emb_3df144c48ab9.ktx2",
+      "texture_px": [
+        1024,
+        256
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 4.04,
+      "face_height_m": 0.896,
+      "physical_aspect_ratio": 4.5089,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.1272,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/retail-sign-clothing-1.glb",
+      "triangles": 152,
+      "verts_per_tri": 1.125,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        4.12,
+        0.93,
+        0.268
+      ],
+      "material": "Printed enamel",
+      "texture_uri": "../shared_pbr/emb_04d835cf56f5.ktx2",
+      "texture_px": [
+        1024,
+        256
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 4.04,
+      "face_height_m": 0.896,
+      "physical_aspect_ratio": 4.5089,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.1272,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/retail-sign-grocery-0.glb",
+      "triangles": 152,
+      "verts_per_tri": 1.125,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        4.12,
+        0.93,
+        0.268
+      ],
+      "material": "Printed enamel",
+      "texture_uri": "../shared_pbr/emb_ace3a48150b7.ktx2",
+      "texture_px": [
+        1024,
+        256
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 4.04,
+      "face_height_m": 0.896,
+      "physical_aspect_ratio": 4.5089,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.1272,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/retail-sign-grocery-1.glb",
+      "triangles": 152,
+      "verts_per_tri": 1.125,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        4.12,
+        0.93,
+        0.268
+      ],
+      "material": "Printed enamel",
+      "texture_uri": "../shared_pbr/emb_367b97f25172.ktx2",
+      "texture_px": [
+        1024,
+        256
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 4.04,
+      "face_height_m": 0.896,
+      "physical_aspect_ratio": 4.5089,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.1272,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/retail-sign-pottery-0.glb",
+      "triangles": 152,
+      "verts_per_tri": 1.125,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        4.12,
+        0.93,
+        0.268
+      ],
+      "material": "Printed enamel",
+      "texture_uri": "../shared_pbr/emb_79dd3888ed60.ktx2",
+      "texture_px": [
+        1024,
+        256
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 4.04,
+      "face_height_m": 0.896,
+      "physical_aspect_ratio": 4.5089,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.1272,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/river-print.glb",
+      "triangles": 152,
+      "verts_per_tri": 1.362,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        1.14,
+        0.78,
+        0.035
+      ],
+      "material": "Heron on the River / pigment on paper",
+      "texture_uri": "../shared_pbr/emb_578cb4c768d2.ktx2",
+      "texture_px": [
+        1024,
+        512
+      ],
+      "texture_aspect_ratio": 2.0,
+      "face_width_m": 0.964,
+      "face_height_m": 0.642,
+      "physical_aspect_ratio": 1.5016,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 0.7508,
+      "vitreous_enamel_pbr_polished": false
+    },
+    {
+      "model": "kits/models/tract69-produce-sign.glb",
+      "triangles": 104,
+      "verts_per_tri": 1.125,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.976,
+        0.366,
+        0.0615
+      ],
+      "material": "Screen-printed enamel face",
+      "texture_uri": "../shared_pbr/emb_fabd1698555c.ktx2",
+      "texture_px": [
+        512,
+        256
+      ],
+      "texture_aspect_ratio": 2.0,
+      "face_width_m": 0.944,
+      "face_height_m": 0.335,
+      "physical_aspect_ratio": 2.8179,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.4089,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/tract69-repair-board.glb",
+      "triangles": 812,
+      "verts_per_tri": 1.225,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.922,
+        0.713,
+        0.1329
+      ],
+      "material": "Sealed birch pegboard frame",
+      "texture_uri": "../shared_pbr/emb_ed5bac91cf0b.ktx2",
+      "texture_px": [
+        512,
+        256
+      ],
+      "texture_aspect_ratio": 2.0,
+      "face_width_m": 0.922,
+      "face_height_m": 0.713,
+      "physical_aspect_ratio": 1.2931,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 0.6465,
+      "vitreous_enamel_pbr_polished": false
+    },
+    {
+      "model": "kits/models/tract69-repair-sign.glb",
+      "triangles": 104,
+      "verts_per_tri": 1.125,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        0.976,
+        0.366,
+        0.0615
+      ],
+      "material": "Screen-printed enamel face",
+      "texture_uri": "../shared_pbr/emb_367a57e742e8.ktx2",
+      "texture_px": [
+        512,
+        256
+      ],
+      "texture_aspect_ratio": 2.0,
+      "face_width_m": 0.944,
+      "face_height_m": 0.335,
+      "physical_aspect_ratio": 2.8179,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 1.4089,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/transit173-concourse-sign.glb",
+      "triangles": 196,
+      "verts_per_tri": 1.301,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        1.92,
+        0.597,
+        0.0545
+      ],
+      "material": "Prairie Loop porcelain directional sign",
+      "texture_uri": "../shared_pbr/emb_ac3e73839d23.ktx2",
+      "texture_px": [
+        1024,
+        256
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 1.874,
+      "face_height_m": 0.554,
+      "physical_aspect_ratio": 3.3827,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 0.8457,
+      "vitreous_enamel_pbr_polished": true
+    },
+    {
+      "model": "kits/models/transit173-platform-sign.glb",
+      "triangles": 196,
+      "verts_per_tri": 1.301,
+      "schema_version": 1,
+      "aspect_normalized": true,
+      "aabb_span_m": [
+        1.92,
+        0.597,
+        0.0545
+      ],
+      "material": "Prairie Loop porcelain directional sign",
+      "texture_uri": "../shared_pbr/emb_3fbd6ab403d3.ktx2",
+      "texture_px": [
+        1024,
+        256
+      ],
+      "texture_aspect_ratio": 4.0,
+      "face_width_m": 1.874,
+      "face_height_m": 0.554,
+      "physical_aspect_ratio": 3.3827,
+      "uv_span": [
+        1.0,
+        1.0
+      ],
+      "uv_aspect_compensation": 0.8457,
+      "vitreous_enamel_pbr_polished": true
+    }
+  ]
+}

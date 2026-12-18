@@ -3926,9 +3926,564 @@ fn estimate_autocorrelation_f0_hz(samples: &[f32], min_hz: f32, max_hz: f32) -> 
     (f64::from(SAMPLE_RATE_HZ) / refined_lag) as f32
 }
 
+// =============================================================================
+// v53 HRTF ELEVATION PINNA NOTCH & MULTI-ROOM COUPLED-APERTURE LATE REVERB
+// =============================================================================
+
+/// Physical vertical elevation domain mapped by the pinna notch model (`deg`).
+pub const HRTF_PINNA_ELEVATION_RANGE_DEG: (f32, f32) = (-60.0, 75.0);
+/// Concha pinna spectral notch center frequency range (`Hz`).
+pub const HRTF_PINNA_NOTCH_RANGE_HZ: (f32, f32) = (6_400.0, 10_600.0);
+
+#[inline]
+fn finite_or(x: f32, d: f32) -> f32 {
+    if x.is_finite() { x } else { d }
+}
+
+/// Monotonic pinna concha notch center frequency for elevation `elev_deg` (`-60..=+75 deg`).
+pub fn pinna_notch_center_hz(elev_deg: f32) -> f32 {
+    let (lo, hi) = HRTF_PINNA_ELEVATION_RANGE_DEG;
+    let e = finite_or(elev_deg, 0.0).clamp(lo, hi);
+    let u = (e - lo) / (hi - lo);
+    let (f_lo, f_hi) = HRTF_PINNA_NOTCH_RANGE_HZ;
+    f_lo + (f_hi - f_lo) * (0.55 * u + 0.45 * u * u)
+}
+
+/// Elevation angle (`deg`) of a source `dy_m` above (or below) the listener at `horizontal_m`.
+pub fn elevation_deg_from_vertical_offset(dy_m: f32, horizontal_m: f32) -> f32 {
+    let dy = finite_or(dy_m, 0.0);
+    let h = finite_or(horizontal_m, 1.0).abs().max(0.05);
+    dy.atan2(h).to_degrees().clamp(
+        HRTF_PINNA_ELEVATION_RANGE_DEG.0,
+        HRTF_PINNA_ELEVATION_RANGE_DEG.1,
+    )
+}
+
+/// Direct-form-I biquad with denormal flushing.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Biquad48k {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl Biquad48k {
+    /// RBJ peaking EQ (`gain_db < 0` forms the pinna notch).
+    pub fn peaking(f0_hz: f32, q: f32, gain_db: f32) -> Self {
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * f0_hz.clamp(20.0, 20_000.0) / SAMPLE_RATE_HZ;
+        let alpha = w0.sin() / (2.0 * q.max(0.1));
+        let cw = w0.cos();
+        let a0 = 1.0 + alpha / a;
+        Self {
+            b0: (1.0 + alpha * a) / a0,
+            b1: (-2.0 * cw) / a0,
+            b2: (1.0 - alpha * a) / a0,
+            a1: (-2.0 * cw) / a0,
+            a2: (1.0 - alpha / a) / a0,
+            ..Self::default()
+        }
+    }
+
+    /// RBJ high shelf (`S = 1`).
+    pub fn high_shelf(f0_hz: f32, gain_db: f32) -> Self {
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * f0_hz.clamp(20.0, 20_000.0) / SAMPLE_RATE_HZ;
+        let cw = w0.cos();
+        let alpha = w0.sin() / 2.0 * std::f32::consts::SQRT_2;
+        let sa = a.sqrt();
+        let a0 = (a + 1.0) - (a - 1.0) * cw + 2.0 * sa * alpha;
+        Self {
+            b0: a * ((a + 1.0) + (a - 1.0) * cw + 2.0 * sa * alpha) / a0,
+            b1: -2.0 * a * ((a - 1.0) + (a + 1.0) * cw) / a0,
+            b2: a * ((a + 1.0) + (a - 1.0) * cw - 2.0 * sa * alpha) / a0,
+            a1: 2.0 * ((a - 1.0) - (a + 1.0) * cw) / a0,
+            a2: ((a + 1.0) - (a - 1.0) * cw - 2.0 * sa * alpha) / a0,
+            ..Self::default()
+        }
+    }
+
+    /// Replace coefficients while preserving filter state (click-free retune).
+    pub fn retune_from(&mut self, other: Self) {
+        self.b0 = other.b0;
+        self.b1 = other.b1;
+        self.b2 = other.b2;
+        self.a1 = other.a1;
+        self.a2 = other.a2;
+    }
+
+    #[inline]
+    pub fn process(&mut self, x: f32) -> f32 {
+        let x = finite_or(x, 0.0);
+        let mut y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
+            - self.a1 * self.y1
+            - self.a2 * self.y2;
+        if !y.is_finite() || y.abs() < 1.0e-20 {
+            y = 0.0;
+        }
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+/// Physical anthropometric pinna concha elevation notch + ear-asymmetric high shelf (`48 kHz`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HrtfPinnaElevationFilter {
+    pub elevation_deg: f32,
+    pub azimuth_rad: f32,
+    pub notch_center_hz: f32,
+    pub notch_depth_db: f32,
+    pub notch_q: f32,
+    pub shelf_gain_db_left: f32,
+    pub shelf_gain_db_right: f32,
+    notch_l: Biquad48k,
+    notch_r: Biquad48k,
+    shelf_l: Biquad48k,
+    shelf_r: Biquad48k,
+}
+
+impl HrtfPinnaElevationFilter {
+    pub fn new(elevation_deg: f32, azimuth_rad: f32) -> Self {
+        let mut f = Self {
+            elevation_deg: 0.0,
+            azimuth_rad: 0.0,
+            notch_center_hz: pinna_notch_center_hz(0.0),
+            notch_depth_db: -14.0,
+            notch_q: 4.0,
+            shelf_gain_db_left: 0.0,
+            shelf_gain_db_right: 0.0,
+            notch_l: Biquad48k::default(),
+            notch_r: Biquad48k::default(),
+            shelf_l: Biquad48k::default(),
+            shelf_r: Biquad48k::default(),
+        };
+        f.set_direction(elevation_deg, azimuth_rad);
+        f
+    }
+
+    /// Retune the notch/shelf for a new direction (state preserved -> click-free).
+    pub fn set_direction(&mut self, elevation_deg: f32, azimuth_rad: f32) {
+        let (lo, hi) = HRTF_PINNA_ELEVATION_RANGE_DEG;
+        self.elevation_deg = finite_or(elevation_deg, 0.0).clamp(lo, hi);
+        self.azimuth_rad = finite_or(azimuth_rad, 0.0);
+        self.notch_center_hz = pinna_notch_center_hz(self.elevation_deg);
+        // Notch is deepest near ear level and shallower at steep elevations.
+        self.notch_depth_db = -14.0 + 4.0 * (self.elevation_deg / 75.0).abs().min(1.0);
+        let pan = self.azimuth_rad.sin();
+        // Positive azimuth = source on the listener's right (matches spatial ILD convention).
+        self.shelf_gain_db_right = 1.5 * pan.max(0.0) - 3.0 * (-pan).max(0.0);
+        self.shelf_gain_db_left = 1.5 * (-pan).max(0.0) - 3.0 * pan.max(0.0);
+        // Ear asymmetry: contralateral concha notch shifts ~3% lower.
+        let contra_shift = 1.0 - 0.03 * pan.abs();
+        let (fl, fr) = if pan >= 0.0 {
+            (self.notch_center_hz * contra_shift, self.notch_center_hz)
+        } else {
+            (self.notch_center_hz, self.notch_center_hz * contra_shift)
+        };
+        self.notch_l
+            .retune_from(Biquad48k::peaking(fl, self.notch_q, self.notch_depth_db));
+        self.notch_r
+            .retune_from(Biquad48k::peaking(fr, self.notch_q, self.notch_depth_db));
+        self.shelf_l
+            .retune_from(Biquad48k::high_shelf(4_000.0, self.shelf_gain_db_left));
+        self.shelf_r
+            .retune_from(Biquad48k::high_shelf(4_000.0, self.shelf_gain_db_right));
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, left: f32, right: f32) -> (f32, f32) {
+        let l = self.shelf_l.process(self.notch_l.process(left));
+        let r = self.shelf_r.process(self.notch_r.process(right));
+        (l, r)
+    }
+}
+
+/// Rendered `48 kHz` stereo output of [`apply_hrtf_elevation_pinna_notch_48k`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct HrtfPinnaRender {
+    pub sample_rate_hz: u32,
+    pub elevation_deg: f32,
+    pub notch_center_hz: f32,
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+    pub peak_abs: f32,
+    pub clipped_samples: usize,
+    pub nan_or_denormal_samples: usize,
+}
+
+/// Apply the physical pinna elevation notch + ear-asymmetric shelf to a mono `48 kHz` signal.
+pub fn apply_hrtf_elevation_pinna_notch_48k(
+    mono: &[f32],
+    elevation_deg: f32,
+    azimuth_rad: f32,
+) -> HrtfPinnaRender {
+    let mut filt = HrtfPinnaElevationFilter::new(elevation_deg, azimuth_rad);
+    let mut left = Vec::with_capacity(mono.len());
+    let mut right = Vec::with_capacity(mono.len());
+    let mut peak = 0.0_f32;
+    let mut clipped = 0_usize;
+    let mut bad = 0_usize;
+    for &x in mono {
+        let (l, r) = filt.process_stereo(x, x);
+        let (l, r) = soft_limit_stereo(l, r);
+        for v in [l, r] {
+            if !v.is_finite() || (v != 0.0 && v.abs() < f32::MIN_POSITIVE) {
+                bad += 1;
+            }
+            if v.abs() >= 1.0 {
+                clipped += 1;
+            }
+            peak = peak.max(v.abs());
+        }
+        left.push(l);
+        right.push(r);
+    }
+    HrtfPinnaRender {
+        sample_rate_hz: SAMPLE_RATE_U32,
+        elevation_deg: filt.elevation_deg,
+        notch_center_hz: filt.notch_center_hz,
+        left,
+        right,
+        peak_abs: peak,
+        clipped_samples: clipped,
+        nan_or_denormal_samples: bad,
+    }
+}
+
+/// Measure the pinna notch frequency of the rendered filter by steady-state sine band energy
+/// (coarse `100 Hz` scan over `5.8..11.2 kHz`, refined at `20 Hz`). Returns the energy minimum.
+pub fn measure_pinna_notch_hz_by_band_energy(elevation_deg: f32) -> f32 {
+    let band_energy = |f: f32| -> f32 {
+        let mut filt = HrtfPinnaElevationFilter::new(elevation_deg, 0.0);
+        let n = 2_400_usize;
+        let mut e = 0.0_f32;
+        for i in 0..n {
+            let x = 0.5 * (2.0 * PI * f * i as f32 / SAMPLE_RATE_HZ).sin();
+            let (l, _) = filt.process_stereo(x, x);
+            if i >= n / 2 {
+                e += l * l;
+            }
+        }
+        e
+    };
+    let mut best_f = 5_800.0_f32;
+    let mut best_e = f32::INFINITY;
+    let mut f = 5_800.0_f32;
+    while f <= 11_200.0 {
+        let e = band_energy(f);
+        if e < best_e {
+            best_e = e;
+            best_f = f;
+        }
+        f += 100.0;
+    }
+    let mut refined = best_f;
+    let mut f = best_f - 100.0;
+    while f <= best_f + 100.0 {
+        let e = band_energy(f);
+        if e < best_e {
+            best_e = e;
+            refined = f;
+        }
+        f += 20.0;
+    }
+    refined
+}
+
+/// Acoustic room description for coupled-volume Eyring decay.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CoupledRoomSpec {
+    pub volume_m3: f32,
+    pub surface_m2: f32,
+    pub mean_absorption_01: f32,
+}
+
+impl CoupledRoomSpec {
+    /// Eyring equivalent absorption area `A = -S ln(1 - alpha)` (`m^2`).
+    pub fn eyring_absorption_area_m2(&self) -> f32 {
+        let a = self.mean_absorption_01.clamp(0.005, 0.95);
+        -self.surface_m2.max(1.0) * (1.0 - a).ln()
+    }
+
+    /// Eyring `RT60 = 0.161 V / A` with an optional extra open-aperture absorption area.
+    pub fn eyring_rt60_s(&self, extra_absorption_m2: f32) -> f32 {
+        0.161 * self.volume_m3.max(1.0)
+            / (self.eyring_absorption_area_m2() + extra_absorption_m2.max(0.0)).max(0.05)
+    }
+
+    /// Stone barrel-vaulted `-2.60 m` root cellar (`~5.2 x 3.6 x 2.3 m`, limestone).
+    pub const STONE_ROOT_CELLAR: Self = Self {
+        volume_m3: 43.0,
+        surface_m2: 78.0,
+        mean_absorption_01: 0.03,
+    };
+    /// Gothic cathedral / castle great hall (`14 x 12 x 11.5 m`, stone).
+    pub const CATHEDRAL_HALL: Self = Self {
+        volume_m3: 1_932.0,
+        surface_m2: 934.0,
+        mean_absorption_01: 0.035,
+    };
+    /// Damped farmhouse kitchen / parlor (timber, rugs, curtains).
+    pub const DAMPED_HOMESTEAD_ROOM: Self = Self {
+        volume_m3: 47.0,
+        surface_m2: 79.6,
+        mean_absorption_01: 0.25,
+    };
+}
+
+/// Rendered coupled-aperture impulse response and dual-slope decay analysis.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CoupledReverbRender {
+    pub sample_rate_hz: u32,
+    pub left: Vec<f32>,
+    pub right: Vec<f32>,
+    pub early_decay_rt60_s: f32,
+    pub late_decay_rt60_s: f32,
+    pub dual_slope_detected: bool,
+    pub peak_abs: f32,
+    pub clipped_samples: usize,
+    pub nan_or_denormal_samples: usize,
+    pub max_sample_step: f32,
+}
+
+/// Two-room Eyring/Sabine coupled-aperture late-reverb diffraction bus.
+///
+/// The listener sits in the damped room `B`; the reverberant room `A` (stone cellar or cathedral)
+/// couples through an open doorway/hatch of `aperture_area_m2`, producing a dual-slope decay:
+/// a fast early slope from room `B` and a slower coupled-late slope from room `A`, low-passed by
+/// aperture edge diffraction.
+#[derive(Clone, Debug)]
+pub struct CoupledApertureReverbBus {
+    pub room_a: CoupledRoomSpec,
+    pub room_b: CoupledRoomSpec,
+    pub aperture_area_m2: f32,
+    /// Energy coupling factor `kappa = S_ap / (A_a + S_ap)`.
+    pub kappa: f32,
+    pub rt60_early_s: f32,
+    pub rt60_coupled_late_s: f32,
+    pub coupled_gain_target: f32,
+    pub diffraction_lpf_hz_target: f32,
+    coupled_gain: f32,
+    diffraction_lpf_hz: f32,
+    fdn_b: StereoFdnReverb,
+    fdn_a: StereoFdnReverb,
+    lpf_l: OnePoleLpf,
+    lpf_r: OnePoleLpf,
+}
+
+impl CoupledApertureReverbBus {
+    pub fn new(room_a: CoupledRoomSpec, room_b: CoupledRoomSpec, aperture_area_m2: f32) -> Self {
+        let mut bus = Self {
+            room_a,
+            room_b,
+            aperture_area_m2: 0.0,
+            kappa: 0.0,
+            rt60_early_s: 0.3,
+            rt60_coupled_late_s: 1.0,
+            coupled_gain_target: 0.0,
+            diffraction_lpf_hz_target: 4_000.0,
+            coupled_gain: 0.0,
+            diffraction_lpf_hz: 4_000.0,
+            fdn_b: StereoFdnReverb::new(),
+            fdn_a: StereoFdnReverb::new(),
+            lpf_l: OnePoleLpf::default(),
+            lpf_r: OnePoleLpf::default(),
+        };
+        bus.set_aperture_area(aperture_area_m2);
+        bus.coupled_gain = bus.coupled_gain_target;
+        bus.diffraction_lpf_hz = bus.diffraction_lpf_hz_target;
+        bus
+    }
+
+    /// Retarget the open aperture (door/hatch swing); gains glide per-sample (`0` clicks).
+    pub fn set_aperture_area(&mut self, aperture_area_m2: f32) {
+        let ap = finite_or(aperture_area_m2, 0.0).clamp(0.0, 12.0);
+        self.aperture_area_m2 = ap;
+        let a_a = self.room_a.eyring_absorption_area_m2();
+        let a_b = self.room_b.eyring_absorption_area_m2();
+        self.kappa = if ap > 0.0 { ap / (a_a + ap) } else { 0.0 };
+        let kappa_b = if ap > 0.0 { ap / (a_b + ap) } else { 0.0 };
+        self.rt60_early_s = self.room_b.eyring_rt60_s(ap).clamp(0.14, 2.80);
+        self.rt60_coupled_late_s = self.room_a.eyring_rt60_s(ap).clamp(0.14, 2.80);
+        self.coupled_gain_target = (self.kappa * kappa_b).sqrt().clamp(0.0, 0.6);
+        // Aperture edge diffraction corner: `f_c ~ c / (pi * a_eq)`, `a_eq = sqrt(S_ap / pi)`.
+        let a_eq = (ap.max(0.05) / PI).sqrt();
+        self.diffraction_lpf_hz_target =
+            (SPEED_OF_SOUND_MPS / (PI * a_eq) * 6.0).clamp(900.0, 8_000.0);
+    }
+
+    #[inline]
+    pub fn process_stereo(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
+        const GLIDE: f32 = 0.0008;
+        self.coupled_gain += GLIDE * (self.coupled_gain_target - self.coupled_gain);
+        self.diffraction_lpf_hz +=
+            GLIDE * (self.diffraction_lpf_hz_target - self.diffraction_lpf_hz);
+        let in_l = finite_or(in_l, 0.0);
+        let in_r = finite_or(in_r, 0.0);
+        let (bl, br) = self
+            .fdn_b
+            .process_stereo(in_l, in_r, self.rt60_early_s, 4_800.0);
+        let (al, ar) = self.fdn_a.process_stereo(
+            in_l,
+            in_r,
+            self.rt60_coupled_late_s,
+            self.diffraction_lpf_hz.max(2_200.0),
+        );
+        let dl = self.lpf_l.process(al, self.diffraction_lpf_hz);
+        let dr = self.lpf_r.process(ar, self.diffraction_lpf_hz);
+        let w_b = 1.0 - 0.5 * self.coupled_gain;
+        soft_limit_stereo(
+            w_b * bl + self.coupled_gain * dl,
+            w_b * br + self.coupled_gain * dr,
+        )
+    }
+
+    /// Render a `48 kHz` impulse response (with an optional mid-render aperture swing) and
+    /// analyse early (`-1..-8 dB`) vs coupled-late (`-20..-40 dB`) Schroeder decay slopes.
+    pub fn render_impulse_response_48k(
+        &mut self,
+        duration_s: f32,
+        swing_to_aperture_m2: Option<f32>,
+    ) -> CoupledReverbRender {
+        let n = ((finite_or(duration_s, 3.0).clamp(0.5, 6.0)) * SAMPLE_RATE_HZ) as usize;
+        let mut left = Vec::with_capacity(n);
+        let mut right = Vec::with_capacity(n);
+        let mut peak = 0.0_f32;
+        let mut clipped = 0_usize;
+        let mut bad = 0_usize;
+        let mut max_step = 0.0_f32;
+        let mut prev = (0.0_f32, 0.0_f32);
+        for i in 0..n {
+            if i == n / 3
+                && let Some(ap) = swing_to_aperture_m2
+            {
+                self.set_aperture_area(ap);
+            }
+            let x = if i == 0 { 0.5 } else { 0.0 };
+            let (l, r) = self.process_stereo(x, x);
+            for v in [l, r] {
+                if !v.is_finite() || (v != 0.0 && v.abs() < f32::MIN_POSITIVE) {
+                    bad += 1;
+                }
+                if v.abs() >= 1.0 {
+                    clipped += 1;
+                }
+                peak = peak.max(v.abs());
+            }
+            if i > 2 {
+                max_step = max_step.max((l - prev.0).abs()).max((r - prev.1).abs());
+            }
+            prev = (l, r);
+            left.push(l);
+            right.push(r);
+        }
+        // Schroeder backward integration.
+        let mut edc = vec![0.0_f64; n];
+        let mut run = 0.0_f64;
+        for i in (0..n).rev() {
+            run += 0.5 * (f64::from(left[i]).powi(2) + f64::from(right[i]).powi(2));
+            edc[i] = run;
+        }
+        let e0 = edc.first().copied().unwrap_or(0.0).max(1.0e-30);
+        let time_at_db = |db: f64| -> Option<f32> {
+            edc.iter()
+                .position(|&e| 10.0 * (e / e0).max(1.0e-30).log10() <= db)
+                .map(|i| i as f32 / SAMPLE_RATE_HZ)
+        };
+        let slope_rt60 = |a_db: f64, b_db: f64| -> f32 {
+            match (time_at_db(a_db), time_at_db(b_db)) {
+                (Some(ta), Some(tb)) if tb > ta => (tb - ta) * 60.0 / (b_db - a_db).abs() as f32,
+                _ => 0.0,
+            }
+        };
+        let early = slope_rt60(-1.0, -8.0);
+        let late = slope_rt60(-20.0, -40.0);
+        CoupledReverbRender {
+            sample_rate_hz: SAMPLE_RATE_U32,
+            left,
+            right,
+            early_decay_rt60_s: early,
+            late_decay_rt60_s: late,
+            dual_slope_detected: early > 0.0 && late >= 1.4 * early,
+            peak_abs: peak,
+            clipped_samples: clipped,
+            nan_or_denormal_samples: bad,
+            max_sample_step: max_step,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn v53_pinna_notch_is_monotonic_by_band_energy_and_clean() {
+        let f_m40 = measure_pinna_notch_hz_by_band_energy(-40.0);
+        let f_0 = measure_pinna_notch_hz_by_band_energy(0.0);
+        let f_p45 = measure_pinna_notch_hz_by_band_energy(45.0);
+        assert!(
+            f_m40 < f_0 && f_0 < f_p45,
+            "notch not monotonic: {f_m40} {f_0} {f_p45}"
+        );
+        for e in [-60.0_f32, -40.0, 0.0, 45.0, 75.0] {
+            let f = pinna_notch_center_hz(e);
+            assert!((6_400.0..=10_600.0).contains(&f));
+        }
+        let cellar = elevation_deg_from_vertical_offset(-2.60, 2.5);
+        let loft = elevation_deg_from_vertical_offset(3.20, 2.5);
+        assert!(pinna_notch_center_hz(cellar) < pinna_notch_center_hz(0.0));
+        assert!(pinna_notch_center_hz(loft) > pinna_notch_center_hz(0.0));
+        let noise: Vec<f32> = (0..9_600_u32)
+            .map(|i| {
+                let h = i.wrapping_mul(2_654_435_761) ^ 0x9e37_79b9;
+                ((h >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * 0.9
+            })
+            .collect();
+        let rend = apply_hrtf_elevation_pinna_notch_48k(&noise, 45.0, 0.6);
+        assert_eq!(rend.clipped_samples, 0);
+        assert_eq!(rend.nan_or_denormal_samples, 0);
+    }
+
+    #[test]
+    fn v53_coupled_aperture_reverb_dual_slope_click_free() {
+        let mut bus = CoupledApertureReverbBus::new(
+            CoupledRoomSpec::STONE_ROOT_CELLAR,
+            CoupledRoomSpec::DAMPED_HOMESTEAD_ROOM,
+            0.9,
+        );
+        assert!(bus.kappa > 0.0 && bus.kappa < 1.0);
+        let r = bus.render_impulse_response_48k(3.0, Some(1.6));
+        assert!(
+            r.dual_slope_detected,
+            "early={} late={}",
+            r.early_decay_rt60_s, r.late_decay_rt60_s
+        );
+        assert_eq!(r.clipped_samples, 0);
+        assert_eq!(r.nan_or_denormal_samples, 0);
+        assert!(r.max_sample_step < 0.08);
+        let mut cath = CoupledApertureReverbBus::new(
+            CoupledRoomSpec::CATHEDRAL_HALL,
+            CoupledRoomSpec::DAMPED_HOMESTEAD_ROOM,
+            2.1,
+        );
+        let rc = cath.render_impulse_response_48k(3.5, None);
+        assert!(
+            rc.dual_slope_detected,
+            "early={} late={}",
+            rc.early_decay_rt60_s, rc.late_decay_rt60_s
+        );
+        assert_eq!(rc.clipped_samples, 0);
+    }
 
     #[test]
     fn fibonacci_sphere_is_unit_length_and_balanced() {

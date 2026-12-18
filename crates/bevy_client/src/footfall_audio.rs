@@ -4,10 +4,12 @@ use bevy::prelude::*;
 use sandbox_world::WeatherKind;
 use sandbox_world::acoustics_3d::{
     self, AcousticMaterial, AcousticObvh, AcousticSourceInput, AdaptiveMusicStemMix,
-    CocktailPartyMixClip, CocktailPartyVoiceMixer, CocktailSpeakerInput, DopplerPassbyParams,
-    DopplerVehicleKind, DopplerVehiclePassbyClip, InteriorTransitionDspBus, ListenerPose,
-    OnePoleLpf, SAMPLE_RATE_HZ, SourceAcousticState, SpatialDialogueVoiceClip, StereoFdnReverb,
-    Vec3 as AcVec3, VenueAcousticClass, VenueMixerPreset, synthesize_doppler_vehicle_passby_48k,
+    CocktailPartyMixClip, CocktailPartyVoiceMixer, CocktailSpeakerInput, CoupledApertureReverbBus,
+    CoupledRoomSpec, DopplerPassbyParams, DopplerVehicleKind, DopplerVehiclePassbyClip,
+    HrtfPinnaElevationFilter, InteriorTransitionDspBus, ListenerPose, OnePoleLpf, SAMPLE_RATE_HZ,
+    SourceAcousticState, SpatialDialogueVoiceClip, StereoFdnReverb, Vec3 as AcVec3,
+    VenueAcousticClass, VenueMixerPreset, elevation_deg_from_vertical_offset,
+    synthesize_doppler_vehicle_passby_48k,
 };
 #[cfg(test)]
 use sandbox_world::inhabitants::Temperament;
@@ -1499,6 +1501,16 @@ pub struct LiveAcoustics3dState {
     pub latest_doppler_clip: Option<DopplerVehiclePassbyClip>,
     pub doppler_passbys_synthesized: u32,
     pub last_doppler_contract_key: u64,
+    // `v53` Priority `3` (`T5`): Vertical HRTF pinna elevation notch (`-40..+45 deg`: `-2.60 m`
+    // root cellar vs `0 m` plaza vs `+3.20 m` hayloft) & two-room Eyring coupled-aperture reverb!
+    pub hrtf_filter: HrtfPinnaElevationFilter,
+    pub coupled_cellar_bus: CoupledApertureReverbBus,
+    pub coupled_cathedral_bus: CoupledApertureReverbBus,
+    pub latest_pinna_elevation_deg: f32,
+    pub latest_pinna_notch_hz: f32,
+    pub latest_coupled_early_rt60_s: f32,
+    pub latest_coupled_late_rt60_s: f32,
+    pub latest_coupled_kappa: f32,
 }
 
 impl Default for LiveAcoustics3dState {
@@ -1549,6 +1561,21 @@ impl Default for LiveAcoustics3dState {
         let mut transition_bus = InteriorTransitionDspBus::new(active_venue);
         transition_bus.set_target_occlusion_db(latest_state.occlusion_db);
         transition_bus.update_music_context(12.0, WeatherKind::Clear, 0.0);
+        let hrtf_filter = HrtfPinnaElevationFilter::new(0.0, 0.0);
+        let coupled_cellar_bus = CoupledApertureReverbBus::new(
+            CoupledRoomSpec::STONE_ROOT_CELLAR,
+            CoupledRoomSpec::DAMPED_HOMESTEAD_ROOM,
+            0.95,
+        );
+        let coupled_cathedral_bus = CoupledApertureReverbBus::new(
+            CoupledRoomSpec::CATHEDRAL_HALL,
+            CoupledRoomSpec::DAMPED_HOMESTEAD_ROOM,
+            2.10,
+        );
+        let init_notch = hrtf_filter.notch_center_hz;
+        let init_early = coupled_cellar_bus.rt60_early_s;
+        let init_late = coupled_cellar_bus.rt60_coupled_late_s;
+        let init_kappa = coupled_cellar_bus.kappa;
         Self {
             indoor_wood_room,
             indoor_stone_hall,
@@ -1571,6 +1598,14 @@ impl Default for LiveAcoustics3dState {
             latest_doppler_clip: None,
             doppler_passbys_synthesized: 0,
             last_doppler_contract_key: 0,
+            hrtf_filter,
+            coupled_cellar_bus,
+            coupled_cathedral_bus,
+            latest_pinna_elevation_deg: 0.0,
+            latest_pinna_notch_hz: init_notch,
+            latest_coupled_early_rt60_s: init_early,
+            latest_coupled_late_rt60_s: init_late,
+            latest_coupled_kappa: init_kappa,
         }
     }
 }
@@ -1628,6 +1663,7 @@ impl LiveAcoustics3dState {
             self.active_room_label = label.to_string();
         }
         self.latest_state = st;
+        self.update_vertical_hrtf_and_coupled_aperture(rel, listener_fwd, venue, true);
         st
     }
 
@@ -1689,7 +1725,98 @@ impl LiveAcoustics3dState {
             self.active_room_label = label.to_string();
         }
         self.latest_state = st;
+        self.update_vertical_hrtf_and_coupled_aperture(rel, listener_fwd, venue, true);
         (st, self.active_preset, self.active_music_mix)
+    }
+
+    /// Retune the live vertical [`HrtfPinnaElevationFilter`] (`-40..+45 deg`: `-2.60 m` root
+    /// cellar vs `0.0 m` street vs `+3.20 m` barn hayloft) and update the active two-room
+    /// [`CoupledApertureReverbBus`] (`STONE_ROOT_CELLAR` or `CATHEDRAL_HALL` <-> `DAMPED_HOMESTEAD_ROOM`).
+    pub fn update_vertical_hrtf_and_coupled_aperture(
+        &mut self,
+        rel_source: Vec3,
+        listener_fwd: Vec3,
+        venue: VenueAcousticClass,
+        aperture_open: bool,
+    ) {
+        let horiz = Vec2::new(rel_source.x, rel_source.z).length().max(0.35);
+        let elev_deg = elevation_deg_from_vertical_offset(rel_source.y, horiz);
+        let fwd_xz = Vec2::new(listener_fwd.x, listener_fwd.z).normalize_or_zero();
+        let right_xz = Vec2::new(-fwd_xz.y, fwd_xz.x);
+        let rel_xz = Vec2::new(rel_source.x, rel_source.z);
+        let az_rad = if rel_xz.length_squared() > 1.0e-4 && fwd_xz.length_squared() > 1.0e-4 {
+            rel_xz.dot(right_xz).atan2(rel_xz.dot(fwd_xz))
+        } else {
+            0.0
+        };
+        self.hrtf_filter.set_direction(elev_deg, az_rad);
+        self.latest_pinna_elevation_deg = self.hrtf_filter.elevation_deg;
+        self.latest_pinna_notch_hz = self.hrtf_filter.notch_center_hz;
+
+        let is_cathedral = matches!(
+            venue,
+            VenueAcousticClass::CathedralCastle | VenueAcousticClass::SubwayTransit
+        );
+        if is_cathedral {
+            self.coupled_cathedral_bus
+                .set_aperture_area(if aperture_open { 2.10 } else { 0.15 });
+            self.latest_coupled_early_rt60_s = self.coupled_cathedral_bus.rt60_early_s;
+            self.latest_coupled_late_rt60_s = self.coupled_cathedral_bus.rt60_coupled_late_s;
+            self.latest_coupled_kappa = self.coupled_cathedral_bus.kappa;
+        } else {
+            let cellar_ap = if !aperture_open {
+                0.08
+            } else if rel_source.y <= -1.2 {
+                1.35
+            } else {
+                0.95
+            };
+            self.coupled_cellar_bus.set_aperture_area(cellar_ap);
+            self.latest_coupled_early_rt60_s = self.coupled_cellar_bus.rt60_early_s;
+            self.latest_coupled_late_rt60_s = self.coupled_cellar_bus.rt60_coupled_late_s;
+            self.latest_coupled_kappa = self.coupled_cellar_bus.kappa;
+        }
+    }
+
+    /// Process a stereo `48 kHz` audio frame through the live vertical pinna notch filter and
+    /// active coupled-aperture diffraction reverb bus (`0` clicks, `0` clipping, `0` NaN/denormals).
+    #[inline]
+    pub fn process_vertical_hrtf_and_coupled_stereo(
+        &mut self,
+        in_l: f32,
+        in_r: f32,
+        coupled_wet_mix: f32,
+    ) -> (f32, f32) {
+        let (hl, hr) = self.hrtf_filter.process_stereo(in_l, in_r);
+        let wet = coupled_wet_mix.clamp(0.0, 0.65);
+        if wet <= 1.0e-4 {
+            return (hl.clamp(-0.99, 0.99), hr.clamp(-0.99, 0.99));
+        }
+        let (cl, cr) = if matches!(
+            self.active_venue,
+            VenueAcousticClass::CathedralCastle | VenueAcousticClass::SubwayTransit
+        ) {
+            self.coupled_cathedral_bus.process_stereo(hl, hr)
+        } else {
+            self.coupled_cellar_bus.process_stereo(hl, hr)
+        };
+        let dry = 1.0 - wet * 0.45;
+        (
+            (hl * dry + cl * wet).clamp(-0.99, 0.99),
+            (hr * dry + cr * wet).clamp(-0.99, 0.99),
+        )
+    }
+
+    /// Concise HRTF pinna notch & coupled-aperture RT60 summary for Tab `5/5` HUD.
+    pub fn hrtf_coupled_hud_summary(&self) -> String {
+        format!(
+            "HRTF {:+.0}deg->{:.2}kHz | Coupled RT60 {:.2}s/{:.2}s (k={:.2})",
+            self.latest_pinna_elevation_deg,
+            self.latest_pinna_notch_hz / 1000.0,
+            self.latest_coupled_early_rt60_s,
+            self.latest_coupled_late_rt60_s,
+            self.latest_coupled_kappa,
+        )
     }
 
     fn publish_controls(&mut self) {

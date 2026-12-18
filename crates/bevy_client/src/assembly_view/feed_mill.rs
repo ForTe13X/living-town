@@ -363,19 +363,72 @@ pub(super) fn attach(
                 walls(&mut siding, site, vol, point, offset, false);
                 louvers(&mut base_trim, site, vol, point, base);
                 let concrete = color([0.46, 0.46, 0.41], 1.);
+                let poche = color([0.17, 0.18, 0.20], 1.);
                 cutaway.surface_box(
-                    base + Vec3::Y * 0.19,
-                    Vec3::new(1., 0.38, 1.),
+                    base + Vec3::Y * 0.02,
+                    Vec3::new(1., 0.04, 1.),
                     concrete,
                     Surface::Concrete,
                 );
+                let mut any_outer = false;
+                for (dx, dz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+                    let adj = Point::new(point.x + dx, point.y + dz);
+                    if volume(site, adj).is_none() {
+                        any_outer = true;
+                        let n = Vec3::new(dx as f32, 0., dz as f32);
+                        let sz = Vec3::new(
+                            if dx != 0 { 0.20 } else { 1.0 },
+                            0.38,
+                            if dz != 0 { 0.20 } else { 1.0 },
+                        );
+                        let cap_sz = Vec3::new(sz.x + 0.016, 0.038, sz.z + 0.016);
+                        cutaway.surface_box(
+                            base + n * 0.40 + Vec3::Y * 0.19,
+                            sz,
+                            concrete,
+                            Surface::Concrete,
+                        );
+                        cutaway.surface_box(
+                            base + n * 0.40 + Vec3::Y * 0.399,
+                            cap_sz,
+                            poche,
+                            Surface::Concrete,
+                        );
+                        base_trim.surface_box(
+                            base + n * 0.40 + Vec3::Y * 0.16,
+                            Vec3::new(sz.x, 0.32, sz.z),
+                            concrete,
+                            Surface::Concrete,
+                        );
+                    } else if matches!(
+                        region.feed_mill_at(adj).map(|(_, r)| r),
+                        Some(FeedTile::Wall | FeedTile::Door)
+                    ) {
+                        let axis = Vec3::new(dx as f32, 0., dz as f32);
+                        let arm_sz = Vec3::new(0.11, 0.38, 0.11) + axis.abs() * 0.39;
+                        cutaway.surface_box(
+                            base + axis * 0.25 + Vec3::Y * 0.19,
+                            arm_sz,
+                            concrete,
+                            Surface::Concrete,
+                        );
+                        cutaway.surface_box(
+                            base + axis * 0.25 + Vec3::Y * 0.399,
+                            Vec3::new(arm_sz.x + 0.014, 0.038, arm_sz.z + 0.014),
+                            poche,
+                            Surface::Concrete,
+                        );
+                    }
+                }
+                if !any_outer {
+                    cutaway.surface_box(
+                        base + Vec3::Y * 0.19,
+                        Vec3::new(0.11, 0.38, 0.11),
+                        concrete,
+                        Surface::Concrete,
+                    );
+                }
                 service_wall(commands, &mut cutaway, site, point, base, interior);
-                base_trim.surface_box(
-                    base + Vec3::Y * 0.16,
-                    Vec3::new(1., 0.32, 1.),
-                    concrete,
-                    Surface::Concrete,
-                );
             }
             Some(FeedTile::Door) => {
                 walls(&mut siding, site, vol, point, offset, true);

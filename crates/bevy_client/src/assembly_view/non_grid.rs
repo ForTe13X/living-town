@@ -754,9 +754,10 @@ fn draw_facade_openings(
         };
         for st in 0..storeys {
             let fy = st as f32 * storey_h;
+            let highrise_podium = storeys >= 3 && (is_front || side < 2) && span >= 4.2;
             if st == 0
-                && use_kind == ParcelUse::Commercial
-                && (is_front || (storeys >= 3 && side < 2))
+                && ((use_kind == ParcelUse::Commercial && (is_front || (storeys >= 3 && side < 2)))
+                    || highrise_podium)
             {
                 let bay_w = (span - 1.4).max(1.8);
                 let u_f = frot * Vec3::X;
@@ -843,24 +844,37 @@ fn draw_facade_openings(
                     Vec3::new(bay_w + 0.08, 0.22, 0.18),
                     accent,
                 );
-                let stripes = ((bay_w / 0.58).round() as usize).clamp(4, 14);
-                let sw = (bay_w + 0.16) / stripes as f32;
-                let awning_rot = frot * Quat::from_rotation_x(0.36);
-                for si in 0..stripes {
-                    let sx = -(bay_w + 0.16) * 0.5 + (si as f32 + 0.5) * sw;
-                    let sc = if si.is_multiple_of(2) {
-                        accent
-                    } else {
-                        awning_alt
-                    };
-                    batch.surface_oriented_box(
-                        center + frot * Vec3::new(sx, base_y + 2.38, depth_off + 0.62),
-                        Vec3::new(sw * 0.99, 0.09, 1.24),
-                        awning_rot,
-                        sc,
-                        Surface::ResidentialLimestone,
+                if use_kind == ParcelUse::Commercial {
+                    let stripes = ((bay_w / 0.58).round() as usize).clamp(4, 14);
+                    let sw = (bay_w + 0.16) / stripes as f32;
+                    let awning_rot = frot * Quat::from_rotation_x(0.36);
+                    for si in 0..stripes {
+                        let sx = -(bay_w + 0.16) * 0.5 + (si as f32 + 0.5) * sw;
+                        let sc = if si.is_multiple_of(2) {
+                            accent
+                        } else {
+                            awning_alt
+                        };
+                        batch.surface_oriented_box(
+                            center + frot * Vec3::new(sx, base_y + 2.38, depth_off + 0.62),
+                            Vec3::new(sw * 0.99, 0.09, 1.24),
+                            awning_rot,
+                            sc,
+                            Surface::ResidentialLimestone,
+                        );
+                        place(batch, sx, 2.09, 1.18, Vec3::new(sw * 0.99, 0.18, 0.06), sc);
+                    }
+                } else {
+                    // Dressed-limestone multi-storey podium belt course above ground lobby glazing.
+                    place_pbr(
+                        batch,
+                        0.0,
+                        storey_h - 0.10,
+                        0.12,
+                        Vec3::new(span + 0.24, 0.22, 0.24),
+                        sill,
+                        Surface::TowerDressedStone,
                     );
-                    place(batch, sx, 2.09, 1.18, Vec3::new(sw * 0.99, 0.18, 0.06), sc);
                 }
                 if is_front {
                     place(
@@ -1180,8 +1194,25 @@ fn draw_facade_openings(
                         );
                     }
                 }
-                // Cantilevered stone & wrought-iron Juliet balconies strictly on historic styles.
-                let balcony = grammar == FacadeGrammar::HistoricClassical
+                if storeys >= 3
+                    && st >= 1
+                    && st + 1 < storeys
+                    && matches!(
+                        grammar,
+                        FacadeGrammar::Modernist | FacadeGrammar::HistoricClassical
+                    )
+                {
+                    place(
+                        batch,
+                        lx,
+                        fy + storey_h,
+                        0.048,
+                        Vec3::new(ww + 0.06, (storey_h - wh).clamp(0.18, 0.48), 0.065),
+                        spandrel,
+                    );
+                }
+                // Cantilevered stone & wrought-iron Juliet balconies across articulated 3+ storey facades.
+                let balcony = grammar != FacadeGrammar::Industrial
                     && st >= 1
                     && storeys >= 3
                     && (c as usize + st as usize).is_multiple_of(2)
@@ -1410,32 +1441,41 @@ fn draw_flat_parapet_roof(
                 .with_rotation(hvac_rot),
         });
     }
-    if hw >= 3.4 && hd >= 3.0 {
-        let sx = if (h >> 15) & 1 == 0 { 0.34 } else { -0.34 };
-        let jz = if (h >> 22) & 1 == 0 { -0.24_f32 } else { 0.20 };
-        draw_box_projected(
-            batch,
-            pt(hw * sx, roof_y + 0.92, hd * jz),
-            rot,
-            Vec3::new(2.05, 1.84, 1.65),
-            color([0.64, 0.63, 0.60], 1.0),
-            Surface::Concrete,
-        );
-        draw_box_projected(
-            batch,
-            pt(hw * sx, roof_y + 1.88, hd * jz),
-            rot,
-            Vec3::new(2.25, 0.14, 1.85),
-            color([0.42, 0.44, 0.47], 1.0),
-            Surface::Sheet,
-        );
-        batch.surface_oriented_box(
-            pt(hw * sx, roof_y + 0.80, hd * jz + 0.84),
-            Vec3::new(0.76, 1.56, 0.06),
-            rot,
-            color([0.22, 0.24, 0.27], 1.0),
-            Surface::ResidentialLimestone,
-        );
+    if hw >= 3.2 && hd >= 2.8 {
+        let sx = if (h >> 15) & 1 == 0 { 0.22_f32 } else { -0.22 };
+        let jz = if (h >> 22) & 1 == 0 { -0.18_f32 } else { 0.16 };
+        let pent_rot = rot * Quat::from_rotation_y(if hw >= hd { 0.0 } else { FRAC_PI_2 });
+        if use_glb_hvac {
+            imports.push(ImportedFixture {
+                path: worldgen::HIGHRISE_ROOFTOP_PENTHOUSE_ASSET,
+                pose: Transform::from_translation(pt(hw * sx * 0.5, roof_y + 0.02, hd * jz * 0.5))
+                    .with_rotation(pent_rot),
+            });
+        } else {
+            draw_box_projected(
+                batch,
+                pt(hw * sx, roof_y + 0.92, hd * jz),
+                rot,
+                Vec3::new(2.25, 1.84, 1.85),
+                trim_tint,
+                Surface::TowerDressedStone,
+            );
+            draw_box_projected(
+                batch,
+                pt(hw * sx, roof_y + 1.90, hd * jz),
+                rot,
+                Vec3::new(2.45, 0.16, 2.05),
+                color([0.28, 0.30, 0.33], 1.0),
+                Surface::Slate,
+            );
+            batch.surface_oriented_box(
+                pt(hw * sx, roof_y + 0.80, hd * jz + 0.94),
+                Vec3::new(0.78, 1.56, 0.06),
+                rot,
+                color([0.22, 0.24, 0.27], 1.0),
+                Surface::DoorTimber,
+            );
+        }
         let hvac_z = hd * (-jz * 1.12);
         let hvac_rot =
             rot * Quat::from_rotation_y(if (h >> 25) & 1 == 0 { 0.0 } else { FRAC_PI_2 });
@@ -1712,8 +1752,8 @@ pub(super) fn emit_non_grid_buildings(
     let mut active_cutaway_obbs: Vec<worldgen::OrientedBox> = Vec::new();
     let mut focus_cutaway_obb: Option<(f64, worldgen::OrientedBox)> = None;
     if lod == Lod::Near && region.features().pcg_v2 {
-        for dz in -1..=1 {
-            for dx in -1..=1 {
+        for dz in -2..=2 {
+            for dx in -2..=2 {
                 let nc = ChunkCoord::new(coord.x + dx, coord.y + dz);
                 let bv = region.chunk_streaming_batch_view(nc);
                 for urb in &bv.rotated_interiors {
@@ -1724,6 +1764,23 @@ pub(super) fn emit_non_grid_buildings(
                     }
                     if dist <= 16.0 && focus_cutaway_obb.is_none_or(|(best, _)| dist < best) {
                         focus_cutaway_obb = Some((dist, urb.frame.obb));
+                    }
+                }
+                for rur in &bv.rural_interiors {
+                    let dist = (f64::from(player.x) - rur.frame.obb.center[0])
+                        .hypot(f64::from(player.y) - rur.frame.obb.center[1]);
+                    if dist <= 36.0 && weather_showcase_override() != WEATHER_SHOWCASE_WINTER_SNOW {
+                        if !active_cutaway_obbs.contains(&rur.frame.obb) {
+                            active_cutaway_obbs.push(rur.frame.obb);
+                        }
+                        if let Some(p_obb) = rur.porch_obb
+                            && !active_cutaway_obbs.contains(&p_obb)
+                        {
+                            active_cutaway_obbs.push(p_obb);
+                        }
+                        if dist <= 22.0 && focus_cutaway_obb.is_none_or(|(best, _)| dist < best) {
+                            focus_cutaway_obb = Some((dist, rur.frame.obb));
+                        }
                     }
                 }
                 for sb in region.sku_atlas_batches_in_chunk(nc) {
@@ -1761,14 +1818,15 @@ pub(super) fn emit_non_grid_buildings(
         }
         if active_cutaway_obbs
             .iter()
-            .any(|cobb| worldgen::obb_overlaps_sat(b.obb, *cobb, 0.25))
+            .any(|cobb| worldgen::obb_overlaps_sat(b.obb, *cobb, 0.75))
         {
             continue;
         }
         if let Some((_, fobb)) = focus_cutaway_obb {
             let fdx = b.obb.center[0] - fobb.center[0];
             let fdz = b.obb.center[1] - fobb.center[1];
-            if fdx >= -4.0 && fdz >= -4.0 && fdx.hypot(fdz) <= 21.0 {
+            let reach = 22.0 + f64::from(b.storeys.saturating_sub(1)) * 4.8;
+            if fdx >= -6.5 && fdz >= -6.5 && fdx.hypot(fdz) <= reach && (fdx + fdz) >= -4.0 {
                 continue;
             }
         }
@@ -2701,6 +2759,8 @@ pub(super) fn emit_non_grid_buildings(
             }
         }
         let edges_here = region.non_grid_road_edges_in_chunk(coord);
+        let snow_here = evaluate_active_winter_snow(world, 24.0, b.id);
+        let puddle_here = evaluate_active_wet_puddles(world);
         emit_building_frontage_walk(
             &mut geom.foundation,
             &edges_here,
@@ -2713,7 +2773,32 @@ pub(super) fn emit_non_grid_buildings(
             base_y,
             front_side,
             b.typology.is_streetwall(),
+            snow_here,
+            puddle_here,
         );
+        if snow_here.active {
+            let snow_tint = color([0.95, 0.97, 1.0], 1.0);
+            let cap_h = snow_here.roof_snow_cap_thickness_m.clamp(0.10, 0.34);
+            let top_y = base_y + 0.18 + storeys as f32 * storey_h + 0.22;
+            draw_box_projected(
+                &mut geom.foundation,
+                center + Vec3::Y * (top_y + cap_h * 0.5),
+                rot,
+                Vec3::new(hw * 1.92, cap_h, hd * 1.92),
+                snow_tint,
+                Surface::Felt,
+            );
+            let drift_h = snow_here.windward_eave_drift_height_m.clamp(0.18, 0.58);
+            let drift_l = snow_here.windward_eave_drift_length_m.clamp(0.65, 1.45);
+            draw_box_projected(
+                &mut geom.foundation,
+                center + rot * Vec3::new(0.0, base_y + drift_h * 0.38, hd + drift_l * 0.42),
+                rot * Quat::from_rotation_x(0.24),
+                Vec3::new(hw * 1.96, drift_h, drift_l),
+                snow_tint,
+                Surface::Felt,
+            );
+        }
     }
 }
 
@@ -2730,6 +2815,8 @@ fn emit_building_frontage_walk(
     base_y: f32,
     front_side: usize,
     is_streetwall: bool,
+    snow: worldgen::WinterSnowDriftProfile,
+    puddle: worldgen::WetWeatherPuddleProfile,
 ) {
     let apron = color([0.74, 0.72, 0.67], 1.0);
     let curb = color([0.84, 0.82, 0.77], 1.0);
@@ -2755,6 +2842,17 @@ fn emit_building_frontage_walk(
             apron,
             Surface::FrontageBroomConcrete,
         );
+        if puddle.coverage_01 > 0.05 {
+            let pw = (span_w * 0.44 * puddle.coverage_01).clamp(0.95, 3.4);
+            draw_box_projected(
+                batch,
+                start_local + fwd * (strip_d * 0.56) + Vec3::Y * (base_y + 0.038),
+                frot,
+                Vec3::new(pw, 0.012, strip_d * 0.62),
+                color([0.15, 0.24, 0.31], 0.92),
+                Surface::Water,
+            );
+        }
         return;
     }
     let start_local = center + frot * Vec3::new(0.0, 0.0, depth_off + 0.9);
@@ -2816,6 +2914,32 @@ fn emit_building_frontage_walk(
         );
         let shrub_p = start_local + frot * Vec3::new(side * 2.15, base_y + 0.03, 0.45);
         super::site_frontage::emit_layered_shrub(batch, shrub_p, 0.48);
+        if snow.active {
+            let berm_h = snow.footpath_trench_berm_height_m.clamp(0.18, 0.48);
+            let clear_half = (snow.footpath_trench_cleared_width_m * 0.5).clamp(0.55, 0.75);
+            draw_box_projected(
+                batch,
+                mid + frot * Vec3::new(side * (clear_half + 0.42), berm_h * 0.45, 0.0),
+                frot,
+                Vec3::new(0.84, berm_h, walk_len + 0.55),
+                color([0.95, 0.97, 1.0], 1.0),
+                Surface::Felt,
+            );
+        }
+    }
+    if puddle.coverage_01 > 0.05 {
+        draw_box_projected(
+            batch,
+            mid + Vec3::Y * 0.024,
+            frot,
+            Vec3::new(
+                1.28 * puddle.coverage_01.max(0.45),
+                0.010,
+                (walk_len * 0.55).max(1.1),
+            ),
+            color([0.15, 0.24, 0.31], 0.92),
+            Surface::Water,
+        );
     }
 }
 
@@ -3334,7 +3458,7 @@ pub(super) fn point_inside_q011_rural_footprint(
 
 /// True when `pt` falls inside a `Q-022` furrowed outer rural crop plot or standalone `Q-013`
 /// `CivicInterior` dispensary footprint in `coord` (or its 1-chunk border).
-pub(super) fn point_inside_q022_crop_or_civic_sku_footprint(
+pub(crate) fn point_inside_q022_crop_or_civic_sku_footprint(
     pt: Point,
     region: &RegionalWorld,
     coord: ChunkCoord,
@@ -3347,6 +3471,9 @@ pub(super) fn point_inside_q022_crop_or_civic_sku_footprint(
     for dz in -1..=1 {
         for dx in -1..=1 {
             let nc = ChunkCoord::new(coord.x + dx, coord.y + dz);
+            if point_inside_q011_rural_footprint(pt, &region.chunk_streaming_batch_view(nc)) {
+                return true;
+            }
             for plot in region.outer_rural_crop_plots_in_chunk(nc) {
                 let loc = worldgen::RigidInteriorFrame::new(plot.plot_obb).world_to_local([wx, wz]);
                 if loc[0].abs() <= plot.plot_obb.half_extents[0] + 1.6
@@ -3373,13 +3500,29 @@ pub(super) fn point_inside_q022_crop_or_civic_sku_footprint(
 
 static CROP_DAY_OF_YEAR_OVERRIDE: std::sync::atomic::AtomicI32 =
     std::sync::atomic::AtomicI32::new(-1);
+static WEATHER_SHOWCASE_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub const WEATHER_SHOWCASE_AUTO: u8 = 0;
+pub const WEATHER_SHOWCASE_WINTER_SNOW: u8 = 1;
+pub const WEATHER_SHOWCASE_WET_PUDDLES: u8 = 2;
 
 pub fn set_crop_day_of_year_override(day: Option<u16>) {
     let val = day.map_or(-1, |d| i32::from(d % 365));
     CROP_DAY_OF_YEAR_OVERRIDE.store(val, std::sync::atomic::Ordering::Relaxed);
 }
 
+pub fn set_weather_showcase_override(mode: u8) {
+    WEATHER_SHOWCASE_OVERRIDE.store(mode, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn weather_showcase_override() -> u8 {
+    WEATHER_SHOWCASE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn effective_crop_day_of_year(world: &Sandbox) -> u16 {
+    if weather_showcase_override() == WEATHER_SHOWCASE_WINTER_SNOW {
+        return 25;
+    }
     let ov = CROP_DAY_OF_YEAR_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
     if ov >= 0 {
         return ov as u16;
@@ -3390,6 +3533,348 @@ pub fn effective_crop_day_of_year(world: &Sandbox) -> u16 {
         return parsed % 365;
     }
     world.world_clock().day_of_year
+}
+
+pub fn evaluate_active_winter_snow(
+    world: &Sandbox,
+    roof_pitch_deg: f32,
+    seed: u64,
+) -> worldgen::WinterSnowDriftProfile {
+    let day = effective_crop_day_of_year(world);
+    let forced = weather_showcase_override() == WEATHER_SHOWCASE_WINTER_SNOW;
+    let temp_c = if forced {
+        -4.5
+    } else if worldgen::is_winter_calendar_day(day) {
+        -2.5
+    } else {
+        16.0
+    };
+    worldgen::WinterSnowDriftProfile::evaluate(day, temp_c, 0.72, roof_pitch_deg, forced, seed)
+}
+
+pub fn evaluate_active_wet_puddles(_world: &Sandbox) -> worldgen::WetWeatherPuddleProfile {
+    if weather_showcase_override() == WEATHER_SHOWCASE_WET_PUDDLES {
+        return worldgen::WetWeatherPuddleProfile::evaluate(0.82, 0.15, 11.5, 0.25);
+    }
+    if weather_showcase_override() == WEATHER_SHOWCASE_WINTER_SNOW {
+        return worldgen::WetWeatherPuddleProfile::default();
+    }
+    worldgen::WetWeatherPuddleProfile::evaluate(0.0, 99.0, 16.0, 0.65)
+}
+
+/// True when `pt` falls inside an active `-2.60 m` subterranean `RootCellarPlan` cutaway bay so
+/// chunk terrain grass triangles never intrude into the excavated stone cellar vault.
+pub(super) fn point_inside_open_root_cellar_cutaway(
+    pt: Point,
+    player: Point,
+    batch_view: &worldgen::ChunkStreamingBatchView<'_>,
+    lod: Lod,
+) -> bool {
+    if lod != Lod::Near || batch_view.rural_interiors.is_empty() {
+        return false;
+    }
+    let wx = f64::from(pt.x) + 0.5;
+    let wz = f64::from(pt.y) + 0.5;
+    for plan in &batch_view.rural_interiors {
+        let Some(cellar) = plan.root_cellar.as_ref() else {
+            continue;
+        };
+        let viewer_dist = (f64::from(player.x) - plan.frame.obb.center[0])
+            .hypot(f64::from(player.y) - plan.frame.obb.center[1]);
+        if viewer_dist > 36.0 {
+            continue;
+        }
+        let cf = worldgen::RigidInteriorFrame::new(cellar.cellar_obb);
+        let cloc = cf.world_to_local([wx, wz]);
+        if cloc[0].abs() <= cellar.cellar_obb.half_extents[0] + 0.62
+            && cloc[1].abs() <= cellar.cellar_obb.half_extents[1] + 0.62
+        {
+            return true;
+        }
+        let sf = worldgen::RigidInteriorFrame::new(cellar.stairwell_obb);
+        let sloc = sf.world_to_local([wx, wz]);
+        if sloc[0].abs() <= cellar.stairwell_obb.half_extents[0] + 0.62
+            && sloc[1].abs() <= cellar.stairwell_obb.half_extents[1] + 0.62
+        {
+            return true;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_slim_rotated_cutaway_cell(
+    batch: &mut Batch,
+    cell_c: Vec3,
+    rot: Quat,
+    floor_y: f32,
+    cell_w: f32,
+    cell_d: f32,
+    local_x: i32,
+    local_z: i32,
+    cols: i32,
+    rows: i32,
+    passable: bool,
+    fl_tint: Tint,
+    fl_surf: Surface,
+    wall_tint: Tint,
+    wall_surf: Surface,
+    part_tint: Tint,
+    spec: worldgen::ArchitecturalWallSpec,
+    solid_at: impl Fn(i32, i32) -> bool,
+) {
+    // Continuous watertight floor slab under passable and wall cells alike (`0` foundation gaps).
+    draw_box_projected(
+        batch,
+        cell_c + Vec3::Y * (floor_y + 0.025),
+        rot,
+        Vec3::new(cell_w * 1.004, 0.05, cell_d * 1.004),
+        fl_tint,
+        fl_surf,
+    );
+    if passable {
+        return;
+    }
+
+    let ext_t = spec.exterior_wall_thickness_m.clamp(0.18, 0.22);
+    let part_t = spec.interior_partition_thickness_m.clamp(0.10, 0.12);
+    let poche_cap = color([0.17, 0.18, 0.20], 1.0);
+    let skirt_oak = color([0.52, 0.37, 0.23], 1.0);
+    let inner_plaster = color([0.89, 0.86, 0.80], 1.0);
+    let base_y = floor_y + 0.05;
+    let lx = local_x;
+    let lz = local_z;
+    let on_w = local_x == 0;
+    let on_e = local_x + 1 == cols;
+    let on_n = local_z == 0;
+    let on_s = local_z + 1 == rows;
+    let is_outer = on_w || on_e || on_n || on_s;
+
+    if is_outer {
+        let wh = 0.88_f32;
+        let cap_h = 0.044_f32;
+        let skirt_h = 0.105_f32;
+        // West / East perimeter slim `ext_t` (`0.20 m`) wall strips flush with OBB boundary.
+        for (active, sign) in [(on_w, -1.0_f32), (on_e, 1.0_f32)] {
+            if !active {
+                continue;
+            }
+            let x_off = sign * (cell_w * 0.5 - ext_t * 0.5);
+            let in_off = x_off - sign * (ext_t * 0.5 + 0.009);
+            let span_z = cell_d * 1.006;
+            draw_box_projected(
+                batch,
+                cell_c + rot * Vec3::new(x_off, base_y + wh * 0.5, 0.0),
+                rot,
+                Vec3::new(ext_t, wh, span_z),
+                wall_tint,
+                wall_surf,
+            );
+            draw_box_projected(
+                batch,
+                cell_c + rot * Vec3::new(in_off, base_y + wh * 0.5 - 0.004, 0.0),
+                rot,
+                Vec3::new(0.018, wh - 0.008, span_z * 0.98),
+                inner_plaster,
+                Surface::UpperLimewash,
+            );
+            draw_box_projected(
+                batch,
+                cell_c + rot * Vec3::new(in_off - sign * 0.008, base_y + skirt_h * 0.5, 0.0),
+                rot,
+                Vec3::new(0.024, skirt_h, span_z * 0.98),
+                skirt_oak,
+                Surface::Oak,
+            );
+            draw_box_projected(
+                batch,
+                cell_c + rot * Vec3::new(x_off, base_y + wh + cap_h * 0.5, 0.0),
+                rot,
+                Vec3::new(ext_t + 0.018, cap_h, span_z),
+                poche_cap,
+                Surface::Concrete,
+            );
+            let in_dx = if sign < 0.0 { 1 } else { -1 };
+            let nx = lx + in_dx;
+            if nx > 0 && nx + 1 < cols && lz > 0 && lz + 1 < rows && solid_at(nx, lz) {
+                let arm_len = (cell_w - ext_t).max(0.08);
+                let arm_x = x_off - sign * (ext_t * 0.5 + arm_len * 0.5);
+                let ph = 0.82_f32;
+                draw_box_projected(
+                    batch,
+                    cell_c + rot * Vec3::new(arm_x, base_y + ph * 0.5, 0.0),
+                    rot,
+                    Vec3::new(arm_len + 0.02, ph, part_t),
+                    part_tint,
+                    Surface::UpperLimewash,
+                );
+                draw_box_projected(
+                    batch,
+                    cell_c + rot * Vec3::new(arm_x, base_y + skirt_h * 0.5, 0.0),
+                    rot,
+                    Vec3::new(arm_len + 0.02, skirt_h, part_t + 0.020),
+                    skirt_oak,
+                    Surface::Oak,
+                );
+                draw_box_projected(
+                    batch,
+                    cell_c + rot * Vec3::new(arm_x, base_y + ph + cap_h * 0.5, 0.0),
+                    rot,
+                    Vec3::new(arm_len + 0.02, cap_h, part_t + 0.014),
+                    poche_cap,
+                    Surface::Concrete,
+                );
+            }
+        }
+        // North / South perimeter slim `ext_t` (`0.20 m`) wall strips flush with OBB boundary.
+        for (active, sign) in [(on_n, -1.0_f32), (on_s, 1.0_f32)] {
+            if !active {
+                continue;
+            }
+            let z_off = sign * (cell_d * 0.5 - ext_t * 0.5);
+            let in_off = z_off - sign * (ext_t * 0.5 + 0.009);
+            let span_x = cell_w * 1.006;
+            draw_box_projected(
+                batch,
+                cell_c + rot * Vec3::new(0.0, base_y + wh * 0.5, z_off),
+                rot,
+                Vec3::new(span_x, wh, ext_t),
+                wall_tint,
+                wall_surf,
+            );
+            draw_box_projected(
+                batch,
+                cell_c + rot * Vec3::new(0.0, base_y + wh * 0.5 - 0.004, in_off),
+                rot,
+                Vec3::new(span_x * 0.98, wh - 0.008, 0.018),
+                inner_plaster,
+                Surface::UpperLimewash,
+            );
+            draw_box_projected(
+                batch,
+                cell_c + rot * Vec3::new(0.0, base_y + skirt_h * 0.5, in_off - sign * 0.008),
+                rot,
+                Vec3::new(span_x * 0.98, skirt_h, 0.024),
+                skirt_oak,
+                Surface::Oak,
+            );
+            draw_box_projected(
+                batch,
+                cell_c + rot * Vec3::new(0.0, base_y + wh + cap_h * 0.5, z_off),
+                rot,
+                Vec3::new(span_x, cap_h, ext_t + 0.018),
+                poche_cap,
+                Surface::Concrete,
+            );
+            let in_dz = if sign < 0.0 { 1 } else { -1 };
+            let nz = lz + in_dz;
+            if lx > 0 && lx + 1 < cols && nz > 0 && nz + 1 < rows && solid_at(lx, nz) {
+                let arm_len = (cell_d - ext_t).max(0.08);
+                let arm_z = z_off - sign * (ext_t * 0.5 + arm_len * 0.5);
+                let ph = 0.82_f32;
+                draw_box_projected(
+                    batch,
+                    cell_c + rot * Vec3::new(0.0, base_y + ph * 0.5, arm_z),
+                    rot,
+                    Vec3::new(part_t, ph, arm_len + 0.02),
+                    part_tint,
+                    Surface::UpperLimewash,
+                );
+                draw_box_projected(
+                    batch,
+                    cell_c + rot * Vec3::new(0.0, base_y + skirt_h * 0.5, arm_z),
+                    rot,
+                    Vec3::new(part_t + 0.020, skirt_h, arm_len + 0.02),
+                    skirt_oak,
+                    Surface::Oak,
+                );
+                draw_box_projected(
+                    batch,
+                    cell_c + rot * Vec3::new(0.0, base_y + ph + cap_h * 0.5, arm_z),
+                    rot,
+                    Vec3::new(part_t + 0.014, cap_h, arm_len + 0.02),
+                    poche_cap,
+                    Surface::Concrete,
+                );
+            }
+        }
+        return;
+    }
+
+    // Pure interior partition (`part_t` = `0.10..0.11 m`): center post + 4-connected neighbor arms.
+    let ph = 0.82_f32;
+    let cap_h = 0.042_f32;
+    let skirt_h = 0.105_f32;
+    draw_box_projected(
+        batch,
+        cell_c + Vec3::Y * (base_y + ph * 0.5),
+        rot,
+        Vec3::new(part_t, ph, part_t),
+        part_tint,
+        Surface::UpperLimewash,
+    );
+    draw_box_projected(
+        batch,
+        cell_c + Vec3::Y * (base_y + skirt_h * 0.5),
+        rot,
+        Vec3::new(part_t + 0.020, skirt_h, part_t + 0.020),
+        skirt_oak,
+        Surface::Oak,
+    );
+    draw_box_projected(
+        batch,
+        cell_c + Vec3::Y * (base_y + ph + cap_h * 0.5),
+        rot,
+        Vec3::new(part_t + 0.014, cap_h, part_t + 0.014),
+        poche_cap,
+        Surface::Concrete,
+    );
+    for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+        if !solid_at(lx + dx, lz + dz) {
+            continue;
+        }
+        let span = if dx != 0 { cell_w * 0.5 } else { cell_d * 0.5 };
+        let off = Vec3::new(dx as f32 * span * 0.5, 0.0, dz as f32 * span * 0.5);
+        let sz = if dx != 0 {
+            Vec3::new(span + 0.02, ph, part_t)
+        } else {
+            Vec3::new(part_t, ph, span + 0.02)
+        };
+        let sk_sz = if dx != 0 {
+            Vec3::new(span + 0.02, skirt_h, part_t + 0.020)
+        } else {
+            Vec3::new(part_t + 0.020, skirt_h, span + 0.02)
+        };
+        let cp_sz = if dx != 0 {
+            Vec3::new(span + 0.02, cap_h, part_t + 0.014)
+        } else {
+            Vec3::new(part_t + 0.014, cap_h, span + 0.02)
+        };
+        draw_box_projected(
+            batch,
+            cell_c + rot * (off + Vec3::Y * (base_y + ph * 0.5)),
+            rot,
+            sz,
+            part_tint,
+            Surface::UpperLimewash,
+        );
+        draw_box_projected(
+            batch,
+            cell_c + rot * (off + Vec3::Y * (base_y + skirt_h * 0.5)),
+            rot,
+            sk_sz,
+            skirt_oak,
+            Surface::Oak,
+        );
+        draw_box_projected(
+            batch,
+            cell_c + rot * (off + Vec3::Y * (base_y + ph + cap_h * 0.5)),
+            rot,
+            cp_sz,
+            poche_cap,
+            Surface::Concrete,
+        );
+    }
 }
 
 /// Render `Q-011` outer rural spline lanes, `Q-010`/`Q-013` default-town `1`-draw `1,248`-SKU
@@ -3422,18 +3907,20 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
         {
             terrain_surface_y(r, lx.clamp(0.0, 24.0), lz.clamp(0.0, 24.0))
         } else {
-            region.height_cm(Point::new(wx.round() as i32, wz.round() as i32)) as f32 * 0.01
+            super::terrain_y(world, origin, lx, lz)
         }
     };
     let sample_obb_relief = |obb: worldgen::OrientedBox| -> (f32, f32) {
         let frame = worldgen::RigidInteriorFrame::new(obb);
         let [ohx, ohz] = obb.half_extents;
+        let phx = ohx + 0.5;
+        let phz = ohz + 0.5;
         let mut min_y = f32::INFINITY;
         let mut max_y = f32::NEG_INFINITY;
         for gz in 0..=4 {
-            let fz = -ohz + (gz as f64 / 4.0) * (2.0 * ohz);
+            let fz = -phz + (gz as f64 / 4.0) * (2.0 * phz);
             for gx in 0..=4 {
-                let fx = -ohx + (gx as f64 / 4.0) * (2.0 * ohx);
+                let fx = -phx + (gx as f64 / 4.0) * (2.0 * phx);
                 let wpt = frame.local_to_world([fx, fz]);
                 let ty = sample_terrain_y(wpt[0], wpt[1]);
                 min_y = min_y.min(ty);
@@ -3578,8 +4065,17 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
             let rows = urb.grid_rows.max(1);
             let cell_w = (hw * 2.0) / cols as f32;
             let cell_d = (hd * 2.0) / rows as f32;
-            let coping_tint = color([0.90, 0.87, 0.80], 1.0);
-            let part_tint = color([0.80, 0.76, 0.68], 1.0);
+            let part_tint = color([0.87, 0.84, 0.78], 1.0);
+            let wall_spec = urb.wall_spec();
+            let urb_solid = |qx: i32, qz: i32| -> bool {
+                if qx < 0 || qz < 0 || qx >= cols || qz >= rows {
+                    return false;
+                }
+                urb.cells
+                    .iter()
+                    .find(|c| c.local_x == qx && c.local_z == qz)
+                    .is_some_and(|c| !c.passable)
+            };
             for cell in &urb.cells {
                 let cell_c = Vec3::new(
                     (cell.world_center[0] - ox) as f32,
@@ -3599,41 +4095,26 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                         Surface::ResidentialLimestone,
                     ),
                 };
-                draw_box_projected(
+                emit_slim_rotated_cutaway_cell(
                     &mut geom.foundation,
-                    cell_c + Vec3::Y * (floor_y + 0.025),
+                    cell_c,
                     rot,
-                    Vec3::new(cell_w * 0.985, 0.05, cell_d * 0.985),
+                    floor_y,
+                    cell_w,
+                    cell_d,
+                    cell.local_x,
+                    cell.local_z,
+                    cols,
+                    rows,
+                    cell.passable,
                     fl_tint,
                     fl_surf,
+                    wall_tint,
+                    wall_surf,
+                    part_tint,
+                    wall_spec,
+                    urb_solid,
                 );
-                if !cell.passable {
-                    let is_outer = cell.local_x == 0
-                        || cell.local_x == cols - 1
-                        || cell.local_z == 0
-                        || cell.local_z == rows - 1;
-                    let wh = if is_outer { 1.38 } else { 1.14 };
-                    draw_box_projected(
-                        &mut geom.foundation,
-                        cell_c + Vec3::Y * (floor_y + 0.05 + wh * 0.5),
-                        rot,
-                        Vec3::new(cell_w * 0.96, wh, cell_d * 0.96),
-                        if is_outer { wall_tint } else { part_tint },
-                        if is_outer {
-                            wall_surf
-                        } else {
-                            Surface::AuditoriumPlaster
-                        },
-                    );
-                    draw_box_projected(
-                        &mut geom.foundation,
-                        cell_c + Vec3::Y * (floor_y + 0.05 + wh + 0.035),
-                        rot,
-                        Vec3::new(cell_w * 1.01, 0.07, cell_d * 1.01),
-                        coping_tint,
-                        Surface::ResidentialLimestone,
-                    );
-                }
             }
             let fy = floor_y + 0.05;
             for fix in &urb.fixtures {
@@ -3644,6 +4125,134 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                 );
                 let frot = Quat::from_rotation_y(-(fix.world_yaw_rad as f32));
                 emit_q011_rural_fixture(&mut geom.foundation, fc, frot, fix.role);
+            }
+            // `v53` Priority `2` (`T3`): Bespoke 4-course CC0 dining tableware GLBs on `OakAndBrassTavern`
+            // & `CourtyardTownhouse` (`ResidentialHome`) walnut dining tables!
+            if matches!(
+                urb.archetype,
+                worldgen::RotatedInteriorArchetype::OakAndBrassTavern
+                    | worldgen::RotatedInteriorArchetype::CourtyardTownhouse
+            ) {
+                let dining_cell = urb
+                    .cells
+                    .iter()
+                    .filter(|c| {
+                        c.passable
+                            && matches!(
+                                c.room,
+                                worldgen::RoomKind::Retail | worldgen::RoomKind::Living
+                            )
+                            && c.local_x > 0
+                            && c.local_x + 1 < cols
+                            && c.local_z > 0
+                            && c.local_z + 1 < rows
+                    })
+                    .min_by(|a, b| {
+                        let da = (a.local_x as f32 - cols as f32 * 0.5).powi(2)
+                            + (a.local_z as f32 - rows as f32 * 0.5).powi(2);
+                        let db = (b.local_x as f32 - cols as f32 * 0.5).powi(2)
+                            + (b.local_z as f32 - rows as f32 * 0.5).powi(2);
+                        da.total_cmp(&db)
+                    });
+                if let Some(dc) = dining_cell {
+                    let t_center = Vec3::new(
+                        (dc.world_center[0] - ox) as f32,
+                        fy,
+                        (dc.world_center[1] - oz) as f32,
+                    );
+                    let walnut = color([0.38, 0.24, 0.15], 1.0);
+                    let seat_pad = color([0.48, 0.16, 0.14], 1.0);
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        t_center + Vec3::Y * 0.755,
+                        rot,
+                        Vec3::new(1.84, 0.07, 1.02),
+                        walnut,
+                        Surface::Oak,
+                    );
+                    for (lx, lz) in [
+                        (-0.78_f32, -0.40_f32),
+                        (0.78, -0.40),
+                        (-0.78, 0.40),
+                        (0.78, 0.40),
+                    ] {
+                        draw_box_projected(
+                            &mut geom.foundation,
+                            t_center + rot * Vec3::new(lx, 0.36, lz),
+                            rot,
+                            Vec3::new(0.08, 0.72, 0.08),
+                            walnut,
+                            Surface::Oak,
+                        );
+                    }
+                    for (cx_s, cz_s, back_z) in [
+                        (-0.48_f32, -0.74_f32, -0.92_f32),
+                        (0.48, -0.74, -0.92),
+                        (-0.48, 0.74, 0.92),
+                        (0.48, 0.74, 0.92),
+                    ] {
+                        draw_box_projected(
+                            &mut geom.foundation,
+                            t_center + rot * Vec3::new(cx_s, 0.44, cz_s),
+                            rot,
+                            Vec3::new(0.44, 0.07, 0.44),
+                            seat_pad,
+                            Surface::Felt,
+                        );
+                        draw_box_projected(
+                            &mut geom.foundation,
+                            t_center + rot * Vec3::new(cx_s, 0.22, cz_s),
+                            rot,
+                            Vec3::new(0.38, 0.42, 0.38),
+                            walnut,
+                            Surface::Oak,
+                        );
+                        draw_box_projected(
+                            &mut geom.foundation,
+                            t_center + rot * Vec3::new(cx_s, 0.70, back_z),
+                            rot,
+                            Vec3::new(0.44, 0.48, 0.06),
+                            walnut,
+                            Surface::Oak,
+                        );
+                    }
+                    let top_y = fy + 0.792;
+                    let center_glb =
+                        if urb.archetype == worldgen::RotatedInteriorArchetype::OakAndBrassTavern {
+                            "kits/models/dining_copper_soup_tureen.glb"
+                        } else {
+                            "kits/models/dining_artisan_pastry_stand.glb"
+                        };
+                    geom.outdoor_imports.push(ImportedFixture {
+                        path: center_glb,
+                        pose: Transform::from_translation(
+                            t_center + rot * Vec3::new(-0.14, 0.792, 0.0),
+                        )
+                        .with_rotation(rot),
+                    });
+                    geom.outdoor_imports.push(ImportedFixture {
+                        path: "kits/models/dining_carafe_and_teacups.glb",
+                        pose: Transform::from_translation(
+                            t_center + rot * Vec3::new(0.26, 0.792, 0.02),
+                        )
+                        .with_rotation(rot),
+                    });
+                    for (px_s, pz_s, pyaw) in [
+                        (-0.48_f32, -0.32_f32, 0.0_f32),
+                        (0.48, -0.32, 0.0),
+                        (-0.48, 0.32, std::f32::consts::PI),
+                        (0.48, 0.32, std::f32::consts::PI),
+                    ] {
+                        geom.outdoor_imports.push(ImportedFixture {
+                            path: "kits/models/dining_porcelain_place_setting.glb",
+                            pose: Transform::from_translation(
+                                Vec3::new(t_center.x, top_y, t_center.z)
+                                    + rot * Vec3::new(px_s, 0.0, pz_s),
+                            )
+                            .with_rotation(rot * Quat::from_rotation_y(pyaw)),
+                        });
+                    }
+                }
             }
         }
     }
@@ -3689,15 +4298,17 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                     color([0.82, 0.78, 0.70], 1.0),
                     Surface::ResidentialLimestone,
                 );
-                // Perimeter dressed-stone walls with wide open front civic portal on -Z.
+                // Slim `0.22 m` perimeter dressed-stone walls with dark charcoal poché cap & oak baseboard.
                 let wt = color([0.85, 0.81, 0.72], 1.0);
-                let cp = color([0.92, 0.89, 0.82], 1.0);
+                let cp = color([0.17, 0.18, 0.20], 1.0);
+                let sk = color([0.52, 0.37, 0.23], 1.0);
+                let civ_t = sb.wall_spec().exterior_wall_thickness_m.clamp(0.18, 0.22);
                 for (wpos, wsz) in [
-                    (Vec3::new(0.0, 0.74, 4.82), Vec3::new(13.9, 1.38, 0.34)),
-                    (Vec3::new(-6.82, 0.74, 0.0), Vec3::new(0.34, 1.38, 9.9)),
-                    (Vec3::new(6.82, 0.74, 0.0), Vec3::new(0.34, 1.38, 9.9)),
-                    (Vec3::new(-4.35, 0.74, -4.82), Vec3::new(4.9, 1.38, 0.34)),
-                    (Vec3::new(4.35, 0.74, -4.82), Vec3::new(4.9, 1.38, 0.34)),
+                    (Vec3::new(0.0, 0.50, 4.89), Vec3::new(13.9, 0.88, civ_t)),
+                    (Vec3::new(-6.89, 0.50, 0.0), Vec3::new(civ_t, 0.88, 9.9)),
+                    (Vec3::new(6.89, 0.50, 0.0), Vec3::new(civ_t, 0.88, 9.9)),
+                    (Vec3::new(-4.45, 0.50, -4.89), Vec3::new(4.9, 0.88, civ_t)),
+                    (Vec3::new(4.45, 0.50, -4.89), Vec3::new(4.9, 0.88, civ_t)),
                 ] {
                     draw_box_projected(
                         &mut geom.foundation,
@@ -3709,11 +4320,21 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                     );
                     draw_box_projected(
                         &mut geom.foundation,
-                        center + Vec3::Y * (floor_y + 1.47) + Vec3::new(wpos.x, 0.0, wpos.z),
+                        center
+                            + Vec3::Y * (floor_y + 0.11)
+                            + Vec3::new(wpos.x * 0.985, 0.0, wpos.z * 0.985),
                         Quat::IDENTITY,
-                        Vec3::new(wsz.x + 0.08, 0.07, wsz.z + 0.08),
+                        Vec3::new((wsz.x - 0.02).max(0.12), 0.105, (wsz.z - 0.02).max(0.12)),
+                        sk,
+                        Surface::Oak,
+                    );
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        center + Vec3::Y * (floor_y + 0.962) + Vec3::new(wpos.x, 0.0, wpos.z),
+                        Quat::IDENTITY,
+                        Vec3::new(wsz.x + 0.018, 0.044, wsz.z + 0.018),
                         cp,
-                        Surface::ResidentialLimestone,
+                        Surface::Concrete,
                     );
                 }
                 // Central council reading & mutual-aid table inside Civic Commons Dispensary.
@@ -3781,7 +4402,9 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
         let viewer_dist = ((f64::from(player.x) - plan.frame.obb.center[0])
             .hypot(f64::from(player.y) - plan.frame.obb.center[1]))
             as f32;
-        let cutaway = lod == Lod::Near && viewer_dist <= 36.0;
+        let cutaway = lod == Lod::Near
+            && viewer_dist <= 36.0
+            && weather_showcase_override() != WEATHER_SHOWCASE_WINTER_SNOW;
 
         let (wall_tint, wall_surf, trim_tint, roof_tint, roof_surf) = match plan.archetype {
             worldgen::OuterRuralArchetype::FarmlandHomestead => (
@@ -3815,17 +4438,52 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
         };
 
         // Dressed fieldstone foundation plinth spanning full hillside relief `(min_ty..floor_y)`.
+        // When `cutaway` exposes a `-2.60 m` subterranean `RootCellarPlan`, carve the plinth open
+        // strictly around `cellar_obb` & `stairwell_obb` so the stone cellar vault is unobstructed!
         let floor_y = base_y + 0.24;
         building_floor_lookup.insert(plan.id as u32, (floor_y, cutaway));
         let plinth_h = 0.28 + slope_drop + relief_skirt;
-        draw_box_projected(
-            &mut geom.foundation,
-            center + Vec3::Y * (floor_y - plinth_h * 0.5),
-            rot,
-            Vec3::new(hw * 2.0 + 0.26, plinth_h, hd * 2.0 + 0.26),
-            color([0.58, 0.56, 0.52], 1.0),
-            Surface::TowerDressedStone,
-        );
+        let has_open_cellar = cutaway && plan.root_cellar.is_some();
+        if !has_open_cellar {
+            draw_box_projected(
+                &mut geom.foundation,
+                center + Vec3::Y * (floor_y - plinth_h * 0.5),
+                rot,
+                Vec3::new(hw * 2.0 + 0.26, plinth_h, hd * 2.0 + 0.26),
+                color([0.58, 0.56, 0.52], 1.0),
+                Surface::TowerDressedStone,
+            );
+        } else {
+            // Outer foundation ring skirt keeping exterior hillside masonry watertight while leaving the interior cellar bay excavated.
+            let ring_t = 0.34_f32;
+            for (rpos, rsz) in [
+                (
+                    Vec3::new(0.0, 0.0, hd - ring_t * 0.5 + 0.13),
+                    Vec3::new(hw * 2.0 + 0.26, plinth_h, ring_t),
+                ),
+                (
+                    Vec3::new(0.0, 0.0, -hd + ring_t * 0.5 - 0.13),
+                    Vec3::new(hw * 2.0 + 0.26, plinth_h, ring_t),
+                ),
+                (
+                    Vec3::new(hw - ring_t * 0.5 + 0.13, 0.0, 0.0),
+                    Vec3::new(ring_t, plinth_h, hd * 2.0 + 0.26),
+                ),
+                (
+                    Vec3::new(-hw + ring_t * 0.5 - 0.13, 0.0, 0.0),
+                    Vec3::new(ring_t, plinth_h, hd * 2.0 + 0.26),
+                ),
+            ] {
+                draw_box_projected(
+                    &mut geom.foundation,
+                    center + rot * rpos + Vec3::Y * (floor_y - plinth_h * 0.5),
+                    rot,
+                    rsz,
+                    color([0.58, 0.56, 0.52], 1.0),
+                    Surface::TowerDressedStone,
+                );
+            }
+        }
 
         // Covered porch / threshing apron / raised granary dock / boardwalk OBB.
         if let Some(p_obb) = plan.porch_obb {
@@ -4042,15 +4700,44 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
 
         if cutaway {
             // Architectural dollhouse cutaway exposing all 3 program rooms + central `Circulation`
-            // corridor, open `can_round_corner` doorways, and rotated interior fixtures.
+            // corridor, slim `0.18..0.22 m` / `0.10..0.11 m` dark-poché walls, and `-2.60 m` root cellars.
             let cols = plan.grid_cols.max(1);
             let rows = plan.grid_rows.max(1);
             let cell_w = (hw * 2.0) / cols as f32;
             let cell_d = (hd * 2.0) / rows as f32;
-            let coping_tint = color([0.89, 0.86, 0.78], 1.0);
-            let part_tint = color([0.78, 0.73, 0.64], 1.0);
+            let coping_tint = color([0.17, 0.18, 0.20], 1.0);
+            let part_tint = color([0.86, 0.83, 0.77], 1.0);
+            let wall_spec = plan.wall_spec();
+            let over_cellar = |wpt: [f64; 2]| -> bool {
+                let Some(rc) = plan.root_cellar.as_ref() else {
+                    return false;
+                };
+                let cf = worldgen::RigidInteriorFrame::new(rc.cellar_obb);
+                let cl = cf.world_to_local(wpt);
+                if cl[0].abs() <= rc.cellar_obb.half_extents[0] + 0.18
+                    && cl[1].abs() <= rc.cellar_obb.half_extents[1] + 0.18
+                {
+                    return true;
+                }
+                let sf = worldgen::RigidInteriorFrame::new(rc.stairwell_obb);
+                let sl = sf.world_to_local(wpt);
+                sl[0].abs() <= rc.stairwell_obb.half_extents[0] + 0.18
+                    && sl[1].abs() <= rc.stairwell_obb.half_extents[1] + 0.18
+            };
+            let rural_solid = |qx: i32, qz: i32| -> bool {
+                if qx < 0 || qz < 0 || qx >= cols || qz >= rows {
+                    return false;
+                }
+                plan.cells
+                    .iter()
+                    .find(|c| c.local_x == qx && c.local_z == qz)
+                    .is_some_and(|c| !c.passable && !over_cellar(c.world_center))
+            };
 
             for cell in &plan.cells {
+                if over_cellar(cell.world_center) {
+                    continue;
+                }
                 let ccx = (cell.world_center[0] - ox) as f32;
                 let ccz = (cell.world_center[1] - oz) as f32;
                 let cell_c = Vec3::new(ccx, 0.0, ccz);
@@ -4076,54 +4763,252 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                     }
                     _ => (color([0.70, 0.64, 0.54], 1.0), Surface::Concrete),
                 };
-                draw_box_projected(
-                    &mut geom.foundation,
-                    cell_c + Vec3::Y * (floor_y + 0.025),
-                    rot,
-                    Vec3::new(cell_w * 0.985, 0.05, cell_d * 0.985),
-                    fl_tint,
-                    fl_surf,
-                );
-
-                if !cell.passable {
-                    let is_outer = cell.local_x == 0
-                        || cell.local_x == cols - 1
-                        || cell.local_z == 0
-                        || cell.local_z == rows - 1;
-                    let wh = if is_outer { 1.34 } else { 1.16 };
-                    let wt = if is_outer { wall_tint } else { part_tint };
-                    let ws = if is_outer {
-                        wall_surf
-                    } else {
-                        Surface::AuditoriumPlaster
-                    };
+                if has_open_cellar {
                     draw_box_projected(
                         &mut geom.foundation,
-                        cell_c + Vec3::Y * (floor_y + 0.05 + wh * 0.5),
+                        cell_c + Vec3::Y * (floor_y - plinth_h * 0.5),
                         rot,
-                        Vec3::new(cell_w * 0.96, wh, cell_d * 0.96),
-                        wt,
-                        ws,
-                    );
-                    draw_box_projected(
-                        &mut geom.foundation,
-                        cell_c + Vec3::Y * (floor_y + 0.05 + wh + 0.035),
-                        rot,
-                        Vec3::new(cell_w * 1.01, 0.07, cell_d * 1.01),
-                        coping_tint,
-                        Surface::ResidentialLimestone,
+                        Vec3::new(cell_w * 1.004, plinth_h, cell_d * 1.004),
+                        color([0.58, 0.56, 0.52], 1.0),
+                        Surface::TowerDressedStone,
                     );
                 }
+                emit_slim_rotated_cutaway_cell(
+                    &mut geom.foundation,
+                    cell_c,
+                    rot,
+                    floor_y,
+                    cell_w,
+                    cell_d,
+                    cell.local_x,
+                    cell.local_z,
+                    cols,
+                    rows,
+                    cell.passable,
+                    fl_tint,
+                    fl_surf,
+                    wall_tint,
+                    wall_surf,
+                    part_tint,
+                    wall_spec,
+                    rural_solid,
+                );
             }
 
             // Domain-authentic procedural 3D interior & porch fixtures (`RotatedFixtureAnchor`).
             let fy = floor_y + 0.05;
             for fix in &plan.fixtures {
+                if over_cellar(fix.world_pos) {
+                    continue;
+                }
                 let fx = (fix.world_pos[0] - ox) as f32;
                 let fz = (fix.world_pos[1] - oz) as f32;
                 let frot = Quat::from_rotation_y(-(fix.world_yaw_rad as f32));
                 let fc = Vec3::new(fx, fy, fz);
                 emit_q011_rural_fixture(&mut geom.foundation, fc, frot, fix.role);
+            }
+
+            // `v53` Priority `3` (`T1`): Subterranean `-2.60 m` stone-vaulted `RootCellarPlan` cutaway,
+            // 12-riser `BulkheadCellarStairLink` (`level 0 <-> level -1`), dressed fieldstone retaining
+            // walls & barrel-vault ribs, and `cellar_oak_aging_barrel_rack.glb` + `cellar_preserve_jar_crate.glb`!
+            if let Some(cellar) = &plan.root_cellar {
+                let c_cx = (cellar.cellar_obb.center[0] - ox) as f32;
+                let c_cz = (cellar.cellar_obb.center[1] - oz) as f32;
+                let c_rot = Quat::from_rotation_y(-(cellar.cellar_obb.angle_rad as f32));
+                let c_hw = cellar.cellar_obb.half_extents[0] as f32;
+                let c_hd = cellar.cellar_obb.half_extents[1] as f32;
+                let c_center = Vec3::new(c_cx, 0.0, c_cz);
+                let cellar_y = floor_y + cellar.floor_elevation_m; // `floor_y - 2.60 m`
+                let depth_h = (floor_y - cellar_y).max(2.55);
+                let stone_vault = color([0.52, 0.49, 0.45], 1.0);
+                let flagstone = color([0.58, 0.55, 0.49], 1.0);
+                let arch_rib = color([0.62, 0.59, 0.53], 1.0);
+                let stair_oak = color([0.54, 0.38, 0.24], 1.0);
+                let iron_rail = color([0.18, 0.19, 0.21], 1.0);
+
+                // Watertight `-2.60 m` flagstone cellar slab + sub-slab rubble footing (`0` grass/void).
+                draw_box_projected(
+                    &mut geom.foundation,
+                    c_center + Vec3::Y * (cellar_y - 0.14),
+                    c_rot,
+                    Vec3::new(c_hw * 2.0 + 0.64, 0.36, c_hd * 2.0 + 0.64),
+                    flagstone,
+                    Surface::ResidentialLimestone,
+                );
+                // 4 dressed fieldstone subterranean retaining walls (`0.22 m` thick) sealing the earth cut,
+                // capped with dark charcoal architectural section poché `[0.17, 0.18, 0.20]`.
+                let rw_t = 0.22_f32;
+                for (wpos, wsz) in [
+                    (
+                        Vec3::new(0.0, cellar_y + depth_h * 0.5, c_hd + rw_t * 0.5),
+                        Vec3::new(c_hw * 2.0 + rw_t * 2.0, depth_h, rw_t),
+                    ),
+                    (
+                        Vec3::new(0.0, cellar_y + depth_h * 0.5, -c_hd - rw_t * 0.5),
+                        Vec3::new(c_hw * 2.0 + rw_t * 2.0, depth_h, rw_t),
+                    ),
+                    (
+                        Vec3::new(-c_hw - rw_t * 0.5, cellar_y + depth_h * 0.5, 0.0),
+                        Vec3::new(rw_t, depth_h, c_hd * 2.0),
+                    ),
+                    (
+                        Vec3::new(c_hw + rw_t * 0.5, cellar_y + depth_h * 0.5, 0.0),
+                        Vec3::new(rw_t, depth_h, c_hd * 2.0),
+                    ),
+                ] {
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        c_center + c_rot * wpos,
+                        c_rot,
+                        wsz,
+                        stone_vault,
+                        Surface::TowerDressedStone,
+                    );
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        c_center + c_rot * Vec3::new(wpos.x, floor_y + 0.03, wpos.z),
+                        c_rot,
+                        Vec3::new(wsz.x + 0.02, 0.045, wsz.z + 0.02),
+                        coping_tint,
+                        Surface::Concrete,
+                    );
+                }
+                // Stone barrel-vault ribs & springer corbels along the rear (`+Z`) & west (`-X`) cellar walls!
+                for rib_z in [-c_hd * 0.55, 0.0, c_hd * 0.55] {
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        c_center + c_rot * Vec3::new(-c_hw + 0.14, cellar_y + 1.15, rib_z),
+                        c_rot,
+                        Vec3::new(0.26, 2.15, 0.24),
+                        arch_rib,
+                        Surface::TowerDressedStone,
+                    );
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        c_center + c_rot * Vec3::new(-c_hw + 0.48, cellar_y + 2.16, rib_z),
+                        c_rot * Quat::from_rotation_z(-0.46),
+                        Vec3::new(0.84, 0.22, 0.24),
+                        arch_rib,
+                        Surface::TowerDressedStone,
+                    );
+                }
+                // Level-0 mortised oak safety balustrade framing the east & south cellar hatch overlook.
+                let rail_h = 0.86_f32;
+                draw_box_projected(
+                    &mut geom.foundation,
+                    c_center + c_rot * Vec3::new(c_hw + 0.12, floor_y + rail_h, 0.0),
+                    c_rot,
+                    Vec3::new(0.08, 0.07, c_hd * 2.0 + 0.24),
+                    stair_oak,
+                    Surface::Oak,
+                );
+                for post_z in [-c_hd, 0.0, c_hd] {
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        c_center + c_rot * Vec3::new(c_hw + 0.12, floor_y + rail_h * 0.5, post_z),
+                        c_rot,
+                        Vec3::new(0.09, rail_h, 0.09),
+                        stair_oak,
+                        Surface::Oak,
+                    );
+                }
+
+                // 12-riser `BulkheadCellarStairLink` descending from `level 0` (`floor_y`) to `-2.60 m` (`cellar_y`)!
+                let top_x = (f64::from(cellar.stair.top_xyz[0]) - ox) as f32;
+                let top_z = (f64::from(cellar.stair.top_xyz[2]) - oz) as f32;
+                let bot_x = (f64::from(cellar.stair.bottom_xyz[0]) - ox) as f32;
+                let bot_z = (f64::from(cellar.stair.bottom_xyz[2]) - oz) as f32;
+                let risers = usize::from(cellar.stair.riser_count.max(4));
+                let s_rot = c_rot;
+                let sw = cellar.stair.stair_width_m.clamp(0.76, 1.05);
+                let td = cellar.stair.tread_depth_m.max(0.22);
+                let rh = depth_h / risers as f32;
+                // Seal stair entry pocket at north wall
+                draw_box_projected(
+                    &mut geom.foundation,
+                    Vec3::new(top_x, cellar_y + depth_h * 0.5, top_z - td * 0.6),
+                    s_rot,
+                    Vec3::new(sw + 0.44, depth_h, 0.24),
+                    stone_vault,
+                    Surface::TowerDressedStone,
+                );
+                for r_i in 0..risers {
+                    let u = (r_i as f32 + 0.5) / risers as f32;
+                    let sx = top_x + (bot_x - top_x) * u;
+                    let sz = top_z + (bot_z - top_z) * u;
+                    let step_top = floor_y - (r_i as f32 + 1.0) * rh;
+                    let pillar_h = (step_top - cellar_y + rh).max(0.14);
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        Vec3::new(sx, cellar_y + pillar_h * 0.5, sz),
+                        s_rot,
+                        Vec3::new(sw, pillar_h, td * 1.06),
+                        if r_i % 2 == 0 { stone_vault } else { arch_rib },
+                        Surface::TowerDressedStone,
+                    );
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        Vec3::new(sx, step_top + 0.025, sz),
+                        s_rot,
+                        Vec3::new(sw + 0.04, 0.05, td * 1.12),
+                        stair_oak,
+                        Surface::Oak,
+                    );
+                }
+                // Wrought-iron stair handrail descending alongside the 12 treads
+                let run_vec = Vec3::new(bot_x - top_x, cellar_y - floor_y, bot_z - top_z);
+                let rail_len = run_vec.length().max(0.5);
+                let rail_dir = run_vec / rail_len;
+                let rail_rot = Quat::from_rotation_arc(Vec3::Z, rail_dir);
+                draw_box_projected(
+                    &mut geom.foundation,
+                    Vec3::new(
+                        0.5 * (top_x + bot_x),
+                        0.5 * (floor_y + cellar_y) + 0.78,
+                        0.5 * (top_z + bot_z),
+                    ) + c_rot * Vec3::new(-sw * 0.48, 0.0, 0.0),
+                    rail_rot,
+                    Vec3::new(0.045, 0.045, rail_len),
+                    iron_rail,
+                    Surface::Concrete,
+                );
+
+                // Warm amber cellar lantern sconces on west & south stone vault walls (`lamp_bulbs` + `lamp_anchors`).
+                for l_off in [
+                    Vec3::new(-c_hw + 0.28, cellar_y + 1.72, 0.0),
+                    Vec3::new(0.0, cellar_y + 1.68, c_hd - 0.28),
+                ] {
+                    let lantern_pos = c_center + c_rot * l_off;
+                    draw_box_projected(
+                        &mut geom.lamp_bulbs,
+                        lantern_pos,
+                        c_rot,
+                        Vec3::new(0.18, 0.26, 0.18),
+                        color([1.0, 0.80, 0.38], 1.0),
+                        Surface::Sheet,
+                    );
+                    geom.lamp_anchors.push(lantern_pos);
+                }
+
+                // Bespoke `assets-v53` CC0 cold-storage GLBs grounded on weathered-oak cellar dunnage plinths (`0.000 mm` socket error)!
+                for sock in &cellar.storage_sockets {
+                    let sx = (f64::from(sock.world_pos_xyz[0]) - ox) as f32;
+                    let sz = (f64::from(sock.world_pos_xyz[2]) - oz) as f32;
+                    let srot = Quat::from_rotation_y(-sock.world_yaw_rad);
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        Vec3::new(sx, cellar_y + 0.08, sz),
+                        srot,
+                        Vec3::new(0.92, 0.08, 0.68),
+                        stair_oak,
+                        Surface::Oak,
+                    );
+                    geom.outdoor_imports.push(ImportedFixture {
+                        path: sock.kind.asset_path(),
+                        pose: Transform::from_translation(Vec3::new(sx, cellar_y + 0.12, sz))
+                            .with_rotation(srot),
+                    });
+                }
             }
 
             // `v52` Priority `1`: Walkable `+3.20 m` `TimberBarn` hayloft mezzanine (`level 1`),
@@ -4348,7 +5233,7 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                     }
                 }
             }
-            // Pitched vernacular gable roof prism.
+            // Pitched vernacular gable roof prism (+ `WinterSnowDriftProfile` snow-caps & windward eave drifts!).
             let ridge_h = (hd * 0.52).clamp(1.65, 2.95);
             let roof_oh = 0.38_f32;
             let low = [
@@ -4364,6 +5249,114 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                 center + rot * Vec3::new(-hw - roof_oh * 0.5, eave_y + ridge_h, -0.08),
             ];
             draw_projected_prism(&mut geom.foundation, low, high, roof_tint, roof_surf);
+            let snow_rural = evaluate_active_winter_snow(world, 28.0, plan.id);
+            if snow_rural.active {
+                let snow_tint = color([0.96, 0.98, 1.0], 1.0);
+                let cap_h = snow_rural.roof_snow_cap_thickness_m.clamp(0.14, 0.36);
+                let low_s = low.map(|p| p + Vec3::Y * cap_h);
+                let high_s = high.map(|p| p + Vec3::Y * (cap_h * 1.12));
+                draw_projected_prism(
+                    &mut geom.foundation,
+                    low_s,
+                    high_s,
+                    snow_tint,
+                    Surface::Felt,
+                );
+            }
+        }
+        // `v53` Priority `3` (`T4`): Winter windward eave snow-drifts & `1.20 m` cleared stone
+        // footpath trench flanked by snow berms, OR wet-weather specular water-film puddles!
+        let snow_yard = evaluate_active_winter_snow(world, 28.0, plan.id);
+        if snow_yard.active {
+            let snow_tint = color([0.95, 0.97, 1.0], 1.0);
+            let drift_h = snow_yard.windward_eave_drift_height_m.clamp(0.24, 0.64);
+            let drift_l = snow_yard.windward_eave_drift_length_m.clamp(0.85, 1.75);
+            for (dx_d, dz_d, dw, dd, tilt_x) in [
+                (
+                    0.0_f32,
+                    hd + drift_l * 0.44,
+                    hw * 2.0 + 0.5,
+                    drift_l,
+                    -0.22_f32,
+                ),
+                (-hw - drift_l * 0.42, 0.0, drift_l, hd * 2.0 + 0.4, 0.0),
+                (hw + drift_l * 0.36, 0.0, drift_l * 0.85, hd * 1.85, 0.0),
+            ] {
+                draw_box_projected(
+                    &mut geom.foundation,
+                    center + rot * Vec3::new(dx_d, base_y + drift_h * 0.36, dz_d),
+                    rot * Quat::from_rotation_x(tilt_x),
+                    Vec3::new(dw, drift_h, dd),
+                    snow_tint,
+                    Surface::Felt,
+                );
+            }
+            // Cleared `1.20 m` stone footpath trench from front portal (`-hd`) out `+4.6 m` flanked by twin snow berms (`footpath_cleared_mask_01 = 1.0` inside trench!).
+            let trench_w = snow_yard.footpath_trench_cleared_width_m.clamp(1.10, 1.40);
+            let berm_h = snow_yard.footpath_trench_berm_height_m.clamp(0.22, 0.48);
+            let trench_len = 5.4_f32;
+            let trench_z = -hd - 2.2 - trench_len * 0.5;
+            draw_box_projected(
+                &mut geom.foundation,
+                center + rot * Vec3::new(0.0, base_y + 0.02, trench_z),
+                rot,
+                Vec3::new(trench_w, 0.09, trench_len),
+                color([0.36, 0.34, 0.32], 1.0),
+                Surface::TowerDressedStone,
+            );
+            for side_s in [-1.0_f32, 1.0] {
+                draw_box_projected(
+                    &mut geom.foundation,
+                    center
+                        + rot
+                            * Vec3::new(
+                                side_s * (trench_w * 0.5 + 0.52),
+                                base_y + berm_h * 0.42,
+                                trench_z,
+                            ),
+                    rot,
+                    Vec3::new(1.04, berm_h, trench_len + 0.6),
+                    snow_tint,
+                    Surface::Felt,
+                );
+                // Surrounding snowfield blanket sheets outside the cleared `1.20 m` stone footpath trench.
+                draw_box_projected(
+                    &mut geom.foundation,
+                    center
+                        + rot
+                            * Vec3::new(
+                                side_s * (trench_w * 0.5 + 3.45),
+                                base_y + snow_yard.ground_snow_depth_m.clamp(0.10, 0.26) * 0.4,
+                                trench_z + 0.6,
+                            ),
+                    rot,
+                    Vec3::new(
+                        5.2,
+                        snow_yard.ground_snow_depth_m.clamp(0.10, 0.26),
+                        trench_len + 3.2,
+                    ),
+                    snow_tint,
+                    Surface::Felt,
+                );
+            }
+        }
+        let puddle_yard = evaluate_active_wet_puddles(world);
+        if puddle_yard.coverage_01 > 0.05 {
+            let cov = puddle_yard.coverage_01.clamp(0.35, 0.92);
+            for (px_p, pz_p, pw_p, pd_p) in [
+                (0.0_f32, -hd - 2.95_f32, 2.85 * cov, 1.95 * cov),
+                (hw * 0.55, -hd - 4.35, 2.15 * cov, 1.45 * cov),
+                (-hw * 0.48, hd + 1.85, 2.40 * cov, 1.55 * cov),
+            ] {
+                draw_box_projected(
+                    &mut geom.foundation,
+                    center + rot * Vec3::new(px_p, base_y - 0.015, pz_p),
+                    rot,
+                    Vec3::new(pw_p, 0.016, pd_p),
+                    color([0.14, 0.23, 0.30], 0.93),
+                    Surface::Water,
+                );
+            }
         }
     }
 
@@ -4519,6 +5512,33 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
         let cold_glass = color([0.62, 0.79, 0.86], 1.0);
 
         for pod in &merged_pods {
+            let pwx = f64::from(pod.pos_scale[0]);
+            let pwz = f64::from(pod.pos_scale[2]);
+            let over_open_cellar = lod == Lod::Near
+                && batch_view.rural_interiors.iter().any(|plan| {
+                    let Some(cellar) = plan.root_cellar.as_ref() else {
+                        return false;
+                    };
+                    let vd = (f64::from(player.x) - plan.frame.obb.center[0])
+                        .hypot(f64::from(player.y) - plan.frame.obb.center[1]);
+                    if vd > 36.0 {
+                        return false;
+                    }
+                    let cf = worldgen::RigidInteriorFrame::new(cellar.cellar_obb);
+                    let cl = cf.world_to_local([pwx, pwz]);
+                    if cl[0].abs() <= cellar.cellar_obb.half_extents[0] + 0.85
+                        && cl[1].abs() <= cellar.cellar_obb.half_extents[1] + 0.85
+                    {
+                        return true;
+                    }
+                    let sf = worldgen::RigidInteriorFrame::new(cellar.stairwell_obb);
+                    let sl = sf.world_to_local([pwx, pwz]);
+                    sl[0].abs() <= cellar.stairwell_obb.half_extents[0] + 0.85
+                        && sl[1].abs() <= cellar.stairwell_obb.half_extents[1] + 0.85
+                });
+            if over_open_cellar {
+                continue;
+            }
             let bid_lo = pod.packed_meta[2];
             let (b_floor_y, show_sku) =
                 building_floor_lookup

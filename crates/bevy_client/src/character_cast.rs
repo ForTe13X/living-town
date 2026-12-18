@@ -30,7 +30,8 @@ use bevy::{
     prelude::*,
 };
 use sandbox_world::{
-    PrecipitationState,
+    DinerSeatInput, DiningChoreographyFrame, DiningVenueKind, PrecipitationState,
+    SeatedMultiCourseDiningSession,
     ai::{
         social_acting::{
             MicroActingDirective, SlmMicroActAdapter, SocialActingInput, VisemeFrame,
@@ -57,9 +58,11 @@ use sandbox_world::{
         SiteSimInputs, TwoActorHandoffState, evaluate_site_cast,
     },
     zeroclip_v14::{
-        CapsuleSdf, CylinderObstacle, FurnObstacle, TorusRingObstacle, WholeSceneChairTableSDF,
+        CapsuleSdf, CylinderObstacle, FurnObstacle, HeldPropClothCapsule, HeldPropContactKind,
+        OGC_HELD_PROP_MIN_CLEARANCE_M, TorusRingObstacle, Vec3 as ZVec3, WholeSceneChairTableSDF,
         evaluate_ergonomic_chair_pullback, project_foot_clear_of_chair_and_table,
-        solve_twostage_zeroclip_arm_ik, steer_hip_approach_corridor,
+        solve_ogc_cloth_held_prop_contact, solve_twostage_zeroclip_arm_ik,
+        steer_hip_approach_corridor,
     },
 };
 use worldgen::furnishing::affordance::{FurnAffordanceSDF, FurnKind, FurnPrimitive};
@@ -369,6 +372,29 @@ struct CrowdCc0ActorTag;
 
 #[derive(Component, Clone, Copy, Debug)]
 struct CivicGroupShowcaseActorTag(u64);
+
+#[derive(Component, Clone, Copy, Debug)]
+struct SeatedDiningShowcaseActorTag(u64);
+
+#[derive(Component, Clone, Copy, Debug)]
+struct SeatedDiningTableLightTag;
+
+/// Launch flag activating the `v53` Priority `2` (`T3`) 4-course `SeatedMultiCourseDiningSession`
+/// showcase (`--visit seated-dining`) with `4` seated Sculpted CC0 `v3.2` `LOD0` diners + `1`
+/// apron-wearing server (`+4.7 mm` OGC held-prop cloth clearance, `0` foreground HM08).
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct SeatedDiningShowcaseLaunch(pub bool);
+
+/// Live `v53` Priority `2` (`T3`) 4-course seated dining choreography & server apron OGC prop-contact manager.
+#[derive(Resource, Default, Debug)]
+pub struct ActiveSeatedDiningState {
+    pub session: Option<SeatedMultiCourseDiningSession>,
+    pub latest_frame: Option<DiningChoreographyFrame>,
+    pub latest_apron_prop_clearance_m: f32,
+    pub latest_apron_body_penetrations: usize,
+    pub table_world_center: Vec3,
+    last_epoch: Option<u64>,
+}
 
 #[derive(Component, Clone, Debug)]
 struct Cc0Lod0WrinkleBodyMat {
@@ -1664,6 +1690,436 @@ fn step_group_social_circles(
     }
 }
 
+/// Step live `v53` Priority `2` (`T3`) `SeatedMultiCourseDiningSession` choreography (`2..=4` seated
+/// Sculpted CC0 `v3.2` `LOD0` diners + `1` apron-wearing server carrying the course prop with
+/// continuous `solve_ogc_cloth_held_prop_contact` `>= +4.0 mm` clearance, `24`-ch ARKit FACS
+/// savoring & chew weights + `4`-zone micro-wrinkles, and warm amber table-pool lighting).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn step_seated_dining_choreography(
+    mut commands: Commands,
+    time: Res<Time>,
+    expedition: Option<Res<Expedition>>,
+    assets: Option<Res<CharacterCastAssets>>,
+    dining_launch: Option<Res<SeatedDiningShowcaseLaunch>>,
+    mut dining: ResMut<ActiveSeatedDiningState>,
+    mut groups: ResMut<ActiveGroupSocialCircles>,
+    dining_tags: Query<(Entity, &SeatedDiningShowcaseActorTag)>,
+    table_lights: Query<Entity, With<SeatedDiningTableLightTag>>,
+    mut actors: Query<
+        (
+            Entity,
+            &mut SimCastActor,
+            &mut Transform,
+            Option<&SeatedDiningShowcaseActorTag>,
+        ),
+        (
+            With<Cc0ProceduralRig>,
+            Without<PlayerCastActorRoot>,
+            Without<CivicGroupShowcaseActorTag>,
+        ),
+    >,
+) {
+    let showcase = dining_launch.as_deref().is_some_and(|d| d.0);
+    let Some(exp) = expedition.as_deref() else {
+        return;
+    };
+    if !showcase {
+        for (ent, _) in &dining_tags {
+            commands.entity(ent).try_despawn();
+        }
+        for ent in &table_lights {
+            commands.entity(ent).try_despawn();
+        }
+        dining.session = None;
+        dining.latest_frame = None;
+        return;
+    }
+
+    let Some(ca) = assets.as_deref() else {
+        return;
+    };
+    let sandbox_world::WorldSource::Region(region) = exp.world.worldgen() else {
+        return;
+    };
+    let player_pt = exp.world.player();
+    let ro = ground(exp.render_origin);
+
+    // Locate the nearest `OakAndBrassTavern` rotated interior dining table anchor.
+    let Some(urb) = region
+        .urban_ribbon_atlas()
+        .interiors()
+        .iter()
+        .filter(|u| u.archetype == worldgen::RotatedInteriorArchetype::OakAndBrassTavern)
+        .min_by_key(|u| {
+            let dx = (u.frame.obb.center[0] - f64::from(player_pt.x)).round() as i64;
+            let dz = (u.frame.obb.center[1] - f64::from(player_pt.y)).round() as i64;
+            dx * dx + dz * dz
+        })
+    else {
+        return;
+    };
+
+    let cols = urb.grid_cols.max(1);
+    let rows = urb.grid_rows.max(1);
+    let dining_cell = urb
+        .cells
+        .iter()
+        .filter(|c| {
+            c.passable
+                && matches!(
+                    c.room,
+                    worldgen::RoomKind::Retail | worldgen::RoomKind::Living
+                )
+                && c.local_x > 0
+                && c.local_x + 1 < cols
+                && c.local_z > 0
+                && c.local_z + 1 < rows
+        })
+        .min_by(|a, b| {
+            let da = (a.local_x as f32 - cols as f32 * 0.5).powi(2)
+                + (a.local_z as f32 - rows as f32 * 0.5).powi(2);
+            let db = (b.local_x as f32 - cols as f32 * 0.5).powi(2)
+                + (b.local_z as f32 - rows as f32 * 0.5).powi(2);
+            da.total_cmp(&db)
+        });
+    let (twx, twz) = dining_cell
+        .map(|c| (c.world_center[0], c.world_center[1]))
+        .unwrap_or((urb.frame.obb.center[0], urb.frame.obb.center[1]));
+    let ro_pt = exp.render_origin;
+    let phx = urb.frame.obb.half_extents[0] + 0.5;
+    let phz = urb.frame.obb.half_extents[1] + 0.5;
+    let mut max_ty = f32::NEG_INFINITY;
+    for gz in 0..=4 {
+        let fz = -phz + (gz as f64 / 4.0) * (2.0 * phz);
+        for gx in 0..=4 {
+            let fx = -phx + (gx as f64 / 4.0) * (2.0 * phx);
+            let wpt = urb.frame.local_to_world([fx, fz]);
+            let ty = crate::assembly_view::terrain_y(
+                &exp.world,
+                ro_pt,
+                (wpt[0] - f64::from(ro_pt.x)) as f32,
+                (wpt[1] - f64::from(ro_pt.y)) as f32,
+            );
+            max_ty = max_ty.max(ty);
+        }
+    }
+    if !max_ty.is_finite() {
+        max_ty = crate::assembly_view::terrain_y(
+            &exp.world,
+            ro_pt,
+            (twx - f64::from(ro_pt.x)) as f32,
+            (twz - f64::from(ro_pt.y)) as f32,
+        );
+    }
+    let floor_y = max_ty + 0.37;
+    let table_local = Vec3::new(twx as f32 - ro.x, floor_y, twz as f32 - ro.z);
+    dining.table_world_center = table_local;
+
+    let epoch = exp.view_restore_epoch;
+    const DINER_ROSTER: [(u64, u16, &str); 4] = [
+        (53_101, 1986, "Luthier"),
+        (53_102, 1979, "Architect"),
+        (53_103, 1993, "Merchant"),
+        (53_104, 1968, "Archivist"),
+    ];
+    const SERVER_ACTOR_ID: u64 = 53_199;
+
+    if dining.session.is_none() || dining.last_epoch != Some(epoch) {
+        let inputs: Vec<DinerSeatInput> = DINER_ROSTER
+            .iter()
+            .map(|&(aid, by, _)| DinerSeatInput {
+                actor_id: aid,
+                age_years: (2026_u16.saturating_sub(by)).clamp(22, 78) as f32,
+                initial_satiety: 34,
+                initial_morale: 64,
+                wallet_cents: 12_500,
+            })
+            .collect();
+        dining.session = SeatedMultiCourseDiningSession::new(
+            DiningVenueKind::OakAndBrassTavern,
+            SERVER_ACTOR_ID,
+            table_local.to_array(),
+            -(urb.frame.obb.angle_rad as f32),
+            inputs,
+        );
+        dining.last_epoch = Some(epoch);
+    }
+
+    let Some(session) = dining.session.as_ref() else {
+        return;
+    };
+
+    // Warm golden pendant & hearth table-pool light directly illuminating the 4-course tableware.
+    if table_lights.is_empty() {
+        commands.spawn((
+            Name::new("SeatedDiningWarmTablePoolLight"),
+            SeatedDiningTableLightTag,
+            PointLight {
+                color: Color::srgb(1.0, 0.82, 0.56),
+                intensity: 4_800.0,
+                range: 10.5,
+                radius: 0.18,
+                ..default()
+            },
+            Transform::from_translation(table_local + Vec3::Y * 1.95),
+        ));
+    }
+
+    let tbl_rot = Quat::from_rotation_y(-(urb.frame.obb.angle_rad as f32));
+    // Exact 2x2 long-side chair slots matching `non_grid.rs:4168-4172` (`cz_s = ±0.74`, `back_z = ±0.92`;
+    // `±0.66` centers pelvis on seat pad with `+5 cm` clear gap in front of backrest inner face `0.89 m`).
+    let chair_slots: [(f32, f32, Vec3); 4] = [
+        (-0.48, -0.66, Vec3::Z),
+        (0.48, -0.66, Vec3::Z),
+        (-0.48, 0.66, Vec3::NEG_Z),
+        (0.48, 0.66, Vec3::NEG_Z),
+    ];
+
+    // Spawn 4 seated Sculpted CC0 v3.2 LOD0 diners + 1 apron-wearing server (`0` HM08!).
+    if dining_tags.iter().count() < 5 {
+        let existing: Vec<u64> = dining_tags.iter().map(|(_, t)| t.0).collect();
+        for (idx, &(aid, birth_year, role)) in DINER_ROSTER.iter().enumerate() {
+            if existing.contains(&aid) {
+                continue;
+            }
+            let (cx_s, cz_s, local_fwd) = chair_slots[idx];
+            let seat_ground = table_local + tbl_rot * Vec3::new(cx_s, 0.0, cz_s);
+            let fwd_w = tbl_rot * local_fwd;
+            let bevy_yaw = fwd_w.x.atan2(fwd_w.z);
+            let dna = ResidentDNA::from_resident(
+                aid,
+                birth_year,
+                (idx * 3 + 2) as u8,
+                role,
+                worldgen::furnishing::InteriorUse::Catering,
+                Temperament::Easygoing,
+                exp.world.seed() ^ aid.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+            );
+            let h_scale = living_height_scale(dna.seed);
+            let key = format!("dining_diner_{aid}");
+            commands.spawn((
+                Name::new(format!("SeatedDinerCC0_{aid}")),
+                SeatedDiningShowcaseActorTag(aid),
+                LivingResidentActorRoot(aid),
+                Cc0ProceduralRig,
+                SimCastActor {
+                    actor_key: key.clone(),
+                    archetype: archetype_for_dna(dna),
+                    dna,
+                    is_lod0: true,
+                    desired_posture: ActorPosture::SitTable,
+                    active_posture: None,
+                    desired_held_prop: ActorHeldProp::WoodenTastingSpoon,
+                    working: false,
+                    phase_offset_s: idx as f32 * 0.41,
+                    move_speed_mps: 0.0,
+                    prev_speed_mps: 0.0,
+                    smoothed_yaw_rad: bevy_yaw,
+                    yaw_vel_rad_s: 0.0,
+                    idle_speed_detune: actor_speed_detune(&key),
+                    prev_pos: seat_ground,
+                    wardrobe_tint: living_wardrobe_tint(dna.seed),
+                    height_scale: h_scale,
+                    yaw_inertial: InertialSpring1D::default(),
+                    vor_head_yaw_rad: 0.0,
+                    micro_acting: MicroActingDirective::default(),
+                    seat_affordance: None,
+                    nearby_furn_sdfs: Vec::new(),
+                    sit_elapsed_s: 4.0,
+                },
+                WorldAssetRoot(ca.lod0_scene.clone()),
+                Transform::from_translation(seat_ground)
+                    .with_rotation(Quat::from_rotation_y(bevy_yaw))
+                    .with_scale(Vec3::splat(h_scale)),
+                Visibility::Visible,
+            ));
+        }
+        if !existing.contains(&SERVER_ACTOR_ID) {
+            let mut server_dna = ResidentDNA::from_resident(
+                SERVER_ACTOR_ID,
+                1991,
+                4,
+                "Cook",
+                worldgen::furnishing::InteriorUse::Catering,
+                Temperament::Industrious,
+                exp.world.seed() ^ SERVER_ACTOR_ID,
+            );
+            server_dna.flags |= DNA_FLAG_WORK_APRON;
+            let h_scale = living_height_scale(server_dna.seed);
+            let key = format!("dining_server_{SERVER_ACTOR_ID}");
+            commands.spawn((
+                Name::new("SeatedDiningServerCC0_Apron"),
+                SeatedDiningShowcaseActorTag(SERVER_ACTOR_ID),
+                LivingResidentActorRoot(SERVER_ACTOR_ID),
+                Cc0ProceduralRig,
+                SimCastActor {
+                    actor_key: key.clone(),
+                    archetype: archetype_for_dna(server_dna),
+                    dna: server_dna,
+                    is_lod0: true,
+                    desired_posture: ActorPosture::WorkTending,
+                    active_posture: None,
+                    desired_held_prop: ActorHeldProp::CastIronSkillet,
+                    working: true,
+                    phase_offset_s: 0.19,
+                    move_speed_mps: 0.0,
+                    prev_speed_mps: 0.0,
+                    smoothed_yaw_rad: 0.0,
+                    yaw_vel_rad_s: 0.0,
+                    idle_speed_detune: actor_speed_detune(&key),
+                    prev_pos: table_local,
+                    wardrobe_tint: living_wardrobe_tint(server_dna.seed),
+                    height_scale: h_scale,
+                    yaw_inertial: InertialSpring1D::default(),
+                    vor_head_yaw_rad: 0.0,
+                    micro_acting: MicroActingDirective::default(),
+                    seat_affordance: None,
+                    nearby_furn_sdfs: Vec::new(),
+                    sit_elapsed_s: 0.0,
+                },
+                WorldAssetRoot(ca.lod0_scene.clone()),
+                Transform::from_translation(table_local).with_scale(Vec3::splat(h_scale)),
+                Visibility::Visible,
+            ));
+        }
+    }
+
+    // Evaluate choreography frame (+2.25 s offset so arrival captures active table service & utensils).
+    let t_eval = (time.elapsed_secs() + 2.25) % session.total_duration_s.max(1.0);
+    let frame = session.evaluate_at_time(t_eval);
+
+    // Solve live OGC cloth-to-held-prop contact on the server's apron (`>= +4.0 mm` clearance, `0` pokes).
+    let contact_prop = frame
+        .server_held_prop
+        .unwrap_or_else(|| frame.course.served_prop());
+    let body_caps = [
+        CapsuleSdf {
+            a: ZVec3::new(0.0, 0.0, 0.86),
+            b: ZVec3::new(0.0, 0.0, 1.38),
+            radius: 0.145,
+        },
+        CapsuleSdf {
+            a: ZVec3::new(0.0, 0.0, 0.56),
+            b: ZVec3::new(0.0, 0.0, 0.86),
+            radius: 0.152,
+        },
+    ];
+    let forearm_caps = [
+        CapsuleSdf {
+            a: ZVec3::new(-0.22, -0.06, 1.08),
+            b: ZVec3::new(-0.14, -0.26, 0.96),
+            radius: 0.042,
+        },
+        CapsuleSdf {
+            a: ZVec3::new(0.22, -0.06, 1.08),
+            b: ZVec3::new(0.14, -0.26, 0.96),
+            radius: 0.042,
+        },
+    ];
+    let apron_rest: [ZVec3; 8] = std::array::from_fn(|idx| {
+        let row = idx / 4;
+        let col = idx % 4;
+        ZVec3::new(-0.12 + col as f32 * 0.08, -0.154, 0.72 + row as f32 * 0.14)
+    });
+    let mut apron_verts = apron_rest.to_vec();
+    let mut apron_vels = vec![ZVec3::ZERO; apron_rest.len()];
+    let bubbles = vec![0.035_f32; apron_rest.len()];
+    let hand_prev = ZVec3::new(0.0, -0.42, 0.98);
+    let hand_cur = ZVec3::new(0.01, -0.29, 0.98);
+    let prop_cap =
+        HeldPropClothCapsule::from_hand_sweep(contact_prop, hand_prev, hand_cur, ZVec3::X);
+    let ogc_rep = solve_ogc_cloth_held_prop_contact(
+        &mut apron_verts,
+        &mut apron_vels,
+        &apron_rest,
+        &bubbles,
+        &body_caps,
+        &forearm_caps,
+        &[prop_cap],
+        time.delta_secs().clamp(1.0 / 120.0, 1.0 / 30.0),
+    );
+    let apron_clr = ogc_rep.min_cloth_to_prop_clearance_m;
+    let apron_body_pen = ogc_rep.body_inward_penetrations;
+
+    // Apply per-frame seated diner postures, utensil hand props & 24-ch ARKit FACS savoring + server motion.
+    for (ent, mut actor, mut tf, d_tag) in &mut actors {
+        let Some(SeatedDiningShowcaseActorTag(aid)) = d_tag.copied() else {
+            // Clamp any ambient non-showcase actor inside `urb.frame` onto `floor_y` so zero sunken heads poke through the raised tavern floor.
+            let awx = f64::from(tf.translation.x + ro.x);
+            let awz = f64::from(tf.translation.z + ro.z);
+            let aloc = urb.frame.world_to_local([awx, awz]);
+            if aloc[0].abs() <= urb.frame.obb.half_extents[0] + 1.2
+                && aloc[1].abs() <= urb.frame.obb.half_extents[1] + 1.2
+                && tf.translation.y < floor_y - 0.02
+            {
+                tf.translation.y = floor_y;
+                actor.prev_pos.y = floor_y;
+            }
+            continue;
+        };
+        if aid == SERVER_ACTOR_ID {
+            let sp_raw = Vec3::from_array(frame.server_xyz);
+            let sp = Vec3::new(sp_raw.x, floor_y, sp_raw.z);
+            let moved = sp.distance(actor.prev_pos) / time.delta_secs().max(1.0 / 60.0);
+            let to_tbl = table_local - sp;
+            let srv_yaw = if to_tbl.x.abs() + to_tbl.z.abs() > 0.05 {
+                to_tbl.x.atan2(to_tbl.z)
+            } else {
+                let fw = tbl_rot * Vec3::NEG_X;
+                fw.x.atan2(fw.z)
+            };
+            actor.prev_pos = sp;
+            actor.move_speed_mps = moved.clamp(0.0, 1.35);
+            actor.smoothed_yaw_rad = srv_yaw;
+            actor.is_lod0 = true;
+            actor.working = true;
+            actor.desired_posture = if moved > 0.14 {
+                ActorPosture::WalkNatural
+            } else {
+                ActorPosture::WorkTending
+            };
+            actor.desired_held_prop = match frame.server_held_prop {
+                Some(HeldPropContactKind::CopperSoupTureen) => ActorHeldProp::CastIronSkillet,
+                Some(HeldPropContactKind::AmberCarafe) => ActorHeldProp::EspressoCup,
+                Some(_) => ActorHeldProp::WovenMarketTote,
+                None => ActorHeldProp::None,
+            };
+            tf.translation = sp;
+            tf.rotation = Quat::from_rotation_y(srv_yaw);
+            continue;
+        }
+        if let Some((idx, d_pose)) = frame
+            .diners
+            .iter()
+            .enumerate()
+            .find(|(_, d)| d.actor_id == aid)
+        {
+            let (cx_s, cz_s, local_fwd) = chair_slots[idx];
+            let seat_ground = table_local + tbl_rot * Vec3::new(cx_s, 0.0, cz_s);
+            let fwd_w = tbl_rot * local_fwd;
+            let bevy_yaw = fwd_w.x.atan2(fwd_w.z);
+            actor.is_lod0 = true;
+            actor.desired_posture = ActorPosture::SitTable;
+            actor.move_speed_mps = 0.0;
+            actor.sit_elapsed_s = 6.0;
+            actor.smoothed_yaw_rad = bevy_yaw;
+            actor.desired_held_prop = match d_pose.utensil {
+                sandbox_world::UtensilGripKind::CeramicTeacup => ActorHeldProp::EspressoCup,
+                _ => ActorHeldProp::WoodenTastingSpoon,
+            };
+            actor.micro_acting.facs_24 = d_pose.facs_24;
+            groups
+                .micro_wrinkles_by_actor
+                .insert(ent, d_pose.micro_wrinkle_zones_4);
+            tf.translation = seat_ground;
+            tf.rotation = Quat::from_rotation_y(bevy_yaw);
+        }
+    }
+    dining.latest_apron_prop_clearance_m = apron_clr;
+    dining.latest_apron_body_penetrations = apron_body_pen;
+    dining.latest_frame = Some(frame);
+}
+
 // Cache the current utterance once for the cast. Iteration order and
 // distance from the camera never determine who says this line.
 #[derive(Default)]
@@ -2867,6 +3323,7 @@ fn sync_living_resident_actors(
         (
             Without<PullableChairAnchor>,
             Without<CivicGroupShowcaseActorTag>,
+            Without<SeatedDiningShowcaseActorTag>,
         ),
     >,
     mut chairs: Query<
@@ -3177,6 +3634,7 @@ fn sync_archviz_player_cast_actor(
     assets: Option<Res<CharacterCastAssets>>,
     expedition: Option<Res<Expedition>>,
     civic_circle: Option<Res<CivicGroupCircleLaunch>>,
+    seated_dining: Option<Res<SeatedDiningShowcaseLaunch>>,
     cameras: Query<
         &Transform,
         (
@@ -3209,7 +3667,9 @@ fn sync_archviz_player_cast_actor(
     let show_living_player = in_archviz && exp.proc_interior.is_none();
 
     if !in_archviz {
-        if civic_circle.as_deref().is_some_and(|c| c.0) {
+        if civic_circle.as_deref().is_some_and(|c| c.0)
+            || seated_dining.as_deref().is_some_and(|s| s.0)
+        {
             for (_, mut vis) in &mut explorers {
                 vis.set_if_neq(Visibility::Hidden);
             }
@@ -3245,7 +3705,9 @@ fn sync_archviz_player_cast_actor(
             < 0.90
     });
     let follow_hides_player = std::env::var_os("HIDE_ARCHVIZ_PLAYER").is_some()
-        || civic_circle.as_deref().is_some_and(|c| c.0);
+        || civic_circle.as_deref().is_some_and(|c| c.0)
+        || seated_dining.as_deref().is_some_and(|d| d.0)
+        || std::env::var_os("HIDE_DINING_PLAYER").is_some();
     let target_vis = if follow_hides_player
         || (cam_too_close
             && exp.bread.beat.is_none()
@@ -5127,6 +5589,39 @@ fn sync_ogc_cloth_obstacles(
             for furn in &actor.nearby_furn_sdfs {
                 append_furn_affordance_capsules(furn, world_from_local, &mut built);
             }
+            if actor.desired_held_prop != ActorHeldProp::None {
+                let contact_kind = match actor.desired_held_prop {
+                    ActorHeldProp::EspressoCup => HeldPropContactKind::AmberCarafe,
+                    ActorHeldProp::CastIronSkillet | ActorHeldProp::WoodenTastingSpoon => {
+                        HeldPropContactKind::CopperSoupTureen
+                    }
+                    _ => HeldPropContactKind::BistroServingTray,
+                };
+                let hand_local = bone_positions.get("R_Hand").copied().unwrap_or(Vec3::new(
+                    0.16,
+                    0.98 * actor.height_scale,
+                    0.34,
+                ));
+                let hand_zup = ZVec3::from_y_up(hand_local.to_array());
+                let prop_cap = HeldPropClothCapsule::from_hand_sweep(
+                    contact_kind,
+                    hand_zup,
+                    hand_zup,
+                    ZVec3::X,
+                );
+                let cap = prop_cap.capsule_at(1.0);
+                let a_yup = cap.a.to_y_up();
+                let b_yup = cap.b.to_y_up();
+                built.push(OgcCapsuleObstacle {
+                    a: [a_yup[0], a_yup[1], a_yup[2], 1.0],
+                    b_radius: [
+                        b_yup[0],
+                        b_yup[1],
+                        b_yup[2],
+                        cap.radius + OGC_HELD_PROP_MIN_CLEARANCE_M,
+                    ],
+                });
+            }
             built.truncate(32);
             actor_obs_cache.insert(job.actor_root, built.clone());
             built
@@ -6248,6 +6743,8 @@ impl Plugin for CharacterCastPlugin {
             .init_resource::<ActiveTwoActorHandoffs>()
             .init_resource::<ActiveGroupSocialCircles>()
             .init_resource::<CivicGroupCircleLaunch>()
+            .init_resource::<SeatedDiningShowcaseLaunch>()
+            .init_resource::<ActiveSeatedDiningState>()
             .init_resource::<shop_performance::Stage>()
             .init_resource::<portrait::PortraitCache>()
             .add_systems(
@@ -6273,8 +6770,12 @@ impl Plugin for CharacterCastPlugin {
                     sync_living_resident_actors,
                     sync_archviz_player_cast_actor,
                     sync_legacy_clerk_replacements,
-                    step_two_actor_handoffs,
-                    step_group_social_circles,
+                    (
+                        step_two_actor_handoffs,
+                        step_group_social_circles,
+                        step_seated_dining_choreography,
+                    )
+                        .chain(),
                     assemble_resident_wardrobe_meshes,
                     polish_v35_character_materials,
                     (

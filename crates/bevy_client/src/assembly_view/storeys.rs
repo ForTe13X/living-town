@@ -1105,7 +1105,7 @@ fn assemble_floor(
                 if let Some(facade) = facade {
                     cutaway_partition(mesh, floor, cell.point, at, outer, facade);
                 } else {
-                    super::low_wall(mesh, at, wall);
+                    super::low_wall(mesh, at, outer, wall);
                 }
             }
             FloorCellKind::Door => Entry {

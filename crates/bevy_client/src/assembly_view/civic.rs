@@ -1102,6 +1102,44 @@ pub(super) fn shrub(
     }
 }
 
+pub(super) fn emit_botanical_shrub(
+    batch: &mut Batch,
+    base: Vec3,
+    radius: f32,
+    height: f32,
+    hedge: Tint,
+    lod: Lod,
+    key: u64,
+) {
+    use std::f32::consts::TAU;
+
+    let yaw = ((key & 0xff) as f32) * TAU / 256.0;
+    let form = ((key >> 8) % 3) as usize;
+    let tint = shade(hedge, [1.02, 1.12, 0.90][form]);
+    let count: u32 = match lod {
+        Lod::Near => 66,
+        Lod::Mid => 38,
+        Lod::Far => 20,
+    };
+    for i in 0..count {
+        let random = key.wrapping_add(u64::from(i).wrapping_mul(0x6a09_e667_f3bc_c909));
+        let angle = yaw + i as f32 * 2.399_963;
+        let radial = Vec3::new(angle.cos(), 0.0, angle.sin());
+        let tier = i % 5;
+        let rise = 0.13 + tier as f32 * 0.166 + 0.085 * unit(random >> 12);
+        let silhouette = [0.82, 0.76, 0.66, 0.52, 0.31][tier as usize];
+        let reach = (0.45 + 0.55 * unit(random >> 27)) * silhouette;
+        let root = base + radial * (radius * reach) + Vec3::Y * (height * rise);
+        let tip = root + radial * (radius * 0.18) + Vec3::Y * (height * 0.10);
+        let ridge = root.lerp(tip, 0.52) + Vec3::Y * 0.014;
+        let side = Vec3::Y.cross(radial) * radius * [0.130, 0.090, 0.150][form];
+        let middle = root.lerp(tip, 0.52);
+        let light = 0.79 + 0.19 * tier as f32 / 4.0 + 0.25 * unit(random >> 48);
+        batch.face([root, middle - side, tip, ridge], shade(tint, light));
+        batch.face([root, ridge, tip, middle + side], shade(tint, light * 1.12));
+    }
+}
+
 fn book_stack(
     batch: &mut Batch,
     placement: ModelPlacement,

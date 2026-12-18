@@ -7,8 +7,9 @@
 //! *Civic Commons Plaza* with central tiered stone fountain, layered corner shade trees, pergola
 //! benches, globe lamps, and civic clock pillar).
 
-use std::f32::consts::{FRAC_PI_4, TAU};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, TAU};
 
+use crate::Lod;
 use bevy::prelude::*;
 use sandbox_world::Sandbox;
 use worldgen::{
@@ -160,9 +161,7 @@ impl Builder<'_> {
     fn planter_tree(&mut self, x: f32, y0: f32, z: f32, pot_r: f32, h: f32, pot_tint: Tint) {
         let soil = color([0.24, 0.18, 0.13], 1.0);
         let bark = color([0.36, 0.26, 0.18], 1.0);
-        let leaf_a = color([0.22, 0.44, 0.24], 1.0);
-        let leaf_b = color([0.30, 0.54, 0.30], 1.0);
-        let leaf_c = color([0.16, 0.35, 0.19], 1.0);
+        let leaf = color([0.24, 0.47, 0.25], 1.0);
         let pot_h = pot_r * 1.42;
         self.mesh.tapered(
             self.base + Vec3::new(x, y0, z),
@@ -181,86 +180,50 @@ impl Builder<'_> {
         );
         self.mesh.tapered(
             self.base + Vec3::new(x, y0 + pot_h, z),
-            Vec3::new(0.11, h * 0.62, 0.11),
-            0.60,
+            Vec3::new(0.09, h * 0.44, 0.09),
+            0.56,
             bark,
         );
-        for (tier, &(dy, span, th, yaw, tint)) in [
-            (0.46_f32, 0.92_f32, 0.42_f32, 0.0_f32, leaf_c),
-            (0.66, 0.76, 0.40, FRAC_PI_4, leaf_a),
-            (0.84, 0.54, 0.34, 0.38, leaf_b),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let _ = tier;
-            let s = pot_r * 2.4 * span;
-            self.mesh.surface_oriented_box(
-                self.base + Vec3::new(x, y0 + pot_h + h * dy, z),
-                Vec3::new(s, h * th, s * 0.94),
-                Quat::from_rotation_y(yaw),
-                tint,
-                Surface::Concrete,
-            );
-        }
+        let key = (x.to_bits() as u64)
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .wrapping_add((z.to_bits() as u64).rotate_left(17));
+        super::civic::emit_botanical_shrub(
+            self.mesh,
+            self.base + Vec3::new(x, y0 + pot_h + h * 0.20, z),
+            (pot_r * 1.65).max(0.34),
+            (h * 0.72).max(0.52),
+            leaf,
+            Lod::Mid,
+            key,
+        );
     }
 
-    fn shade_tree(&mut self, x: f32, y0: f32, z: f32, trunk_h: f32, crown_r: f32, seed_yaw: f32) {
+    fn shade_tree_fallback(
+        &mut self,
+        x: f32,
+        y0: f32,
+        z: f32,
+        trunk_h: f32,
+        crown_r: f32,
+        idx: usize,
+    ) {
         let bark = color([0.33, 0.24, 0.17], 1.0);
-        let deep = color([0.17, 0.37, 0.20], 1.0);
-        let mid = color([0.24, 0.48, 0.25], 1.0);
-        let hi = color([0.33, 0.58, 0.31], 1.0);
+        let leaf = color([0.23, 0.46, 0.24], 1.0);
         self.mesh.tapered(
             self.base + Vec3::new(x, y0, z),
-            Vec3::new(0.38, trunk_h, 0.38),
+            Vec3::new(0.34, trunk_h, 0.34),
             0.54,
             bark,
         );
-        // Sculptural tiered tapered crown lobes (organic silhouette without harsh single cubes).
-        for &(dy, rx, ry, ratio, ox, oz, yaw, tint) in &[
-            (
-                0.00_f32,
-                crown_r * 1.02,
-                1.08_f32,
-                0.68_f32,
-                0.00_f32,
-                0.00_f32,
-                0.0_f32,
-                deep,
-            ),
-            (
-                0.28,
-                crown_r * 0.88,
-                0.96,
-                0.66,
-                0.36,
-                -0.22,
-                FRAC_PI_4,
-                mid,
-            ),
-            (0.32, crown_r * 0.82, 0.90, 0.64, -0.34, 0.28, 0.52, mid),
-            (0.92, crown_r * 0.78, 0.96, 0.54, -0.08, -0.10, 0.22, mid),
-            (1.62, crown_r * 0.54, 0.82, 0.34, 0.08, 0.06, FRAC_PI_4, hi),
-        ] {
-            let cy = y0 + trunk_h - 0.15 + dy;
-            if yaw.abs() < 0.01 {
-                self.mesh.tapered(
-                    self.base + Vec3::new(x + ox, cy, z + oz),
-                    Vec3::new(rx * 2.0, ry, rx * 2.0),
-                    ratio,
-                    tint,
-                );
-            } else {
-                let mid_s = rx * (1.0 + ratio);
-                self.mesh.surface_oriented_box(
-                    self.base + Vec3::new(x + ox, cy + ry * 0.45, z + oz),
-                    Vec3::new(mid_s, ry * 0.76, mid_s * 0.92),
-                    Quat::from_rotation_y(yaw + seed_yaw),
-                    tint,
-                    Surface::Concrete,
-                );
-            }
-        }
+        super::civic::emit_botanical_shrub(
+            self.mesh,
+            self.base + Vec3::new(x, y0 + trunk_h - 0.25, z),
+            crown_r,
+            crown_r * 1.35,
+            leaf,
+            Lod::Far,
+            0x7111_A000 + idx as u64 * 131,
+        );
     }
 
     fn chair(&mut self, x: f32, y0: f32, z: f32, facing_yaw: f32, wood: Tint, pad: Tint) {
@@ -462,15 +425,37 @@ pub(super) fn build_site_geometry(
     let (wi, di) = site.kind.footprint_m();
     let w = wi as f32;
     let d = di as f32;
-    let hour = f32::from(world.world_clock().minute_of_day % 1_440) / 60.0;
+    let minute_of_day = world.world_clock().minute_of_day % 1_440;
+    let hour = f32::from(minute_of_day) / 60.0;
     let evening = !(6.5..18.5).contains(&hour);
 
     match site.kind {
         ThirdPlaceKind::Cafe => build_cafe(&mut output, base, w, d, evening),
         ThirdPlaceKind::TavernPub => build_tavern(&mut output, base, w, d, evening),
         ThirdPlaceKind::CivicPlaza => {
-            build_civic_plaza(&mut output.exterior.ground, base, w, d, evening);
-            build_civic_plaza(&mut output.cutaway, base, w, d, evening);
+            let wet_puddles_01 = super::non_grid::evaluate_active_wet_puddles(world).coverage_01;
+            build_civic_plaza(
+                &mut output.exterior.ground,
+                Some(&mut output.exterior_imports),
+                base,
+                w,
+                d,
+                evening,
+                minute_of_day,
+                wet_puddles_01,
+                Lod::Near,
+            );
+            build_civic_plaza(
+                &mut output.cutaway,
+                None,
+                base,
+                w,
+                d,
+                evening,
+                minute_of_day,
+                wet_puddles_01,
+                Lod::Near,
+            );
             output.interior_lights.push(work_block::office::Light {
                 position: base + Vec3::new(w * 0.5, 4.2, d * 0.5),
                 lumens: if evening { 4_600.0 } else { 1_200.0 },
@@ -485,20 +470,34 @@ pub(super) fn build_site_geometry(
 /// because open-air plazas are deliberately excluded from enclosed `BuildingPlan` lists.
 pub(super) fn emit_chunk_open_plazas(
     batch: &mut Batch,
+    outdoor_imports: &mut Vec<ImportedFixture>,
     world: &Sandbox,
     region: &worldgen::regional::RegionalWorld,
     coord: ChunkCoord,
+    lod: Lod,
 ) {
     let origin = ground(coord.origin());
-    let hour = f32::from(world.world_clock().minute_of_day % 1_440) / 60.0;
+    let minute_of_day = world.world_clock().minute_of_day % 1_440;
+    let hour = f32::from(minute_of_day) / 60.0;
     let evening = !(6.5..18.5).contains(&hour);
+    let wet_puddles_01 = super::non_grid::evaluate_active_wet_puddles(world).coverage_01;
     for site in region.third_places() {
         if !site.kind.is_open_air() || site.min.chunk() != coord {
             continue;
         }
         let base = ground(site.min) - origin + Vec3::new(-0.5, FLOOR, -0.5);
         let (wi, di) = site.kind.footprint_m();
-        build_civic_plaza(batch, base, wi as f32, di as f32, evening);
+        build_civic_plaza(
+            batch,
+            Some(outdoor_imports),
+            base,
+            wi as f32,
+            di as f32,
+            evening,
+            minute_of_day,
+            wet_puddles_01,
+            lod,
+        );
     }
 }
 
@@ -517,7 +516,7 @@ fn build_cafe(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, evening
     let zellige = color([0.21, 0.45, 0.36], 1.0);
     let brass = color([0.83, 0.68, 0.36], 1.0);
     let iron = color([0.15, 0.16, 0.18], 1.0);
-    let poche = color([0.18, 0.16, 0.15], 1.0);
+    let poche = color([0.17, 0.18, 0.20], 1.0);
     let glass_tint = color([0.88, 0.92, 0.96], 1.0);
     let warm_votive = color([1.0, 0.78, 0.34], 1.0);
     let espresso = color([0.24, 0.14, 0.09], 1.0);
@@ -938,7 +937,7 @@ fn build_cafe(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, evening
             d,
             3.30,
             0.82,
-            0.28,
+            0.20,
             cream,
             color([0.94, 0.91, 0.85], 1.0),
             poche,
@@ -1118,6 +1117,24 @@ fn build_cafe(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, evening
                 ),
             ),
         },
+        ImportedFixture {
+            path: "kits/models/houseplant-ficus.glb",
+            pose: Transform::from_translation(base + Vec3::new(10.95, 0.44, 1.35)),
+        },
+        ImportedFixture {
+            path: "kits/models/houseplant-orange.glb",
+            pose: Transform::from_translation(base + Vec3::new(0.88, 0.41, 1.45)),
+        },
+    ]);
+    output.exterior_imports.extend([
+        ImportedFixture {
+            path: "kits/models/houseplant-ficus.glb",
+            pose: Transform::from_translation(base + Vec3::new(dx0 - 0.42, 0.54, d + 0.46)),
+        },
+        ImportedFixture {
+            path: "kits/models/houseplant-orange.glb",
+            pose: Transform::from_translation(base + Vec3::new(dx1 + 0.42, 0.54, d + 0.46)),
+        },
     ]);
     output.interior_lights.extend([
         work_block::office::Light {
@@ -1151,7 +1168,7 @@ fn build_tavern(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, eveni
     let iron = color([0.13, 0.14, 0.15], 1.0);
     let amber = color([0.98, 0.78, 0.39], 1.0);
     let ember = color([0.96, 0.44, 0.14], 1.0);
-    let poche = color([0.15, 0.12, 0.11], 1.0);
+    let poche = color([0.17, 0.18, 0.20], 1.0);
     let h_ext = 4.25_f32;
     let dx0 = w * 0.5 - 0.85;
     let dx1 = w * 0.5 + 0.85;
@@ -1337,7 +1354,7 @@ fn build_tavern(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, eveni
             5.24,
             color([0.38, 0.12, 0.11], 1.0),
         );
-        ib.cutaway_shell(w, d, 3.38, 0.80, 0.30, brick, olive, poche, dx0, dx1);
+        ib.cutaway_shell(w, d, 3.38, 0.80, 0.20, brick, olive, poche, dx0, dx1);
         // Mahogany wainscoting along north & west interior walls.
         ib.rect(0.29, w - 0.29, 0.02, 1.24, 0.29, 0.37, mahogany);
         ib.rect(0.29, 0.37, 0.02, 1.24, 0.29, d - 0.29, mahogany);
@@ -1439,7 +1456,17 @@ fn build_tavern(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, eveni
         ib.framed_art_north(11.45, 12.95, 1.56, 2.48, 0.30, oxblood);
     }
 
-    let gain = if evening { 1.65 } else { 1.10 };
+    let gain = if evening { 1.65 } else { 1.15 };
+    output.exterior_imports.extend([
+        ImportedFixture {
+            path: "kits/models/houseplant-ficus.glb",
+            pose: Transform::from_translation(base + Vec3::new(dx0 - 0.72, 0.62, d + 0.56)),
+        },
+        ImportedFixture {
+            path: "kits/models/houseplant-orange.glb",
+            pose: Transform::from_translation(base + Vec3::new(dx1 + 0.72, 0.62, d + 0.56)),
+        },
+    ]);
     output.interior_imports.extend([
         ImportedFixture {
             path: r2_props::RADIO_FIXTURE,
@@ -1447,35 +1474,68 @@ fn build_tavern(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, eveni
                 base + Vec3::new(12.22, grounded_prop_y(0.82, r2_props::RADIO_FIXTURE), 0.75),
             ),
         },
+        // West-South 4-Course Seated Dining Table (`x = 3.90, y = 0.792, z = 7.60`):
         ImportedFixture {
-            path: r2_props::VIGNETTE_GUEST_WATER,
-            pose: Transform::from_translation(
-                base + Vec3::new(
-                    3.90,
-                    grounded_prop_y(0.79, r2_props::VIGNETTE_GUEST_WATER),
-                    7.60,
-                ),
-            ),
+            path: "kits/models/dining_copper_soup_tureen.glb",
+            pose: Transform::from_translation(base + Vec3::new(3.90, 0.792, 7.60)),
         },
         ImportedFixture {
-            path: r2_props::VIGNETTE_PLACE_SETTING,
-            pose: Transform::from_translation(
-                base + Vec3::new(
-                    10.00,
-                    grounded_prop_y(0.79, r2_props::VIGNETTE_PLACE_SETTING),
-                    7.30,
-                ),
-            ),
+            path: "kits/models/dining_carafe_and_teacups.glb",
+            pose: Transform::from_translation(base + Vec3::new(3.90, 0.792, 7.04)),
         },
         ImportedFixture {
-            path: r2_props::VIGNETTE_SERVICE_CARAFE,
-            pose: Transform::from_translation(
-                base + Vec3::new(
-                    11.62,
-                    grounded_prop_y(0.79, r2_props::VIGNETTE_SERVICE_CARAFE),
-                    4.40,
-                ),
-            ),
+            path: "kits/models/dining_porcelain_place_setting.glb",
+            pose: Transform::from_translation(base + Vec3::new(3.56, 0.792, 7.24))
+                .with_rotation(Quat::from_rotation_y(FRAC_PI_2)),
+        },
+        ImportedFixture {
+            path: "kits/models/dining_porcelain_place_setting.glb",
+            pose: Transform::from_translation(base + Vec3::new(3.56, 0.792, 7.98))
+                .with_rotation(Quat::from_rotation_y(FRAC_PI_2)),
+        },
+        ImportedFixture {
+            path: "kits/models/dining_porcelain_place_setting.glb",
+            pose: Transform::from_translation(base + Vec3::new(4.24, 0.792, 7.24))
+                .with_rotation(Quat::from_rotation_y(-FRAC_PI_2)),
+        },
+        ImportedFixture {
+            path: "kits/models/dining_porcelain_place_setting.glb",
+            pose: Transform::from_translation(base + Vec3::new(4.24, 0.792, 7.98))
+                .with_rotation(Quat::from_rotation_y(-FRAC_PI_2)),
+        },
+        // East-South Booth Dining Table (`x = 10.00, y = 0.792, z = 7.60`):
+        ImportedFixture {
+            path: "kits/models/dining_artisan_pastry_stand.glb",
+            pose: Transform::from_translation(base + Vec3::new(10.00, 0.792, 7.56)),
+        },
+        ImportedFixture {
+            path: "kits/models/dining_carafe_and_teacups.glb",
+            pose: Transform::from_translation(base + Vec3::new(10.00, 0.792, 8.12)),
+        },
+        ImportedFixture {
+            path: "kits/models/dining_porcelain_place_setting.glb",
+            pose: Transform::from_translation(base + Vec3::new(9.66, 0.792, 7.36))
+                .with_rotation(Quat::from_rotation_y(FRAC_PI_2)),
+        },
+        ImportedFixture {
+            path: "kits/models/dining_porcelain_place_setting.glb",
+            pose: Transform::from_translation(base + Vec3::new(10.34, 0.792, 7.36))
+                .with_rotation(Quat::from_rotation_y(-FRAC_PI_2)),
+        },
+        // East Dining Table (`x = 11.63, y = 0.792, z = 4.40`):
+        ImportedFixture {
+            path: "kits/models/dining_carafe_and_teacups.glb",
+            pose: Transform::from_translation(base + Vec3::new(11.78, 0.792, 4.40)),
+        },
+        ImportedFixture {
+            path: "kits/models/dining_porcelain_place_setting.glb",
+            pose: Transform::from_translation(base + Vec3::new(11.36, 0.792, 3.95))
+                .with_rotation(Quat::from_rotation_y(FRAC_PI_2)),
+        },
+        ImportedFixture {
+            path: "kits/models/dining_porcelain_place_setting.glb",
+            pose: Transform::from_translation(base + Vec3::new(11.36, 0.792, 4.85))
+                .with_rotation(Quat::from_rotation_y(FRAC_PI_2)),
         },
     ]);
     output.interior_lights.extend([
@@ -1486,23 +1546,34 @@ fn build_tavern(output: &mut BuildingGeometry, base: Vec3, w: f32, d: f32, eveni
         },
         work_block::office::Light {
             position: base + Vec3::new(1.85, 1.35, 6.40),
-            lumens: 2_900.0 * gain,
+            lumens: 3_400.0 * gain,
+            range: 10.5,
+        },
+        work_block::office::Light {
+            position: base + Vec3::new(3.90, 1.98, 7.60),
+            lumens: 3_800.0 * gain,
             range: 9.5,
         },
         work_block::office::Light {
-            position: base + Vec3::new(3.90, 2.02, 7.60),
-            lumens: 2_300.0 * gain,
-            range: 8.5,
-        },
-        work_block::office::Light {
-            position: base + Vec3::new(10.00, 2.02, 7.60),
-            lumens: 2_300.0 * gain,
-            range: 8.5,
+            position: base + Vec3::new(10.00, 1.98, 7.60),
+            lumens: 3_500.0 * gain,
+            range: 9.5,
         },
     ]);
 }
 
-fn build_civic_plaza(mesh: &mut Batch, base: Vec3, w: f32, d: f32, evening: bool) {
+#[allow(clippy::too_many_arguments)]
+fn build_civic_plaza(
+    mesh: &mut Batch,
+    mut imports: Option<&mut Vec<ImportedFixture>>,
+    base: Vec3,
+    w: f32,
+    d: f32,
+    evening: bool,
+    minute_of_day: u16,
+    wet_puddles_01: f32,
+    lod: Lod,
+) {
     let mut pb = Builder { mesh, base };
     let limestone = color([0.84, 0.81, 0.74], 1.0);
     let curb = color([0.69, 0.67, 0.62], 1.0);
@@ -1698,7 +1769,20 @@ fn build_civic_plaza(mesh: &mut Batch, base: Vec3, w: f32, d: f32, evening: bool
             pz + 1.38,
             cedar,
         );
-        pb.shade_tree(px, 0.62, pz, 2.35, 1.72, idx as f32 * 0.65);
+        if lod != Lod::Far {
+            if let Some(out_imports) = imports.as_deref_mut() {
+                let yaw = (idx as f32) * 1.48 + 0.35;
+                let sc = 0.94 + (idx % 3) as f32 * 0.04;
+                out_imports.push(ImportedFixture {
+                    path: "kits/models/urban_plaza_linden_tree.glb",
+                    pose: Transform::from_translation(base + Vec3::new(px, 0.625, pz))
+                        .with_rotation(Quat::from_rotation_y(yaw))
+                        .with_scale(Vec3::splat(sc)),
+                });
+            }
+        } else {
+            pb.shade_tree_fallback(px, 0.62, pz, 2.35, 1.72, idx);
+        }
     }
 
     // 2 cedar-and-steel pergola benches flanking the north & east quadrants + 2 open benches south/west.
@@ -1784,48 +1868,55 @@ fn build_civic_plaza(mesh: &mut Batch, base: Vec3, w: f32, d: f32, evening: bool
         );
     }
 
-    // Bronze civic clock pillar anchored along the east cross-axis.
+    // Grounded dressed-limestone & cast-bronze Civic Wayfinding Monument Stele + 4-sided octagonal bezel clock.
     let clx = 13.65_f32;
     let clz = cz - 2.35;
-    pb.rect(
-        clx - 0.44,
-        clx + 0.44,
-        0.18,
-        0.92,
-        clz - 0.44,
-        clz + 0.44,
-        curb,
-    );
-    pb.mesh.tapered(
-        base + Vec3::new(clx, 0.92, clz),
-        Vec3::new(0.42, 2.85, 0.42),
-        0.66,
-        bronze,
-    );
-    pb.rect(
-        clx - 0.46,
-        clx + 0.46,
-        3.75,
-        4.62,
-        clz - 0.46,
-        clz + 0.46,
-        bronze,
-    );
-    pb.rect(
-        clx - 0.34,
-        clx + 0.34,
-        3.87,
-        4.50,
-        clz + 0.44,
-        clz + 0.49,
-        color([0.97, 0.95, 0.89], 1.0),
-    );
-    // Brushed Brass Civic Commons Wayfinding & Avenue Directory Plaque on the clock plinth!
-    pb.mesh.add_sign(DiegeticSign::new(
-        base + Vec3::new(clx, 1.85, clz + 0.48),
+    let brass_bright = color([0.84, 0.69, 0.36], 1.0);
+    let dial_ivory = color([0.96, 0.94, 0.88], 1.0);
+    // Stepped ashlar limestone plinth & wide dressed-stone monument stele (`1.22 m` wide so the `1.06 m` plaque has zero midair overhang!).
+    pb.mesh.surface_oriented_box(
+        base + Vec3::new(clx, 0.39, clz),
+        Vec3::new(1.38, 0.42, 0.82),
         Quat::IDENTITY,
-        1.45,
-        0.72,
+        curb,
+        Surface::TowerDressedStone,
+    );
+    pb.mesh.surface_oriented_box(
+        base + Vec3::new(clx, 0.66, clz),
+        Vec3::new(1.28, 0.14, 0.72),
+        Quat::IDENTITY,
+        limestone,
+        Surface::TowerDressedStone,
+    );
+    pb.mesh.surface_oriented_box(
+        base + Vec3::new(clx, 1.84, clz),
+        Vec3::new(1.22, 2.24, 0.58),
+        Quat::IDENTITY,
+        limestone,
+        Surface::TowerDressedStone,
+    );
+    // Cast-bronze side pilasters & recessed brass plaque bezel frame (`0.005 m` flush mount).
+    for sx in [-0.57_f32, 0.57] {
+        pb.mesh.surface_oriented_box(
+            base + Vec3::new(clx + sx, 1.84, clz),
+            Vec3::new(0.08, 2.24, 0.62),
+            Quat::IDENTITY,
+            bronze,
+            Surface::TowerDressedStone,
+        );
+    }
+    pb.mesh.surface_oriented_box(
+        base + Vec3::new(clx, 1.86, clz + 0.295),
+        Vec3::new(1.12, 0.64, 0.024),
+        Quat::IDENTITY,
+        bronze,
+        Surface::TowerDressedStone,
+    );
+    pb.mesh.add_sign(DiegeticSign::new(
+        base + Vec3::new(clx, 1.86, clz + 0.312),
+        Quat::IDENTITY,
+        1.06,
+        0.56,
         SignStyle::BrushedBrass,
         [
             "CIVIC COMMONS PLAZA",
@@ -1833,29 +1924,157 @@ fn build_civic_plaza(mesh: &mut Batch, base: Vec3, w: f32, d: f32, evening: bool
             "W: FARMERS MARKET & ROASTERY",
         ],
     ));
-    pb.rect(
-        clx + 0.44,
-        clx + 0.49,
-        3.87,
-        4.50,
-        clz - 0.34,
-        clz + 0.34,
-        color([0.97, 0.95, 0.89], 1.0),
+    // Cornice capital & cast-bronze pedestal neck supporting the 4-sided octagonal bezel clock.
+    pb.mesh.surface_oriented_box(
+        base + Vec3::new(clx, 3.04, clz),
+        Vec3::new(1.34, 0.16, 0.72),
+        Quat::IDENTITY,
+        curb,
+        Surface::TowerDressedStone,
     );
-    pb.rect(
-        clx - 0.025,
-        clx + 0.025,
-        4.18,
-        4.44,
-        clz + 0.48,
-        clz + 0.51,
-        steel,
-    );
-    pb.rect(clx, clx + 0.21, 4.16, 4.21, clz + 0.48, clz + 0.51, steel);
     pb.mesh.tapered(
-        base + Vec3::new(clx, 4.62, clz),
-        Vec3::new(0.76, 0.46, 0.76),
-        0.12,
+        base + Vec3::new(clx, 3.12, clz),
+        Vec3::new(0.46, 0.36, 0.46),
+        0.78,
         bronze,
     );
+    // Chamfered 4-sided bronze clock drum (`y = 3.48..4.34`).
+    let clock_cy = 3.91_f32;
+    for rot_y in [0.0_f32, FRAC_PI_4] {
+        let w_drum = if rot_y == 0.0 { 0.86 } else { 0.76 };
+        pb.mesh.surface_oriented_box(
+            base + Vec3::new(clx, clock_cy, clz),
+            Vec3::new(w_drum, 0.86, w_drum),
+            Quat::from_rotation_y(rot_y),
+            bronze,
+            Surface::TowerDressedStone,
+        );
+    }
+    // Compute non-orthogonal ("non-L") clock hand angles from `minute_of_day` (nudging exact 90-deg right angles to symmetric V-angles).
+    let raw_min_ang = (f32::from(minute_of_day % 60) / 60.0) * TAU;
+    let raw_hr_ang = (f32::from(minute_of_day % 720) / 720.0) * TAU;
+    let sep = (raw_min_ang - raw_hr_ang).rem_euclid(TAU);
+    let (hr_ang, min_ang) =
+        if (sep - FRAC_PI_2).abs() < 0.28 || (sep - 3.0 * FRAC_PI_2).abs() < 0.28 {
+            (-0.90_f32, 1.05_f32) // Classic 10:10 symmetrical V-angle
+        } else {
+            (raw_hr_ang, raw_min_ang)
+        };
+    for face_i in 0..4 {
+        let frot = Quat::from_rotation_y(face_i as f32 * FRAC_PI_2);
+        let fp = |lx: f32, ly: f32, lz: f32| {
+            base + Vec3::new(clx, clock_cy, clz) + frot * Vec3::new(lx, ly, lz)
+        };
+        // Ivory dial disc (two rotated octagons) + 8-segment cast-brass circular bezel ring.
+        for dr in [0.0_f32, FRAC_PI_4] {
+            pb.mesh.surface_oriented_box(
+                fp(0.0, 0.0, 0.436),
+                Vec3::new(0.56, 0.56, 0.016),
+                frot * Quat::from_rotation_z(dr),
+                dial_ivory,
+                Surface::ResidentialLimestone,
+            );
+        }
+        for seg in 0..8 {
+            let a = (seg as f32 + 0.5) * TAU / 8.0;
+            pb.mesh.surface_oriented_box(
+                fp(a.sin() * 0.31, a.cos() * 0.31, 0.448),
+                Vec3::new(0.26, 0.044, 0.024),
+                frot * Quat::from_rotation_z(-a),
+                brass_bright,
+                Surface::TowerDressedStone,
+            );
+        }
+        // 12 radial brass hour ticks around the dial perimeter.
+        for tick in 0..12 {
+            let ta = tick as f32 * TAU / 12.0;
+            let major = tick % 3 == 0;
+            let tr = if major { 0.235 } else { 0.245 };
+            let tl = if major { 0.068 } else { 0.045 };
+            pb.mesh.surface_oriented_box(
+                fp(ta.sin() * tr, ta.cos() * tr, 0.449),
+                Vec3::new(if major { 0.022 } else { 0.014 }, tl, 0.012),
+                frot * Quat::from_rotation_z(-ta),
+                steel,
+                Surface::TowerDressedStone,
+            );
+        }
+        // Hour hand, minute hand, and central brass arbor boss.
+        for (ang, len, wid, z_off) in [
+            (hr_ang, 0.165_f32, 0.028_f32, 0.454_f32),
+            (min_ang, 0.235_f32, 0.020_f32, 0.458_f32),
+        ] {
+            pb.mesh.surface_oriented_box(
+                fp(ang.sin() * (len * 0.44), ang.cos() * (len * 0.44), z_off),
+                Vec3::new(wid, len, 0.012),
+                frot * Quat::from_rotation_z(-ang),
+                steel,
+                Surface::TowerDressedStone,
+            );
+        }
+        pb.mesh.surface_oriented_box(
+            fp(0.0, 0.0, 0.463),
+            Vec3::new(0.052, 0.052, 0.018),
+            frot,
+            brass_bright,
+            Surface::TowerDressedStone,
+        );
+    }
+    // Stepped bronze pagoda cap + warm glowing civic lantern finial on top (`y = 4.34..4.98`).
+    pb.mesh.tapered(
+        base + Vec3::new(clx, 4.34, clz),
+        Vec3::new(0.92, 0.24, 0.92),
+        0.42,
+        bronze,
+    );
+    pb.rect(
+        clx - 0.15,
+        clx + 0.15,
+        4.58,
+        4.84,
+        clz - 0.15,
+        clz + 0.15,
+        globe,
+    );
+    pb.mesh.tapered(
+        base + Vec3::new(clx, 4.84, clz),
+        Vec3::new(0.36, 0.18, 0.36),
+        0.10,
+        brass_bright,
+    );
+
+    // `v53` Priority `3` (`T4` `WetWeatherPuddleProfile`): Thin specular rain-puddle water films &
+    // damp stone reflection rims across the paved brick & limestone CivicPlaza apron (`--visit wet-puddles`).
+    if wet_puddles_01 > 0.05 {
+        let cov = wet_puddles_01.clamp(0.42, 0.95);
+        let damp_rim = color([0.24, 0.22, 0.20], 0.85);
+        let puddle_film = color([0.13, 0.25, 0.34], 0.94);
+        for (px_p, pz_p, hw_p, hd_p) in [
+            (cx * 0.46, cz * 0.44, 1.85 * cov, 1.25 * cov),
+            (w - cx * 0.46, cz * 0.46, 1.75 * cov, 1.18 * cov),
+            (cx * 0.44, d - cz * 0.44, 1.95 * cov, 1.32 * cov),
+            (w - cx * 0.44, d - cz * 0.42, 1.80 * cov, 1.24 * cov),
+            (cx, d - 2.35, 2.35 * cov, 1.05 * cov),
+            (cx, 2.35, 2.10 * cov, 0.95 * cov),
+        ] {
+            pb.up_quad(
+                px_p - hw_p - 0.22,
+                px_p + hw_p + 0.22,
+                0.248,
+                pz_p - hd_p - 0.22,
+                pz_p + hd_p + 0.22,
+                damp_rim,
+                Surface::Asphalt,
+            );
+            pb.up_quad(
+                px_p - hw_p,
+                px_p + hw_p,
+                0.256,
+                pz_p - hd_p,
+                pz_p + hd_p,
+                puddle_film,
+                Surface::Water,
+            );
+        }
+    }
 }

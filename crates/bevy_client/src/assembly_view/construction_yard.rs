@@ -346,20 +346,84 @@ fn hall(
             }
         }
         if role == ConstructionTile::Wall {
-            let height = if exterior { 0.30 } else { 0.73 };
+            let height = if exterior { 0.34 } else { 0.78 };
+            let wall_tint = color([0.65, 0.59, 0.49], 1.);
+            let skirt_tint = color([0.43, 0.33, 0.27], 1.);
+            let poche = color([0.17, 0.18, 0.20], 1.);
             cut.surface_box(
-                base + Vec3::Y * height * 0.5,
-                Vec3::new(1., height, 1.),
-                color([0.65, 0.59, 0.49], 1.),
+                base + Vec3::Y * 0.02,
+                Vec3::new(1., 0.04, 1.),
+                color([0.52, 0.49, 0.44], 1.),
                 Surface::Concrete,
             );
-            if !exterior {
+            if exterior {
+                for (dx, dz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+                    let adjacent = Point::new(point.x + dx, point.y + dz);
+                    if !region
+                        .construction_at(adjacent)
+                        .is_some_and(|(_, nb, t)| nb.id == yard.id && t.is_building())
+                    {
+                        let n = Vec3::new(dx as f32, 0., dz as f32);
+                        let sz = Vec3::new(
+                            if dx != 0 { 0.20 } else { 1.0 },
+                            height,
+                            if dz != 0 { 0.20 } else { 1.0 },
+                        );
+                        cut.surface_box(
+                            base + n * 0.40 + Vec3::Y * (height * 0.5),
+                            sz,
+                            wall_tint,
+                            Surface::Concrete,
+                        );
+                        cut.surface_box(
+                            base + n * 0.40 + Vec3::Y * (height + 0.021),
+                            Vec3::new(sz.x + 0.016, 0.042, sz.z + 0.016),
+                            poche,
+                            Surface::Concrete,
+                        );
+                    }
+                }
+            } else {
                 cut.surface_box(
-                    base + Vec3::Y * (height - 0.055),
-                    Vec3::new(1.003, 0.105, 1.003),
-                    color([0.43, 0.33, 0.27], 1.),
+                    base + Vec3::Y * (height * 0.5),
+                    Vec3::new(0.11, height, 0.11),
+                    wall_tint,
                     Surface::Concrete,
                 );
+                cut.surface_box(
+                    base + Vec3::Y * (height + 0.021),
+                    Vec3::new(0.124, 0.042, 0.124),
+                    poche,
+                    Surface::Concrete,
+                );
+                for (dx, dz) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
+                    let adjacent = Point::new(point.x + dx, point.y + dz);
+                    if region.construction_at(adjacent).is_some_and(|(_, nb, t)| {
+                        nb.id == yard.id
+                            && matches!(t, ConstructionTile::Wall | ConstructionTile::Door)
+                    }) {
+                        let axis = Vec3::new(dx as f32, 0., dz as f32);
+                        let arm_sz = Vec3::new(0.11, height, 0.11) + axis.abs() * 0.39;
+                        cut.surface_box(
+                            base + axis * 0.25 + Vec3::Y * (height * 0.5),
+                            arm_sz,
+                            wall_tint,
+                            Surface::Concrete,
+                        );
+                        cut.surface_box(
+                            base + axis * 0.25 + Vec3::Y * 0.052,
+                            Vec3::new(arm_sz.x + 0.016, 0.105, arm_sz.z + 0.016),
+                            skirt_tint,
+                            Surface::Oak,
+                        );
+                        cut.surface_box(
+                            base + axis * 0.25 + Vec3::Y * (height + 0.021),
+                            Vec3::new(arm_sz.x + 0.014, 0.042, arm_sz.z + 0.014),
+                            poche,
+                            Surface::Concrete,
+                        );
+                    }
+                }
             }
         }
     }

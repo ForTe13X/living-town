@@ -736,6 +736,9 @@ fn capture_outdoor_snapshot(
                     if assembly_view::outdoors::tile_is_paved_hardscape(region, p)
                         || in_ng
                         || assembly_view::point_inside_rv_pad(region, p)
+                        || assembly_view::point_inside_q022_crop_or_civic_sku_footprint(
+                            p, region, key.coord,
+                        )
                     {
                         gardens.insert(p);
                     }

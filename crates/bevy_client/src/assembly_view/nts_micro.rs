@@ -10,6 +10,7 @@ use super::{
     Batch, FLOOR, FRAC_PI_2, ImportedFixture, Surface, Tint, color, facade::BuildingGeometry,
     ground, r2_props, work_block,
 };
+use crate::Lod;
 use bevy::prelude::*;
 use sandbox_world::Sandbox;
 use worldgen::{
@@ -77,9 +78,7 @@ impl RoomBuilder<'_> {
     fn indoor_tree(&mut self, x: f32, y0: f32, z: f32, pot_r: f32, h: f32, pot_tint: Tint) {
         let soil = color([0.24, 0.19, 0.14], 1.0);
         let bark = color([0.36, 0.27, 0.19], 1.0);
-        let leaf_a = color([0.21, 0.42, 0.24], 1.0);
-        let leaf_b = color([0.28, 0.52, 0.29], 1.0);
-        let leaf_c = color([0.16, 0.34, 0.19], 1.0);
+        let leaf = color([0.23, 0.45, 0.25], 1.0);
         let pot_h = pot_r * 1.45;
         self.mesh.tapered(
             self.base + Vec3::new(x, y0, z),
@@ -96,39 +95,38 @@ impl RoomBuilder<'_> {
             z + pot_r * 0.92,
             soil,
         );
-        // Sculptural forked multi-stem ficus/olive silhouette.
-        for (ox, oz, scale) in [(0.0, 0.0, 1.0), (-0.11, 0.08, 0.78), (0.12, -0.06, 0.84)] {
-            let top_y = y0 + pot_h + h * scale;
-            let a = self.base + Vec3::new(x + ox * 0.25, y0 + pot_h, z + oz * 0.25);
-            let b = self.base + Vec3::new(x + ox, top_y, z + oz);
+        for (idx, (ox, oz, scale)) in [
+            (0.0_f32, 0.0_f32, 1.0_f32),
+            (-0.10, 0.07, 0.78),
+            (0.11, -0.05, 0.84),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stem_h = h * 0.46 * scale;
+            let a = self.base + Vec3::new(x + ox * 0.22, y0 + pot_h, z + oz * 0.22);
+            let b = self.base + Vec3::new(x + ox, y0 + pot_h + stem_h, z + oz);
             let d = b - a;
             let rot = Quat::from_rotation_arc(Vec3::Y, d.normalize());
             self.mesh.oriented_box(
                 (a + b) * 0.5,
-                Vec3::new(0.038, d.length(), 0.038),
+                Vec3::new(0.034, d.length(), 0.034),
                 rot,
                 bark,
             );
-            for (li, &(lx, ly, lz, r, yaw, pitch, col)) in [
-                (0.0, 0.06, 0.0, 0.24, 0.2_f32, 0.18_f32, leaf_a),
-                (0.14, -0.02, 0.10, 0.19, 1.1, -0.25, leaf_b),
-                (-0.13, 0.01, -0.11, 0.20, 2.2, 0.22, leaf_c),
-                (0.09, 0.14, -0.10, 0.16, 0.7, -0.32, leaf_b),
-                (-0.10, -0.09, 0.12, 0.17, 1.8, 0.28, leaf_a),
-            ]
-            .iter()
-            .enumerate()
-            {
-                let _ = li;
-                let lr = Quat::from_euler(EulerRot::YXZ, yaw + ox * 4.0, pitch, 0.12);
-                let sc = r * (0.72 + 0.35 * scale);
-                self.mesh.oriented_box(
-                    b + Vec3::new(lx * scale, ly * scale, lz * scale),
-                    Vec3::new(sc * 1.45, sc * 0.44, sc * 1.12),
-                    lr,
-                    col,
-                );
-            }
+            let key = (x.to_bits() as u64)
+                .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add((z.to_bits() as u64).rotate_left(13))
+                .wrapping_add(idx as u64 * 97);
+            super::civic::emit_botanical_shrub(
+                self.mesh,
+                b - Vec3::Y * 0.08,
+                (pot_r * 1.45 * scale).max(0.28),
+                (h * 0.62 * scale).max(0.45),
+                leaf,
+                Lod::Mid,
+                key,
+            );
         }
     }
 

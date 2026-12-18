@@ -30,9 +30,9 @@ impl TowerSkin {
             Point::new(bay.axis, i32::from(bay.level)),
         );
         let stone = mix_color(
-            [0.73, 0.70, 0.65],
-            [0.58, 0.55, 0.51],
-            if podium { 0.15 } else { 0.34 },
+            [0.80, 0.76, 0.68],
+            [0.67, 0.63, 0.57],
+            if podium { 0.14 } else { 0.32 },
         );
         let stone = tone(stone, 0.96 + 0.08 * unit(key));
         let purpose = if bay.corner {
@@ -50,6 +50,97 @@ impl TowerSkin {
         }
 
         let detail = face.outward_detail(batch);
+        if purpose == BayUse::Opaque && !bay.corner {
+            let at = |x, y, z| face.base + face.rotation * Vec3::new(x, y, z);
+            let (gl_w, gl_y0, gl_y1) = if bay.level == 0 {
+                (0.68, bottom + 0.30, bottom + bay.height * 0.84)
+            } else if crown {
+                (0.58, bottom + bay.height * 0.27, bottom + bay.height * 0.80)
+            } else {
+                (0.62, bottom + bay.height * 0.25, bottom + bay.height * 0.83)
+            };
+            let half_w = gl_w * 0.5;
+            let spandrel_glass = if bay.level == 0 {
+                color([0.16, 0.25, 0.30], 0.98)
+            } else {
+                color([0.17, 0.27, 0.33], 0.96)
+            };
+            detail.surface_face(
+                [
+                    at(half_w, gl_y0, -0.518),
+                    at(-half_w, gl_y0, -0.518),
+                    at(-half_w, gl_y1, -0.518),
+                    at(half_w, gl_y1, -0.518),
+                ],
+                spandrel_glass,
+                Surface::FacadeGlass,
+            );
+            dressed_block(
+                detail,
+                face,
+                Vec3::new(0.0, gl_y0 - 0.032, -0.528),
+                Vec3::new(gl_w + 0.08, 0.064, 0.056),
+                stone,
+            );
+            dressed_block(
+                detail,
+                face,
+                Vec3::new(0.0, gl_y1 + 0.034, -0.526),
+                Vec3::new(gl_w + 0.08, 0.068, 0.052),
+                tone(stone, 0.92),
+            );
+            if bay.lod != Lod::Far {
+                let bronze = color([0.24, 0.22, 0.19], 1.0);
+                let gl_mid = (gl_y0 + gl_y1) * 0.5;
+                let gl_h = gl_y1 - gl_y0;
+                dressed_block(
+                    detail,
+                    face,
+                    Vec3::new(0.0, gl_mid, -0.526),
+                    Vec3::new(0.034, gl_h, 0.032),
+                    bronze,
+                );
+                dressed_block(
+                    detail,
+                    face,
+                    Vec3::new(0.0, gl_y0 + gl_h * 0.66, -0.526),
+                    Vec3::new(gl_w, 0.030, 0.030),
+                    bronze,
+                );
+            }
+        }
+        if purpose == BayUse::Living
+            && bay.level >= PODIUM_STOREYS
+            && !crown
+            && bay.lod != Lod::Far
+            && (bay.axis + i32::from(bay.level)).rem_euclid(2) == 0
+        {
+            let iron = color([0.16, 0.16, 0.18], 1.0);
+            let ledge_y = bottom + 0.20;
+            dressed_block(
+                detail,
+                face,
+                Vec3::new(0.0, ledge_y, -0.568),
+                Vec3::new(0.76, 0.062, 0.136),
+                stone,
+            );
+            dressed_block(
+                detail,
+                face,
+                Vec3::new(0.0, ledge_y + 0.56, -0.624),
+                Vec3::new(0.74, 0.028, 0.028),
+                iron,
+            );
+            for bx in [-0.34, -0.17, 0.0, 0.17, 0.34] {
+                dressed_block(
+                    detail,
+                    face,
+                    Vec3::new(bx, ledge_y + 0.29, -0.624),
+                    Vec3::new(0.020, 0.52, 0.020),
+                    iron,
+                );
+            }
+        }
         if podium && bay.level == 0 {
             dressed_block(
                 detail,

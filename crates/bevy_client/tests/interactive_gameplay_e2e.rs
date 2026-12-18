@@ -27,17 +27,20 @@ use bevy_client::{
     ClientPlugins, Expedition, ensure_headless_primitives,
     footfall_audio::LiveAcoustics3dState,
     gameplay_panel::{
-        GameplayPanelLaunch, GameplayPanelState, GameplaySection, PanelActionButton, PanelTabChip,
+        GameplayPanelLaunch, GameplayPanelRoot, GameplayPanelState, GameplaySection,
+        PanelActionButton, PanelDiplomacyButton, PanelTabChip,
     },
+    life_sim_hud::{LifeSimHudRoot, LifeSimHudState},
     region_map_ui::RegionMapState,
 };
 use sandbox_world::{
-    Sandbox,
+    EmbargoStatus, InterTownTradeTreatyKind, Sandbox,
     acoustics_3d::VenueAcousticClass,
     evaluate_dialogue_lipsync_facs_24,
     gameplay_loop::{
         CivicCrisisKind, CoOpGuildKind, FreightCustodyStage, HousingTenure, HousingTier,
     },
+    multi_aspect_hidpi_layout_matrix,
 };
 
 // MinimalPlugins has no layout system. Give the real button entities test
@@ -49,8 +52,9 @@ fn layout_fixture(app: &mut App) {
         &mut UiGlobalTransform,
         Option<&PanelTabChip>,
         Option<&PanelActionButton>,
+        Option<&PanelDiplomacyButton>,
     )>();
-    for (mut node, mut tf, tab, button) in controls.iter_mut(world) {
+    for (mut node, mut tf, tab, button, dip) in controls.iter_mut(world) {
         let (point, size) = if let Some(tab) = tab {
             (
                 tab_chip_center_logical(tab.0.index()),
@@ -61,6 +65,8 @@ fn layout_fixture(app: &mut App) {
                 action_button_center_logical(button.0),
                 Vec2::new(125.0, 24.0),
             )
+        } else if dip.is_some() {
+            (diplomacy_chip_center_logical(), Vec2::new(96.0, 22.0))
         } else {
             continue;
         };
@@ -168,6 +174,10 @@ fn action_button_center_logical(slot_idx: usize) -> Vec2 {
     let x = 368.0 + 14.0 + (slot_idx as f32 + 0.5) * (540.0 / 4.0);
     // action buttons row is panel_bottom - [22..56] -> y = 776 - 38 = 738
     Vec2::new(x, 776.0 - 38.0)
+}
+
+fn diplomacy_chip_center_logical() -> Vec2 {
+    Vec2::new(368.0 + 422.0, 552.0 + 18.0)
 }
 
 #[test]
@@ -734,6 +744,257 @@ fn e2e_f12_coop_guild_enrollment_municipal_election_ballot_and_slsave01_round_tr
         assert_eq!(exp.world.gameplay_loop(), &saved_loop);
         assert_eq!(exp.world.gameplay_loop().elections_concluded, 2);
         assert!(exp.world.active_municipal_ordinance().is_some());
+        assert_eq!(
+            exp.world.economy().accounts.sum_all_balances(),
+            exp.world.economy().accounts.total_cents_issued
+        );
+        assert!(
+            exp.world
+                .economy()
+                .spoilage
+                .check_item_conservation()
+                .is_ok()
+        );
+    }
+
+    let _ = fs::remove_file(save_path);
+    let _ = fs::remove_dir(&dir);
+}
+
+#[test]
+fn e2e_f12_intertown_trade_treaties_rival_embargo_arbitration_hidpi_and_slsave01_round_trip() {
+    let dir = test_dir();
+    let save_path = dir.join("intertown_treaty_embargo_roundtrip.bin");
+    let mut app = build_interactive_e2e_app(42, save_path.clone(), true);
+
+    // 1. Open [F12] console + [F7] Tab 5/5 LifeSimHud, then toggle Inter-Town Treaties & Embargoes
+    //    via both Alt+T keyboard chord and real LMB click on PanelDiplomacyButton.
+    press_keys_for_one_frame(&mut app, &[KeyCode::F12]);
+    press_keys_for_one_frame(&mut app, &[KeyCode::F7]);
+    app.world_mut().resource_mut::<LifeSimHudState>().active_tab = 4;
+    app.world_mut().resource_mut::<LifeSimHudState>().dirty = true;
+    app.update();
+
+    press_keys_for_one_frame(&mut app, &[KeyCode::AltLeft, KeyCode::KeyT]);
+    {
+        let panel = app.world().resource::<GameplayPanelState>();
+        assert_eq!(panel.section, GameplaySection::CoOpCouncil);
+        assert!(
+            panel.diplomacy_subpage,
+            "Alt+T must open Inter-Town Treaties & Embargoes subpage"
+        );
+    }
+    // Toggle back to Guilds via LMB click on header diplomacy chip, then re-open Treaties via LMB click.
+    click_mouse_left_logical(&mut app, diplomacy_chip_center_logical());
+    assert!(
+        !app.world()
+            .resource::<GameplayPanelState>()
+            .diplomacy_subpage
+    );
+    click_mouse_left_logical(&mut app, diplomacy_chip_center_logical());
+    assert!(
+        app.world()
+            .resource::<GameplayPanelState>()
+            .diplomacy_subpage
+    );
+
+    // 2. Sign MutualGrainCorridor (slot 1), cycle to ArtisanToolCompact (slot 0), and sign (slot 1).
+    click_mouse_left_logical(&mut app, action_button_center_logical(1)); // Sign MutualGrainCorridor (0<->1)
+    {
+        let snap = &app.world().resource::<GameplayPanelState>().snap;
+        assert_eq!(snap.active_treaties_count, 1);
+        assert_eq!(
+            snap.selected_treaty_kind,
+            InterTownTradeTreatyKind::MutualGrainCorridor
+        );
+        assert!((snap.treaty_escrow_total_usd - 48.0).abs() < 0.02);
+        assert!(
+            snap.diplomacy_provenance
+                .as_deref()
+                .is_some_and(|p| p.starts_with("treaty#1:"))
+        );
+    }
+    click_mouse_left_logical(&mut app, action_button_center_logical(0)); // Cycle -> ArtisanToolCompact
+    click_mouse_left_logical(&mut app, action_button_center_logical(1)); // Sign ArtisanToolCompact (0<->2)
+    {
+        let snap = &app.world().resource::<GameplayPanelState>().snap;
+        assert_eq!(snap.active_treaties_count, 2);
+        assert!((snap.treaty_escrow_total_usd - 84.0).abs() < 0.02);
+        assert_eq!(
+            app.world()
+                .resource::<LifeSimHudState>()
+                .gameplay_snap
+                .intertown_treaties_active,
+            2,
+            "LifeSimHud Tab 5/5 must mirror active inter-town treaties count"
+        );
+    }
+
+    // 3. Declare Rival Guild Embargo (slot 2), table Counter-Offer (slot 2), and Arbitrate (slot 3).
+    click_mouse_left_logical(&mut app, action_button_center_logical(2)); // Declare embargo (+18.0% spread)
+    {
+        let snap = &app.world().resource::<GameplayPanelState>().snap;
+        assert_eq!(snap.active_embargo_id, Some(1));
+        assert_eq!(snap.active_embargo_status, "Active");
+        assert_eq!(snap.active_embargo_spread_bps, 1_800);
+        assert!(
+            snap.diplomacy_provenance
+                .as_deref()
+                .is_some_and(|p| p.contains("embargo#1:Active"))
+        );
+    }
+    click_mouse_left_logical(&mut app, action_button_center_logical(2)); // Table counter-offer (9.0%)
+    {
+        let snap = &app.world().resource::<GameplayPanelState>().snap;
+        assert_eq!(snap.active_embargo_status, "Counter Tabled");
+        assert_eq!(snap.active_embargo_counter_bps, Some(900));
+    }
+    click_mouse_left_logical(&mut app, action_button_center_logical(3)); // Arbitrate settlement
+    let actions_after_arbitration = app
+        .world()
+        .resource::<GameplayPanelState>()
+        .actions_executed;
+    {
+        let snap = &app.world().resource::<GameplayPanelState>().snap;
+        assert!(snap.active_embargo_id.is_none());
+        assert_eq!(snap.active_embargo_status, "Arbitrated");
+        assert_eq!(snap.embargoes_settled_count, 1);
+        assert_eq!(
+            app.world()
+                .resource::<Expedition>()
+                .world
+                .rival_guild_embargoes()[0]
+                .status,
+            EmbargoStatus::ArbitratedSettled
+        );
+        assert_eq!(
+            app.world()
+                .resource::<LifeSimHudState>()
+                .gameplay_snap
+                .embargoes_settled,
+            1
+        );
+    }
+    // Re-clicking Arbitrate after settlement is a strict no-op (0 double-apply).
+    click_mouse_left_logical(&mut app, action_button_center_logical(3));
+    assert_eq!(
+        app.world()
+            .resource::<GameplayPanelState>()
+            .actions_executed,
+        actions_after_arbitration,
+        "arbitrating an already-settled embargo must never double-apply"
+    );
+
+    // 4. Verify 40/40 Multi-Aspect HiDPI layout matrix & live window resize across 16:9, 16:10, 21:9, and 4K 2.0x
+    //    with 0 HUD overlap between GameplayPanelRoot and LifeSimHudRoot!
+    let matrix = multi_aspect_hidpi_layout_matrix();
+    assert_eq!(matrix.len(), 40);
+    assert!(matrix.iter().all(|l| l.fits_viewport && l.legible));
+
+    for (phys_w, phys_h, scale) in [
+        (1_440_u32, 900_u32, 1.0_f32),
+        (1_920, 1_080, 1.0),
+        (2_560, 1_600, 1.25),
+        (3_440, 1_440, 1.0),
+        (3_840, 2_160, 2.0),
+    ] {
+        {
+            let world = app.world_mut();
+            let mut win_q = world.query_filtered::<&mut Window, With<PrimaryWindow>>();
+            let mut win = win_q.single_mut(world).expect("PrimaryWindow");
+            win.resolution.set_scale_factor_override(Some(scale));
+            win.resolution.set_physical_resolution(phys_w, phys_h);
+        }
+        app.update();
+        let layout = app.world().resource::<GameplayPanelState>().hidpi_layout;
+        assert_eq!(layout.physical_px, [phys_w, phys_h]);
+        assert!((layout.scale_factor - scale).abs() < 1e-3);
+        assert!(layout.fits_viewport && layout.legible, "{layout:?}");
+
+        // Verify 0 HUD AABB overlap between bottom-left/center GameplayPanelRoot and top-right LifeSimHudRoot.
+        let lw = layout.logical_px[0];
+        let lh = layout.logical_px[1];
+        let (gp_left, gp_bottom, gp_w) = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<&Node, With<GameplayPanelRoot>>();
+            let n = q.single(world).expect("GameplayPanelRoot node");
+            let val_px = |v: Val| match v {
+                Val::Px(p) => p,
+                _ => 0.0,
+            };
+            (val_px(n.left), val_px(n.bottom), val_px(n.width))
+        };
+        let (ls_right, ls_top, ls_w) = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<&Node, With<LifeSimHudRoot>>();
+            let n = q.single(world).expect("LifeSimHudRoot node");
+            let val_px = |v: Val| match v {
+                Val::Px(p) => p,
+                _ => 0.0,
+            };
+            (val_px(n.right), val_px(n.top), val_px(n.width))
+        };
+        let gp_rect = [
+            gp_left,
+            lh - gp_bottom - 248.0,
+            gp_left + gp_w,
+            lh - gp_bottom,
+        ];
+        let ls_rect = [lw - ls_right - ls_w, ls_top, lw - ls_right, ls_top + 236.0];
+        let x_overlap = (gp_rect[2].min(ls_rect[2]) - gp_rect[0].max(ls_rect[0])).max(0.0);
+        let y_overlap = (gp_rect[3].min(ls_rect[3]) - gp_rect[1].max(ls_rect[1])).max(0.0);
+        assert_eq!(
+            x_overlap * y_overlap,
+            0.0,
+            "HUD overlap detected at {phys_w}x{phys_h}@{scale}x: gp={gp_rect:?} ls={ls_rect:?}"
+        );
+    }
+
+    // 5. Verify [F5] / [F9] SLSAVE01 binary round-trip preserves exact InterTownTradeTreaty & RivalGuildEmbargoState
+    //    and exact integer-cent & item conservation!
+    let (saved_cents, saved_loop, epoch_before) = {
+        let exp = app.world().resource::<Expedition>();
+        assert_eq!(
+            exp.world.economy().accounts.sum_all_balances(),
+            exp.world.economy().accounts.total_cents_issued,
+            "inter-town treaties & embargo arbitration must preserve exact integer-cent conservation"
+        );
+        assert!(
+            exp.world
+                .economy()
+                .spoilage
+                .check_item_conservation()
+                .is_ok()
+        );
+        (
+            exp.world.player_cents(),
+            exp.world.gameplay_loop().clone(),
+            exp.view_restore_epoch,
+        )
+    };
+    press_keys_for_one_frame(&mut app, &[KeyCode::F5]);
+    assert!(save_path.exists());
+
+    // Dissolve treaty #2 post-save to confirm divergence, then press [F9] to restore bit-identically.
+    click_mouse_left_logical(&mut app, action_button_center_logical(1));
+    assert_eq!(
+        app.world()
+            .resource::<Expedition>()
+            .world
+            .active_intertown_treaties()
+            .count(),
+        1
+    );
+
+    press_keys_for_one_frame(&mut app, &[KeyCode::F9]);
+    {
+        let exp = app.world().resource::<Expedition>();
+        assert_eq!(exp.view_restore_epoch, epoch_before + 1);
+        assert_eq!(exp.world.player_cents(), saved_cents);
+        assert_eq!(exp.world.gameplay_loop(), &saved_loop);
+        assert_eq!(exp.world.active_intertown_treaties().count(), 2);
+        assert_eq!(exp.world.rival_guild_embargoes().len(), 1);
+        assert!(exp.world.rival_guild_embargoes()[0].settled);
         assert_eq!(
             exp.world.economy().accounts.sum_all_balances(),
             exp.world.economy().accounts.total_cents_issued

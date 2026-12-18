@@ -523,7 +523,27 @@ impl TreeAssets {
             sandbox_world::WorldSource::Region(r) if r.features().geology_v3
         );
         let extra = supplemental_canopy_stems(world, coord, stems, &blocked);
+        let plaza_rects: Vec<(Point, Point)> = match world.worldgen() {
+            sandbox_world::WorldSource::Region(r) if r.features().urban_planning_v1 => r
+                .third_places()
+                .iter()
+                .filter(|s| s.kind == worldgen::regional::ThirdPlaceKind::CivicPlaza)
+                .map(|s| {
+                    let (w, d) = s.kind.footprint_m();
+                    (
+                        Point::new(s.min.x - 1, s.min.y - 1),
+                        Point::new(s.min.x + w + 1, s.min.y + d + 1),
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
         for stem in stems.iter().chain(extra.iter()) {
+            if plaza_rects.iter().any(|(mn, mx)| {
+                stem.at.x >= mn.x && stem.at.x <= mx.x && stem.at.y >= mn.y && stem.at.y <= mx.y
+            }) {
+                continue;
+            }
             let v = usize::from(stem.variant);
             let form = usize::from(stem.kind == CanopyKind::Birch);
             let variant = v % FORMS;

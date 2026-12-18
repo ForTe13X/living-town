@@ -1785,6 +1785,19 @@ pub struct GameplayLoopState {
     pub elections_concluded: u32,
     #[serde(default)]
     pub pacing: AdaptivePacingState,
+    /// `v53`: bilateral inter-town co-op trade treaties (`SLSAVE01` backward compatible).
+    #[serde(default)]
+    pub intertown_treaties: Vec<crate::intertown_v53::InterTownTradeTreaty>,
+    /// `v53`: rival guild embargoes with counter-offer & arbitration settlement state.
+    #[serde(default)]
+    pub guild_embargoes: Vec<crate::intertown_v53::RivalGuildEmbargoState>,
+    #[serde(default)]
+    pub next_treaty_id: u32,
+    #[serde(default)]
+    pub next_embargo_id: u32,
+    /// `v53`: seated 4-course dinners hosted by the player (`0` double-apply).
+    #[serde(default)]
+    pub seated_dinners_hosted: u32,
 }
 
 /// Multi-household cooperative guild institutions (`v52` Priority `2b`).
@@ -2253,6 +2266,11 @@ impl GameplayLoopState {
             && self.next_election_id == 0
             && self.elections_concluded == 0
             && self.pacing == AdaptivePacingState::default()
+            && self.intertown_treaties.is_empty()
+            && self.guild_embargoes.is_empty()
+            && self.next_treaty_id == 0
+            && self.next_embargo_id == 0
+            && self.seated_dinners_hosted == 0
     }
 
     pub fn push_ledger(&mut self, entry: DailyLedgerEntry) {

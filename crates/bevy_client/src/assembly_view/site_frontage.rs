@@ -9,6 +9,7 @@
 
 use std::collections::HashSet;
 
+use crate::Lod;
 use bevy::prelude::*;
 use sandbox_world::Sandbox;
 use worldgen::{CHUNK_SIZE, ChunkCoord, Point, Terrain, regional::RegionalWorld};
@@ -605,7 +606,7 @@ fn emit_bollard(batch: &mut Batch, base: Vec3) {
     );
 }
 
-/// Compact stone-rimmed planter with muted multi-tone botanical clusters (`v12b`).
+/// Compact stone-rimmed planter with muted multi-tone botanical leaf cards (`v53`).
 pub(super) fn emit_layered_shrub(batch: &mut Batch, base: Vec3, r: f32) {
     let rim = color([0.52, 0.49, 0.44], 1.0);
     let soil = color([0.23, 0.17, 0.12], 1.0);
@@ -613,7 +614,7 @@ pub(super) fn emit_layered_shrub(batch: &mut Batch, base: Vec3, r: f32) {
         base + Vec3::Y * 0.08,
         Vec3::new(r * 1.78, 0.16, r * 1.78),
         rim,
-        Surface::Concrete,
+        Surface::TowerDressedStone,
     );
     batch.surface_box(
         base + Vec3::Y * 0.155,
@@ -621,95 +622,16 @@ pub(super) fn emit_layered_shrub(batch: &mut Batch, base: Vec3, r: f32) {
         soil,
         Surface::Soil,
     );
-    for &(ox, oy, oz, sx, sy, yaw, col) in &[
-        (
-            0.0_f32,
-            0.27_f32,
-            0.0_f32,
-            1.24_f32,
-            0.28_f32,
-            0.18_f32,
-            color([0.13, 0.27, 0.13], 1.0),
-        ),
-        (
-            -0.34,
-            0.30,
-            0.22,
-            0.78,
-            0.26,
-            0.62,
-            color([0.16, 0.33, 0.15], 1.0),
-        ),
-        (
-            0.32,
-            0.29,
-            -0.24,
-            0.76,
-            0.25,
-            -0.52,
-            color([0.15, 0.31, 0.14], 1.0),
-        ),
-        (
-            0.28,
-            0.31,
-            0.28,
-            0.70,
-            0.24,
-            1.05,
-            color([0.19, 0.36, 0.17], 1.0),
-        ),
-        (
-            -0.28,
-            0.29,
-            -0.28,
-            0.72,
-            0.24,
-            -1.12,
-            color([0.14, 0.29, 0.14], 1.0),
-        ),
-        (
-            0.04,
-            0.43,
-            0.02,
-            0.84,
-            0.25,
-            0.85,
-            color([0.21, 0.39, 0.18], 1.0),
-        ),
-        (
-            -0.18,
-            0.40,
-            0.14,
-            0.56,
-            0.22,
-            1.38,
-            color([0.24, 0.42, 0.20], 1.0),
-        ),
-        (
-            0.18,
-            0.39,
-            -0.14,
-            0.54,
-            0.22,
-            -0.34,
-            color([0.22, 0.40, 0.19], 1.0),
-        ),
-        (
-            0.0,
-            0.52,
-            0.0,
-            0.44,
-            0.17,
-            0.42,
-            color([0.26, 0.45, 0.21], 1.0),
-        ),
-    ] {
-        batch.surface_oriented_box(
-            base + Vec3::new(ox * r, oy * r, oz * r),
-            Vec3::new(sx * r, sy * r, sx * r * 0.90),
-            Quat::from_rotation_y(yaw),
-            col,
-            Surface::Concrete,
-        );
-    }
+    let key = (base.x.to_bits() as u64)
+        .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        .wrapping_add(base.z.to_bits() as u64);
+    super::civic::emit_botanical_shrub(
+        batch,
+        base + Vec3::Y * 0.17,
+        r * 0.96,
+        (r * 0.68).max(0.42),
+        color([0.22, 0.42, 0.21], 1.0),
+        Lod::Mid,
+        key,
+    );
 }
