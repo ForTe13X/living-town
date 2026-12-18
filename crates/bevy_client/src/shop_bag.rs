@@ -21,6 +21,7 @@ pub(in crate::character_cast) struct Bag;
 // Nine coefficients carry the held edge, one opens the gussets.
 const SPREAD: usize = 9;
 const BASIS: usize = SPREAD + 1;
+const CLOSED_RIM: Vec3 = Vec3::new(0., -0.116, 0.);
 pub(super) const MOUTH: Vec3 = Vec3::new(-0.164, -0.142, 0.);
 pub(super) const GRIP: Vec3 = Vec3::new(0.035, 0.103, -0.008);
 
@@ -62,9 +63,28 @@ fn wrapping() -> Vec<u8> {
             let fleck = grain(column, row);
             let pulp = grain(column / 4, row / 2);
             let fiber = grain(column, row / 6);
-            let fold = (x.abs() - 117.5).abs().min((y - 58.).abs());
-            let shade = 0.835 + 0.115 * fleck + 0.060 * pulp + 0.04 * fiber
-                - 0.15 * (1. - smooth(fold, 0.2, 1.8));
+            // The same folded reinforcing patches as the lining, directly
+            // under the two broad paper straps. Side creases catch the light
+            // opposite their corresponding recess. Keep the fruit clear.
+            let edge = x.abs() - 117.5;
+            let fold = (y - 58.).abs();
+            let a = (x.abs() - 71.4).abs();
+            let v = row as f32;
+            let patch =
+                |dx: f32, dy: f32| 1. - smooth((a - dx).max((v - 12.).abs() - dy), -0.55, 0.55);
+            let tab = patch(9.9, 10.);
+            let seal = patch(8.9, 9.);
+            let seam = 1. - smooth((v - 13.4).abs(), 0.15, 1.);
+            let diagonal = (a - 5.8 - 0.36 * (v - 6.)).abs();
+            let tug = (1. - smooth(diagonal, 0.3, 2.3)) * (1. - smooth(v, 2., 46.));
+            let shade = 0.848 + 0.101 * fleck + 0.052 * pulp + 0.039 * fiber
+                - 0.11 * (1. - smooth(fold, 0.25, 1.6))
+                - 0.087 * (1. - smooth(edge.abs(), 0.2, 2.7))
+                + 0.055 * (1. - smooth((edge + 1.7).abs(), 0.2, 1.9))
+                - 0.064 * tug
+                - 0.143 * (tab - seal)
+                + 0.045 * seal
+                - 0.106 * seam * (1. - smooth(x.abs(), 109., 116.));
             let mut dye = Vec3::ONE;
             if x.abs() < 55. && y.abs() < 55. {
                 let jitter = (pulp - 0.5) * 0.9;
@@ -91,11 +111,37 @@ fn wrapping() -> Vec<u8> {
     paper
 }
 
+// Give the lining a full row of fibres. Stretching the clear strip
+// beside the print over the entire inside produced horizontal streaks.
+// One 256-square atlas, one draw call, the same 444 moving vertices.
+fn lining(mut sheet: Vec<u8>) -> Vec<u8> {
+    let w = SHEET.0;
+    let smooth = super::smooth;
+    sheet.reserve((w * 64 * 4) as usize);
+    for row in 0..64u32 {
+        let depth = row as f32 / 63.;
+        let lip = 1. - smooth((row as f32 - 5.0).abs(), 0.4, 1.6);
+        for col in 0..w {
+            let h = col.wrapping_mul(0x73dc_b29b) ^ row.wrapping_mul(0xadd9_1971);
+            let grit = (h ^ (h >> 16)).wrapping_mul(0x384f_5891);
+            let fleck = f32::from((grit >> 24) as u8) / 255.;
+            let across = (col as f32 - 127.5).abs();
+            let side = smooth(across, 91., 127.);
+            let tab = (1. - smooth((across - 68.5).abs(), 8.6, 10.5))
+                * (1. - smooth(depth, 0.141, 0.165));
+            let y = 0.868 + 0.097 * fleck - 0.13 * side - 0.080 * lip - 0.070 * tab - 0.064 * depth;
+            let value = (y * 255.).round() as u8;
+            sheet.extend_from_slice(&[value, value, value, 255]);
+        }
+    }
+    sheet
+}
+
 fn paper_map() -> Image {
     crate::shop_surface::opaque_map(
         SHEET.0,
-        SHEET.1,
-        wrapping(),
+        SHEET.1 + 64,
+        lining(wrapping()),
         false,
         bevy::image::ImageAddressMode::ClampToEdge,
     )
@@ -117,11 +163,7 @@ fn pattern(open: bool) -> (Mesh, Vec<bool>) {
     let ink = Vec3::new(0.056, 0.098, 0.085);
     use Facet::*;
     let mut uv = Vec::new();
-    let mouth = if open {
-        MOUTH
-    } else {
-        Vec3::new(0., -0.116, 0.)
-    };
+    let mouth = if open { MOUTH } else { CLOSED_RIM };
     let low = -0.268;
     // Reversing the triangles is cheaper than a second material and
     // gives us unprinted interiors. Align both copies with the same
@@ -137,19 +179,27 @@ fn pattern(open: bool) -> (Mesh, Vec<bool>) {
                         // Use the cut dimensions before translating the rim.
                         let depth = [a, b, b, a][index] / low;
                         if normal == face {
-                            (if face > 0. { 1. - s } else { s }, depth, color)
+                            (
+                                if face > 0. { 1. - s } else { s },
+                                0.002 + 0.744 * depth,
+                                color,
+                            )
                         } else {
                             let ao = 0.79 - 0.50 * depth;
-                            (0.058 + s * 0.168, depth, kraft * ao)
+                            (0.02 + s * 0.96, 0.758 + 0.232 * depth, kraft * ao)
                         }
                     }
                     Pleat => (
-                        0.048 + s * 0.195,
-                        t,
+                        0.04 + s * 0.92,
+                        0.758 + 0.232 * t,
                         color * (1. - 0.36 * s) * (1. - 0.16 * t),
                     ),
-                    Strap => (0.080 + s * 0.141, t * 0.35, color * (0.94 + 0.1 * t)),
-                    Edge => (0.055 + s * 0.12, t, color),
+                    Strap => (
+                        0.325 + s * 0.350,
+                        0.818 + 0.092 * t,
+                        color * (0.83 + 0.21 * t),
+                    ),
+                    Edge => (0.02 + 0.96 * s, 0.830 + t * 0.04, color),
                 };
                 p.push(point.to_array());
                 uv.push([u, v]);
@@ -298,6 +348,7 @@ pub(in crate::character_cast) fn prepare(
 ) {
     cmd.spawn((
         Name::new("Shop • paper bag"),
+        crate::footfall_audio::CounterSource::Paper(CLOSED_RIM),
         Bag,
         Mesh3d(meshes.add(paper())),
         MeshMorphWeights::Value {
@@ -385,7 +436,15 @@ fn carry(arm: GlobalTransform, body: GlobalTransform, open: f32) -> Transform {
 pub(in crate::character_cast) fn sync(
     exp: Option<Res<Expedition>>,
     mut legacy: Query<(&RoutineProp, &mut Visibility), Without<Bag>>,
-    mut bags: Query<(Entity, &mut Visibility, &mut MeshMorphWeights), With<Bag>>,
+    mut bags: Query<
+        (
+            Entity,
+            &mut Visibility,
+            &mut MeshMorphWeights,
+            &mut crate::footfall_audio::CounterSource,
+        ),
+        With<Bag>,
+    >,
     players: Query<
         &Visibility,
         (
@@ -400,7 +459,7 @@ pub(in crate::character_cast) fn sync(
     mut layer: ResMut<ArmLayer>,
     mut set: ParamSet<(TransformHelper, Query<&mut Transform>)>,
 ) {
-    let Ok((bag, mut visible, mut folds)) = bags.single_mut() else {
+    let Ok((bag, mut visible, mut folds, mut source)) = bags.single_mut() else {
         return;
     };
     let mut find = || {
@@ -458,6 +517,11 @@ pub(in crate::character_cast) fn sync(
         if let Some(load) = layer.pickup.as_mut() {
             load.paper = Some(*tf);
         }
+        // The opening moves by a hand span while packing. Use the
+        // same coefficient as the two edges of the paper below the loop.
+        source.set_if_neq(crate::footfall_audio::CounterSource::Paper(
+            CLOSED_RIM.lerp(MOUTH, open),
+        ));
         let next = fold_weights(tf.rotation, hand.rotation(), open);
         if matches!(&*folds, MeshMorphWeights::Value{weights} if weights.len()==BASIS && weights.as_slice()!=next)
             && let MeshMorphWeights::Value { weights } = &mut *folds
@@ -555,6 +619,30 @@ mod tests {
     }
 
     #[test]
+    fn sound_origin_matches_both_edges_as_the_bag_opens() {
+        use bevy::mesh::VertexAttributeValues::Float32x3;
+        let mesh = paper();
+        let Some(Float32x3(p)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+            panic!()
+        };
+        let targets = mesh.get_morph_targets().unwrap();
+        let disp = &targets[p.len() * SPREAD..];
+        for open in [0., 0.17, 0.81, 1.] {
+            let center = CLOSED_RIM.lerp(MOUTH, open);
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = -min;
+            for (v, d) in p.iter().zip(disp) {
+                let corner = Vec3::from_array(*v) + d.position * open;
+                if corner.z.abs() > 0.1839 && (corner.y - center.y).abs() < 0.00001 {
+                    min = min.min(corner);
+                    max = max.max(corner);
+                }
+            }
+            assert!(min.midpoint(max).distance(center) < 0.00001);
+        }
+    }
+
+    #[test]
     fn produce_print_is_outside_and_survives_the_fold() {
         use bevy::mesh::VertexAttributeValues::{Float32x2, Float32x3};
         let (a, _) = pattern(false);
@@ -576,7 +664,7 @@ mod tests {
             let midpoint = (p[0][0] + p[1][0]) * 0.5;
             let mut halves = [0; 2];
             for i in 0..uv.len() {
-                if uv[i][0] > 0.5 {
+                if uv[i][1] < 0.75 && uv[i][0] > 0.5 {
                     let x = p[i][0] - midpoint;
                     assert!(x * n[i][0] > 0.);
                     halves[usize::from(x > 0.)] += 1;
@@ -585,6 +673,15 @@ mod tests {
             assert_eq!(halves, [21, 21]);
         }
         let print = wrapping();
+        let atlas = lining(print.clone());
+        assert_eq!(atlas.len(), 256 * 256 * 4);
+        assert!(
+            atlas[print.len()..]
+                .chunks_exact(4)
+                .all(|p| p[0] == p[1] && p[0] == p[2] && p[3] == 255)
+        );
+        let inside: Vec<_> = uv.iter().filter(|p| p[1] > 0.75).collect();
+        assert!(inside.iter().all(|v| v[1] > 0.754) && inside.iter().any(|v| v[0] > 0.9));
         assert_eq!(print.len(), (SHEET.0 * SHEET.1 * 4) as usize);
         assert!(print.chunks_exact(4).all(|v| v[3] == 255));
         // The print is sRGB. Check contrast after decoding, over an

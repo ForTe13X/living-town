@@ -6,7 +6,7 @@
 //! domestic-vs-import eligibility, customs tariffs, cold-chain perishability, and Bill-of-Materials
 //! recipe links.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// UN ISIC Rev. 4 top-level economic activity section.
 #[allow(non_camel_case_types)]
@@ -66,7 +66,7 @@ pub struct HsCommodityFamily {
 
 /// Bit-packed 26-bit unique SKU identifier inside a `u64` (leaving 38 reserved headroom bits
 /// for region/lot/quality tags), spanning 67,108,864 addressable combinatorial slots.
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
 pub struct ItemSkuId(pub u64);
 
 impl ItemSkuId {

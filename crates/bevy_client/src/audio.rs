@@ -24,13 +24,20 @@ impl Plugin for AudioPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<footfall_audio::LiveAcoustics3dState>()
             .add_message::<footfall_audio::ResidentFootfall>()
+            .add_message::<footfall_audio::SpatialSound>()
             .add_message::<SoundCueMessage>();
         if self.enable_sound_bank {
             app.add_systems(Startup, footfall_audio::setup);
         }
         app.add_systems(
             PostUpdate,
-            footfall_audio::dispatch
+            (
+                footfall_audio::dispatch,
+                footfall_audio::dialogue_voice,
+                footfall_audio::movie_cues,
+            )
+                .chain()
+                .after(bevy::transform::TransformSystems::Propagate)
                 .after(assembly_view::inhabited::sync)
                 .run_if(crate::loading::world_ready)
                 .run_if(native_movie::fixed::gameplay_step),

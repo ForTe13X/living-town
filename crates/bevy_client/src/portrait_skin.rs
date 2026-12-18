@@ -137,6 +137,49 @@ fn palm(u: f32, v: f32, seed: u32) -> Vec3 {
     extent * (Vec3::splat(9.4 * fine) + flush - Vec3::new(24., 29., 26.) * crease)
 }
 
+// Centres of the four PIP joints in the original hand island, measured
+// after the same bind transform used for the finger curl. The two middle
+// values follow the finger rather than the horizontal edge of the map.
+// The last pair is the distance to the distal fold and the pad half-width.
+const DIGITS: [(f32, f32, f32, f32, f32, f32); 4] = [
+    (728.4, 925.9, 0.790, 0.615, 6.18, 3.46),
+    (744.1, 910.35, 0.860, 0.515, 12.45, 4.43),
+    (755., 889.85, 0.951, 0.309, 13.2, 4.69),
+    (754.23, 862.7, 0.996, -0.086, 10.6, 4.58),
+];
+
+fn phalanges(u: f32, v: f32, seed: u32) -> Vec3 {
+    for (x, y, a, b, gap, width) in DIGITS {
+        let t = (u - x) * a + (v - y) * b;
+        let z = ((v - y) * a - (u - x) * b) / width;
+        if t < -10. || t > gap + 9. || z.abs() >= 1.38 {
+            continue;
+        }
+        let extent = window(t, -10., -4., gap + 4., gap + 9.) * (1. - smooth(z.abs(), 0.74, 1.38));
+        let id = (2. * u) as u32 + (2 * SIZE) as u32 * (2. * v) as u32;
+        let fine = grain(id ^ seed) - 0.5;
+        let ridge = |d: f32| falloff(d / 0.43, 0.) - 0.29 * falloff((d - 0.76) / 0.55, 0.);
+        let p = t + 0.49 * z * z - 0.12 * z + 0.25 * fine;
+        let folds =
+            ridge(p) + 0.43 * ridge(p + 1.23) + 0.68 * ridge(t - gap - 0.31 * z * z + 0.19 * fine);
+        let pad = falloff((t - gap - 3.85) / 4.4, z / 0.91) + 0.38 * falloff(p / 2.35, 0.);
+        return extent
+            * (Vec3::splat(10. * fine) + Vec3::new(9.8, -0.4, -1.2) * pad
+                - Vec3::new(24., 30., 28.) * folds);
+    }
+    Vec3::ZERO
+}
+
+// Green is perceptual roughness. Break up the broad reflection on the
+// palm and the bright line where the jaw turns into the neck. Do this
+// only on the fitted atlas. The eye and lip have their own highlights.
+fn broaden(data: &mut [u8], u: usize, v: usize, t: f32) {
+    let green = (v * SIZE + u) * 4 + 1;
+    let old = f32::from(data[green]);
+    let spread = (249. + 0.14 * (old - 190.)).clamp(0., 255.);
+    data[green] = (old + t * (spread - old).max(0.)).round() as u8;
+}
+
 // Keep the painted color at every source sample. UV1 places the intact
 // atlas at top left, the head in the right strip and the two hands in
 // the strip below. Each enlarged island uses a single affine transform.
@@ -220,22 +263,16 @@ fn stamp(pixels: &mut [u8], [x, y, left, top]: [usize; 4], u: usize, v: usize, t
 }
 
 fn tint(src: &Image, seed: u32) -> Option<Image> {
+    let format = TextureFormat::Rgba8UnormSrgb;
+    let source = super::source::pixels(src, SIZE, format)?;
+    let source = source.as_ref();
     let desc = &src.texture_descriptor;
-    if desc.size.width != SIZE as u32
-        || desc.size.height != SIZE as u32
-        || desc.mip_level_count != 1
-        || desc.size.depth_or_array_layers != 1
-        || desc.format != TextureFormat::Rgba8UnormSrgb
-        || src.data.as_ref()?.len() != SIZE * SIZE * 4
-    {
-        return None;
-    }
-    let mut map = src.clone();
-    map.texture_descriptor.size.width = WIDTH as u32;
-    map.texture_descriptor.size.height = HEIGHT as u32;
-    let pixels = map.data.as_mut()?;
-    pixels.resize(WIDTH * HEIGHT * 4, 0);
-    let source = src.data.as_ref()?;
+    let mut size = desc.size;
+    size.width = WIDTH as u32;
+    size.height = HEIGHT as u32;
+    let mut map = Image::new_uninit(size, desc.dimension, format, src.asset_usage);
+    map.sampler = src.sampler.clone();
+    let pixels = map.data.insert(vec![0; WIDTH * HEIGHT * 4]);
     for row in 0..SIZE {
         let start = row * WIDTH * 4;
         pixels[start..start + SIZE * 4]
@@ -249,11 +286,13 @@ fn tint(src: &Image, seed: u32) -> Option<Image> {
             stamp(pixels, HEAD, u, v, tone);
         }
     }
-    for v in 1718..1814 {
-        for u in 1370..1462 {
-            // Mirror around U = 576, including the half-texel offset.
+    for v in 1696..1890 {
+        for u in 1370..1564 {
+            // The mirrored island has a 0.61 texel offset horizontally.
             for (x, dv) in [(u, 0.), (2302 - u, 0.52)] {
-                let tone = palm((u + 1) as f32 * 0.5, (v + 1) as f32 * 0.5 + dv, seed);
+                let p = (u + 1) as f32 * 0.5 - if u == x { 0. } else { 0.61 };
+                let q = (v + 1) as f32 * 0.5 + dv;
+                let tone = palm(p, q, seed) + phalanges(p, q, seed);
                 stamp(pixels, HANDS, x, v, tone);
             }
         }
@@ -266,18 +305,12 @@ fn tint(src: &Image, seed: u32) -> Option<Image> {
 // grazing angles. Spread it there, keep the sheen on the cheek, and
 // let the centre of the lower lip catch a little of the window.
 fn finish(source: &Image) -> Option<Image> {
+    let format = TextureFormat::Rgba8Unorm;
+    let pixels = super::source::pixels(source, SIZE, format)?;
     let desc = &source.texture_descriptor;
-    if desc.size.width != SIZE as u32
-        || desc.size.height != SIZE as u32
-        || desc.size.depth_or_array_layers != 1
-        || desc.mip_level_count != 1
-        || desc.format != TextureFormat::Rgba8Unorm
-        || source.data.as_ref()?.len() != SIZE * SIZE * 4
-    {
-        return None;
-    }
-    let mut map = source.clone();
-    let data = map.data.as_mut()?;
+    let mut map = Image::new_uninit(desc.size, desc.dimension, format, source.asset_usage);
+    map.sampler = source.sampler.clone();
+    let data = map.data.insert(pixels.into_owned());
     for v in 490..569 {
         let x = (v as f32 + 0.5 - CENTER).abs();
         for u in 827..952 {
@@ -290,6 +323,26 @@ fn finish(source: &Image) -> Option<Image> {
             let broad = original.max(237. + (original - 166.) * 0.34);
             let gain = (broad - original) * ridge.max(underside);
             data[pos] = (original + gain - 22. * lip).round().clamp(0., 255.) as u8;
+        }
+    }
+    for v in 393..666 {
+        let x = (v as f32 + 0.5 - CENTER).abs();
+        let edge = 973. - 0.155 * x;
+        for u in 950..SIZE {
+            let d = u as f32 + 0.5;
+            let turn = smooth(d, edge - 12., edge + 8.) * (1. - smooth(x, 104., 136.));
+            broaden(data, u, v, turn);
+        }
+    }
+    for v in 845..946 {
+        for u in 673..779 {
+            let x = u as f32 + 0.5;
+            let y = v as f32 + 0.5;
+            let line = 936. - 0.018 * (x - 742.).max(0.).powi(2);
+            let hand =
+                window(x, 674., 690., 766., 778.) * window(y, 847., 859., line - 4., line + 9.);
+            broaden(data, u, v, hand);
+            broaden(data, 1150 - u, v, hand);
         }
     }
     Some(map)
@@ -408,6 +461,11 @@ mod tests {
         assert_eq!(sample(872, 545), 237);
         assert_eq!(sample(864, 493), 166);
         assert!(sample(940, 529) < 149);
+        assert!(sample(992, 529) > 235);
+        assert_eq!(sample(754, 862), sample(396, 862));
+        assert!(sample(754, 862) > 230);
+        assert_eq!(sample(776, 940), 166);
+        assert_eq!(sample(763, 837), 166);
         let source = src.data.as_ref().unwrap();
         assert_eq!(source[(529 * SIZE + 878) * 4 + 1], 166);
         for (i, (x, y)) in source
@@ -416,7 +474,15 @@ mod tests {
             .enumerate()
         {
             if x != y {
-                assert!((827..952).contains(&(i % SIZE)) && (490..569).contains(&(i / SIZE)));
+                let (u, v) = (i % SIZE, i / SIZE);
+                let bridge = (827..952).contains(&u) && (490..569).contains(&v);
+                let jaw = u >= 950 && (393..666).contains(&v);
+                let hand =
+                    ((673..779).contains(&u) || (372..478).contains(&u)) && (845..946).contains(&v);
+                assert!(bridge || jaw || hand);
+                if jaw || hand {
+                    assert!(x[1] <= y[1]);
+                }
                 assert_eq!([x[0], x[2], x[3]], [y[0], y[2], y[3]]);
             }
         }
@@ -484,6 +550,24 @@ mod tests {
             assert_eq!(lower_lip(Vec2::new(x, y) / 1024.), Some(edge));
         }
         assert_eq!(lower_lip(Vec2::splat(0.2)), None);
+    }
+
+    #[test]
+    fn finger_crease_and_fingertip_follow_different_parts_of_each_digit() {
+        for seed in [11752, 11791, 11842, 11783] {
+            for (x, y, a, b, gap, width) in DIGITS {
+                let fold = phalanges(x, y, seed);
+                let pad = phalanges(x + a * (gap + 3.9), y + b * (gap + 3.9), seed);
+                assert!(fold.y < -16. && pad.x > 3.0 && pad.x - pad.y > 7.);
+                assert_eq!(
+                    phalanges(x - b * width * 1.55, y + a * width * 1.55, seed),
+                    Vec3::ZERO
+                );
+            }
+            for (u, v) in [(776., 940.), (763., 837.), (783., 959.), (713., 875.)] {
+                assert_eq!(phalanges(u, v, seed), Vec3::ZERO);
+            }
+        }
     }
 
     #[test]

@@ -968,3 +968,72 @@ fn simulate_multi_week_full_arc_verification() {
         assert_exact_conservation(&reg_world, "v300 regional freight custody step");
     }
 }
+
+#[test]
+fn v52_coop_governance_municipal_elections_and_q013_4tier_sku_custody() {
+    use sandbox_world::{
+        FourTierSkuCustodyLedger, compose_coop_guild_or_election_utterance,
+        evaluate_dialogue_lipsync_facs_24,
+        gameplay_loop::{
+            CoOpGuildKind, MunicipalOrdinanceKind,
+            simulate_28day_coop_governance_and_pacing_verification,
+        },
+    };
+    use worldgen::regional::RegionalWorld;
+
+    let rep = simulate_28day_coop_governance_and_pacing_verification(42);
+    assert!(rep.passed, "v52 28-day co-op governance failed: {rep:#?}");
+    assert_eq!(rep.guilds_seeded, 3);
+    assert_eq!(rep.elections_concluded, 4);
+    assert_eq!(rep.distinct_ordinances_enacted, 3);
+    assert!(rep.participating_households_max >= 12);
+    assert!(rep.total_dividends_disbursed_cents > 0);
+    assert!(rep.cent_conservation_exact);
+    assert!(rep.item_conservation_exact);
+    assert!(rep.zero_double_apply_verified);
+    assert!(rep.pacing_bounds_verified);
+    assert!(rep.legacy_serde_default_compat);
+    assert!(rep.slsave01_round_trip_exact);
+
+    // Provenanced NPC campaign utterance + lip-sync verification
+    let mut world = Sandbox::new(42);
+    world.populate_regional_living_world(32);
+    let _ = world.seed_coop_guilds();
+    let cyc = world.open_municipal_election_cycle();
+    world
+        .cast_player_municipal_ballot(cyc.election_id, MunicipalOrdinanceKind::WinterFuelMutualAid)
+        .expect("cast ballot");
+    let _ = world
+        .tally_and_settle_municipal_election(cyc.election_id)
+        .expect("tally election");
+    let line = compose_coop_guild_or_election_utterance(
+        world
+            .gameplay_loop()
+            .coop_guilds
+            .get(&CoOpGuildKind::ArtisansBuildersGuild),
+        world.gameplay_loop().election_cycles.first(),
+        world.active_municipal_ordinance(),
+    )
+    .expect("provenanced election utterance");
+    assert!(line.contains("ratified"));
+    assert!([0.10_f32, 0.18, 0.34, 0.48].into_iter().any(|t| {
+        evaluate_dialogue_lipsync_facs_24(&line, t)
+            .iter()
+            .any(|&w| w > 0.10)
+    }));
+    assert_exact_conservation(&world, "v52 co-op election settlement");
+
+    // Q-013 24-town 4-tier conserved SKU custody verification
+    let reg = RegionalWorld::new_v2(42).expect("v300 RegionalWorld::new_v2(42)");
+    let q013 = reg.q013_default_town_sku_summary();
+    assert_eq!(q013.towns_covered, 24);
+    assert!(q013.distinct_stocked_skus_across_towns >= 1_152);
+    assert!(q013.shared_sku_atlas_vram_mib <= 32.0);
+    let mut custody = FourTierSkuCustodyLedger::from_regional_world(&reg);
+    for day in 1..=7 {
+        let audit = custody.step_24town_daily_conserved_cycle(day);
+        assert!(audit.unit_conservation_exact);
+        assert!(audit.cent_conservation_exact);
+        assert_eq!(audit.axiom_leak_count, 0);
+    }
+}

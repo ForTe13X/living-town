@@ -380,6 +380,15 @@ impl Exchange {
         }
     }
 
+    fn speaking(&self) -> bool {
+        let span = if self.accepted() {
+            1.55..3.26
+        } else {
+            1.23..RETURN_CUT
+        };
+        span.contains(&self.elapsed)
+    }
+
     pub(super) fn accepted(&self) -> bool {
         self.reply == MealReply::Accepted
     }
@@ -393,7 +402,13 @@ impl Exchange {
     pub(super) fn glance(&self, receiving: bool) -> f32 {
         let t = self.elapsed;
         if receiving {
-            return window(t, 0.44, 0.61, 1.04, 1.25);
+            // Follow the crust until the palm takes its share of the
+            // weight. A person declining checks the bread only briefly.
+            return if self.accepted() {
+                window(t, 0.44, 0.62, RELEASE + 0.03, 1.725)
+            } else {
+                window(t, 0.44, 0.61, 1.04, 1.25)
+            };
         }
         // Only the giver checks the returning loaf before meeting the eyes again.
         let back = if self.accepted() {
@@ -404,8 +419,19 @@ impl Exchange {
         window(t, 0.30, 0.51, 0.93, 1.12) + back
     }
 
+    /// The neck follows the eyes more slowly. Keep the chin over
+    /// the loaf until the giving hand has let go.
+    pub(super) fn weighing(&self) -> f32 {
+        if self.accepted() {
+            window(self.elapsed, 0.50, 0.83, RELEASE + 0.03, 1.717)
+        } else {
+            0.
+        }
+    }
+
     /// The eyes inspect the food before returning to the face. The two replies
     /// have different rhythm and direction. The player watches for a response.
+    #[allow(clippy::approx_constant)]
     pub(super) fn performance(&self, receiving: bool) -> crate::character_gaze::Attention {
         use crate::character_gaze::Attention;
         let t = self.elapsed;
@@ -413,7 +439,7 @@ impl Exchange {
             let ack = if self.accepted() {
                 0.
             } else {
-                window(t, 2.13, 2.40, 2.51, 2.92)
+                window(t, 2.38, 2.70, 2.76, 3.14)
             };
             return Attention {
                 head: Vec2::new(
@@ -423,11 +449,15 @@ impl Exchange {
                 eyes: Vec2::new(0.0, -0.15 * window(t, 0.19, 0.37, 1.02, 1.20)),
             };
         }
-        let inspect = window(t, 0.50, 0.80, 1.14, 1.46);
+        let inspect = if self.accepted() {
+            0.247 * self.weighing()
+        } else {
+            0.125 * window(t, 0.50, 0.80, 1.14, 1.46)
+        };
         let nod = if self.accepted() {
             // The bottom of the nod falls under the blink. On reopening,
             // come back up with the eyes instead of peering under the brow.
-            -0.167 * window(t, 1.51, 1.76, 1.86, 2.15) + 0.031 * window(t, 2.05, 2.27, 2.35, 2.62)
+            -0.167 * window(t, 1.566, 1.768, 1.86, 2.15) + 0.031 * window(t, 2.05, 2.27, 2.35, 2.62)
         } else {
             0.017 * window(t, 1.12, 1.41, 1.93, 2.52) - 0.047 * window(t, 1.68, 1.98, 2.09, 2.60)
         };
@@ -438,7 +468,7 @@ impl Exchange {
                 + 0.118 * window(t, 1.83, 2.08, 2.14, 2.43)
         };
         Attention {
-            head: Vec2::new(shake, nod - 0.125 * inspect),
+            head: Vec2::new(shake, nod - inspect),
             eyes: Vec2::new(
                 -0.58 * shake,
                 -0.14 * window(t, 0.36, 0.58, 0.99, 1.24) - nod * 0.38,
@@ -453,7 +483,7 @@ impl Exchange {
         use crate::footfall_audio::Cue;
         let answer = if self.accepted() {
             // The receiving palm takes weight before the giver lets go.
-            (1.37, Cue::ShelfHandling)
+            (TOUCH, Cue::ShelfHandling)
         } else {
             // A retreating sleeve, then the returned loaf in the bag.
             (2.69, Cue::BagRustle)
@@ -500,7 +530,7 @@ impl Exchange {
 
     pub(super) fn present(&self) -> f32 {
         let (release, rest) = if self.accepted() {
-            (1.48, 2.21)
+            (RELEASE, 2.21)
         } else {
             (2.66, 3.22)
         };
@@ -520,7 +550,7 @@ impl Exchange {
             window(self.elapsed, 0.78, 1.14, release, rest)
         } else {
             let (release, rest) = if self.accepted() {
-                (1.64, 2.06)
+                (RELEASE, 1.81)
             } else {
                 (2.67, GRIP_RELAXED)
             };
@@ -544,7 +574,7 @@ impl Exchange {
         if let Some(t) = self.lowering() {
             1. - smooth(t, 2.66, 3.18)
         } else if self.accepted() {
-            window(self.elapsed, 0.75, 1.37, 2.66, 3.18)
+            window(self.elapsed, 0.75, TOUCH, 2.66, 3.18)
         } else {
             window(self.elapsed, 0.88, 1.36, 1.85, 2.46)
         }
@@ -625,14 +655,25 @@ pub(super) struct Shot {
     pub aperture: f32,
 }
 
-const RETURN_CUT: f32 = 2.16;
+// Stay with the speaker through the last syllable. The reverse is a
+// silent acknowledgement, and the original listener still owns the line.
+// Both wrists share the loaf until the last frame of contact. Hold the
+// two-shot for the withdrawal and cut as the receiver reopens their eyes.
+pub(super) const TOUCH: f32 = 1.37;
+pub(super) const RELEASE: f32 = 1.48;
+const THANKS_CUT: f32 = 1.835;
+const DECLINE_CUT: f32 = 1.55;
+const RETURN_CUT: f32 = 2.66;
+fn answer_cut(accepting: bool) -> f32 {
+    if accepting { THANKS_CUT } else { DECLINE_CUT }
+}
 const SHOULDER_PROFILE: f32 = 0.57;
 
 fn compose(t: f32, player: Vec3, face: Vec3, axis: Vec3, lane: Lane, accepting: bool) -> Shot {
     let side = lane.side;
     let center = player.midpoint(face);
     let push = smooth(t, 0.0, 1.52);
-    if t < 1.55 {
+    if t < answer_cut(accepting) {
         // A waist-up two shot. Keep the contact point and both eyes together.
         let (distance, angle, fov) = if lane.perimeter {
             (
@@ -677,45 +718,40 @@ fn compose(t: f32, player: Vec3, face: Vec3, axis: Vec3, lane: Lane, accepting: 
             aperture: 2.45,
         }
     } else if !accepting && t >= RETURN_CUT {
-        // Stay on the original side of the exchange. Cut on the withdrawal,
-        // then lift the frame from the loaf to the giver's small response.
-        // Both lens positions are inside the same lane as the two-shot.
-        let ease = smooth(t, RETURN_CUT, 3.16);
-        let lift = smooth(t, 2.195, 2.66);
-        // On the reverse, keep passers-by behind the near shoulder.
-        // Come up as well as out for a taller listener, so that shoulder
-        // cannot sweep over the visitor's mouth. Start with bread in view.
+        // The visitor finishes stowing the loaf outside the frame. Cut
+        // across on the same side of the eyeline, leaving the far shoulder
+        // below their mouth. A small push follows the last of the nod.
+        let ease = smooth(t, RETURN_CUT, 3.42);
         let clearance = smooth(face.y - player.y, -0.025, 0.115);
         let eye = player
-            + axis * (1.365 - 0.061 * ease)
-            + side * (0.38 - 0.046 * ease + 0.133 * clearance)
-            - Vec3::Y * (0.111 - 0.056 * lift - 0.06 * clearance);
-        let look = player + axis * (0.448 - 0.072 * ease)
-            - side * (0.061 - 0.016 * lift)
-            - Vec3::Y * (0.233 - 0.119 * lift - 0.032 * clearance);
+            + axis * (1.365 - 0.042 * ease)
+            + side * (0.458 - 0.020 * ease + 0.115 * clearance)
+            - Vec3::Y * (0.054 - 0.06 * clearance);
+        let look = player + axis * (0.363 - 0.016 * ease)
+            - side * 0.027
+            - Vec3::Y * (0.132 - 0.019 * ease - 0.032 * clearance);
         Shot {
             eye,
             look,
             focus: player,
-            // Let the loaf fall below frame before isolating the reply.
-            fov: (37_f32 - 4.7 * ease).to_radians(),
+            fov: (32.7_f32 - 1.9 * ease).to_radians(),
             aperture: 2.35,
         }
     } else {
         // Stay on the same side of the eyeline through the cut. Leave room for
         // the gaze back to the giver. Focus follows the face, never the iris.
-        let push = smooth(t, 1.56, 3.42);
+        let push = smooth(t, answer_cut(accepting), 3.42);
         // When declining, leave room under the eyeline for the open palm.
         let (lens, offset, drop) = if accepting {
-            (22.5_f32, 0.266, 0.064)
+            (22.5_f32, 0.345, 0.064)
         } else {
-            (27.5, 0.305, 0.109)
+            (27.5, 0.369, 0.109)
         };
         // A taller giver's shoulder can cover the speaker's mouth while
         // both sets of eyes are still in frame. Move laterally and up.
         let clearance = smooth(player.y - face.y, 0.058, 0.178);
         let eye = face - axis * (1.32 - 0.053 * push)
-            + side * (offset + clearance * 0.186)
+            + side * (offset + clearance * 0.154)
             + Vec3::Y * (0.016 + 0.107 * clearance);
         let look = face - axis * (0.368 - 0.081 * clearance) - Vec3::Y * drop;
         Shot {
@@ -794,7 +830,11 @@ fn clasp_frame(t: f32, player: Vec3, subject: Vec3, axis: Vec3, lane: Lane) -> S
     // Cut once, after the gaze returns. Keep both profiles and
     // hands together on the approach, then hold on the answer.
     let mut s = compose(
-        if t < 1.85 { t * 0.821 } else { t - 0.29 },
+        if t < 1.85 {
+            t * 0.821
+        } else {
+            THANKS_CUT + (t - 1.85)
+        },
         player,
         subject,
         axis,
@@ -828,21 +868,29 @@ fn conversation_frame(player: Vec3, face: Vec3, axis: Vec3, lane: Lane) -> Shot 
     // just inside the two checked cells, even on the perimeter.
     let center = player.midpoint(face);
     let height = (player.y - face.y).clamp(-0.22, 0.28);
-    // When activated on the last step the visitor can still be crossing
-    // the eyeline. Ease laterally with the tracked marks until they settle.
-    let across = (player - face).dot(lane.side).clamp(0., 0.29);
-    let eye =
-        center + lane.side * (0.425 + across) - axis * 0.929 + Vec3::Y * (0.035 + height * 0.195);
-    let target = center - Vec3::Y * (0.08 + height * 0.125);
-    let right = (target - eye).cross(Vec3::Y).normalize_or_zero();
-    let shift = if lane.side.dot(axis.cross(Vec3::Y)) > 0. {
-        0.116
+    // During an approach both actors may still be walking in from opposite
+    // sides. A fixed distance behind the player then hides the listener.
+    // Move around the shoulder *and forward* as their diagonal steepens,
+    // keeping the lens on the open side even in the narrower wall lane.
+    let across = (player - face).dot(lane.side).clamp(0., 1.4);
+    let ahead = (face - player).dot(axis).max(0.65);
+    let crossing = smooth(across / ahead, 0.15, 1.04);
+    let back = 0.929 - 0.44 * crossing - (0.14 * across).min(0.18);
+    let width = if lane.perimeter { 0.94 } else { 1.05 };
+    let eye = center + lane.side * (0.425 + across * 1.18).min(width) - axis * back
+        + Vec3::Y * (0.035 + height * 0.195);
+
+    // Aim from the listener's eyes. Scale the horizontal lead by depth
+    // so walking towards camera cannot pull the face under the card.
+    let x = if lane.side.dot(axis.cross(Vec3::Y)) > 0. {
+        0.539
     } else {
-        0.212
+        0.255
     };
+    let lead = (face - eye).cross(Vec3::Y) * ((0.5 - x) * 1.28);
     Shot {
         eye,
-        look: target + right * shift,
+        look: face + lead - Vec3::Y * (0.093 + 0.44 * height),
         focus: face - Vec3::Y * 0.018,
         fov: 40_f32.to_radians(),
         aperture: 2.45,
@@ -1004,7 +1052,7 @@ pub(crate) fn sync_caption(
         .bread
         .beat
         .as_ref()
-        .filter(|b| hud.0 != Visibility::Hidden && (1.55..3.26).contains(&b.elapsed))
+        .filter(|b| hud.0 != Visibility::Hidden && b.speaking())
         .map(|b| (b.name.as_str(), b.line()))
         .or_else(|| exp.visit.hand_caption());
     let Some((name, response)) = response.filter(|_| allowed) else {
@@ -1160,6 +1208,54 @@ mod tests {
                 assert!(shot.focus.distance(other) < 0.03);
                 assert!(shot.eye.dot(axis).abs() < 0.5);
                 assert!(shot.eye.dot(lane.side) < 0.94);
+            }
+        }
+    }
+
+    #[test]
+    fn opposing_steps_leave_the_listener_clear_of_the_foreground_and_actions() {
+        let axis = Vec3::Z;
+        for side in [Vec3::X, Vec3::NEG_X] {
+            for perimeter in [true, false] {
+                let lane = Lane {
+                    side,
+                    perimeter,
+                    offset: None,
+                };
+                for height in [1.44, 1.78] {
+                    for distance in [0.81, 0.90, 1., 1.05] {
+                        for i in 0..=22 {
+                            let slip = i as f32 * 0.05;
+                            if slip.hypot(distance) > 1.46 {
+                                continue;
+                            }
+                            let a = side * slip * 0.6 + Vec3::Y * 1.69 + axis * 0.04;
+                            let b =
+                                -side * slip * 0.4 + Vec3::Y * height + axis * (0.04 + distance);
+                            let shot = conversation_frame(a, b, axis, lane);
+                            let camera = Transform::from_translation(shot.eye)
+                                .looking_at(shot.look, Vec3::Y);
+                            let project = |p: Vec3, radius: f32| {
+                                let v = p - shot.eye;
+                                let z = v.dot(*camera.forward());
+                                assert!(z > 0.19);
+                                let k = 0.5 / (z * (0.5 * shot.fov).tan() * (16. / 9.));
+                                (0.5 + v.dot(*camera.right()) * k, radius * k)
+                            };
+                            let (x, r) = project(a, 0.145);
+                            let (y, s) = project(b, 0.134);
+                            assert!(
+                                (x - y).abs() > r + s + 0.025,
+                                "step {slip} centres {x}, {y}"
+                            );
+                            assert!(y - s > 0.04 && y + s < 0.652 && s > 0.045);
+                            assert!(
+                                (shot.eye - a.midpoint(b)).dot(side)
+                                    < if perimeter { 0.941 } else { 1.051 }
+                            );
+                        }
+                    }
+                }
             }
         }
     }
@@ -1344,6 +1440,34 @@ mod tests {
     }
 
     #[test]
+    fn the_giver_clears_the_crust_before_we_cut_to_thanks() {
+        let axis = Vec3::Z;
+        let player = Vec3::Y * 1.68;
+        let face = axis + player;
+        let shot = |t| {
+            compose(
+                t,
+                player,
+                face,
+                axis,
+                Lane {
+                    side: Vec3::X,
+                    perimeter: false,
+                    offset: None,
+                },
+                true,
+            )
+        };
+        let held = reply_at(MealReply::Accepted, RELEASE);
+        let free = reply_at(MealReply::Accepted, THANKS_CUT);
+        assert_eq!((held.grip(false), held.grip(true)), (1., 1.));
+        assert_eq!((free.grip(false), free.grip(true)), (0., 1.));
+        assert_ne!(shot(RELEASE + 8. / 24.).focus, face);
+        assert_eq!(shot(THANKS_CUT).focus, face);
+        assert!(free.speaking());
+    }
+
+    #[test]
     fn camera_stays_on_one_side_and_keeps_the_eyes_in_frame() {
         for d in [Vec3::X, Vec3::Z, Vec3::NEG_Z, Vec3::NEG_X] {
             for side in [d.cross(Vec3::Y), Vec3::Y.cross(d)] {
@@ -1351,7 +1475,7 @@ mod tests {
                     let face = d + Vec3::Y * height;
                     let player = Vec3::Y * 1.68;
                     for accepting in [true, false] {
-                        for t in [0.3, 1.36, 1.56, 2.1, 2.205, 2.54, 3.25] {
+                        for t in [0.3, 1.36, 1.56, 1.81, THANKS_CUT, 2.1, 2.205, 2.54, 3.25] {
                             let shot = compose(
                                 t,
                                 player,
@@ -1379,7 +1503,7 @@ mod tests {
                             let h = (subject - shot.eye).dot(*pose.up()) / view;
                             let x = (subject - shot.eye).dot(*pose.right()) / (view * 1.6);
                             assert!(h.abs() < 0.84 && x.abs() < 0.82, "h {h} x {x}");
-                            if t >= 1.56 {
+                            if t >= answer_cut(accepting) {
                                 assert_eq!(shot.focus, subject);
                             }
                         }
@@ -1506,6 +1630,24 @@ mod tests {
         let accepted = reply_at(MealReply::Accepted, 2.65);
         assert_eq!((full.present(), accepted.receive()), (1., 1.));
         assert_eq!((full.receive(), accepted.present()), (0., 0.));
+    }
+
+    #[test]
+    fn the_receiver_checks_the_weight_and_the_line_ends_before_the_reverse() {
+        for t in [1.26, TOUCH, RELEASE, RELEASE + 0.02] {
+            let b = reply_at(MealReply::Accepted, t);
+            assert!(b.glance(true) > 0.99 && b.glance(false) < 0.01);
+            assert!(b.performance(true).head.y < -0.21);
+        }
+        assert_eq!(reply_at(MealReply::Accepted, 1.73).glance(true), 0.);
+        assert_eq!(reply_at(MealReply::Full, RELEASE).weighing(), 0.);
+        for reply in [MealReply::Full, MealReply::AlreadyServed] {
+            assert!(reply_at(reply, 1.26).speaking());
+            assert!(reply_at(reply, 2.60).speaking());
+            assert!(!reply_at(reply, RETURN_CUT).speaking());
+            assert!(!reply_at(reply, 3.01).speaking());
+        }
+        assert!(reply_at(MealReply::Accepted, 3.01).speaking());
     }
 
     #[test]

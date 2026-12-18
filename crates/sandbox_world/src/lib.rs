@@ -2,13 +2,20 @@
 #![allow(deprecated)]
 
 pub mod acoustics_3d;
+pub use acoustics_3d::{
+    COCKTAIL_MAX_GAIN_STEP_CEILING, COCKTAIL_PARTY_DUCKING_DB, CocktailPartyMixClip,
+    CocktailPartyVoiceMixer, CocktailSpeakerInput, DOPPLER_MIN_APPROACH_RECEDE_RATIO,
+    DopplerPassbyParams, DopplerVehicleKind, DopplerVehiclePassbyClip,
+    synthesize_doppler_vehicle_passby_48k,
+};
 pub mod actions;
 pub mod agents;
 pub mod ai;
 pub use ai::social_acting::{
     MicroActingDirective, SlmMicroActAdapter, SocialActingInput, blend_lipsync_into_directive,
-    compose_civic_crisis_or_freight_utterance, evaluate_dialogue_lipsync_facs_24,
-    evaluate_social_micro_acting,
+    blend_viseme_timeline, compose_civic_crisis_or_freight_utterance,
+    compose_coop_guild_or_election_utterance, evaluate_dialogue_lipsync_facs_24,
+    evaluate_facs_micro_wrinkle_zones_4, evaluate_social_micro_acting,
 };
 mod airport;
 mod airport_coach_service;
@@ -101,13 +108,23 @@ mod save_binary;
 mod town_actions;
 pub use save_binary::{BINARY_SAVE_MAGIC, LazyChunkBlock, MAX_BINARY_SAVE_BYTES};
 pub mod site_cast_sim;
+pub use site_cast_sim::{
+    GROUP_CIRCLE_MIN_TORSO_CLEARANCE_M, GroupActorInput, GroupActorPoseState, GroupCircleKind,
+    GroupSocialCircle, GroupSocialCircleFrame, evaluate_sandbox_seasonal_crops,
+    query_sandbox_barn_vertical_traversal, resolve_sandbox_barn_floor_y,
+};
 mod site_visit;
 pub mod stock;
 mod storey;
 mod stretcher;
 pub use stretcher::{StretcherMove, StretcherPose};
+pub mod sku_custody_v52;
 pub mod subway_lift;
 pub mod subway_transfer;
+pub use sku_custody_v52::{
+    CustodyAxiomError, CustodyConsumptionReceipt, CustodyCycleAuditReport, CustodyNodeKey,
+    CustodyTransferReceipt, FourTierSkuCustodyLedger,
+};
 pub mod supply_network;
 pub mod television;
 pub mod tiers;

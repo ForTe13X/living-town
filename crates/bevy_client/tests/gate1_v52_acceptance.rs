@@ -499,3 +499,134 @@ fn headless_stream_view_frame_p95_stays_under_800us_budget() {
         "steady-state stream_view p95 ({p95_ms:.4} ms) exceeded 0.8 ms budget"
     );
 }
+
+#[test]
+fn v52_client_sku_visits_cocktail_doppler_pso_warm_cache_and_140_master_critic_pass() {
+    use bevy_client::{
+        StartSite,
+        adapter::{resolve_workspace_pso_warm_cache_dir, sync_or_persist_pso_warm_cache_in_dir},
+        footfall_audio::LiveAcoustics3dState,
+    };
+    use sandbox_world::{
+        acoustics_3d::{DopplerVehicleKind, VenueAcousticClass},
+        completion_metrics::evaluate_honest_project_completion,
+        frontier_critic_engine::evaluate_v52_sku_coop_crops_choreo_and_audio_gates,
+    };
+
+    // 1. Verify StartSite CLI bindings for Q-013 1-draw 1,248-SKU interiors & CivicGroupCircle.
+    assert!(StartSite::parse("sku-shop").is_some());
+    assert!(StartSite::parse("sku-home").is_some());
+    assert!(StartSite::parse("sku-civic").is_some());
+    assert_eq!(
+        StartSite::parse("civic-group-circle"),
+        Some(StartSite::CivicGroupCircle)
+    );
+
+    // 2. Verify LiveAcoustics3dState multi-speaker cocktail ducking (-8.5 dB, 0 clicks) & 48 kHz Doppler pass-by.
+    let mut ac = LiveAcoustics3dState::default();
+    let d0 = ResidentDNA::from_stable_id(701, 34, Temperament::Steady);
+    let d1 = ResidentDNA::from_stable_id(702, 46, Temperament::Industrious);
+    let d2 = ResidentDNA::from_stable_id(703, 29, Temperament::Easygoing);
+    let mix = ac
+        .synthesize_live_cocktail_party_mix(
+            &[
+                (
+                    d0,
+                    "The granary escrow balanced every single bushel today.".to_string(),
+                    Vec3::new(0.0, 1.5, -1.6),
+                    true,
+                    0.0,
+                ),
+                (
+                    d1,
+                    "Autumn wheat is dry and ready for the mill.".to_string(),
+                    Vec3::new(1.2, 1.5, -2.1),
+                    false,
+                    0.05,
+                ),
+                (
+                    d2,
+                    "Council ballots close at evening bell.".to_string(),
+                    Vec3::new(-1.1, 1.5, -2.0),
+                    false,
+                    0.10,
+                ),
+            ],
+            VenueAcousticClass::CivicPlaza,
+            Vec3::new(0.0, 1.55, 0.0),
+            Vec3::NEG_Z,
+        )
+        .clone();
+    assert_eq!(mix.sample_rate_hz, 48_000);
+    assert_eq!(mix.clipped_samples, 0);
+    assert!(mix.max_gain_step <= 0.005);
+    assert!((mix.target_ducking_db + 8.5).abs() < 0.05);
+
+    let passby = ac
+        .synthesize_live_doppler_passby(
+            DopplerVehicleKind::RegionalFreightTruck,
+            Vec3::new(-18.0, 0.0, -3.2),
+            Vec3::new(14.5, 0.0, 0.0),
+            2.4,
+            42,
+            VenueAcousticClass::CivicPlaza,
+            Vec3::NEG_Z,
+        )
+        .clone();
+    assert_eq!(passby.sample_rate_hz, 48_000);
+    assert_eq!(passby.clipped_samples, 0);
+    assert!(
+        passby.doppler_frequency_ratio >= 1.06,
+        "expected Doppler ratio >= 1.06, got {}",
+        passby.doppler_frequency_ratio
+    );
+    assert!((-12.0..=-3.0).contains(&passby.peak_dbfs));
+
+    // 3. Verify cross-driver PSO warm-cache persistence strictly outside crates/*/local.
+    let ws_cache = resolve_workspace_pso_warm_cache_dir();
+    assert!(
+        !ws_cache
+            .to_string_lossy()
+            .replace('\\', "/")
+            .contains("/crates/")
+    );
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let tmp_pso = std::env::temp_dir().join(format!("gate1_v52_pso_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_pso);
+    let cold = sync_or_persist_pso_warm_cache_in_dir(
+        &tmp_pso,
+        &repo_root,
+        "AMD Radeon(TM) 8060S Graphics",
+        "Dx12",
+        "dx12_dxc_sm66_signed",
+    )
+    .expect("cold PSO manifest");
+    assert!(!cold.warm_cache_hit);
+    let warm = sync_or_persist_pso_warm_cache_in_dir(
+        &tmp_pso,
+        &repo_root,
+        "AMD Radeon(TM) 8060S Graphics",
+        "Dx12",
+        "dx12_dxc_sm66_signed",
+    )
+    .expect("warm PSO manifest");
+    assert!(warm.warm_cache_hit);
+    let _ = std::fs::remove_dir_all(&tmp_pso);
+
+    // 4. Verify S65..S68 v52 Master Critic gates (4/4 PASS) & Report 70 v52 Honest Completion (90.0..=91.5% Net).
+    let s65_68 = evaluate_v52_sku_coop_crops_choreo_and_audio_gates(42);
+    assert_eq!(s65_68.len(), 4);
+    assert!(
+        s65_68.iter().all(|c| c.passed),
+        "S65..S68 failed: {s65_68:#?}"
+    );
+
+    let comp = evaluate_honest_project_completion();
+    assert_eq!(comp.milestone, "v52");
+    assert!(
+        (90.0..=91.5).contains(&comp.overall_net_completion_pct),
+        "expected v52 Net completion in 90.0..=91.5%, got {:.1}%",
+        comp.overall_net_completion_pct
+    );
+    assert!(comp.overall_gap_deduction_pct >= 8.0);
+}

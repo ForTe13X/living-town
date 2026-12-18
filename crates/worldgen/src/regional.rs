@@ -158,9 +158,20 @@ pub use urban_v3_ribbons::{
 };
 pub mod rural_village_v3;
 pub use rural_village_v3::{
-    AgriculturalCustodySocket, AgriculturalSocketRole, ChunkStreamingBatchView,
-    OuterRuralArchetype, OuterRuralInteriorPlan, OuterRuralVillageAtlas, Q011RuralTownSummary,
-    TownStreamingBatchDescriptor,
+    AgriculturalCustodySocket, AgriculturalSocketRole, BARN_HAYLOFT_MEZZANINE_ELEVATION_M,
+    BarnHayloftMezzaninePlan, BarnVerticalTraversalPath, ChunkStreamingBatchView, CropGrowthStage,
+    CropStageVisualProfile, EvaluatedRuralCropPlot, HayloftBaleStorageSocket,
+    HayloftSafetyRailSpan, OuterRuralArchetype, OuterRuralCropPlot, OuterRuralInteriorPlan,
+    OuterRuralVillageAtlas, Q011RuralTownSummary, TownStreamingBatchDescriptor, VerticalLadderLink,
+};
+pub mod default_town_sku_v3;
+pub use default_town_sku_v3::{
+    CustodyTier, DefaultTownInteriorClass, DefaultTownSkuAtlas, Q013_ATLAS_COLS, Q013_ATLAS_ROWS,
+    Q013_MAX_SKU_ATLAS_VRAM_MIB, Q013_SHARED_SKU_ATLAS_VRAM_MIB, Q013_SKUS_PER_DOMAIN,
+    Q013_TOTAL_DISTINCT_SKU_ARCHETYPES, Q013DefaultTownSkuSummary, SkuAtlasArchetypeEntry,
+    SkuAtlasBatch, SkuDomainCategory, SkuShelfInstancePod, SkuShelfSlotDescriptor,
+    TownFourTierCustodyChain, XpbdClothAnchorSpan, XpbdClothKind,
+    build_canonical_1248_sku_atlas_catalog,
 };
 pub mod utilities;
 pub use utilities::{StreetUtility, UtilitiesPass, UtilityKind};
@@ -1033,6 +1044,7 @@ pub struct RegionalWorld {
     transit_hooks: OnceLock<transit_hooks::TransitHooksCache>,
     default_urban_ribbons: OnceLock<UrbanRibbonAtlas>,
     default_outer_rural_villages: OnceLock<OuterRuralVillageAtlas>,
+    default_town_sku_interiors: OnceLock<DefaultTownSkuAtlas>,
     plaza_elevation_index: OnceLock<plaza_elevation::PlazaElevationIndex>,
     block_v2_ground: block_cache::BlockCache<crate::district::BlockV2GroundInfo>,
     lots_cache: block_cache::BlockCache<Arc<Vec<BuildingLot>>>,
@@ -1349,6 +1361,7 @@ impl RegionalWorld {
             transit_hooks: OnceLock::new(),
             default_urban_ribbons: OnceLock::new(),
             default_outer_rural_villages: OnceLock::new(),
+            default_town_sku_interiors: OnceLock::new(),
             plaza_elevation_index: OnceLock::new(),
             block_v2_ground: Default::default(),
             lots_cache: Default::default(),
@@ -4065,6 +4078,46 @@ impl RegionalWorld {
         self.outer_rural_village_atlas().rural_lanes_in_chunk(coord)
     }
 
+    /// Multi-season outer rural farmland crop plots across all `24` `v300` towns (`48` plots).
+    pub fn outer_rural_crop_plots(&self) -> &[OuterRuralCropPlot] {
+        self.outer_rural_village_atlas().crop_plots()
+    }
+
+    /// Multi-season outer rural farmland crop plots intersecting `coord`.
+    pub fn outer_rural_crop_plots_in_chunk(&self, coord: ChunkCoord) -> Vec<&OuterRuralCropPlot> {
+        self.outer_rural_village_atlas().crop_plots_in_chunk(coord)
+    }
+
+    /// Evaluate 4-stage seasonal crop growth (`SpringSeedling`, `SummerCanopy`,
+    /// `AutumnGoldenHarvest`, `WinterStubbleFallow`) across all `24` `v300` towns on `day_of_year`.
+    pub fn evaluate_outer_rural_crops_at_day(
+        &self,
+        day_of_year: u16,
+    ) -> Vec<EvaluatedRuralCropPlot> {
+        self.outer_rural_village_atlas()
+            .evaluate_all_crop_plots(day_of_year)
+    }
+
+    /// Query `level 0 <-> level 1` (`0.00 m <-> +3.20 m`) vertical ladder traversal inside a
+    /// town's `Q-011` `TimberBarn` (`0` SAT overlaps, `0.000 mm` socket error).
+    pub fn query_barn_hayloft_vertical_traversal(
+        &self,
+        settlement_id: u32,
+        from_level: u8,
+        from_world_xz: [f32; 2],
+        to_level: u8,
+        to_world_xz: [f32; 2],
+    ) -> Option<BarnVerticalTraversalPath> {
+        self.outer_rural_village_atlas()
+            .query_town_barn_vertical_traversal(
+                settlement_id,
+                from_level,
+                from_world_xz,
+                to_level,
+                to_world_xz,
+            )
+    }
+
     /// Unified per-chunk streaming batch view combining urban & rural spline ribbons and interiors
     /// for `bevy_client` Ring-1/2/3 chunk streaming.
     pub fn chunk_streaming_batch_view(&self, coord: ChunkCoord) -> ChunkStreamingBatchView<'_> {
@@ -4077,6 +4130,36 @@ impl RegionalWorld {
                 .outer_rural_village_atlas()
                 .rural_interiors_in_chunk(coord),
         }
+    }
+
+    /// Lazy-evaluated `Q-013` default-town `1`-draw `1,248`-archetype SKU interior, XPBD cloth,
+    /// and 4-tier custody atlas across all `24` default `v300` towns (`0.000 ms` added to cold
+    /// `new_v2` boot; empty on frozen `v215`).
+    pub fn default_town_sku_atlas(&self) -> &DefaultTownSkuAtlas {
+        self.default_town_sku_interiors
+            .get_or_init(|| DefaultTownSkuAtlas::build_default_towns(self))
+    }
+
+    /// Aggregate `Q-013` `1`-draw `1,152+` SKU interior, VRAM, XPBD cloth & 4-tier custody summary.
+    pub fn q013_default_town_sku_summary(&self) -> Q013DefaultTownSkuSummary {
+        self.default_town_sku_atlas().summary()
+    }
+
+    /// Ordinary seeded `1`-draw [`SkuAtlasBatch`] descriptors (`shops`, `homes`, `civic`) in `settlement_id`.
+    pub fn sku_atlas_batches_for_settlement(&self, settlement_id: u32) -> Vec<&SkuAtlasBatch> {
+        self.default_town_sku_atlas()
+            .sku_batches_for_settlement(settlement_id)
+    }
+
+    /// Ordinary seeded `1`-draw [`SkuAtlasBatch`] descriptors intersecting `coord`.
+    pub fn sku_atlas_batches_in_chunk(&self, coord: ChunkCoord) -> Vec<&SkuAtlasBatch> {
+        self.default_town_sku_atlas().sku_batches_in_chunk(coord)
+    }
+
+    /// Deterministic XPBD cloth awning/valance/apron anchor spans in `settlement_id`.
+    pub fn xpbd_cloth_spans_for_settlement(&self, settlement_id: u32) -> Vec<&XpbdClothAnchorSpan> {
+        self.default_town_sku_atlas()
+            .xpbd_cloth_spans_for_settlement(settlement_id)
     }
 
     pub fn rv_sites(&self) -> &[RvSite] {

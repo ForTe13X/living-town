@@ -33,8 +33,9 @@ use sandbox_world::{
     PrecipitationState,
     ai::{
         social_acting::{
-            MicroActingDirective, SlmMicroActAdapter, SocialActingInput,
-            blend_lipsync_into_directive,
+            MicroActingDirective, SlmMicroActAdapter, SocialActingInput, VisemeFrame,
+            blend_viseme_timeline, evaluate_facs_micro_wrinkle_zones_4,
+            parse_utterance_viseme_timeline,
         },
         traits::Traits,
     },
@@ -51,7 +52,8 @@ use sandbox_world::{
         MODULAR_HAIRSTYLE_COUNT, MODULAR_INNER_TOP_COUNT, MODULAR_OUTER_LAYER_COUNT, ResidentDNA,
     },
     site_cast_sim::{
-        ActorAffordance, ActorArchetype, ActorHeldProp, ActorPosture, CustodyHolder, SiteCastSite,
+        ActorAffordance, ActorArchetype, ActorHeldProp, ActorPosture, CustodyHolder,
+        GroupActorInput, GroupCircleKind, GroupSocialCircle, GroupSocialCircleFrame, SiteCastSite,
         SiteSimInputs, TwoActorHandoffState, evaluate_site_cast,
     },
     zeroclip_v14::{
@@ -364,6 +366,31 @@ struct ClerkUpgradeActorRoot(Entity);
 
 #[derive(Component)]
 struct CrowdCc0ActorTag;
+
+#[derive(Component, Clone, Copy, Debug)]
+struct CivicGroupShowcaseActorTag(u64);
+
+#[derive(Component, Clone, Debug)]
+struct Cc0Lod0WrinkleBodyMat {
+    actor_ent: Entity,
+    base_skin_color: Color,
+    last_bucket: u8,
+}
+
+/// Launch flag activating the 5-actor Sculpted CC0 `v3.2` `CivicPlaza` `GroupSocialCircle` showcase
+/// (`--visit civic-group-circle`) with `0` foreground HM08 player.
+#[derive(Resource, Default, Clone, Copy, Debug)]
+pub struct CivicGroupCircleLaunch(pub bool);
+
+/// Live `v52` Priority `3` `3..=5` actor `GroupSocialCircle` & `4`-zone FACS micro-wrinkle manager.
+#[derive(Resource, Default, Debug)]
+pub struct ActiveGroupSocialCircles {
+    pub circles: Vec<GroupSocialCircle>,
+    pub latest_frames: Vec<GroupSocialCircleFrame>,
+    pub member_pose_by_id: HashMap<u64, sandbox_world::site_cast_sim::GroupActorPoseState>,
+    pub micro_wrinkles_by_actor: HashMap<Entity, [f32; 4]>,
+    last_rebuild_slot: Option<(u64, u64)>,
+}
 
 #[derive(Component)]
 struct PeakCastleCastAnchor;
@@ -1135,9 +1162,29 @@ pub struct ActiveTwoActorHandoffs {
     pub handoffs: Vec<TwoActorHandoffState>,
     pub completed_count: u64,
     last_panel_actions: u32,
+    last_visit: Option<(u64, u64)>,
 }
 
 impl ActiveTwoActorHandoffs {
+    fn scan_due(
+        &mut self,
+        seconds: f32,
+        epoch: u64,
+        shop: bool,
+        showcase: bool,
+        actions: u32,
+    ) -> bool {
+        let time_slot = (seconds as u64) / 8;
+        let previous = self.last_visit.replace((epoch, time_slot));
+        let clicked = actions != self.last_panel_actions;
+        self.last_panel_actions = actions;
+        if shop || previous.is_some_and(|(prev, _)| prev != epoch) {
+            self.handoffs.clear();
+            return false;
+        }
+        self.handoffs.is_empty() && (previous != self.last_visit || showcase && clicked)
+    }
+
     pub fn begin_handoff(
         &mut self,
         giver_id: u64,
@@ -1148,6 +1195,10 @@ impl ActiveTwoActorHandoffs {
         receiver_root: Vec3,
     ) {
         if giver_id == receiver_id
+            || quantity == 0
+            || prop == ActorHeldProp::None
+            || !giver_root.is_finite()
+            || !receiver_root.is_finite()
             || self.handoffs.iter().any(|h| {
                 h.giver_id == giver_id
                     || h.receiver_id == giver_id
@@ -1161,7 +1212,7 @@ impl ActiveTwoActorHandoffs {
             giver_id,
             receiver_id,
             prop,
-            quantity.max(1),
+            quantity,
             giver_root.to_array(),
             receiver_root.to_array(),
         ));
@@ -1209,55 +1260,69 @@ fn step_two_actor_handoffs(
             Option<&LivingResidentActorRoot>,
             Option<&Visibility>,
         ),
-        With<Cc0ProceduralRig>,
+        (With<Cc0ProceduralRig>, Without<PlayerCastActorRoot>),
     >,
 ) {
-    if expedition
+    let in_shop = expedition
         .as_deref()
-        .is_some_and(crate::shop_encounter::in_shop)
-    {
-        handoffs.handoffs.clear();
+        .is_some_and(crate::shop_encounter::in_shop);
+    let epoch = expedition
+        .as_deref()
+        .map_or(0, |exp| exp.view_restore_epoch);
+    let demo = epoch == 0 && panel.as_deref().is_some_and(|p| p.seeded_once);
+    let action = panel.as_deref().map_or(0, |p| p.actions_executed);
+    let scan = handoffs.scan_due(time.elapsed_secs(), epoch, in_shop, demo, action);
+    if in_shop {
         return;
     }
 
     let dt = time.delta_secs().clamp(1e-4, 0.1);
-    let panel_actions = panel.as_deref().map_or(0, |p| p.actions_executed);
-    let action_triggered = panel_actions != handoffs.last_panel_actions;
-    handoffs.last_panel_actions = panel_actions;
-
-    // Trigger a live neighborhood handoff between two close outdoor CC0 v3 citizens when a Q-004
-    // panel action fires or during natural plaza encounters (zero overlap with existing handoffs).
-    if handoffs.handoffs.is_empty()
-        && (action_triggered || (time.elapsed_secs() as u64).is_multiple_of(8))
-    {
-        let mut candidates: Vec<(u64, Vec3)> = Vec::new();
+    // A journal click never invents a tote in ordinary play. Sample a
+    // stationary, visible carrier and someone with a free hand only once
+    // per interval. The explicit walkthrough can stage an example.
+    if scan {
+        let mut candidates = Vec::new();
         for (_, actor, tf, res, vis) in &actors {
-            if !actor.is_lod0 || vis == Some(&Visibility::Hidden) {
-                continue;
-            }
-            if matches!(
-                actor.desired_posture,
-                ActorPosture::SitTable | ActorPosture::SitReading
-            ) {
+            if !actor.is_lod0
+                || vis == Some(&Visibility::Hidden)
+                || !tf.translation.is_finite()
+                || actor.working
+                || actor.move_speed_mps > 0.14
+                || !matches!(
+                    actor.desired_posture,
+                    ActorPosture::IdleRelaxed
+                        | ActorPosture::ConverseNatural
+                        | ActorPosture::CarryBag
+                )
+                || !matches!(
+                    actor.desired_held_prop,
+                    ActorHeldProp::WovenMarketTote | ActorHeldProp::None
+                )
+            {
                 continue;
             }
             let id = res.map_or(actor.dna.seed, |r| r.0);
-            candidates.push((id, tf.translation));
+            candidates.push((id, tf.translation, actor.desired_held_prop));
+        }
+
+        // Bound the pair search even if the entire crowd is visible.
+        const MAX_PEOPLE: usize = 48;
+        if candidates.len() > MAX_PEOPLE {
+            candidates
+                .select_nth_unstable_by_key(MAX_PEOPLE, |c| (c.2 == ActorHeldProp::None, c.0));
+            candidates.truncate(MAX_PEOPLE);
         }
         candidates.sort_unstable_by_key(|c| c.0);
-        'pair: for i in 0..candidates.len() {
-            for j in (i + 1)..candidates.len() {
-                let d = candidates[i].1.distance(candidates[j].1);
-                if (0.75..=3.2).contains(&d) && (candidates[i].1.y - candidates[j].1.y).abs() < 0.4
-                {
-                    handoffs.begin_handoff(
-                        candidates[i].0,
-                        candidates[j].0,
-                        ActorHeldProp::WovenMarketTote,
-                        1,
-                        candidates[i].1,
-                        candidates[j].1,
-                    );
+        'pair: for &(id, at, prop) in &candidates {
+            if prop != ActorHeldProp::WovenMarketTote && !demo {
+                continue;
+            }
+            for &(other, point, held) in &candidates {
+                if id == other || held != ActorHeldProp::None {
+                    continue;
+                }
+                if (0.78..=1.46).contains(&at.distance(point)) && (at.y - point.y).abs() < 0.18 {
+                    handoffs.begin_handoff(id, other, ActorHeldProp::WovenMarketTote, 1, at, point);
                     break 'pair;
                 }
             }
@@ -1280,6 +1345,375 @@ fn step_two_actor_handoffs(
                 actor.desired_held_prop = held_opt.unwrap_or(ActorHeldProp::None);
             }
         }
+    }
+}
+
+/// Form and step `3..=5` actor [`GroupSocialCircle`]s (`PlazaCouncilHuddle`, `MarketTrioArc`,
+/// `CoOpGuildCircle`) of Sculpted CC0 `v3.2` citizens grounded flush on `0.247 m` `CivicPlaza`
+/// flagstones (`>= 0.45 m` torso clearance, active-speaker turn rotation, and VOR listener gaze).
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn step_group_social_circles(
+    mut commands: Commands,
+    time: Res<Time>,
+    expedition: Option<Res<Expedition>>,
+    assets: Option<Res<CharacterCastAssets>>,
+    civic_launch: Option<Res<CivicGroupCircleLaunch>>,
+    mut groups: ResMut<ActiveGroupSocialCircles>,
+    showcase_tags: Query<(Entity, &CivicGroupShowcaseActorTag)>,
+    mut actors: Query<
+        (
+            Entity,
+            &mut SimCastActor,
+            &mut Transform,
+            Option<&LivingResidentActorRoot>,
+            Option<&CivicGroupShowcaseActorTag>,
+            Option<&Visibility>,
+        ),
+        (With<Cc0ProceduralRig>, Without<PlayerCastActorRoot>),
+    >,
+) {
+    let in_shop = expedition
+        .as_deref()
+        .is_some_and(crate::shop_encounter::in_shop);
+    if in_shop {
+        groups.circles.clear();
+        groups.latest_frames.clear();
+        groups.member_pose_by_id.clear();
+        return;
+    }
+
+    let showcase_circle = civic_launch.as_deref().is_some_and(|c| c.0);
+    let epoch = expedition.as_deref().map_or(0, |e| e.view_restore_epoch);
+    let elapsed = time.elapsed_secs();
+    let dt = time.delta_secs().clamp(1e-4, 0.1);
+
+    // 1. When `--visit civic-group-circle` is active, ensure 5 dedicated Sculpted CC0 v3.2 LOD0
+    //    citizens stand in a `PlazaCouncilHuddle` right on the open `0.247 m` CivicPlaza flagstones.
+    if showcase_circle
+        && let (Some(exp), Some(ca)) = (expedition.as_deref(), assets.as_deref())
+        && let sandbox_world::WorldSource::Region(region) = exp.world.worldgen()
+        && let Some(plaza) =
+            region.first_third_place(worldgen::regional::ThirdPlaceKind::CivicPlaza)
+    {
+        let ro = ground(exp.render_origin);
+        let center_wx = plaza.spawn_point.x as f32 - 0.45;
+        let center_wz = plaza.spawn_point.y as f32 + 0.35;
+        let (center_gy, _) = sandbox_world::site_cast_sim::resolve_grounded_citizen_surface_y(
+            &exp.world,
+            [center_wx, center_wz],
+            sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y,
+            0.0,
+        );
+        let center_local = Vec3::new(center_wx - ro.x, center_gy, center_wz - ro.z);
+
+        const SHOWCASE_ROSTER: [(u64, u16, &str, &str); 5] = [
+            (
+                20_101,
+                1988,
+                "Steward",
+                "The Farmers Granary Co-Op dividend ballot closes at sundown.",
+            ),
+            (
+                20_102,
+                1976,
+                "Architect",
+                "All twenty-four hayloft ladders passed the mortise inspection.",
+            ),
+            (
+                20_103,
+                1994,
+                "Baker",
+                "Sixteen crates of autumn golden grain just reached the market hall.",
+            ),
+            (
+                20_104,
+                1969,
+                "Merchant",
+                "Freight toll relief keeps our winter pantry shelves stocked.",
+            ),
+            (
+                20_105,
+                1999,
+                "Luthier",
+                "Listen how clear the plaza fountain sounds before evening bell.",
+            ),
+        ];
+
+        if showcase_tags.iter().count() < SHOWCASE_ROSTER.len() {
+            let existing_ids: Vec<u64> = showcase_tags.iter().map(|(_, t)| t.0).collect();
+            for (idx, &(sid, birth_year, role, _)) in SHOWCASE_ROSTER.iter().enumerate() {
+                if existing_ids.contains(&sid) {
+                    continue;
+                }
+                let dna = ResidentDNA::from_resident(
+                    sid,
+                    birth_year,
+                    (idx * 2 + 1) as u8,
+                    role,
+                    worldgen::furnishing::InteriorUse::Domestic,
+                    match idx % 3 {
+                        0 => Temperament::Steady,
+                        1 => Temperament::Industrious,
+                        _ => Temperament::Easygoing,
+                    },
+                    exp.world.seed() ^ sid.wrapping_mul(0x9E37_79B9_7F4A_7C15),
+                );
+                let h_scale = living_height_scale(dna.seed);
+                let key = format!("civic_circle_{sid}");
+                commands.spawn((
+                    Name::new(format!("CivicGroupCC0_{sid}")),
+                    CivicGroupShowcaseActorTag(sid),
+                    LivingResidentActorRoot(sid),
+                    Cc0ProceduralRig,
+                    SimCastActor {
+                        actor_key: key.clone(),
+                        archetype: archetype_for_dna(dna),
+                        dna,
+                        is_lod0: true,
+                        desired_posture: ActorPosture::ConverseNatural,
+                        active_posture: None,
+                        desired_held_prop: ActorHeldProp::None,
+                        working: false,
+                        phase_offset_s: idx as f32 * 0.63,
+                        move_speed_mps: 0.0,
+                        prev_speed_mps: 0.0,
+                        smoothed_yaw_rad: 0.0,
+                        yaw_vel_rad_s: 0.0,
+                        idle_speed_detune: actor_speed_detune(&key),
+                        prev_pos: center_local,
+                        wardrobe_tint: living_wardrobe_tint(dna.seed),
+                        height_scale: h_scale,
+                        yaw_inertial: InertialSpring1D::default(),
+                        vor_head_yaw_rad: 0.0,
+                        micro_acting: MicroActingDirective::default(),
+                        seat_affordance: None,
+                        nearby_furn_sdfs: Vec::new(),
+                        sit_elapsed_s: 0.0,
+                    },
+                    WorldAssetRoot(ca.lod0_scene.clone()),
+                    Transform::from_translation(center_local).with_scale(Vec3::splat(h_scale)),
+                    Visibility::Visible,
+                ));
+            }
+        }
+
+        let members: Vec<GroupActorInput> = SHOWCASE_ROSTER
+            .iter()
+            .map(|&(sid, birth_year, _, line)| GroupActorInput {
+                actor_id: sid,
+                age_years: (2026_u16.saturating_sub(birth_year)).clamp(20, 80) as f32,
+                utterance: line.to_string(),
+            })
+            .collect();
+        if groups.circles.is_empty() || groups.last_rebuild_slot != Some((epoch, u64::MAX)) {
+            groups.circles.clear();
+            if let Some(circle) = GroupSocialCircle::new(
+                GroupCircleKind::PlazaCouncilHuddle,
+                center_local.to_array(),
+                0.18,
+                members,
+            ) {
+                groups.circles.push(circle);
+            }
+            groups.last_rebuild_slot = Some((epoch, u64::MAX));
+        }
+    } else {
+        // Organic outdoor `3..=5` actor group social circle discovery every 6 seconds.
+        let slot = (elapsed as u64) / 6;
+        if groups.last_rebuild_slot != Some((epoch, slot)) {
+            groups.last_rebuild_slot = Some((epoch, slot));
+            groups.circles.clear();
+            let mut stationary: Vec<(u64, Vec3, f32)> = Vec::new();
+            for (_, actor, tf, res, _, vis) in &actors {
+                if !actor.is_lod0
+                    || vis == Some(&Visibility::Hidden)
+                    || !tf.translation.is_finite()
+                    || actor.move_speed_mps > 0.12
+                    || !matches!(
+                        actor.desired_posture,
+                        ActorPosture::IdleRelaxed | ActorPosture::ConverseNatural
+                    )
+                {
+                    continue;
+                }
+                let id = res.map_or(actor.dna.seed, |r| r.0);
+                stationary.push((id, tf.translation, f32::from(actor.dna.age_years)));
+            }
+            stationary.sort_unstable_by_key(|s| s.0);
+            if let Some(&(anchor_id, anchor_pos, anchor_age)) = stationary.first() {
+                let mut cluster = vec![(anchor_id, anchor_pos, anchor_age)];
+                for &(oid, opos, oage) in stationary.iter().skip(1) {
+                    if opos.distance(anchor_pos) <= 3.8 && (opos.y - anchor_pos.y).abs() < 0.22 {
+                        cluster.push((oid, opos, oage));
+                        if cluster.len() == 5 {
+                            break;
+                        }
+                    }
+                }
+                if cluster.len() >= 3 {
+                    let centroid = cluster.iter().map(|c| c.1).sum::<Vec3>() / cluster.len() as f32;
+                    let kind = match cluster.len() {
+                        3 => GroupCircleKind::MarketTrioArc,
+                        4 => GroupCircleKind::CoOpGuildCircle,
+                        _ => GroupCircleKind::PlazaCouncilHuddle,
+                    };
+                    let inputs: Vec<GroupActorInput> = cluster
+                        .iter()
+                        .enumerate()
+                        .map(|(i, &(cid, _, cage))| GroupActorInput {
+                            actor_id: cid,
+                            age_years: cage,
+                            utterance: match i % 3 {
+                                0 => "The co-op granary escrow balanced every single bushel.",
+                                1 => "Have you seen the new timber hayloft over by the creek?",
+                                _ => "Our council ballot has strong turnout across the ward.",
+                            }
+                            .to_string(),
+                        })
+                        .collect();
+                    if let Some(circle) =
+                        GroupSocialCircle::new(kind, centroid.to_array(), 0.0, inputs)
+                    {
+                        groups.circles.push(circle);
+                    }
+                }
+            }
+        }
+    }
+
+    groups.latest_frames.clear();
+    groups.member_pose_by_id.clear();
+    if groups.circles.is_empty() {
+        return;
+    }
+
+    // Offset showcase elapsed slightly (+1.35 s) so an active speaker is mid-phrase with lively
+    // jaw/lip FACS and listeners have converged VOR head/eye gaze even on early fixed captures.
+    let eval_time = if showcase_circle {
+        elapsed + 1.35
+    } else {
+        elapsed
+    };
+    let ActiveGroupSocialCircles {
+        circles,
+        latest_frames,
+        member_pose_by_id,
+        ..
+    } = &mut *groups;
+    for circle in &*circles {
+        let frame = circle.evaluate_at_time(eval_time);
+        for pose in &frame.actors {
+            member_pose_by_id.insert(pose.actor_id, *pose);
+        }
+        latest_frames.push(frame);
+    }
+
+    let outdoor_ctx = expedition.as_deref().and_then(|e| {
+        (e.world.active_building_plan().is_none() && e.world.player_level() == 0)
+            .then(|| (&e.world, ground(e.render_origin)))
+    });
+
+    for (_, mut actor, mut tf, res, sc_tag, _) in &mut actors {
+        let id = sc_tag
+            .map(|t| t.0)
+            .or_else(|| res.map(|r| r.0))
+            .unwrap_or(actor.dna.seed);
+        let Some(pose) = groups.member_pose_by_id.get(&id) else {
+            continue;
+        };
+        let mut target_pos = Vec3::from_array(pose.world_pos);
+        if let Some((world, ro)) = outdoor_ctx {
+            let (wx, wz) = crate::assembly_view::crowd::nudge_off_raised_plaza_obstacle(
+                world,
+                ro.x + target_pos.x,
+                ro.z + target_pos.z,
+            );
+            let (gy, walkable) = sandbox_world::site_cast_sim::resolve_grounded_citizen_surface_y(
+                world,
+                [wx, wz],
+                target_pos.y,
+                0.0,
+            );
+            target_pos.x = wx - ro.x;
+            target_pos.z = wz - ro.z;
+            target_pos.y = if walkable {
+                gy
+            } else {
+                target_pos
+                    .y
+                    .max(sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y)
+            };
+        }
+        if sc_tag.is_some() {
+            tf.translation = target_pos;
+            actor.prev_pos = target_pos;
+            actor.move_speed_mps = 0.0;
+            actor.is_lod0 = true;
+            actor.smoothed_yaw_rad = pose.body_yaw_rad;
+        } else {
+            let dyaw = shortest_angle_delta(actor.smoothed_yaw_rad, pose.body_yaw_rad);
+            actor.smoothed_yaw_rad += dyaw * (1.0 - (-8.0 * dt).exp());
+        }
+        actor.vor_head_yaw_rad = pose.head_yaw_offset_rad;
+        actor.desired_posture = if pose.is_active_speaker {
+            ActorPosture::ConverseNatural
+        } else {
+            ActorPosture::IdleRelaxed
+        };
+        tf.rotation = Quat::from_rotation_y(actor.smoothed_yaw_rad);
+    }
+}
+
+// Cache the current utterance once for the cast. Iteration order and
+// distance from the camera never determine who says this line.
+#[derive(Default)]
+struct Speaking {
+    id: Option<u64>,
+    line: String,
+    began: f32,
+    elapsed: f32,
+    frames: Vec<VisemeFrame>,
+    ambient: Vec<VisemeFrame>,
+}
+
+impl Speaking {
+    fn hear(&mut self, now: f32, current: Option<(u64, &str, Option<f32>)>) {
+        let Some((id, text, age)) = current else {
+            self.id = None;
+            self.line.clear();
+            self.frames.clear();
+            return;
+        };
+        if self.id != Some(id) || self.line != text {
+            self.id = Some(id);
+            self.line.clear();
+            self.line.push_str(text);
+            self.began = now;
+            self.frames = parse_utterance_viseme_timeline(text);
+        }
+        self.elapsed = age.unwrap_or_else(|| (now - self.began).max(0.));
+    }
+
+    fn face(
+        &mut self,
+        id: u64,
+        base: MicroActingDirective,
+        ambient: Option<f32>,
+    ) -> MicroActingDirective {
+        if self.id == Some(id) {
+            return blend_viseme_timeline(base, &self.frames, self.elapsed);
+        }
+        if self.id.is_none()
+            && let Some(phase) = ambient
+        {
+            if self.ambient.is_empty() {
+                self.ambient = parse_utterance_viseme_timeline(
+                    "Good morning, the plaza market is lively today.",
+                );
+            }
+            return blend_viseme_timeline(base, &self.ambient, phase);
+        }
+        base
     }
 }
 
@@ -2430,7 +2864,10 @@ fn sync_living_resident_actors(
             &mut Visibility,
             Has<Cc0ProceduralRig>,
         ),
-        Without<PullableChairAnchor>,
+        (
+            Without<PullableChairAnchor>,
+            Without<CivicGroupShowcaseActorTag>,
+        ),
     >,
     mut chairs: Query<
         (Entity, &PullableChairAnchor, &mut Transform),
@@ -2739,6 +3176,7 @@ fn sync_archviz_player_cast_actor(
     time: Res<Time>,
     assets: Option<Res<CharacterCastAssets>>,
     expedition: Option<Res<Expedition>>,
+    civic_circle: Option<Res<CivicGroupCircleLaunch>>,
     cameras: Query<
         &Transform,
         (
@@ -2771,6 +3209,11 @@ fn sync_archviz_player_cast_actor(
     let show_living_player = in_archviz && exp.proc_interior.is_none();
 
     if !in_archviz {
+        if civic_circle.as_deref().is_some_and(|c| c.0) {
+            for (_, mut vis) in &mut explorers {
+                vis.set_if_neq(Visibility::Hidden);
+            }
+        }
         for (ent, _, _, _) in &player_actors {
             commands.entity(ent).try_despawn();
         }
@@ -2801,7 +3244,8 @@ fn sync_archviz_player_cast_actor(
             .distance_squared(world_pos + Vec3::Y * 1.45)
             < 0.90
     });
-    let follow_hides_player = std::env::var_os("HIDE_ARCHVIZ_PLAYER").is_some();
+    let follow_hides_player = std::env::var_os("HIDE_ARCHVIZ_PLAYER").is_some()
+        || civic_circle.as_deref().is_some_and(|c| c.0);
     let target_vis = if follow_hides_player
         || (cam_too_close
             && exp.bread.beat.is_none()
@@ -3486,17 +3930,20 @@ fn polish_v35_character_materials(
             continue;
         };
         let mesh_name = name_opt.map_or("", Name::as_str);
-        let live = residents.get(actor_ent).ok().map(|tag| tag.0);
-        let local_cast = live.is_some() || players.contains(actor_ent);
+        let resident = residents.contains(actor_ent);
+        let local_cast = resident || players.contains(actor_ent);
+        let look = portrait::Look::new(&actor.dna, resident);
         if let Some(mut mesh) = meshes.get_mut(&mesh_h.0) {
             let _ = ensure_character_tangents(&mut mesh);
         }
 
         let mut fitted_body = false;
+        let mut fitted_scalp = false;
         if local_cast
             && (mesh_name.contains("_Body")
                 || mesh_name.contains("_Eyes")
                 || mesh_name.contains("_HairCards")
+                || mesh_name.contains("_ScalpCap")
                 || mesh_name.contains("_Collar")
                 || mesh_name.contains("_Coat")
                 || (players.contains(actor_ent) && mesh_name.contains("_Trousers"))
@@ -3506,8 +3953,7 @@ fn polish_v35_character_materials(
                 mesh_name,
                 &mesh_h.0,
                 &mut meshes,
-                actor.dna.eye_hair_color[0],
-                live,
+                look,
                 skins
                     .get(entity)
                     .ok()
@@ -3517,6 +3963,7 @@ fn polish_v35_character_materials(
         {
             let mut entity = commands.entity(entity);
             entity.insert(Mesh3d(h));
+            fitted_scalp = mesh_name.contains("_ScalpCap");
             if mesh_name.contains("_Body") {
                 fitted_body = true;
                 let face = portrait::Face::new(actor_ent, actor.dna);
@@ -3650,7 +4097,7 @@ fn polish_v35_character_materials(
                 portraits.dress(
                     &mut polished,
                     &mut images,
-                    live,
+                    look,
                     mesh_name.contains("_Coat"),
                 );
             }
@@ -3669,15 +4116,7 @@ fn polish_v35_character_materials(
                 // strand coverage into the depth prepass for the visible locks.
                 if portraits.portrait_map(&mut polished, &mut images, true) {
                     let hair = ResidentMeshAssembler::pigment(actor.dna).1.to_linear();
-                    polished.base_color = {
-                        // Indirect fill on near-black fibre. Preserve the base red and gold pigments.
-                        let fill = (0.09 - hair.red).clamp(0., 0.082) * 0.43;
-                        Color::linear_rgb(
-                            hair.red + 0.015 + fill,
-                            hair.green + 0.014 + fill * 0.90,
-                            hair.blue + 0.014 + fill * 0.84,
-                        )
-                    };
+                    polished.base_color = portrait::hair_tone(hair);
                 }
                 polished.alpha_mode = AlphaMode::Mask(portrait::HAIR_CUTOFF);
                 // A clear varnish produces an almost white patch on the
@@ -3696,12 +4135,16 @@ fn polish_v35_character_materials(
             }
             if mesh_name.contains("_ScalpCap") {
                 let hair = ResidentMeshAssembler::pigment(actor.dna).1.to_linear();
-                polished.base_color = Color::linear_rgb(
-                    0.36 * hair.red + 0.011,
-                    0.36 * hair.green + 0.009,
-                    0.36 * hair.blue + 0.009,
-                );
-                polished.base_color_texture = None;
+                if fitted_scalp {
+                    portraits.roots(&mut polished, &mut images, hair);
+                } else {
+                    polished.base_color = Color::linear_rgb(
+                        0.36 * hair.red + 0.011,
+                        0.36 * hair.green + 0.009,
+                        0.36 * hair.blue + 0.009,
+                    );
+                    polished.base_color_texture = None;
+                }
             }
             if mesh_name.contains("_Collar") || mesh_name.contains("_InnerKnit") {
                 // Dye the scarf independently of the shell and undershirt.
@@ -3713,7 +4156,7 @@ fn polish_v35_character_materials(
                 polished.metallic = 0.;
                 polished.base_color = Color::srgb(0.205, 0.160, 0.135);
                 if mesh_name.contains("_Collar") {
-                    portraits.knitted_edge(&mut polished, &mut images, live);
+                    portraits.knitted_edge(&mut polished, &mut images, look);
                 }
                 polished.perceptual_roughness = 0.91;
             }
@@ -3751,18 +4194,26 @@ fn polish_v35_character_materials(
             }
         }
         mat_h.0 = if mesh_name.contains("CC0Human") {
-            let slot_tag = if mesh_name.contains("Eyes") {
-                4_u8
-            } else {
-                3_u8
-            };
-            let key = (slot_tag, quantize_color_key(polished.base_color));
-            if let Some(cached) = cc0_skin_mat_cache.get(&key) {
-                cached.clone()
-            } else {
+            let is_eyes = mesh_name.contains("Eyes");
+            if !is_eyes && actor.is_lod0 && mesh_name.contains("LOD0Body") {
+                let skin_base = polished.base_color;
                 let h = materials.add(polished);
-                cc0_skin_mat_cache.insert(key, h.clone());
+                commands.entity(entity).insert(Cc0Lod0WrinkleBodyMat {
+                    actor_ent,
+                    base_skin_color: skin_base,
+                    last_bucket: 0,
+                });
                 h
+            } else {
+                let slot_tag = if is_eyes { 4_u8 } else { 3_u8 };
+                let key = (slot_tag, quantize_color_key(polished.base_color));
+                if let Some(cached) = cc0_skin_mat_cache.get(&key) {
+                    cached.clone()
+                } else {
+                    let h = materials.add(polished);
+                    cc0_skin_mat_cache.insert(key, h.clone());
+                    h
+                }
             }
         } else {
             materials.add(polished)
@@ -3918,6 +4369,9 @@ fn sync_social_micro_acting_and_facs(
     gameplay_panel: Option<Res<crate::gameplay_panel::GameplayPanelState>>,
     life_hud: Option<Res<crate::life_sim_hud::LifeSimHudState>>,
     mut bridge: ResMut<SocialActingBridge>,
+    mut groups: Option<ResMut<ActiveGroupSocialCircles>>,
+    mut materials: Option<ResMut<Assets<StandardMaterial>>>,
+    mut speech: Local<Speaking>,
     cameras: Query<&GlobalTransform, With<Camera3d>>,
     mut actors: Query<(
         Entity,
@@ -3930,6 +4384,10 @@ fn sync_social_micro_acting_and_facs(
         Has<CrowdCc0ActorTag>,
     )>,
     mut morph_bodies: Query<(&Cc0Lod0MorphTarget, &mut MorphWeights)>,
+    mut wrinkle_mats: Query<(
+        &mut Cc0Lod0WrinkleBodyMat,
+        &MeshMaterial3d<StandardMaterial>,
+    )>,
 ) {
     let desired_url = slm_cfg
         .as_deref()
@@ -3980,28 +4438,21 @@ fn sync_social_micro_acting_and_facs(
         .as_deref()
         .map_or(&fallback_ledger, |e| e.world.social_ledger());
 
-    let active_speech: Option<(u64, String, f32)> = gameplay_panel
+    // The shop owns its own eye, mouth and gesture tracks. An old entry
+    // in the journal must not keep talking during a different encounter.
+    let at_counter = expedition
         .as_deref()
-        .and_then(|p| {
-            p.active_lipsync_utterance()
-                .map(|(id, u, t)| (id, u.to_string(), t))
-        })
-        .or_else(|| {
-            life_hud.as_deref().and_then(|lh| {
-                let dlg = lh.active_dialogue.as_ref()?;
-                let turn = dlg.history.last()?;
-                Some((
-                    dlg.context.npc_stable_id,
-                    turn.npc_utterance.clone(),
-                    t.rem_euclid(4.5),
-                ))
-            })
-        });
-    let mut speech_assigned = false;
+        .is_some_and(crate::shop_encounter::in_shop);
+    let line = crate::gameplay_panel::spoken_line(
+        at_counter,
+        gameplay_panel.as_deref(),
+        life_hud.as_deref(),
+    );
+    speech.hear(t, line);
 
     let mut nearby_scratch: Vec<(u64, f32)> = Vec::with_capacity(16);
     let mut facs_by_actor: HashMap<Entity, [f32; 24]> = HashMap::new();
-    for (actor_ent, mut actor, gtf, resident, visible, procedural, _, _) in &mut actors {
+    for (actor_ent, mut actor, gtf, resident, visible, procedural, is_player, _) in &mut actors {
         if !actor.is_lod0 || visible == Some(&Visibility::Hidden) {
             continue;
         }
@@ -4069,27 +4520,19 @@ fn sync_social_micro_acting_and_facs(
             dir.gaze_target_id = None;
         }
 
-        // Layer live 24-channel ARKit FACS phoneme lip-sync when this NPC is speaking in active
-        // Q-004 multi-turn dialogue or engaged in outdoor plaza conversation!
-        if let Some((speaker_id, ref utterance, elapsed_s)) = active_speech {
-            let exact_match = me == speaker_id;
-            let fallback_match = !speech_assigned
-                && procedural
-                && matches!(
-                    actor.desired_posture,
-                    ActorPosture::ConverseNatural | ActorPosture::IdleRelaxed
-                );
-            if exact_match || fallback_match {
-                dir = blend_lipsync_into_directive(dir, utterance, elapsed_s);
-                speech_assigned = true;
+        if !is_player && !at_counter {
+            if let Some(group_pose) = groups.as_deref().and_then(|g| g.member_pose_by_id.get(&me)) {
+                dir.gaze_target_id = Some(group_pose.gaze_target_actor_id);
+                for ch in 0..24 {
+                    dir.facs_24[ch] = dir.facs_24[ch].max(group_pose.facs_24[ch]);
+                }
+                actor.vor_head_yaw_rad = group_pose.head_yaw_offset_rad;
+            } else {
+                let ambient = (procedural
+                    && actor.desired_posture == ActorPosture::ConverseNatural)
+                    .then(|| (t + actor.phase_offset_s).rem_euclid(4.2));
+                dir = speech.face(me, dir, ambient);
             }
-        } else if procedural && actor.desired_posture == ActorPosture::ConverseNatural {
-            let ambient_line = "Good morning, the plaza market is lively today.";
-            dir = blend_lipsync_into_directive(
-                dir,
-                ambient_line,
-                (t + actor.phase_offset_s).rem_euclid(4.2),
-            );
         }
 
         // Continuous smooth 15/min (0.25 Hz) physiological blink wave overriding discrete tick pulse
@@ -4102,6 +4545,11 @@ fn sync_social_micro_acting_and_facs(
         };
         dir.facs_24[0] = dir.facs_24[0].max(smooth_blink);
         dir.facs_24[1] = dir.facs_24[1].max(smooth_blink);
+        let wrinkle_4 =
+            evaluate_facs_micro_wrinkle_zones_4(&dir.facs_24, f32::from(actor.dna.age_years));
+        if let Some(ref mut g) = groups {
+            g.micro_wrinkles_by_actor.insert(actor_ent, wrinkle_4);
+        }
         if procedural {
             facs_by_actor.insert(actor_ent, dir.facs_24);
         } else {
@@ -4175,6 +4623,34 @@ fn sync_social_micro_acting_and_facs(
         w[39] = f[13]; // cheekSquintLeft
         w[40] = f[14]; // cheekSquintRight
         w[41] = f[15]; // noseSneerLeft
+    }
+
+    // Apply `4`-zone dynamic FACS micro-wrinkle expression shading modulation (`forehead_brow`,
+    // `glabellar_frown`, `crows_feet_squint`, `nasolabial_smile`) onto LOD0 hero skin materials!
+    if let (Some(g), Some(mats)) = (groups.as_deref(), materials.as_deref_mut()) {
+        for (mut wm, mat_h) in &mut wrinkle_mats {
+            let Some(&zones) = g.micro_wrinkles_by_actor.get(&wm.actor_ent) else {
+                continue;
+            };
+            let mean_w = (zones[0] + zones[1] + zones[2] + zones[3]) * 0.25;
+            let peak_w = zones[0].max(zones[1]).max(zones[2]).max(zones[3]);
+            let bucket = ((peak_w * 16.0).round() as u8).min(16);
+            if bucket != wm.last_bucket
+                && let Some(mut mat) = mats.get_mut(&mat_h.0)
+            {
+                wm.last_bucket = bucket;
+                let cavity = 1.0 - (0.032 * mean_w + 0.018 * peak_w).clamp(0.0, 0.055);
+                let lin = wm.base_skin_color.to_linear();
+                mat.base_color = Color::linear_rgba(
+                    lin.red * cavity,
+                    lin.green * cavity,
+                    lin.blue * cavity,
+                    lin.alpha,
+                );
+                mat.clearcoat_perceptual_roughness = (0.34 + 0.16 * peak_w).clamp(0.32, 0.54);
+                mat.reflectance = (0.36 - 0.045 * mean_w).clamp(0.28, 0.38);
+            }
+        }
     }
 }
 
@@ -5758,6 +6234,10 @@ mod shop_contact;
 #[path = "shop_performance.rs"]
 mod shop_performance;
 
+pub(crate) fn carries_shopping_bag(exp: &crate::Expedition) -> bool {
+    shop_performance::bag::carrying(exp)
+}
+
 #[derive(Default, Clone, Copy, Debug)]
 pub struct CharacterCastPlugin;
 
@@ -5766,6 +6246,8 @@ impl Plugin for CharacterCastPlugin {
         app.init_resource::<LivingResidentCastBridge>()
             .init_resource::<SocialActingBridge>()
             .init_resource::<ActiveTwoActorHandoffs>()
+            .init_resource::<ActiveGroupSocialCircles>()
+            .init_resource::<CivicGroupCircleLaunch>()
             .init_resource::<shop_performance::Stage>()
             .init_resource::<portrait::PortraitCache>()
             .add_systems(
@@ -5792,6 +6274,7 @@ impl Plugin for CharacterCastPlugin {
                     sync_archviz_player_cast_actor,
                     sync_legacy_clerk_replacements,
                     step_two_actor_handoffs,
+                    step_group_social_circles,
                     assemble_resident_wardrobe_meshes,
                     polish_v35_character_materials,
                     (
@@ -6287,6 +6770,42 @@ mod tests {
     }
 
     #[test]
+    fn the_journal_and_shop_never_queue_a_later_outdoor_exchange() {
+        let mut mgr = ActiveTwoActorHandoffs::default();
+        assert!(mgr.scan_due(0., 0, false, false, 0));
+        assert!(!mgr.scan_due(0.2, 0, false, false, 1));
+        assert!(!mgr.scan_due(8.1, 0, true, true, 2));
+        assert!(!mgr.scan_due(8.3, 0, false, true, 2));
+        assert!(mgr.scan_due(8.5, 0, false, true, 3));
+        mgr.begin_handoff(1, 2, ActorHeldProp::WovenMarketTote, 0, Vec3::ZERO, Vec3::X);
+        assert!(mgr.handoffs.is_empty());
+        mgr.begin_handoff(1, 2, ActorHeldProp::WovenMarketTote, 1, Vec3::ZERO, Vec3::X);
+        assert!(!mgr.scan_due(9., 1, false, false, 4));
+        assert!(mgr.handoffs.is_empty());
+        assert!(mgr.scan_due(16., 1, false, false, 4));
+        assert!(!mgr.scan_due(16.2, 1, false, false, 4));
+    }
+
+    #[test]
+    fn active_line_belongs_only_to_the_speaker_and_ends_once() {
+        let mut speech = Speaking::default();
+        let base = MicroActingDirective::default();
+        speech.hear(5., Some((113, "aaa", None)));
+        let first = speech.frames.as_ptr();
+        speech.hear(5.12, Some((113, "aaa", None)));
+        assert_eq!(speech.frames.as_ptr(), first);
+        assert_eq!(speech.face(105, base, Some(0.12)), base);
+        assert_ne!(speech.face(113, base, None).facs_24, base.facs_24);
+        speech.hear(14.12, Some((113, "aaa", None)));
+        assert_eq!(speech.face(113, base, None), base);
+        speech.hear(15., Some((105, "aaa", Some(0.12))));
+        assert_ne!(speech.face(105, base, None).facs_24, base.facs_24);
+        assert_eq!(speech.face(113, base, None), base);
+        speech.hear(16., None);
+        assert_eq!(speech.face(105, base, None), base);
+    }
+
+    #[test]
     fn v50_cc0_sculpt_v3_paths_color0_strip_lod1_remap_and_handoff_lipsync_hooks() {
         assert_eq!(
             CC0_LOD0_ASSET_PATH,
@@ -6336,6 +6855,7 @@ mod tests {
 
         // Verify live FACS lip-sync blending produces distinct mouth shapes.
         let base = MicroActingDirective::default();
+        use sandbox_world::ai::social_acting::blend_lipsync_into_directive;
         let open_dir = blend_lipsync_into_directive(base, "aaa", 0.12);
         let round_dir = blend_lipsync_into_directive(base, "ooo", 0.12);
         assert!(

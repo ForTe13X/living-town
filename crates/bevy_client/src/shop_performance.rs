@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     Expedition,
-    shop_encounter::{Exchange, Facing, smooth, window},
+    shop_encounter::{Exchange, Facing, RELEASE, TOUCH, smooth, window},
 };
 use bevy::prelude::*;
 
@@ -209,6 +209,11 @@ pub(super) fn direct_attention(
         let relative = tf.rotation.inverse() * look;
         let angles = crate::character_gaze::sight_angles(relative);
         let mut pose = crate::character_gaze::attention(angles, false, 0.0);
+        // Release an upward sight line to a taller giver while weighing
+        // the loaf. Keeping the face target here counteracts the bow.
+        if subject && let Some(offer) = b.offer {
+            pose.head.y -= pose.head.y.max(0.) * offer.weighing();
+        }
         let response = b.performance(subject);
         pose.head =
             (pose.head + response.head).clamp(Vec2::new(-0.42, -0.28), Vec2::new(0.42, 0.23));
@@ -431,6 +436,24 @@ fn reach_pose(
     ArmSpan::sample(arm, helper, parents)?.solve(goal)
 }
 
+// Both supports move in one frame. The near end dips as the other
+// hand takes weight, then lifts. A declined loaf comes back instead.
+// Units are metres along the approach and up, and radians of pitch.
+fn carry_path(t: f32, accepted: bool) -> (f32, f32, f32) {
+    if !accepted {
+        let retreat = smooth(t, 1.29, 2.06);
+        return (-0.018 - 0.044 * retreat, -0.019 * retreat, -0.037 * retreat);
+    }
+    let cross = smooth(t, 1.12, 1.685);
+    let load = window(t, 1.28, 1.432, 1.45, 1.637);
+    let lift = window(t, RELEASE, 1.676, 1.695, 2.01);
+    (
+        -0.021 + 0.075 * cross,
+        -0.013 * load + 0.014 * lift,
+        0.049 * load - 0.027 * lift,
+    )
+}
+
 fn reach_goals(
     p: Pair,
     b: &Exchange,
@@ -441,13 +464,15 @@ fn reach_goals(
     let [offer, accept] = seats;
     let d = p.axis;
     let out = d.cross(Vec3::Y);
-    let center = p.a.midpoint(p.b) + out * 0.14 + Vec3::Y * (ah.min(bh) * 0.738);
-    let yaw = Quat::from_rotation_y(d.x.atan2(d.z));
+    let (across, lift, tilt) = carry_path(b.elapsed, b.accepted());
+    let center =
+        p.a.midpoint(p.b) + out * 0.14 + Vec3::Y * (ah.min(bh) * 0.738 + lift) + d * across;
+    let yaw = Quat::from_rotation_y(d.x.atan2(d.z)) * Quat::from_rotation_x(tilt);
     // A second request can arrive during the first hand's release.
     // Keep tracing its way back to the lap until that palm is free.
     let lowering = b.lowering();
     let taking = b.accepted() || lowering.is_some();
-    let take = smooth(lowering.unwrap_or(b.elapsed), 1.58, 2.21);
+    let take = smooth(lowering.unwrap_or(b.elapsed), 1.63, 2.21);
     let wave = window(b.elapsed, 0.98, 1.15, 1.18, 1.42);
     let soften = smooth(b.elapsed, 1.51, 2.18);
     let stop = p.b - d * (0.251 - 0.070 * wave - 0.051 * soften)
@@ -466,8 +491,15 @@ fn reach_goals(
     let hip = p.a + d * 0.30 + out * 0.245 + Vec3::Y * (ah * 0.552);
     let raised = hip.lerp(center, stage) + Vec3::Y * (stage * (1. - stage) * 0.149);
     let turn = Quat::from_rotation_y(-0.38 * (1. - stage)) * yaw;
+    // Slide the unloaded palm down before pulling it clear of the loaf.
+    let clear = if b.accepted() {
+        -Vec3::Y * (0.041 * smooth(b.elapsed, RELEASE, 1.68))
+            - d * (0.095 * smooth(b.elapsed, 1.54, 1.89))
+    } else {
+        Vec3::ZERO
+    };
     let player = ArmGoal {
-        wrist: offer.wrist(raised, turn),
+        wrist: offer.wrist(raised, turn) + clear,
         pole: out * 0.235 - Vec3::Y,
         palm: turn * offer.palm,
         strength: b.present(),
@@ -585,7 +617,7 @@ fn torso_cue(t: f32, receiving: bool, accepts: bool) -> Vec3 {
     } else if accepts {
         let lean = window(t, 0.58, 1.23, 1.49, 2.13);
         let nod = window(t, 1.52, 1.85, 1.95, 2.53);
-        Vec3::new(0.081 * lean + 0.039 * nod, -0.087 * lean, 0.023 * lean)
+        Vec3::new(0.104 * lean + 0.039 * nod, -0.087 * lean, 0.023 * lean)
     } else {
         let recoil = window(t, 0.87, 1.34, 1.76, 2.57);
         let soften = window(t, 1.89, 2.34, 2.60, 3.19);
@@ -793,7 +825,7 @@ pub(super) fn pose_hands(
     };
     let overlap = match bread {
         None => window(t, 0.74, 1.07, 2., 2.27),
-        Some(b) if b.accepted() => window(t, 0.83, 1.22, 1.55, 1.74),
+        Some(b) if b.accepted() => window(t, 0.83, 1.22, RELEASE, 1.70),
         _ => 0.,
     };
     if overlap > 0. {
@@ -857,11 +889,11 @@ pub(super) fn carry_loaf(
         }
         let helper = set.p0();
         let from = a.loaf(helper.compute_global_transform(giver).ok()?);
-        if !b.accepted() || b.elapsed <= 1.37 {
+        if !b.accepted() || b.elapsed <= TOUCH {
             return Some(from);
         }
         let to = z.loaf(helper.compute_global_transform(receiver).ok()?);
-        let transfer = smooth(b.elapsed, 1.37, 1.48);
+        let transfer = smooth(b.elapsed, TOUCH, RELEASE);
         Some(
             Transform::from_translation(from.translation.lerp(to.translation, transfer))
                 .with_rotation(from.rotation.slerp(to.rotation, transfer)),
@@ -881,6 +913,7 @@ pub(super) fn carry_loaf(
     let (mesh, mat) = (assets.0.clone(), assets.1.clone());
     commands.spawn((
         Name::new("Bread • offer"),
+        crate::footfall_audio::CounterSource::Loaf,
         SharedLoaf,
         Mesh3d(mesh),
         MeshMaterial3d(mat),
@@ -922,7 +955,28 @@ pub(super) fn plan_frame(
         framing.clear();
         return;
     };
-    let (player, other, loaf) = {
+    let loaf = bread
+        .iter()
+        .next()
+        .and_then(|id| rig.p0().compute_global_transform(id).ok())
+        .map(|t| t.translation());
+    // The wrist solve owns the moving loaf. Correct the head from the
+    // resulting transform before measuring the sockets for both the lens
+    // and the eye joints. Mark our write so paused clips cannot drift.
+    let turn = b
+        .offer
+        .zip(loaf)
+        .and_then(|(offer, at)| fixation::follow_weight(p.partner, offer, at, &rig.p0(), &eyes));
+    if let Some((head, correction)) = turn
+        && let Ok((_, _, mut joint)) = eyes.get_mut(head)
+        && !joint.is_eye
+        && joint.actor_ent == p.partner
+        && let Ok(mut transform) = rig.p1().get_mut(head)
+    {
+        transform.rotation = (transform.rotation * correction).normalize();
+        joint.last_written_rot = transform.rotation;
+    }
+    let (player, other) = {
         let transforms = rig.p0();
         let sampled = |entity| {
             let reference = super::acting_eye_position(
@@ -946,12 +1000,7 @@ pub(super) fn plan_frame(
             }
             Some((reference, None))
         };
-        let loaf = bread
-            .iter()
-            .next()
-            .and_then(|id| transforms.compute_global_transform(id).ok())
-            .map(|t| t.translation());
-        (sampled(p.player), sampled(p.partner), loaf)
+        (sampled(p.player), sampled(p.partner))
     };
     let (Some((a, player)), Some((c, other))) = (player, other) else {
         framing.clear();
@@ -998,7 +1047,7 @@ fn window_key(side: Vec3, opening: Option<Vec3>) -> Vec3 {
 pub(super) struct AisleLight(u8);
 
 /// Local, metered light for the two actors. Anchor it to the clear aisle and
-/// counter, independent of the cut. No extra shadow maps or scene-wide changes.
+/// counter, independent of the cut. Only the high-tier key casts a shadow.
 pub(super) fn light_pair(
     mut commands: Commands,
     exp: Option<Res<Expedition>>,
@@ -1057,9 +1106,11 @@ pub(super) fn light_pair(
     };
     // Hold the aperture direction through the cut. The high-tier edge
     // source separates hair from the plaster.
-    // Shadowed pin lights cut through a nose at this scale. Contact and
-    // occlusion stay with the scene, at the camera's portrait scale.
-    let limit = if matches!(quality.as_deref(), Some(crate::QualityTier::High)) {
+    let high = matches!(quality.as_deref(), Some(crate::QualityTier::High));
+    let bounce = high && stage.pickup.is_none();
+    let limit = if bounce {
+        4
+    } else if high {
         3
     } else {
         2
@@ -1079,7 +1130,7 @@ pub(super) fn light_pair(
             0 => (
                 mid + window * 0.99 - axis * (0.503 + 0.48 * axial) + Vec3::Y * 0.503,
                 mid + axis * 0.284 + Vec3::Y * 0.06,
-                545.,
+                if bounce { 310. } else { 545. },
                 Color::srgb(1., 0.906, 0.809),
                 0.196,
             ),
@@ -1087,26 +1138,43 @@ pub(super) fn light_pair(
             1 => (
                 mid - across * 0.857 + axis * 0.518 + Vec3::Y * 0.372,
                 mid - axis * 0.341 - Vec3::Y * 0.036,
-                291.,
+                if bounce { 248. } else { 291. },
                 Color::srgb(0.633, 0.81, 1.),
                 0.216,
             ),
             // A narrow return from the counter. Keep it off the foreground shoulder.
-            _ => (
+            2 => (
                 mid - across * 0.274 + axis * 1.237 + Vec3::Y * 0.577,
                 mid + axis * 0.461 + Vec3::Y * 0.135,
                 286.,
                 Color::srgb(1., 0.733, 0.456),
                 0.112,
             ),
+            // A broad, warm reflection on the camera side of the aisle.
+            // Split the window's flux between the key and this return so
+            // the nose and brow keep colour on the shadowed side. The
+            // position stays fixed across the reverse.
+            _ => (
+                mid + side * 0.86 - axis * 0.62 + Vec3::Y * 0.15,
+                mid + axis * 0.41,
+                235.,
+                Color::srgb(1., 0.905, 0.834),
+                0.327,
+            ),
         };
         let transform = Transform::from_translation(source).looking_at(target, Vec3::Y);
         let lumens = light * ratio;
+        // Keep the softer fill and hair light unshadowed. Suppress light
+        // leaks between the loaf, fingers and face on the window side.
+        let casts_shadow = high && key == 0;
         if let Some((_, _, mut lamp, mut pose)) =
             lights.iter_mut().find(|(_, tag, _, _)| tag.0 == key)
         {
             if (lamp.intensity - lumens).abs() > 0.01 {
                 lamp.intensity = lumens;
+            }
+            if lamp.shadow_maps_enabled != casts_shadow {
+                lamp.shadow_maps_enabled = casts_shadow;
             }
             pose.set_if_neq(transform);
         } else {
@@ -1117,7 +1185,10 @@ pub(super) fn light_pair(
                     intensity: lumens,
                     radius,
                     range: 3.35,
-                    shadow_maps_enabled: false,
+                    shadow_maps_enabled: casts_shadow,
+                    shadow_depth_bias: 0.0018,
+                    shadow_normal_bias: 1.15,
+                    shadow_map_near_z: 0.075,
                     inner_angle: if key == 2 { 0.11 } else { 0.24 },
                     outer_angle: if key == 2 { 0.48 } else { 0.78 },
                     ..default()

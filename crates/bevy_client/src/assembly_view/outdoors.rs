@@ -393,7 +393,8 @@ fn meadow_carpet_mesh(
                     .as_ref()
                     .is_some_and(|v| super::non_grid::point_inside_q011_rural_footprint(pt, v))
                 || region_ref.is_some_and(|r| {
-                    tile_is_paved_hardscape(r, pt)
+                    super::non_grid::point_inside_q022_crop_or_civic_sku_footprint(pt, r, coord)
+                        || tile_is_paved_hardscape(r, pt)
                         || super::chunk::point_inside_rv_pad_region(r, pt)
                         || super::chunk::point_inside_megaproject_or_nts_region(r, pt, 5.0, 2)
                 });

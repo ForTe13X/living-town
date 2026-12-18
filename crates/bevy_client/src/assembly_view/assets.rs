@@ -31,6 +31,8 @@ pub struct ViewAssets {
     pub(super) panes: hotel::windows::PaneMaterials,
     pub(super) hotel_diffuser: Handle<StandardMaterial>,
     pub(crate) lamp_bulb: Handle<StandardMaterial>,
+    pub(super) sku_atlas_material: Handle<StandardMaterial>,
+    pub(super) xpbd_awning_materials: [Handle<StandardMaterial>; 4],
     pub kit: Kit,
     pub(super) material: Handle<StandardMaterial>,
     pub(super) live: Option<inhabited::LiveAssets>,
@@ -135,6 +137,23 @@ impl ViewAssets {
                 emissive: LinearRgba::BLACK,
                 perceptual_roughness: 0.22,
                 ..default()
+            }),
+            sku_atlas_material: sku_atlas::build_sku_atlas_material(asset_server, materials),
+            xpbd_awning_materials: [
+                Color::srgb(0.73, 0.28, 0.21),
+                Color::srgb(0.24, 0.44, 0.36),
+                Color::srgb(0.22, 0.29, 0.41),
+                Color::srgb(0.56, 0.22, 0.26),
+            ]
+            .map(|c| {
+                materials.add(StandardMaterial {
+                    base_color: c,
+                    perceptual_roughness: 0.86,
+                    reflectance: 0.14,
+                    cull_mode: None,
+                    double_sided: true,
+                    ..default()
+                })
             }),
             live: None,
             material: materials.add(StandardMaterial {

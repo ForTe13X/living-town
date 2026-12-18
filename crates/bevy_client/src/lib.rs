@@ -11,6 +11,7 @@ pub mod alpine_hud;
 pub mod assembly_view;
 pub mod audio;
 pub mod bank_service;
+pub mod bc7_codec;
 mod camera_lens;
 pub mod character_cast;
 mod character_gaze;
@@ -49,7 +50,9 @@ mod shop_bread;
 mod shop_encounter;
 mod shop_menu;
 mod shop_surface;
+mod visit_region;
 use session_keys::{Shortcut, shortcut};
+use visit_region::{VisitMap, VisitRegion};
 pub mod room_probes;
 pub mod save;
 pub mod scene_kit;
@@ -1704,6 +1707,9 @@ pub enum StartSite {
     PeakCastleSuite,
     ProcInterior(assembly_view::proc_interior::ProcInteriorPreset),
     OuterRuralCompound(worldgen::OuterRuralArchetype),
+    OuterRuralCrops,
+    DefaultTownSkuInterior(worldgen::DefaultTownInteriorClass),
+    CivicGroupCircle,
 }
 
 impl StartSite {
@@ -1813,6 +1819,27 @@ impl StartSite {
                 return Some(Self::OuterRuralCompound(
                     worldgen::OuterRuralArchetype::RuralGeneralStore,
                 ));
+            }
+            "rural-crops" => {
+                return Some(Self::OuterRuralCrops);
+            }
+            "sku-shop" => {
+                return Some(Self::DefaultTownSkuInterior(
+                    worldgen::DefaultTownInteriorClass::RetailShop,
+                ));
+            }
+            "sku-home" => {
+                return Some(Self::DefaultTownSkuInterior(
+                    worldgen::DefaultTownInteriorClass::ResidentialHome,
+                ));
+            }
+            "sku-civic" => {
+                return Some(Self::DefaultTownSkuInterior(
+                    worldgen::DefaultTownInteriorClass::CivicInterior,
+                ));
+            }
+            "civic-group-circle" => {
+                return Some(Self::CivicGroupCircle);
             }
             other
                 if assembly_view::proc_interior::ProcInteriorPreset::from_visit_name(other)
@@ -1959,6 +1986,7 @@ impl StartSite {
         venues_v2: bool,
         non_grid_towns: bool,
     ) -> Option<Sandbox> {
+        let trip = VisitRegion::new(seed, pcg_v2, venues_v2, non_grid_towns);
         match self {
             Self::R2Venue(_) | Self::CivicVenue(_) => {
                 let target_cat = match self {
@@ -1966,94 +1994,75 @@ impl StartSite {
                     Self::CivicVenue(k) => worldgen::regional::VenueCategory::Civic(k),
                     _ => unreachable!(),
                 };
-                let region = build_region_world(seed, pcg_v2, true, non_grid_towns)?;
-                let spawn = region.spawn();
-                let venue = region
-                    .venues_v2()
-                    .iter()
-                    .filter(|v| {
-                        matches!(
-                            (&v.category, &target_cat),
-                            (
-                                worldgen::regional::VenueCategory::R2(a),
-                                worldgen::regional::VenueCategory::R2(b),
-                            ) if a == b
-                        ) || matches!(
-                            (&v.category, &target_cat),
-                            (
-                                worldgen::regional::VenueCategory::Civic(a),
-                                worldgen::regional::VenueCategory::Civic(b),
-                            ) if a == b
-                        )
-                    })
-                    .min_by_key(|v| (manhattan(v.id, spawn), v.id))?;
-                let mut entry_pt = venue.plan.door;
-                if let Some(floor) = venue
-                    .plan
-                    .resolved_storeys
-                    .as_deref()
-                    .and_then(|s| s.floor(0))
-                {
-                    let (min_x, max_x, min_y, max_y) = floor.cells.iter().fold(
-                        (i32::MAX, i32::MIN, i32::MAX, i32::MIN),
-                        |acc, c| {
-                            (
-                                acc.0.min(c.point.x),
-                                acc.1.max(c.point.x),
-                                acc.2.min(c.point.y),
-                                acc.3.max(c.point.y),
-                            )
-                        },
-                    );
-                    let target_x = (min_x + max_x) / 2;
-                    let target_y = (min_y + max_y) / 2;
-                    if let Some(cell) = floor
-                        .cells
+                trip.enter(VisitMap::Venues, |region| {
+                    let spawn = region.spawn();
+                    let venue = region
+                        .venues_v2()
                         .iter()
-                        .filter(|c| {
-                            matches!(c.kind, worldgen::storeys::FloorCellKind::Room(_))
-                                && region.tile(c.point).walkable()
-                                && region.tile(c.point).feature.is_none()
-                                && floor.props.iter().all(|p| p.point != c.point)
-                        })
-                        .min_by_key(|c| {
-                            (
-                                c.point.x.abs_diff(target_x) + c.point.y.abs_diff(target_y),
-                                c.point.y,
-                                c.point.x,
+                        .filter(|v| {
+                            matches!(
+                                (&v.category, &target_cat),
+                                (
+                                    worldgen::regional::VenueCategory::R2(a),
+                                    worldgen::regional::VenueCategory::R2(b),
+                                ) if a == b
+                            ) || matches!(
+                                (&v.category, &target_cat),
+                                (
+                                    worldgen::regional::VenueCategory::Civic(a),
+                                    worldgen::regional::VenueCategory::Civic(b),
+                                ) if a == b
                             )
                         })
+                        .min_by_key(|v| (manhattan(v.id, spawn), v.id))?;
+                    let mut entry_pt = venue.plan.door;
+                    if let Some(floor) = venue
+                        .plan
+                        .resolved_storeys
+                        .as_deref()
+                        .and_then(|s| s.floor(0))
                     {
-                        entry_pt = cell.point;
+                        let (min_x, max_x, min_y, max_y) = floor.cells.iter().fold(
+                            (i32::MAX, i32::MIN, i32::MAX, i32::MIN),
+                            |acc, c| {
+                                (
+                                    acc.0.min(c.point.x),
+                                    acc.1.max(c.point.x),
+                                    acc.2.min(c.point.y),
+                                    acc.3.max(c.point.y),
+                                )
+                            },
+                        );
+                        let target_x = (min_x + max_x) / 2;
+                        let target_y = (min_y + max_y) / 2;
+                        if let Some(cell) = floor
+                            .cells
+                            .iter()
+                            .filter(|c| {
+                                matches!(c.kind, worldgen::storeys::FloorCellKind::Room(_))
+                                    && region.tile(c.point).walkable()
+                                    && region.tile(c.point).feature.is_none()
+                                    && floor.props.iter().all(|p| p.point != c.point)
+                            })
+                            .min_by_key(|c| {
+                                (
+                                    c.point.x.abs_diff(target_x) + c.point.y.abs_diff(target_y),
+                                    c.point.y,
+                                    c.point.x,
+                                )
+                            })
+                        {
+                            entry_pt = cell.point;
+                        }
                     }
-                }
-                Sandbox::from_region_at(region, entry_pt)
+                    Sandbox::from_region_at(region, entry_pt)
+                })
             }
-            Self::NtsMicro(kind) => {
-                let region = build_region_world_ext(
-                    seed,
-                    pcg_v2,
-                    venues_v2,
-                    non_grid_towns,
-                    false,
-                    true,
-                    false,
-                    false,
-                )?;
+            Self::NtsMicro(kind) => trip.enter(VisitMap::NtsMicro, |region| {
                 let spawn_pt = region.nts_micro_by_kind(kind)?.spawn_point;
                 Sandbox::from_region_at(region, spawn_pt)
-            }
-            Self::ThirdPlace(kind) => {
-                let region = build_region_world_ext(
-                    seed,
-                    pcg_v2,
-                    venues_v2,
-                    non_grid_towns,
-                    false,
-                    false,
-                    true,
-                    false,
-                )?;
+            }),
+            Self::ThirdPlace(kind) => trip.enter(VisitMap::ThirdPlaces, |region| {
                 let site = region.first_third_place(kind)?;
                 let spawn_pt = if kind == worldgen::regional::ThirdPlaceKind::TavernPub {
                     let (wi, di) = kind.footprint_m();
@@ -2066,32 +2075,12 @@ impl StartSite {
                 } else {
                     Sandbox::from_region_at(region, spawn_pt)
                 }
-            }
-            Self::ModularVariant(slug) => {
-                let region = build_region_world_ext(
-                    seed,
-                    pcg_v2,
-                    venues_v2,
-                    non_grid_towns,
-                    false,
-                    false,
-                    false,
-                    true,
-                )?;
+            }),
+            Self::ModularVariant(slug) => trip.enter(VisitMap::Modular, |region| {
                 let spawn_pt = region.modular_variant_by_slug(slug)?.spawn_point;
                 Sandbox::from_region_at(region, spawn_pt)
-            }
-            Self::CableBridge => {
-                let region = build_region_world_ext(
-                    seed,
-                    pcg_v2,
-                    venues_v2,
-                    non_grid_towns,
-                    true,
-                    false,
-                    false,
-                    false,
-                )?;
+            }),
+            Self::CableBridge => trip.enter(VisitMap::Megaprojects, |region| {
                 let plan = region
                     .megaproject_of_kind(worldgen::regional::MegaKind::CableStayedCrossing)?;
                 let anchor = plan.anchor;
@@ -2127,60 +2116,55 @@ impl StartSite {
                     }
                 }
                 Sandbox::from_region_at(region, chosen)
-            }
-            Self::MegaWonder(kind) => {
-                let region = build_region_world_ext(
-                    seed,
-                    pcg_v2,
-                    venues_v2,
-                    non_grid_towns,
-                    true,
-                    false,
-                    false,
-                    false,
-                )?;
+            }),
+            Self::MegaWonder(kind) => trip.enter(VisitMap::Megaprojects, |region| {
                 let anchor = region.megaproject_of_kind(kind)?.anchor;
                 Sandbox::from_region_near_outdoor(region, anchor, 24)
-            }
+            }),
             Self::VehicleCutaway(kind) => {
                 use sandbox_world::VehicleCutawayKind;
 
-                let region = build_region_world(seed, pcg_v2, venues_v2, non_grid_towns)?;
-                let spawn = region.spawn();
-                let start_pt = match kind {
-                    VehicleCutawayKind::Bus => {
-                        region.bus_loops().next().map(|b| b.stops[0].boarding)
+                trip.enter(VisitMap::Ordinary, |region| {
+                    let spawn = region.spawn();
+                    let start_pt = match kind {
+                        VehicleCutawayKind::Bus => {
+                            region.bus_loops().next().map(|b| b.stops[0].boarding)
+                        }
+                        VehicleCutawayKind::Subway => {
+                            region.subway_transfer_courts().next().map(|c| c.station)
+                        }
+                        VehicleCutawayKind::SurfaceRail => {
+                            region.surface_rail_stops().first().map(|s| s.id)
+                        }
+                        VehicleCutawayKind::Airplane => {
+                            region.airports().first().map(|ap| ap.at(0, -4))
+                        }
+                        VehicleCutawayKind::Rv => region.rv_sites().first().map(|s| s.center),
+                        VehicleCutawayKind::Ferry => {
+                            region.ferry_routes().first().map(|r| r.pier_a)
+                        }
+                        VehicleCutawayKind::Car => None,
                     }
-                    VehicleCutawayKind::Subway => {
-                        region.subway_transfer_courts().next().map(|c| c.station)
-                    }
-                    VehicleCutawayKind::SurfaceRail => {
-                        region.surface_rail_stops().first().map(|s| s.id)
-                    }
-                    VehicleCutawayKind::Airplane => {
-                        region.airports().first().map(|ap| ap.at(0, -4))
-                    }
-                    VehicleCutawayKind::Rv => region.rv_sites().first().map(|s| s.center),
-                    VehicleCutawayKind::Ferry => region.ferry_routes().first().map(|r| r.pier_a),
-                    VehicleCutawayKind::Car => None,
-                }
-                .unwrap_or(spawn);
-                let mut world = Sandbox::from_region_at(region, start_pt).or_else(|| {
-                    let r = build_region_world(seed, pcg_v2, venues_v2, non_grid_towns)?;
-                    let fallback = r.spawn();
-                    Sandbox::from_region_at(r, fallback)
-                })?;
-                world.ensure_showcase_vehicle(kind);
-                world.board_showcase_vehicle(kind);
-                Some(world)
+                    .unwrap_or(spawn);
+                    let mut world = Sandbox::from_region_at(region, start_pt).or_else(|| {
+                        let r = trip.load(VisitMap::Ordinary)?;
+                        let fallback = r.spawn();
+                        Sandbox::from_region_at(r, fallback)
+                    })?;
+                    world.ensure_showcase_vehicle(kind);
+                    world.board_showcase_vehicle(kind);
+                    Some(world)
+                })
             }
             Self::Building(kind) => {
                 if kind == SiteKind::Outpost {
                     Sandbox::new_site_visit(seed, kind)
                 } else {
-                    let region = build_region_world(seed, pcg_v2, venues_v2, non_grid_towns)?;
-                    let spawn = region.spawn();
-                    Sandbox::from_region_at(region, spawn)?.fresh_site_visit(kind)
+                    trip.enter(VisitMap::Ordinary, |region| {
+                        let spawn = region.spawn();
+                        Sandbox::from_region_at(region, spawn)
+                    })?
+                    .fresh_site_visit(kind)
                 }
             }
             Self::Works(kind) => Sandbox::new_region_at(seed, |r| Some(r.works_visit(kind)?.road)),
@@ -2271,35 +2255,30 @@ impl StartSite {
                 })
             }
             Self::AirportApron(tier, v217) => {
-                let region = if v217 {
-                    worldgen::regional::RegionalWorld::load_or_build_cached(
-                        seed,
-                        worldgen::regional::REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION,
-                    )?
+                let map = if v217 {
+                    VisitMap::RealScale
                 } else {
-                    build_region_world(seed, pcg_v2, venues_v2, non_grid_towns)?
+                    VisitMap::Ordinary
                 };
-                let start = region.spawn();
-                let site = region
-                    .airports()
-                    .iter()
-                    .filter(|s| s.tier == tier)
-                    .min_by_key(|s| (manhattan(s.id, start), s.id))?;
-                let target = if v217 && tier == worldgen::regional::AirportTier::Regional {
-                    // Center on the landside crosswalk (`public_walk`) so both flanks of the 105 m
-                    // frontage, both glass jetbridges, and both 737-800 stands fit symmetrically.
-                    site.at(0, -2)
-                } else {
-                    let stand = site.stands.first().copied()?;
-                    site.at(site.local(stand).x, site.local(stand).y - 6)
-                };
-                Sandbox::from_region_near_outdoor(region, target, 48)
+                trip.enter(map, |region| {
+                    let start = region.spawn();
+                    let site = region
+                        .airports()
+                        .iter()
+                        .filter(|s| s.tier == tier)
+                        .min_by_key(|s| (manhattan(s.id, start), s.id))?;
+                    let target = if v217 && tier == worldgen::regional::AirportTier::Regional {
+                        // Center on the landside crosswalk (`public_walk`) so both flanks of the 105 m
+                        // frontage, both glass jetbridges, and both 737-800 stands fit symmetrically.
+                        site.at(0, -2)
+                    } else {
+                        let stand = site.stands.first().copied()?;
+                        site.at(site.local(stand).x, site.local(stand).y - 6)
+                    };
+                    Sandbox::from_region_near_outdoor(region, target, 48)
+                })
             }
-            Self::FactoryDockV217 => {
-                let region = worldgen::regional::RegionalWorld::load_or_build_cached(
-                    seed,
-                    worldgen::regional::REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION,
-                )?;
+            Self::FactoryDockV217 => trip.enter(VisitMap::RealScale, |region| {
                 let start = region.spawn();
                 let link = region.corrugated_links().min_by_key(|link| {
                     let faces_camera = region
@@ -2315,12 +2294,8 @@ impl StartSite {
                 let [dx, dz] = site.forward;
                 let target = Point::new(site.loading_door.x - dx * 4, site.loading_door.y - dz * 4);
                 Sandbox::from_region_near_outdoor(region, target, 12)
-            }
-            Self::FactoryInsideV217 => {
-                let region = worldgen::regional::RegionalWorld::load_or_build_cached(
-                    seed,
-                    worldgen::regional::REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION,
-                )?;
+            }),
+            Self::FactoryInsideV217 => trip.enter(VisitMap::RealScale, |region| {
                 let start = region.spawn();
                 let link = region
                     .corrugated_links()
@@ -2329,12 +2304,8 @@ impl StartSite {
                 let [dx, dz] = site.forward;
                 let inside = Point::new(site.loading_door.x + dx * 4, site.loading_door.y + dz * 4);
                 Sandbox::from_region_at(region, inside)
-            }
-            Self::SubwayCutawayV217 => {
-                let region = worldgen::regional::RegionalWorld::load_or_build_cached(
-                    seed,
-                    worldgen::regional::REAL_SCALE_BUILDINGS_REGION_GENERATOR_VERSION,
-                )?;
+            }),
+            Self::SubwayCutawayV217 => trip.enter(VisitMap::RealScale, |region| {
                 let spawn = region.spawn();
                 let station_id = region
                     .subway_rail_lines()
@@ -2366,9 +2337,8 @@ impl StartSite {
                 let mut world = Sandbox::from_region_at(region, station_id)?;
                 world.board_showcase_vehicle(sandbox_world::VehicleCutawayKind::Subway);
                 Some(world)
-            }
-            Self::CoachAtVehicle => {
-                let region = build_region_world(seed, pcg_v2, venues_v2, non_grid_towns)?;
+            }),
+            Self::CoachAtVehicle => trip.enter(VisitMap::Ordinary, |region| {
                 let fallback_spawn =
                     airport_coach::start(&region).unwrap_or_else(|| region.spawn());
                 let mut world = Sandbox::from_region_near_outdoor(region, fallback_spawn, 24)?;
@@ -2387,20 +2357,8 @@ impl StartSite {
                     let _ = world.move_near_outdoor(Point::new(anchor.x, anchor.y + 4), 24);
                 }
                 Some(world)
-            }
-            Self::GeologyShowcase(kind) => {
-                let region = build_region_world_full(
-                    seed,
-                    true,
-                    venues_v2,
-                    non_grid_towns,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                )?;
+            }),
+            Self::GeologyShowcase(kind) => trip.enter(VisitMap::Geology, |region| {
                 let raw_target = worldgen::region::geology::find_showcase_site(seed, kind);
                 // Offset AlpinePeak onto the natural glaciated ridge shoulder (~190 m SE of the
                 // Peak Castle anchor) so `--visit alpine-peak` frames pristine snow peaks and
@@ -2411,103 +2369,25 @@ impl StartSite {
                     raw_target
                 };
                 Sandbox::from_region_near_outdoor(region, target, 48)
-            }
-            Self::PeakCastle => {
-                let region = build_region_world_full(
-                    seed,
-                    true,
-                    venues_v2,
-                    non_grid_towns,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                )?;
+            }),
+            Self::PeakCastle
+            | Self::PeakCastleCourtyard
+            | Self::PeakCastleHall
+            | Self::PeakCastleArrival
+            | Self::PeakCastleSpa
+            | Self::PeakCastleSuite => trip.enter(VisitMap::Geology, |region| {
                 let plan = worldgen::citadel::peak_castle_for_seed(seed);
-                Sandbox::from_region_near_outdoor(region, plan.approach_bridge_start, 48)
-            }
-            Self::PeakCastleCourtyard => {
-                let region = build_region_world_full(
-                    seed,
-                    true,
-                    venues_v2,
-                    non_grid_towns,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                )?;
-                let plan = worldgen::citadel::peak_castle_for_seed(seed);
-                Sandbox::from_region_near_outdoor(region, plan.courtyard_center, 48)
-            }
-            Self::PeakCastleHall => {
-                let region = build_region_world_full(
-                    seed,
-                    true,
-                    venues_v2,
-                    non_grid_towns,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                )?;
-                let plan = worldgen::citadel::peak_castle_for_seed(seed);
-                Sandbox::from_region_near_outdoor(region, plan.great_hall_center, 48)
-            }
-            Self::PeakCastleArrival => {
-                let region = build_region_world_full(
-                    seed,
-                    true,
-                    venues_v2,
-                    non_grid_towns,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                )?;
-                let plan = worldgen::citadel::peak_castle_for_seed(seed);
-                Sandbox::from_region_near_outdoor(region, plan.motor_court_center, 48)
-            }
-            Self::PeakCastleSpa => {
-                let region = build_region_world_full(
-                    seed,
-                    true,
-                    venues_v2,
-                    non_grid_towns,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                )?;
-                let plan = worldgen::citadel::peak_castle_for_seed(seed);
-                Sandbox::from_region_near_outdoor(region, plan.spa_undercroft_center, 48)
-            }
-            Self::PeakCastleSuite => {
-                let region = build_region_world_full(
-                    seed,
-                    true,
-                    venues_v2,
-                    non_grid_towns,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
-                    true,
-                )?;
-                let plan = worldgen::citadel::peak_castle_for_seed(seed);
-                Sandbox::from_region_near_outdoor(region, plan.tower_suite_center, 48)
-            }
+                let anchor = match self {
+                    Self::PeakCastle => plan.approach_bridge_start,
+                    Self::PeakCastleCourtyard => plan.courtyard_center,
+                    Self::PeakCastleHall => plan.great_hall_center,
+                    Self::PeakCastleArrival => plan.motor_court_center,
+                    Self::PeakCastleSpa => plan.spa_undercroft_center,
+                    Self::PeakCastleSuite => plan.tower_suite_center,
+                    _ => unreachable!(),
+                };
+                Sandbox::from_region_near_outdoor(region, anchor, 48)
+            }),
             Self::ProcInterior(_) => Some(Sandbox::new(seed)),
             Self::Postal => Sandbox::new_region_at(seed, |region| {
                 let start = region.spawn();
@@ -2685,8 +2565,13 @@ impl StartSite {
                     })
                     .map(|site| site.entrance)
             }),
-            Self::OuterRuralCompound(archetype) => {
-                let region = build_region_world(seed, true, venues_v2, non_grid_towns)?;
+            Self::OuterRuralCompound(archetype) => VisitRegion::new(
+                seed,
+                true,
+                venues_v2,
+                non_grid_towns,
+            )
+            .enter(VisitMap::Ordinary, |region| {
                 let start = region.spawn();
                 let target = region
                     .outer_rural_village_atlas()
@@ -2757,7 +2642,122 @@ impl StartSite {
                         )
                     })?;
                 Sandbox::from_region_near_outdoor(region, target, 14)
+            }),
+            Self::OuterRuralCrops => VisitRegion::new(seed, true, venues_v2, non_grid_towns).enter(
+                VisitMap::Ordinary,
+                |region| {
+                    let start = region.spawn();
+                    let target = region
+                        .outer_rural_crop_plots()
+                        .iter()
+                        .min_by_key(|plot| {
+                            let cx_i = plot.plot_obb.center[0].round() as i32;
+                            let cz_i = plot.plot_obb.center[1].round() as i32;
+                            let mut nearby_bldg = 0_usize;
+                            let mut min_h = i32::MAX;
+                            let mut max_h = i32::MIN;
+                            for sz in (-16..=16).step_by(4) {
+                                for sx in (-16..=16).step_by(4) {
+                                    let sp = Point::new(cx_i + sx, cz_i + sz);
+                                    if region.building_id_at(sp).is_some() {
+                                        nearby_bldg += 1;
+                                    }
+                                    let h = region.height_cm(sp);
+                                    min_h = min_h.min(h);
+                                    max_h = max_h.max(h);
+                                }
+                            }
+                            let slope_bucket = ((max_h - min_h).max(0) / 80) as usize;
+                            (
+                                nearby_bldg,
+                                slope_bucket,
+                                cx_i.abs_diff(start.x) + cz_i.abs_diff(start.y),
+                                plot.plot_id,
+                            )
+                        })
+                        .map(|plot| {
+                            let frame = worldgen::RigidInteriorFrame::new(plot.plot_obb);
+                            let apron =
+                                frame.local_to_world([0.0, -(plot.plot_obb.half_extents[1] + 2.2)]);
+                            Point::new(apron[0].round() as i32, apron[1].round() as i32)
+                        })?;
+                    Sandbox::from_region_near_outdoor(region, target, 8)
+                },
+            ),
+            Self::DefaultTownSkuInterior(interior_class) => {
+                VisitRegion::new(seed, true, venues_v2, true).enter(VisitMap::Ordinary, |region| {
+                    let start = region.spawn();
+                    let target = region
+                        .default_town_sku_atlas()
+                        .sku_batches()
+                        .iter()
+                        .filter(|b| {
+                            b.interior_class == interior_class && b.total_stocked_units >= 8
+                        })
+                        .min_by_key(|b| {
+                            let p = b.anchor_tile;
+                            let mut nearby_grid_bldg = 0_usize;
+                            let mut min_h = i32::MAX;
+                            let mut max_h = i32::MIN;
+                            for dz in (-22..=22).step_by(2) {
+                                for dx in (-22..=22).step_by(2) {
+                                    let sp = Point::new(p.x + dx, p.y + dz);
+                                    if region.building_id_at(sp).is_some() {
+                                        nearby_grid_bldg += 1;
+                                    }
+                                    if dx.abs() <= 6 && dz.abs() <= 6 {
+                                        let h = region.height_cm(sp);
+                                        min_h = min_h.min(h);
+                                        max_h = max_h.max(h);
+                                    }
+                                }
+                            }
+                            let is_civic_anchor = usize::from(
+                                interior_class == worldgen::DefaultTownInteriorClass::CivicInterior
+                                    && (b.building_id & 0xFFFF_FFFF) == 0xC171_C001,
+                            );
+                            let slope_bucket = ((max_h - min_h).max(0) / 80) as usize;
+                            (
+                                nearby_grid_bldg,
+                                is_civic_anchor,
+                                slope_bucket,
+                                std::cmp::Reverse(b.distinct_sku_count),
+                                p.x.abs_diff(start.x) + p.y.abs_diff(start.y),
+                                b.batch_id,
+                            )
+                        })
+                        .map(|b| {
+                            let bid_lo = b.building_id as u32;
+                            for dz in -1..=1 {
+                                for dx in -1..=1 {
+                                    let nc = ChunkCoord::new(b.chunk.x + dx, b.chunk.y + dz);
+                                    for urb in
+                                        region.chunk_streaming_batch_view(nc).rotated_interiors
+                                    {
+                                        if urb.id as u32 == bid_lo {
+                                            let apron = urb.frame.local_to_world([
+                                                0.0,
+                                                -(urb.frame.obb.half_extents[1] + 2.6),
+                                            ]);
+                                            return Point::new(
+                                                apron[0].round() as i32,
+                                                apron[1].round() as i32,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            b.anchor_tile
+                        })?;
+                    Sandbox::from_region_near_outdoor(region, target, 8)
+                })
             }
+            Self::CivicGroupCircle => trip.enter(VisitMap::ThirdPlaces, |region| {
+                let spawn_pt = region
+                    .first_third_place(worldgen::regional::ThirdPlaceKind::CivicPlaza)?
+                    .spawn_point;
+                Sandbox::from_region_at(region, spawn_pt)
+            }),
         }
     }
 }
@@ -2817,6 +2817,7 @@ pub struct Options {
     pub map_zoom: u8,
     pub extension_dirs: Vec<PathBuf>,
     pub start_hour: Option<f32>,
+    pub start_day_of_year: Option<u16>,
     pub camera_turn: Option<u8>,
     pub camera_zoom: Option<f32>,
     pub camera_orbit: f32,
@@ -2967,6 +2968,7 @@ impl Options {
             map_zoom: 0,
             extension_dirs: Vec::new(),
             start_hour: None,
+            start_day_of_year: None,
             camera_turn: None,
             camera_zoom: None,
             camera_orbit: 0.0,
@@ -3172,6 +3174,15 @@ impl Options {
                         ));
                     }
                     options.camera_zoom = Some(scale);
+                }
+                "--day-of-year" => {
+                    let raw = iter
+                        .next()
+                        .ok_or("--day-of-year expects an integer day in 0..=364")?;
+                    let day: u16 = raw
+                        .parse()
+                        .map_err(|_| format!("Invalid --day-of-year {raw}; expected 0..=364"))?;
+                    options.start_day_of_year = Some(day % 365);
                 }
                 "--camera-orbit" => {
                     let raw = iter
@@ -4048,138 +4059,6 @@ fn preferred_visit_camera_turn(world: &Sandbox, visit: Option<StartSite>) -> Opt
     })
 }
 
-fn build_region_world(
-    seed: u64,
-    pcg_v2: bool,
-    venues_v2: bool,
-    non_grid_towns: bool,
-) -> Option<worldgen::regional::RegionalWorld> {
-    build_region_world_ext(
-        seed,
-        pcg_v2,
-        venues_v2,
-        non_grid_towns,
-        false,
-        false,
-        false,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_region_world_ext(
-    seed: u64,
-    pcg_v2: bool,
-    venues_v2: bool,
-    non_grid_towns: bool,
-    megaprojects: bool,
-    nts_micro: bool,
-    urban_planning: bool,
-    modular_variants: bool,
-) -> Option<worldgen::regional::RegionalWorld> {
-    build_region_world_full(
-        seed,
-        pcg_v2,
-        venues_v2,
-        non_grid_towns,
-        megaprojects,
-        nts_micro,
-        urban_planning,
-        modular_variants,
-        false,
-        false,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_region_world_full(
-    seed: u64,
-    pcg_v2: bool,
-    venues_v2: bool,
-    non_grid_towns: bool,
-    megaprojects: bool,
-    nts_micro: bool,
-    urban_planning: bool,
-    modular_variants: bool,
-    macro_atlas_v2: bool,
-    geology_v3: bool,
-) -> Option<worldgen::regional::RegionalWorld> {
-    use worldgen::regional::{
-        PCG_V2_REGION_GENERATOR_VERSION, PCG_V3_REGION_GENERATOR_VERSION, REGION_GENERATOR_VERSION,
-        RegionalWorld, WorldFeatures,
-    };
-
-    if !pcg_v2
-        && !venues_v2
-        && !non_grid_towns
-        && !megaprojects
-        && !nts_micro
-        && !urban_planning
-        && !modular_variants
-        && !macro_atlas_v2
-        && !geology_v3
-    {
-        return RegionalWorld::load_or_build_cached(seed, REGION_GENERATOR_VERSION);
-    }
-    let version = if pcg_v2 && non_grid_towns {
-        PCG_V3_REGION_GENERATOR_VERSION
-    } else if pcg_v2 || geology_v3 {
-        PCG_V2_REGION_GENERATOR_VERSION
-    } else {
-        REGION_GENERATOR_VERSION
-    };
-    let mut features = WorldFeatures::for_version(version);
-    if venues_v2 {
-        features.venues_v2 = true;
-    }
-    if non_grid_towns {
-        features.non_grid_towns = true;
-    }
-    if megaprojects {
-        features.megaprojects = true;
-    }
-    if nts_micro {
-        features.nts_micro = true;
-    }
-    if urban_planning {
-        features.urban_planning_v1 = true;
-    }
-    if modular_variants {
-        features.modular_variants_v1 = true;
-    }
-    if macro_atlas_v2 {
-        features.macro_atlas_v2 = true;
-        features.pcg_v2 = true;
-    }
-    if geology_v3 {
-        features.geology_v3 = true;
-        features.pcg_v2 = true;
-    }
-    let cache_dir = if std::path::Path::new("../../Cargo.toml").is_file()
-        && std::path::Path::new("../../local").is_dir()
-    {
-        "../../local/cache"
-    } else {
-        "local/cache"
-    };
-    RegionalWorld::load_or_build_cached_with_features(seed, version, features, cache_dir)
-}
-
-fn start_region_with_options(
-    seed: u64,
-    pcg_v2: bool,
-    venues_v2: bool,
-    non_grid_towns: bool,
-) -> Option<Sandbox> {
-    let region = build_region_world(seed, pcg_v2, venues_v2, non_grid_towns)?;
-    let start = if non_grid_towns {
-        region.non_grid_start_point()
-    } else {
-        region.spawn()
-    };
-    Sandbox::from_region_at(region, start)
-}
-
 fn build_ordinary_expedition(options: &Options) -> Result<Expedition, String> {
     let mut world = if let Some(kind) = options.starting_site()
         && !options.resume
@@ -4195,56 +4074,12 @@ fn build_ordinary_expedition(options: &Options) -> Result<Expedition, String> {
         load_world(&options.save)
             .map_err(|error| format!("Cannot resume {}: {error}", options.save.display()))?
     } else if options.region {
-        if options.megaprojects
-            || options.nts_micro
-            || options.urban_planning
-            || options.modular_variants
-            || options.macro_atlas_v2
-            || options.geology_v3
-        {
-            let region = build_region_world_full(
-                options.seed,
-                options.pcg_v2,
-                options.venues_v2,
-                options.non_grid_towns,
-                options.megaprojects,
-                options.nts_micro,
-                options.urban_planning,
-                options.modular_variants,
-                options.macro_atlas_v2,
-                options.geology_v3,
+        VisitRegion::expedition(options).ok_or_else(|| {
+            format!(
+                "No expedition site is available for regional seed {}",
+                options.seed
             )
-            .ok_or_else(|| {
-                format!(
-                    "No expedition site is available for regional seed {}",
-                    options.seed
-                )
-            })?;
-            let start = if options.non_grid_towns {
-                region.non_grid_start_point()
-            } else {
-                region.spawn()
-            };
-            Sandbox::from_region_at(region, start).ok_or_else(|| {
-                format!(
-                    "No expedition site is available for regional seed {}",
-                    options.seed
-                )
-            })?
-        } else {
-            start_region_with_options(
-                options.seed,
-                options.pcg_v2,
-                options.venues_v2,
-                options.non_grid_towns,
-            )
-            .ok_or_else(|| {
-                format!(
-                    "No expedition site is available for regional seed {}",
-                    options.seed
-                )
-            })?
-        }
+        })?
     } else {
         Sandbox::new(options.seed)
     };
@@ -4261,6 +4096,7 @@ fn build_ordinary_expedition(options: &Options) -> Result<Expedition, String> {
         let minute = (hour.rem_euclid(24.0) * 60.0).round() as u16 % 1_440;
         world.set_clock_minute_of_day(minute);
     }
+    assembly_view::non_grid::set_crop_day_of_year_override(options.start_day_of_year);
     let status = ordinary_status(options);
     let zoom = options.camera_zoom.unwrap_or_else(|| {
         if options.overview {
@@ -4652,6 +4488,9 @@ pub fn run_sandbox(options: Options) -> AppExit {
         open_on_start: options.region_map,
         zoom_tier: options.map_zoom,
     });
+    app.insert_resource(character_cast::CivicGroupCircleLaunch(
+        options.starting_site() == Some(StartSite::CivicGroupCircle),
+    ));
     app.insert_resource(trajectory_hud::TrajectoryHudLaunch {
         open_on_start: options.trajectory_hud,
         initial_spotlight: options.trajectory_spotlight,
@@ -4669,7 +4508,7 @@ pub fn run_sandbox(options: Options) -> AppExit {
     app.insert_resource(gameplay_panel::GameplayPanelLaunch {
         open_on_start: options.gameplay_panel,
         initial_section: options.gameplay_panel_section,
-        seed_showcase_state: options.gameplay_panel,
+        seed_showcase_state: options.gameplay_panel && !options.resume,
     });
     app.insert_resource(city_block_indirect::PortShockLaunch {
         active_on_start: options.port_shock,
@@ -5572,6 +5411,22 @@ pub(crate) fn input(
     if region_map_ui::is_open(region_map.as_deref()) {
         return;
     }
+    // Capture the visible card without advancing it. The panel and HUD
+    // systems use the same chord resolver after world input has returned.
+    if keys.just_pressed(KeyCode::F12) && !keys.any_just_pressed([KeyCode::F5, KeyCode::F9]) {
+        expedition.visit.consumed = true;
+        if session_keys::panel_command(keys) == Some(session_keys::PanelCommand::Capture)
+            && observer.as_ref().is_none_or(|obs| !obs.profiling())
+        {
+            let stamp = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            capture_frame(&mut commands, &expedition, &format!("field-{stamp}.png"));
+            expedition.status = "Screenshot requested.".into();
+        }
+        return;
+    }
     if !keys.any_just_pressed([KeyCode::F5, KeyCode::F9])
         && shop_menu::input(&mut expedition, &context)
     {
@@ -5602,21 +5457,6 @@ pub(crate) fn input(
             return;
         }
         _ => {}
-    }
-    if keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight])
-        && keys.just_pressed(KeyCode::F12)
-        && observer.as_ref().is_none_or(|obs| !obs.profiling())
-    {
-        let stamp = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        screenshot(
-            &mut commands,
-            &expedition.capture_dir,
-            &format!("field-{stamp}.png"),
-        );
-        expedition.status = "Screenshot requested.".into();
     }
     if keys.just_pressed(KeyCode::KeyQ) {
         if expedition.is_archviz() {

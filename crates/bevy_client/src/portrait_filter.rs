@@ -9,10 +9,10 @@ use bevy::{
 };
 
 const SIDE: usize = 256;
-const LOCK_THRESHOLD: u8 = 96;
+pub(super) const LOCK_THRESHOLD: u8 = 96;
 pub(crate) const HAIR_CUTOFF: f32 = LOCK_THRESHOLD as f32 / 255.;
 
-fn strand_levels(bytes: &mut Vec<u8>, side: usize) -> u32 {
+pub(super) fn strand_levels(bytes: &mut Vec<u8>, side: usize) -> u32 {
     if !(8..=512).contains(&side) || !side.is_power_of_two() || bytes.len() != side * side * 4 {
         return 1;
     }
@@ -89,13 +89,20 @@ fn feather(bytes: &mut [u8]) {
         let bend = (v * 7.4).sin() * 6. + (v * 19.5).sin() * 1.9;
         let ends = smooth(v, 0.42, 1.);
         for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
-            let i = (x as f32 + bend).clamp(0., (SIDE - 1) as f32) as usize;
-            let (tint, wave) = fibres[i];
-            let side = (i as f32 / 127.5 - 1.).abs();
+            // Sample at the subtexel bend. Rounding to one column turns
+            // fine curves into a staircase, even before mip generation.
+            let u = (x as f32 + bend).clamp(0., (SIDE - 1) as f32);
+            let i = u as usize;
+            let f = u - i as f32;
+            let (a, b) = fibres[i];
+            let (c, d) = fibres[(i + 1).min(SIDE - 1)];
+            let tint = a + (c - a) * f;
+            let wave = b + (d - b) * f;
+            let side = (u / 127.5 - 1.).abs();
             let edge = 1. - smooth(side - 0.135 * wave, 0.49 - 0.18 * ends, 1.);
             let split = smooth(wave, -1., -0.6 + 0.48 * ends);
             let fade = 1. - smooth(v, 0.865 + 0.067 * wave, 1.0);
-            pixel[3] = (pixel[3] as f32 * edge * fade * (0.19 + 0.81 * split)) as u8;
+            pixel[3] = (pixel[3] as f32 * edge * fade * (0.25 + 0.75 * split)) as u8;
             for c in &mut pixel[..3] {
                 *c = (*c as f32 * tint).round() as u8;
             }
@@ -106,19 +113,8 @@ fn feather(bytes: &mut [u8]) {
 fn minify(src: &Image, hair: bool) -> Option<Image> {
     let desc = &src.texture_descriptor;
     let size = if hair { 512 } else { 1024 };
-    if desc.mip_level_count != 1
-        || desc.size.width != size
-        || desc.size.height != size
-        || desc.size.depth_or_array_layers != 1
-        || desc.format != TextureFormat::Rgba8UnormSrgb
-    {
-        return None;
-    }
-    let original = src.data.as_ref()?;
-    let size = size as usize;
-    if original.len() != size * size * 4 {
-        return None;
-    }
+    let format = TextureFormat::Rgba8UnormSrgb;
+    let original = super::source::pixels(src, size, format)?;
     let step = size / SIDE;
     let taps = if hair {
         [0, 1, size, size + 1]
@@ -163,7 +159,7 @@ fn minify(src: &Image, hair: bool) -> Option<Image> {
         feather(&mut data);
     }
     let levels = strand_levels(&mut data, SIDE);
-    let mut out = Image::new_uninit(desc.size, desc.dimension, desc.format, src.asset_usage);
+    let mut out = Image::new_uninit(desc.size, desc.dimension, format, src.asset_usage);
     out.texture_descriptor.size.width = SIDE as u32;
     out.texture_descriptor.size.height = SIDE as u32;
     out.texture_descriptor.mip_level_count = levels;

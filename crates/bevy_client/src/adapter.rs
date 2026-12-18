@@ -4,9 +4,207 @@
 use bevy::prelude::*;
 use bevy::render::renderer::{RenderAdapterInfo, RenderInstance};
 use bevy::render::settings::{Backends, Dx12Compiler, WgpuFeatures, WgpuSettings};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
+
+/// Schema version for cross-driver DX12/Vulkan BLAKE3 shader & pipeline warm-cache manifests.
+pub const PSO_WARM_CACHE_SCHEMA_VERSION: u32 = 1;
+
+/// One BLAKE3-fingerprinted shader/pipeline unit in [`PsoWarmCacheManifest`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PsoWarmCacheEntry {
+    pub pipeline_key: String,
+    pub shader_rel_path: String,
+    pub source_bytes: u64,
+    pub blake3_hex: String,
+}
+
+/// Deterministic cross-driver (`Dx12` / `Vulkan`) PSO & WESL shader warm-cache manifest persisted
+/// strictly under `<workspace>/local/cache/pso_warm_cache/` (`CRATE_LOCAL_DIRS = 0`!).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PsoWarmCacheManifest {
+    pub schema_version: u32,
+    pub adapter_name: String,
+    pub backend: String,
+    pub compiler_signature: String,
+    pub combined_blake3_hex: String,
+    pub entries: Vec<PsoWarmCacheEntry>,
+    pub warm_reload_hits: u64,
+}
+
+/// Live Bevy resource tracking startup PSO warm-cache persistence & warm-hit reload status.
+#[derive(Resource, Clone, Debug, PartialEq, Eq)]
+pub struct PsoWarmCacheState {
+    pub cache_dir: PathBuf,
+    pub manifest_path: PathBuf,
+    pub warm_cache_hit: bool,
+    pub manifest: PsoWarmCacheManifest,
+}
+
+/// Canonical workspace-root PSO warm-cache directory (`<repo_root>/local/cache/pso_warm_cache`).
+/// Anchored from `CARGO_MANIFEST_DIR/../..` so `crates/*/local` is NEVER created (`CRATE_LOCAL_DIRS = 0`).
+pub fn resolve_workspace_pso_warm_cache_dir() -> PathBuf {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    std::path::absolute(repo_root.join("local/cache/pso_warm_cache")).unwrap_or_else(|_| {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/cache/pso_warm_cache")
+    })
+}
+
+fn sanitize_driver_slug(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(40));
+    let mut prev_sep = false;
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_sep = false;
+        } else if !prev_sep && !out.is_empty() {
+            out.push('_');
+            prev_sep = true;
+        }
+        if out.len() >= 40 {
+            break;
+        }
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    if out.is_empty() {
+        "default_gpu".to_string()
+    } else {
+        out
+    }
+}
+
+/// Collect and BLAKE3-hash the canonical Bevy 0.20 `.wesl` pipeline shaders (`crowd_vat.wesl`,
+/// `ogc_cloth_xpbd.wesl`, `ogc_garment.wesl`, `cinema_sight.wesl`) under `<repo_root>`.
+pub fn collect_canonical_pso_shader_entries(repo_root: &Path) -> Vec<PsoWarmCacheEntry> {
+    const SHADERS: &[(&str, &str)] = &[
+        ("crowd_vat_instanced_pbr", "assets/shaders/crowd_vat.wesl"),
+        (
+            "ogc_xpbd_cloth_compute",
+            "assets/shaders/ogc_cloth_xpbd.wesl",
+        ),
+        (
+            "ogc_garment_skinned_pbr",
+            "crates/bevy_client/src/assembly_view/inhabited/ogc_garment.wesl",
+        ),
+        ("cinema_sight_post_pbr", "assets/shaders/cinema_sight.wesl"),
+    ];
+    let mut entries = Vec::with_capacity(SHADERS.len() + 2);
+    for &(pipeline_key, rel) in SHADERS {
+        let full = repo_root.join(rel);
+        if let Ok(bytes) = std::fs::read(&full) {
+            let digest = blake3::hash(&bytes).to_hex().to_string();
+            entries.push(PsoWarmCacheEntry {
+                pipeline_key: pipeline_key.to_string(),
+                shader_rel_path: rel.to_string(),
+                source_bytes: bytes.len() as u64,
+                blake3_hex: digest,
+            });
+        }
+    }
+    // Also include standard PBR + SKU KTX2 atlas & character skinning pipeline signatures.
+    for &(key, tag) in &[
+        (
+            "q013_sku_atlas_1draw_pbr",
+            "bevy_0.20_standard_pbr_bc7_bc5_ktx2_v52",
+        ),
+        (
+            "cc0_v32_skinned_72j_morph42",
+            "bevy_0.20_skinned_72j_morph42_facs24_v52",
+        ),
+    ] {
+        entries.push(PsoWarmCacheEntry {
+            pipeline_key: key.to_string(),
+            shader_rel_path: format!("builtin://{key}"),
+            source_bytes: tag.len() as u64,
+            blake3_hex: blake3::hash(tag.as_bytes()).to_hex().to_string(),
+        });
+    }
+    entries
+}
+
+/// Persist or reload a deterministic cross-driver (`Dx12` / `Vulkan`) PSO warm-cache manifest
+/// inside `cache_dir`. Returns `PsoWarmCacheState` with `warm_cache_hit = true` when an existing
+/// on-disk manifest matches `(adapter_name, backend, compiler_signature, combined_blake3_hex)`.
+pub fn sync_or_persist_pso_warm_cache_in_dir(
+    cache_dir: &Path,
+    repo_root: &Path,
+    adapter_name: &str,
+    backend: &str,
+    compiler_signature: &str,
+) -> std::io::Result<PsoWarmCacheState> {
+    // Guardrail: refuse to write inside any `crates/*/local` path (`CRATE_LOCAL_DIRS = 0`).
+    let norm = cache_dir.to_string_lossy().replace('\\', "/");
+    if norm.contains("/crates/") && norm.contains("/local") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "PSO warm cache must not write under crates/*/local: {}",
+                cache_dir.display()
+            ),
+        ));
+    }
+    std::fs::create_dir_all(cache_dir)?;
+    let entries = collect_canonical_pso_shader_entries(repo_root);
+    let mut combined_hasher = blake3::Hasher::new();
+    combined_hasher.update(b"sl_pso_warm_v1:");
+    combined_hasher.update(adapter_name.as_bytes());
+    combined_hasher.update(b"|");
+    combined_hasher.update(backend.as_bytes());
+    combined_hasher.update(b"|");
+    combined_hasher.update(compiler_signature.as_bytes());
+    for e in &entries {
+        combined_hasher.update(b"|");
+        combined_hasher.update(e.pipeline_key.as_bytes());
+        combined_hasher.update(b"=");
+        combined_hasher.update(e.blake3_hex.as_bytes());
+    }
+    let combined_blake3_hex = combined_hasher.finalize().to_hex().to_string();
+
+    let file_name = format!(
+        "pso_warm_{}_{}.json",
+        sanitize_driver_slug(backend),
+        sanitize_driver_slug(adapter_name)
+    );
+    let manifest_path = cache_dir.join(file_name);
+
+    let existing = std::fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PsoWarmCacheManifest>(&raw).ok());
+    let (warm_cache_hit, warm_reload_hits) = match existing {
+        Some(prev)
+            if prev.schema_version == PSO_WARM_CACHE_SCHEMA_VERSION
+                && prev.combined_blake3_hex == combined_blake3_hex =>
+        {
+            (true, prev.warm_reload_hits.saturating_add(1))
+        }
+        _ => (false, 0),
+    };
+
+    let manifest = PsoWarmCacheManifest {
+        schema_version: PSO_WARM_CACHE_SCHEMA_VERSION,
+        adapter_name: adapter_name.to_string(),
+        backend: backend.to_string(),
+        compiler_signature: compiler_signature.to_string(),
+        combined_blake3_hex,
+        entries,
+        warm_reload_hits,
+    };
+    let serialized = serde_json::to_string_pretty(&manifest).map_err(std::io::Error::other)?;
+    let tmp_path = manifest_path.with_extension("json.tmp");
+    std::fs::write(&tmp_path, serialized.as_bytes())?;
+    std::fs::rename(&tmp_path, &manifest_path)?;
+
+    Ok(PsoWarmCacheState {
+        cache_dir: cache_dir.to_path_buf(),
+        manifest_path,
+        warm_cache_hit,
+        manifest,
+    })
+}
 
 /// Returns `true` when `name` refers to an AMD Radeon / Radeon 8060S GPU adapter.
 pub fn is_amd_radeon_name(name: &str) -> bool {
@@ -341,6 +539,29 @@ fn verify_startup_adapter(
     mut exit: MessageWriter<AppExit>,
 ) {
     let active_info = active.as_deref();
+    if let Some(info) = active_info {
+        let backend_str = format!("{:?}", info.backend);
+        let compiler_sig = if backend_str.eq_ignore_ascii_case("Dx12") {
+            if active_dx12_compiler_is_fxc() {
+                "dx12_fxc_sm51"
+            } else {
+                "dx12_dxc_sm66_signed"
+            }
+        } else {
+            "vulkan_spirv_1_3"
+        };
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cache_dir = resolve_workspace_pso_warm_cache_dir();
+        if let Ok(warm_state) = sync_or_persist_pso_warm_cache_in_dir(
+            &cache_dir,
+            &repo_root,
+            &info.name,
+            &backend_str,
+            compiler_sig,
+        ) {
+            commands.insert_resource(warm_state);
+        }
+    }
     if cfg!(target_os = "windows")
         && let Some(info) = active_info
         && is_amd_radeon_name(&info.name)
@@ -535,5 +756,85 @@ mod tests {
             active_dx12_compiler_is_fxc(),
             matches!(resolve_dx12_compiler(), Dx12Compiler::Fxc)
         );
+    }
+
+    #[test]
+    fn cross_driver_pso_warm_cache_persists_reloads_and_rejects_crate_local_dirs() {
+        let ws_cache = resolve_workspace_pso_warm_cache_dir();
+        let ws_norm = ws_cache.to_string_lossy().replace('\\', "/");
+        assert!(
+            ws_norm.ends_with("/local/cache/pso_warm_cache"),
+            "unexpected workspace PSO cache path: {ws_norm}"
+        );
+        assert!(
+            !ws_norm.contains("/crates/"),
+            "workspace PSO cache path must never point inside crates/*: {ws_norm}"
+        );
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let forbidden = Path::new(env!("CARGO_MANIFEST_DIR")).join("local/pso_bad");
+        assert!(
+            sync_or_persist_pso_warm_cache_in_dir(
+                &forbidden,
+                &repo_root,
+                "NVIDIA GeForce RTX 4090",
+                "Vulkan",
+                "vulkan_spirv_1_3"
+            )
+            .is_err(),
+            "must refuse writing inside crates/*/local"
+        );
+        assert!(!forbidden.exists());
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp_dir =
+            std::env::temp_dir().join(format!("sl_pso_warm_{}_{stamp}", std::process::id()));
+        let cold_dx12 = sync_or_persist_pso_warm_cache_in_dir(
+            &tmp_dir,
+            &repo_root,
+            "AMD Radeon(TM) 8060S Graphics",
+            "Dx12",
+            "dx12_dxc_sm66_signed",
+        )
+        .expect("cold DX12 PSO cache write");
+        assert!(!cold_dx12.warm_cache_hit);
+        assert!(cold_dx12.manifest.entries.len() >= 4);
+
+        let warm_dx12 = sync_or_persist_pso_warm_cache_in_dir(
+            &tmp_dir,
+            &repo_root,
+            "AMD Radeon(TM) 8060S Graphics",
+            "Dx12",
+            "dx12_dxc_sm66_signed",
+        )
+        .expect("warm DX12 PSO cache reload");
+        assert!(warm_dx12.warm_cache_hit);
+        assert_eq!(warm_dx12.manifest.warm_reload_hits, 1);
+
+        let cold_vk = sync_or_persist_pso_warm_cache_in_dir(
+            &tmp_dir,
+            &repo_root,
+            "NVIDIA GeForce RTX 4090",
+            "Vulkan",
+            "vulkan_spirv_1_3",
+        )
+        .expect("cold Vulkan PSO cache write");
+        assert!(!cold_vk.warm_cache_hit);
+        assert_ne!(cold_vk.manifest_path, warm_dx12.manifest_path);
+
+        let warm_vk = sync_or_persist_pso_warm_cache_in_dir(
+            &tmp_dir,
+            &repo_root,
+            "NVIDIA GeForce RTX 4090",
+            "Vulkan",
+            "vulkan_spirv_1_3",
+        )
+        .expect("warm Vulkan PSO cache reload");
+        assert!(warm_vk.warm_cache_hit);
+        assert_eq!(warm_vk.manifest.warm_reload_hits, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -153,7 +153,9 @@ impl Controls {
         } else {
             Intent::None
         };
-        if open && page != Intent::None {
+        // A shoulder press changes the addressee outside the card, too.
+        // Do not call the previous person or spend money on the same edge.
+        if page != Intent::None {
             return page;
         }
         if open && (button(North) || keys.just_pressed(KeyCode::KeyY)) {
@@ -176,7 +178,7 @@ impl Controls {
                 return Intent::View;
             }
         }
-        if page != Intent::None { page } else { pressed }
+        pressed
     }
 
     fn bag_axis(&mut self, dir: Vec2) -> Intent {
@@ -248,6 +250,18 @@ mod tests {
         use GamepadButton::*;
         let card = Focus::Conversation;
         let enter = KeyCode::Enter;
+        assert_eq!(
+            simultaneous(Focus::Walk, &[South, RightTrigger], &[], 0.),
+            Intent::Next(1)
+        );
+        assert_eq!(
+            simultaneous(Focus::Walk, &[West, LeftTrigger], &[], 0.),
+            Intent::Next(-1)
+        );
+        assert_eq!(
+            simultaneous(Focus::Walk, &[], &[KeyCode::ArrowLeft, enter], 0.),
+            Intent::Next(-1)
+        );
         assert_eq!(
             simultaneous(card, &[South, East, DPadDown], &[], 0.),
             Intent::Cancel

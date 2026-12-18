@@ -163,3 +163,49 @@ fn changing_focus_does_not_restart_a_departure_or_block_a_different_person() {
     visit.reaction(7, Reception::Greeted);
     assert!(!visit.ignores(7));
 }
+
+#[test]
+fn a_call_stays_with_the_person_and_storey_shown_before_refresh() {
+    let visitor = Neighbor {
+        id: 301,
+        at: StoreyPosition {
+            point: worldgen::Point::new(7, -24),
+            level: 1,
+        },
+        noticed: true,
+    };
+    let mut v = Visit {
+        focus: Some(visitor),
+        ..default()
+    };
+    let prior = v.prompted();
+    assert_eq!(v.call_target(None), Some(visitor));
+    let turning = Neighbor {
+        noticed: false,
+        ..visitor
+    };
+    v.focus = Some(turning);
+    assert_eq!(v.call_target(prior), Some(turning));
+    let replacement = Neighbor { id: 302, ..visitor };
+    v.focus = Some(replacement);
+    assert_eq!(v.call_target(prior), None);
+    assert_eq!(v.call_target(v.prompted()), Some(replacement));
+    v.focus = Some(Neighbor {
+        at: StoreyPosition {
+            level: 2,
+            ..visitor.at
+        },
+        ..visitor
+    });
+    assert!(v.call_target(prior).is_none());
+    v.focus = Some(Neighbor {
+        at: StoreyPosition {
+            point: worldgen::Point::new(8, -25),
+            ..visitor.at
+        },
+        ..visitor
+    });
+    assert!(v.call_target(prior).is_none());
+    v.focus = None;
+    assert!(v.call_target(prior).is_none());
+}

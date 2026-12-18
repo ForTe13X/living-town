@@ -44,8 +44,9 @@ use sandbox_world::{
     },
     empirical_calibration::{AtusDayBudget, EmpiricalSurveyPriors, EmploymentArchetype},
     gameplay_loop::{
-        CivicCrisisStage, FreightCustodyStage, HousingStanding, HousingTenure, HousingTier,
-        QUEST_TEMPLATE_CATALOG, QuestDomain, QuestObjectiveKind, QuestStatus,
+        AdaptivePacingBand, CivicCrisisStage, FreightCustodyStage, HousingStanding, HousingTenure,
+        HousingTier, MunicipalOrdinanceKind, QUEST_TEMPLATE_CATALOG, QuestDomain,
+        QuestObjectiveKind, QuestStatus,
     },
     gastronomy::{MorningReceivingReport, ReceivingGrade, simulate_morning_purveyor_delivery},
     resident_dna::ResidentDNA,
@@ -146,9 +147,6 @@ pub struct GameplayHudSnapshot {
     pub supply_shock_active: bool,
     pub next_commission: String,
     pub last_event: String,
-    pub completion_net_pct: f32,
-    pub completion_raw_pct: f32,
-    pub completion_gap_pct: f32,
     // `Q-004` multi-week housing/mortgage, 4-tier career, 50+ quest board & multi-turn dialogue
     pub current_week: u32,
     pub days_elapsed: u32,
@@ -187,11 +185,16 @@ pub struct GameplayHudSnapshot {
     pub acoustics_wall_hits: u8,
     pub music_mix_summary: String,
     pub slm_director_status: String,
+    // `v52` Co-Op Guild, Municipal Election Ordinance & Adaptive Pacing telemetry
+    pub coop_guilds_enrolled: usize,
+    pub coop_escrow_total_usd: f64,
+    pub elections_concluded: u32,
+    pub active_ordinance_short: &'static str,
+    pub pacing_short: String,
 }
 
 impl Default for GameplayHudSnapshot {
     fn default() -> Self {
-        let comp = sandbox_world::completion_metrics::evaluate_honest_project_completion();
         Self {
             cash_usd: 120.0,
             reputation: 0,
@@ -204,11 +207,8 @@ impl Default for GameplayHudSnapshot {
             shocks_resolved: 0,
             supply_shock_active: false,
             next_commission: "No open commission".to_string(),
-            last_event: "[F11] Buy bread   [Shift+U] Choose   [U] Offer   [F12] Q-004 Cycle"
+            last_event: "[F11] Buy bread   [Shift+U] Choose   [U] Offer   [F12] Journal"
                 .to_string(),
-            completion_net_pct: comp.overall_net_completion_pct,
-            completion_raw_pct: comp.overall_raw_pct,
-            completion_gap_pct: comp.overall_gap_deduction_pct,
             current_week: 0,
             days_elapsed: 0,
             housing_tier: HousingTier::SharedRoom.label(),
@@ -239,7 +239,7 @@ impl Default for GameplayHudSnapshot {
             dialogue_stage: "Ready",
             dialogue_turn: 0,
             dialogue_provenance_count: 0,
-            dialogue_snippet: "Press [F12] for 50+ Quest Board, Career & 3-5 Turn Talk".to_string(),
+            dialogue_snippet: "[F12] Journal    Home, work, notices and people".to_string(),
             dialogue_memories_count: 0,
             acoustics_room_label: "Outdoor Plaza".to_string(),
             acoustics_rt60_sabine_s: 0.12,
@@ -249,6 +249,11 @@ impl Default for GameplayHudSnapshot {
             acoustics_wall_hits: 0,
             music_mix_summary: "Amb(40%) LPF 15.0kHz".to_string(),
             slm_director_status: "8060S Async Ready (0ms Fallback, 8/8 FW)".to_string(),
+            coop_guilds_enrolled: 0,
+            coop_escrow_total_usd: 0.0,
+            elections_concluded: 0,
+            active_ordinance_short: "None",
+            pacing_short: "Balanced 1.00x".to_string(),
         }
     }
 }
@@ -930,7 +935,7 @@ fn truncate_hud_ascii(raw: &str, max_chars: usize) -> String {
     }
 }
 
-/// Execute one deterministic `Q-004` interactive cycle (`[F12]`) on the authoritative `Sandbox`
+/// Execute one deterministic `Q-004` showcase cycle (`--gameplay-panel`, Shift+F12) on the authoritative `Sandbox`
 /// world: populates the 50+ 6-domain quest board, accepts/completes eligible quests with exact
 /// conservation, evaluates 4-tier career promotion & housing/mortgage settlement, and steps a
 /// provenanced 3-to-5 turn NPC dialogue session committing outcomes into `SocialLedger`.
@@ -1201,6 +1206,34 @@ pub fn snapshot_q004_gameplay_hud(
             },
         );
     let dialogue_memories_count = gl.npc_dialogue_memories.len();
+    let coop_guilds_enrolled = gl
+        .coop_guilds
+        .values()
+        .filter(|g| g.player_enrolled)
+        .count();
+    let coop_escrow_total_usd = gl
+        .coop_guilds
+        .values()
+        .map(|g| g.escrow_balance_cents)
+        .sum::<i64>() as f64
+        / 100.0;
+    let elections_concluded = gl.elections_concluded;
+    let active_ordinance_short = match gl.active_ordinance {
+        Some(MunicipalOrdinanceKind::GranaryDividendCharter) => "GranaryDiv",
+        Some(MunicipalOrdinanceKind::WinterFuelMutualAid) => "WinterFuel",
+        Some(MunicipalOrdinanceKind::RegionalFreightTollRelief) => "FreightToll",
+        None => "None",
+    };
+    let pacing_band = match gl.pacing.band {
+        AdaptivePacingBand::RecoveryCushion => "Recovery",
+        AdaptivePacingBand::BalancedFlow => "Balanced",
+        AdaptivePacingBand::MasteryChallenge => "Mastery",
+    };
+    let pacing_short = format!(
+        "{pacing_band} {:.2}x/{:.2}x",
+        f32::from(gl.pacing.difficulty_pressure_bps) / 10_000.0,
+        f32::from(gl.pacing.reward_pacing_bps) / 10_000.0
+    );
 
     let (dlg_npc, dlg_stage, dlg_turn, dlg_prov, dlg_snippet) = if let Some(dlg) = active_dialogue {
         let last = dlg.history.last();
@@ -1231,7 +1264,7 @@ pub fn snapshot_q004_gameplay_hud(
             "Ready",
             0,
             0,
-            "Press [F12] for 50+ Quests, Career & 3-5 Turn Talk".to_string(),
+            "[F12] Journal    Home, work, notices and people".to_string(),
         )
     };
 
@@ -1297,7 +1330,12 @@ pub fn snapshot_q004_gameplay_hud(
         || snap.dialogue_stage != dlg_stage
         || snap.dialogue_turn != dlg_turn
         || snap.dialogue_memories_count != dialogue_memories_count
-        || snap.dialogue_npc != dlg_npc;
+        || snap.dialogue_npc != dlg_npc
+        || snap.coop_guilds_enrolled != coop_guilds_enrolled
+        || (snap.coop_escrow_total_usd - coop_escrow_total_usd).abs() > 0.005
+        || snap.elections_concluded != elections_concluded
+        || snap.active_ordinance_short != active_ordinance_short
+        || snap.pacing_short != pacing_short;
 
     if changed {
         snap.cash_usd = cash_usd;
@@ -1338,24 +1376,31 @@ pub fn snapshot_q004_gameplay_hud(
         snap.dialogue_provenance_count = dlg_prov;
         snap.dialogue_snippet = dlg_snippet;
         snap.dialogue_memories_count = dialogue_memories_count;
+        snap.coop_guilds_enrolled = coop_guilds_enrolled;
+        snap.coop_escrow_total_usd = coop_escrow_total_usd;
+        snap.elections_concluded = elections_concluded;
+        snap.active_ordinance_short = active_ordinance_short;
+        snap.pacing_short = pacing_short;
         snap.next_commission = gl
             .active_commissions
             .iter()
             .find(|c| !c.completed)
             .map_or_else(|| "No open commission".to_string(), |c| c.title.clone());
         snap.last_event = gl.ledger.last().map_or_else(
-            || "[F11] Buy bread   [Shift+U] Choose   [U] Offer   [F12] Q-004 Cycle".to_string(),
+            || "[F11] Buy bread   [Shift+U] Choose   [U] Offer   [F12] Journal".to_string(),
             |e| truncate_hud_ascii(&e.action, 44),
         );
     }
     changed
 }
 
-/// Only a spatially valid shop/delivery action or an explicit `[F12]` Q-004 cycle changes the
+/// Only a spatially valid shop/delivery action or a requested showcase cycle changes the
 /// world (`F5`/`F9`/`F10`/`F11`/`U` stay exclusively routed via `session_keys` in `gameplay.rs`).
 /// Running in `SimSet::Input` after `crate::input` keeps zero ambiguity with `SimSet::Hud`.
 fn sync_gameplay_snapshot(
     keys: Res<ButtonInput<KeyCode>>,
+    launch: Option<Res<crate::gameplay_panel::GameplayPanelLaunch>>,
+    hud: Option<Res<crate::HudVisibility>>,
     mut expedition: ResMut<Expedition>,
     mut state: ResMut<LifeSimHudState>,
     gameplay_panel: Option<Res<crate::gameplay_panel::GameplayPanelState>>,
@@ -1376,12 +1421,17 @@ fn sync_gameplay_snapshot(
             action,
             Some(Shortcut::BuyBread | Shortcut::ShareBread | Shortcut::Relief)
         );
-    let shift_held = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let mut changed = trade || action == Some(Shortcut::Load);
-    if interactive && shift_held && action == Some(Shortcut::GameplayPanel) {
-        if gameplay_panel.is_none() {
-            cycle_q004_quest_career_dialogue(&mut expedition.world, &mut state);
-        }
+    if interactive
+        && gameplay_panel.is_none()
+        && expedition.view_restore_epoch == 0
+        && launch.as_deref().is_some_and(|l| l.seed_showcase_state)
+        && !hud.is_some_and(|vis| vis.0 == Visibility::Hidden)
+        && !crate::shop_encounter::quiet_hud(&expedition)
+        && crate::session_keys::panel_command(&keys)
+            == Some(crate::session_keys::PanelCommand::Showcase)
+    {
+        cycle_q004_quest_career_dialogue(&mut expedition.world, &mut state);
         state.visible = true;
         state.active_tab = 4;
         changed = true;
@@ -2012,21 +2062,23 @@ fn refresh_life_sim_hud(
                     Color::srgb(0.24, 0.86, 0.56)
                 },
                 format!(
-                    "Q: {} | {} | {}",
-                    truncate_hud_ascii(&gs.active_quest_label, 20),
+                    "Q: {} | {} | CoOp {}/3 (${:.0}) Ord:{} | {}",
+                    truncate_hud_ascii(&gs.active_quest_label, 16),
                     gs.crisis_summary,
-                    gs.freight_summary
+                    gs.coop_guilds_enrolled,
+                    gs.coop_escrow_total_usd,
+                    gs.active_ordinance_short,
+                    gs.pacing_short
                 ),
                 dlg_line,
                 format!(
-                    "Venue3D: {} RT60 {:.2}s Occl {:.1}dB | Music: {} | R70 {:.1}%",
+                    "Room estimate · {}   RT60 {:.2}s   Occlusion {:.1}dB   Music {}",
                     gs.acoustics_room_label,
                     gs.acoustics_rt60_sabine_s,
                     gs.acoustics_occlusion_db,
-                    gs.music_mix_summary,
-                    gs.completion_net_pct
+                    gs.music_mix_summary
                 ),
-                "Keys: [V] ISO/ArchViz | [F5] Save | [F9] Load | [F10] Reopen | [F11] Buy bread | [U] Offer | [F12] Q-004"
+                "Keys: [V] ISO/ArchViz | [F5] Save | [F9] Load | [F10] Reopen | [F11] Buy bread | [U] Offer | [F12] Journal"
                     .to_string(),
             )
         }
@@ -2185,7 +2237,7 @@ mod tests {
         world.populate_regional_living_world(32);
         let mut state = LifeSimHudState::new(true, 4);
 
-        // Press [F12] 4 times to exercise 54-quest board, quest accept/complete,
+        // Run the showcase cycle four times to exercise 54-quest board, quest accept/complete,
         // housing/mortgage & career settlement, and multi-turn provenanced NPC dialogue.
         for _ in 0..4 {
             cycle_q004_quest_career_dialogue(&mut world, &mut state);

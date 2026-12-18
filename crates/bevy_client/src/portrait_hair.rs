@@ -379,6 +379,86 @@ impl Lock {
         }
     }
 
+    // Root coordinates on the front of these four scalps fit a common
+    // ellipsoid, in millimetres relative to the eyes. Lay the fringe along
+    // its surface. Independent offsets on the same 25 mm wide locks create
+    // crossing wedges when the head turns into the light.
+    fn parting(&self, style: u8, part: f32, rows: &[f32], cut: &mut [Section]) -> f32 {
+        let n = rows.len();
+        if n < 3 {
+            return 0.;
+        }
+        let root = cut[0].at;
+        let tip = cut[n - 1].at;
+        let (divide, crest, sweep, length) = match style {
+            // Open wave, close sweep, centre part and a lifted crop.
+            0 => (19., 7., 0.61, 0.),
+            1 => (32., 3., 0.85, 19.),
+            2 => (4., 6., 0.53, 7.),
+            _ => (26., 11., 0.78, 28.),
+        };
+        if !self.cropped && tip.y < -65. {
+            // A higher bob should still follow the jaw. Recede toward
+            // the ear, with the same fixed root and an unbroken curve.
+            for (&v, s) in rows.iter().zip(cut).skip(1) {
+                let end = smooth(-s.at.y, 37., 163.) * smooth(v, 0.12, 0.87);
+                let side = smooth(s.at.x.abs(), 41., 79.) * smooth(s.at.z, -127., -43.);
+                s.at.y += length * end * (0.73 + 0.27 * side);
+                s.at.z -= length * 0.52 * end * side;
+            }
+            return 0.;
+        }
+        let weight = smooth(root.y, 35., 58.)
+            * smooth(root.z, -61., -20.)
+            * (1. - smooth(root.x.abs(), 49., 72.))
+            * smooth(tip.y, -48., -8.)
+            * smooth(tip.z, -63., -20.);
+        if weight <= 0. {
+            return 0.;
+        }
+        let center = Vec3::new(0., 20., -75.);
+        let radii = Vec3::new(93., 109., 108.);
+        let p = (root - center) / radii;
+        let azimuth = p.x.atan2(p.z);
+        let latitude = p.y.atan2(p.x.hypot(p.z));
+        let x = root.x * part + divide;
+        let side = if x >= 0. { part } else { -part };
+        let wave = (root.y * 0.148 + root.x * 0.031).sin();
+        let swing = sweep
+            * (0.97 + wave * 0.085 + self.tone * 0.092)
+            * (1. - 0.38 * smooth(root.x.abs(), 33., 65.));
+        let under = smooth((azimuth + side * swing).abs(), 0.52, 1.26);
+        let open = 1. - smooth(x.abs(), 0., 47.);
+        let line = 0.059 + 0.19 * open + 0.006 * length + 0.056 * self.curl - 0.28 * under;
+        let drop = (latitude - line).clamp(0.06, 0.62 + 0.09 * wave);
+        for (&v, s) in rows.iter().zip(cut.iter_mut()).skip(1) {
+            let bow = 4. * v * (1. - v);
+            let (sa, ca) = (azimuth + side * swing * (v + 0.047 * bow)).sin_cos();
+            let (sb, cb) = (latitude - drop * v + 0.068 * bow).sin_cos();
+            let normal = Vec3::new(sa * cb, sb, ca * cb);
+            let loft = (crest + 1.8 * wave + self.tone) * bow + 1.7 * self.curl * v;
+            let radius = p.length() + (1. - p.length()) * smooth(v, 0., 0.66);
+            let guide = center + normal * (radii * radius + Vec3::splat(loft));
+            s.at = s.at.lerp(guide, weight);
+            s.width *= 1. - weight * (0.36 + 0.24 * v) * smooth(v, 0., 0.38);
+        }
+        // Bring the across-strip axis onto the new flow. Preserve its
+        // sign even at a glancing angle so the outer columns cannot swap.
+        for j in 1..n {
+            let tangent = (cut[(j + 1).min(n - 1)].at - cut[j - 1].at).normalize_or_zero();
+            let prev = cut[j - 1].span;
+            let toward = ((cut[j].at - center) / (radii * radii))
+                .cross(tangent)
+                .normalize_or_zero();
+            let edge = cut[j].span;
+            let aligned = toward * edge.length().copysign(toward.dot(prev));
+            let next = edge.lerp(aligned, weight);
+            cut[j].span = next.normalize_or(prev.normalize_or(Vec3::X))
+                * edge.length().copysign(next.dot(prev));
+        }
+        weight
+    }
+
     /// Resample a long card along the original lock above the collar.
     /// Moving only its tip leaves the bend at the shoulder in the middle
     /// of the cut, giving an angular spur where the head turns.
@@ -464,7 +544,7 @@ impl Lock {
     }
 }
 
-pub(super) fn dress(fit: Fit, mesh: &mut Mesh) -> bool {
+pub(super) fn dress(fit: Fit, mesh: &mut Mesh, style: u8) -> bool {
     let Some(uv) = rows(mesh) else { return false };
     let rows: Vec<_> = uv.chunks_exact(3).map(|r| r[0][1]).collect();
     let Some(VertexAttributeValues::Float32x3(normals)) = mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
@@ -514,6 +594,7 @@ pub(super) fn dress(fit: Fit, mesh: &mut Mesh) -> bool {
         }
         let part = if fit.count == 11752 { -1. } else { 1. };
         let reshaped = strand.comb(part, &rows[start..=i], &mut cut);
+        let fringe = strand.parting(style, part, &rows[start..=i], &mut cut);
         strand.loosen(&rows[start..=i], &mut cut);
         let reseated = fit.count == 11791 && strand.crop_edges(&rows[start..=i], &mut cut);
         for j in start..=i {
@@ -548,7 +629,10 @@ pub(super) fn dress(fit: Fit, mesh: &mut Mesh) -> bool {
                 let normal = (out.lerp(raw, 0.052) + axis.normalize_or_zero() * across * 0.034)
                     .normalize_or(out);
                 normals[k] = normal.to_array();
-                let value = shade * if k == first + 1 { 1.032 } else { 0.962 };
+                // The depth pass reads masked texture coverage but does
+                // not multiply vertex alpha. Tint the roots in RGB only.
+                let base = 1. - fringe * (1. - smooth(rows[j], 0., 0.29)) * 0.076;
+                let value = shade * base * if k == first + 1 { 1.032 } else { 0.962 };
                 colors.push([
                     value * (1. + 0.048 * strand.tone),
                     value,

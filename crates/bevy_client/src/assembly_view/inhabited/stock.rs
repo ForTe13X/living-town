@@ -2321,6 +2321,8 @@ mod tests {
                 panes: Default::default(),
                 hotel_diffuser: Handle::default(),
                 lamp_bulb: Handle::default(),
+                sku_atlas_material: Handle::default(),
+                xpbd_awning_materials: Default::default(),
                 live: None,
                 material: Handle::default(),
                 models: Vec::new(),

@@ -380,6 +380,21 @@ fn clamp_frame_delta(delta: std::time::Duration) -> std::time::Duration {
     delta.min(MAX_FRAME_DELTA)
 }
 
+// At the first contact the loaf moves off its tray. Start the second
+// sample during the descent so its low impact lands at the bottom of
+// the bag. The two crossings are more than a capped game frame apart.
+fn pickup_sound(before: f32, after: f32, bag: bool) -> Option<footfall_audio::Cue> {
+    use explorer_figure::ShelfReach;
+    use footfall_audio::{Cue, STOW_DELAY};
+    let crossed = |mark| before < mark && after >= mark;
+    if crossed(ShelfReach::CONTACT) {
+        return Some(Cue::ShelfHandling);
+    }
+    let fall = (ShelfReach::DROP / 4.905).sqrt();
+    let pack = ShelfReach::RELEASE + (fall - STOW_DELAY) / ShelfReach::PICKUP_DURATION;
+    (bag && crossed(pack)).then_some(Cue::ShelfToBag)
+}
+
 pub(crate) fn advance_clock(
     time: Res<Time>,
     mut expedition: ResMut<Expedition>,
@@ -387,13 +402,21 @@ pub(crate) fn advance_clock(
 ) {
     if observer.is_none_or(|o| o.render_ready()) {
         let exp = &mut *expedition;
-        if exp
-            .shelf_reach
-            .as_mut()
-            .is_some_and(|r| r.finish_pickup(&exp.world, time.delta_secs()))
-        {
-            exp.shelf_reach = None;
-            exp.camera_snap = true;
+        if let Some(r) = exp.shelf_reach.as_mut() {
+            let start = r.presentation(&exp.world);
+            if r.finish_pickup(&exp.world, time.delta_secs()) {
+                exp.shelf_reach = None;
+                exp.camera_snap = true;
+            } else if let (Some((_, before)), Some((_, after))) =
+                (start, r.presentation(&exp.world))
+                && let Some(cue) = pickup_sound(
+                    before,
+                    after,
+                    crate::character_cast::carries_shopping_bag(exp),
+                )
+            {
+                sound(exp, cue);
+            }
         }
         let playing = exp.bread.beat.is_some();
         if let Some(cue) = exp.bread.update(&exp.world, time.delta_secs()) {
@@ -600,7 +623,11 @@ fn buy_loaf(
             expedition.is_archviz(),
         )
     });
-    sound(expedition, footfall_audio::Cue::ShelfToBag);
+    // The close pickup will sound at the object. A transaction with no
+    // staged reach keeps its immediate confirmation.
+    if !expedition.is_archviz() || target.is_none() {
+        sound(expedition, footfall_audio::Cue::ShelfToBag);
+    }
     Ok(format!("Bought bread for ${:.2}", cost as f64 / 100.0))
 }
 
@@ -1105,6 +1132,39 @@ fn split_camel_title(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pickup_sound_lands_on_the_load_and_fall_at_mixed_cadence() {
+        use explorer_figure::ShelfReach as Reach;
+        use footfall_audio::{Cue, STOW_DELAY};
+        for hz in [4., 17., 24., 30., 60., 90., 120.] {
+            let mut before = 0.;
+            let mut heard = Vec::new();
+            let mut loose = Vec::new();
+            for frame in 1..=(hz * 1.6) as usize {
+                let s = frame as f32 / hz;
+                let after = s / Reach::PICKUP_DURATION;
+                assert_eq!(pickup_sound(after, after, true), None);
+                if let Some(cue) = pickup_sound(before, after, true) {
+                    heard.push((cue, s));
+                }
+                if let Some(cue) = pickup_sound(before, after, false) {
+                    loose.push(cue);
+                }
+                before = after;
+            }
+            assert_eq!(heard.len(), 2);
+            assert_eq!(loose, [Cue::ShelfHandling]);
+            let impact = Reach::RELEASE * Reach::PICKUP_DURATION + (Reach::DROP / 4.905).sqrt();
+            let tolerance = 1. / hz + 0.00001;
+            assert_eq!(heard[0].0, Cue::ShelfHandling);
+            assert_eq!(heard[1].0, Cue::ShelfToBag);
+            assert!(
+                (0.0..=tolerance).contains(&(heard[0].1 - Reach::CONTACT * Reach::PICKUP_DURATION))
+            );
+            assert!((0.0..=tolerance).contains(&(heard[1].1 + STOW_DELAY - impact)));
+        }
+    }
 
     #[test]
     fn frame_delta_is_clamped_to_250_ms() {

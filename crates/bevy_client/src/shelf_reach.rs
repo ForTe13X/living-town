@@ -58,6 +58,10 @@ impl ShelfReach {
 
     pub(crate) const PICKUP_DURATION: f32 = 1.20;
     pub(crate) const CONTACT: f32 = 0.44;
+    /// Fraction of the reach at which the wrist releases the loaf.
+    pub(crate) const RELEASE: f32 = 0.948;
+    /// From just inside the lip to the bottom of the paper bag, in metres.
+    pub(crate) const DROP: f32 = 0.193;
 
     pub(crate) fn pickup(&self, world: &Sandbox) -> Option<(Transform, f32)> {
         self.presentation(world).filter(|(_, t)| *t < 1.)

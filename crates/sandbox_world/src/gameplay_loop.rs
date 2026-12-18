@@ -1773,6 +1773,212 @@ pub struct GameplayLoopState {
     pub next_freight_contract_id: u32,
     #[serde(default)]
     pub freight_contracts_delivered: u32,
+    #[serde(default)]
+    pub coop_guilds: BTreeMap<CoOpGuildKind, CoOpGuildLedger>,
+    #[serde(default)]
+    pub active_ordinance: Option<MunicipalOrdinanceKind>,
+    #[serde(default)]
+    pub election_cycles: Vec<MunicipalElectionCycle>,
+    #[serde(default)]
+    pub next_election_id: u32,
+    #[serde(default)]
+    pub elections_concluded: u32,
+    #[serde(default)]
+    pub pacing: AdaptivePacingState,
+}
+
+/// Multi-household cooperative guild institutions (`v52` Priority `2b`).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CoOpGuildKind {
+    #[default]
+    FarmersGranaryCoOp,
+    ArtisansBuildersGuild,
+    MerchantsMutualExchange,
+}
+
+impl CoOpGuildKind {
+    pub const ALL: [Self; 3] = [
+        Self::FarmersGranaryCoOp,
+        Self::ArtisansBuildersGuild,
+        Self::MerchantsMutualExchange,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FarmersGranaryCoOp => "Farmers & Granary Co-Op",
+            Self::ArtisansBuildersGuild => "Artisans & Builders Guild",
+            Self::MerchantsMutualExchange => "Merchants Mutual Exchange",
+        }
+    }
+
+    pub const fn sponsored_ordinance(self) -> MunicipalOrdinanceKind {
+        match self {
+            Self::FarmersGranaryCoOp => MunicipalOrdinanceKind::GranaryDividendCharter,
+            Self::ArtisansBuildersGuild => MunicipalOrdinanceKind::WinterFuelMutualAid,
+            Self::MerchantsMutualExchange => MunicipalOrdinanceKind::RegionalFreightTollRelief,
+        }
+    }
+
+    pub const fn default_dues_cents(self) -> i64 {
+        match self {
+            Self::FarmersGranaryCoOp => 1_200,
+            Self::ArtisansBuildersGuild => 1_500,
+            Self::MerchantsMutualExchange => 1_800,
+        }
+    }
+
+    pub const fn hall_offset(self) -> (i32, i32) {
+        match self {
+            Self::FarmersGranaryCoOp => (-37, 29),
+            Self::ArtisansBuildersGuild => (31, -23),
+            Self::MerchantsMutualExchange => (43, 19),
+        }
+    }
+}
+
+/// Municipal council ordinances enacted via weighted multi-household elections (`v52` Priority `2b`).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MunicipalOrdinanceKind {
+    #[default]
+    GranaryDividendCharter,
+    WinterFuelMutualAid,
+    RegionalFreightTollRelief,
+}
+
+impl MunicipalOrdinanceKind {
+    pub const ALL: [Self; 3] = [
+        Self::GranaryDividendCharter,
+        Self::WinterFuelMutualAid,
+        Self::RegionalFreightTollRelief,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::GranaryDividendCharter => "Granary Dividend Charter",
+            Self::WinterFuelMutualAid => "Winter Fuel Mutual Aid",
+            Self::RegionalFreightTollRelief => "Regional Freight Toll Relief",
+        }
+    }
+
+    pub const fn sponsoring_guild(self) -> CoOpGuildKind {
+        match self {
+            Self::GranaryDividendCharter => CoOpGuildKind::FarmersGranaryCoOp,
+            Self::WinterFuelMutualAid => CoOpGuildKind::ArtisansBuildersGuild,
+            Self::RegionalFreightTollRelief => CoOpGuildKind::MerchantsMutualExchange,
+        }
+    }
+
+    /// Carrier freight toll-relief bonus in basis points (`1_800` = `+18%` net carrier yield).
+    pub const fn freight_rebate_bps(self) -> u16 {
+        match self {
+            Self::RegionalFreightTollRelief => 1_800,
+            Self::GranaryDividendCharter => 500,
+            Self::WinterFuelMutualAid => 0,
+        }
+    }
+
+    /// Extra shelter warmth insulation bonus during winter cold snaps.
+    pub const fn winter_warmth_bonus(self) -> u8 {
+        match self {
+            Self::WinterFuelMutualAid => 4,
+            Self::GranaryDividendCharter => 1,
+            Self::RegionalFreightTollRelief => 0,
+        }
+    }
+
+    /// Weekly co-op escrow dividend disbursement rate in basis points (`1_500` = `15%` of escrow).
+    pub const fn weekly_dividend_bps(self) -> u16 {
+        match self {
+            Self::GranaryDividendCharter => 1_800,
+            Self::WinterFuelMutualAid => 1_100,
+            Self::RegionalFreightTollRelief => 1_200,
+        }
+    }
+}
+
+/// Conserved cooperative guild escrow & multi-household membership ledger (`0` double-apply).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoOpGuildLedger {
+    pub kind: CoOpGuildKind,
+    /// Dedicated guild hall account anchor (`AccountId::Business(escrow_hall_site)` in `AccountLedger`).
+    pub escrow_hall_site: Point,
+    pub player_enrolled: bool,
+    pub member_households: BTreeSet<u64>,
+    pub escrow_balance_cents: i64,
+    pub total_dues_collected_cents: i64,
+    pub total_dividends_disbursed_cents: i64,
+    pub settled_dividend_weeks: BTreeSet<u32>,
+}
+
+/// One municipal election cycle with weighted multi-household ballot tallying & `0` double-apply settlement.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MunicipalElectionCycle {
+    pub election_id: u32,
+    pub opened_tick: u64,
+    pub term_week: u32,
+    pub ballots_open: bool,
+    pub tallied_and_settled: bool,
+    pub player_vote: Option<MunicipalOrdinanceKind>,
+    pub ordinance_weighted_votes: BTreeMap<MunicipalOrdinanceKind, u32>,
+    pub participating_households: u32,
+    pub participating_residents: u32,
+    pub winning_ordinance: Option<MunicipalOrdinanceKind>,
+    pub charter_dividend_disbursed_cents: i64,
+}
+
+/// Outcome returned when a [`MunicipalElectionCycle`] is tallied and enacted once.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MunicipalElectionOutcome {
+    pub election_id: u32,
+    pub winning_ordinance: MunicipalOrdinanceKind,
+    pub sponsoring_guild: CoOpGuildKind,
+    pub winning_weighted_votes: u32,
+    pub total_weighted_votes: u32,
+    pub participating_households: u32,
+    pub participating_residents: u32,
+    pub charter_dividend_disbursed_cents: i64,
+}
+
+/// Adaptive difficulty & reward pacing band for multi-hour / multi-week playtest balance.
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AdaptivePacingBand {
+    RecoveryCushion,
+    #[default]
+    BalancedFlow,
+    MasteryChallenge,
+}
+
+/// Deterministic pacing state preventing early poverty traps and late-game runaway inflation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdaptivePacingState {
+    pub band: AdaptivePacingBand,
+    /// Bounded difficulty pressure (`7_500..=12_500` bps; `10_000` = `1.00x`).
+    pub difficulty_pressure_bps: u16,
+    /// Bounded reward pacing multiplier (`8_500..=13_000` bps; `10_000` = `1.00x`).
+    pub reward_pacing_bps: u16,
+    pub rolling_stress_avg: u8,
+    pub solvency_ratio_bps: u16,
+}
+
+impl Default for AdaptivePacingState {
+    fn default() -> Self {
+        Self {
+            band: AdaptivePacingBand::BalancedFlow,
+            difficulty_pressure_bps: 10_000,
+            reward_pacing_bps: 10_000,
+            rolling_stress_avg: 20,
+            solvency_ratio_bps: 10_000,
+        }
+    }
 }
 
 /// Multi-stage community emergency response categories (`v51` Option 2).
@@ -2041,6 +2247,12 @@ impl GameplayLoopState {
             && self.freight_contracts.is_empty()
             && self.next_freight_contract_id == 0
             && self.freight_contracts_delivered == 0
+            && self.coop_guilds.is_empty()
+            && self.active_ordinance.is_none()
+            && self.election_cycles.is_empty()
+            && self.next_election_id == 0
+            && self.elections_concluded == 0
+            && self.pacing == AdaptivePacingState::default()
     }
 
     pub fn push_ledger(&mut self, entry: DailyLedgerEntry) {
@@ -3947,7 +4159,16 @@ impl Sandbox {
         let mut pn = self.agents.needs_of(AgentId(0));
         let mut cond = self.agents.conditions_of(AgentId(0));
         let mut resolved = false;
-        let housing_ins = self.gameplay_loop.housing.tier.warmth_insulation_bonus();
+        let ordinance_warmth = self
+            .gameplay_loop
+            .active_ordinance
+            .map_or(0, MunicipalOrdinanceKind::winter_warmth_bonus);
+        let housing_ins = self
+            .gameplay_loop
+            .housing
+            .tier
+            .warmth_insulation_bonus()
+            .saturating_add(ordinance_warmth);
         let housing_rest = self.gameplay_loop.housing.tier.stamina_recovery_bonus();
 
         for _ in 0..hours {
@@ -4116,10 +4337,13 @@ impl Sandbox {
             .days_elapsed
             .is_multiple_of(DAYS_PER_GAMEPLAY_WEEK)
         {
-            Some(self.process_weekly_housing_and_career())
+            let settlement = self.process_weekly_housing_and_career();
+            let _ = self.disburse_weekly_coop_charter_dividends();
+            Some(settlement)
         } else {
             None
         };
+        let _ = self.update_adaptive_pacing_tuner();
 
         DailyProgressionSummary {
             days_elapsed: self.gameplay_loop.days_elapsed,
@@ -4689,6 +4913,12 @@ impl Sandbox {
         if is_final {
             payout_due = payout_due.saturating_add(snap.completion_bonus_cents);
         }
+        if let Some(ord) = self.gameplay_loop.active_ordinance {
+            let rebate_bps = i64::from(ord.freight_rebate_bps());
+            if rebate_bps > 0 {
+                payout_due = payout_due.saturating_add((payout_due * rebate_bps) / 10_000);
+            }
+        }
         let payer = if self
             .economy
             .accounts
@@ -4812,6 +5042,536 @@ impl Sandbox {
             tariff_paid_cents: paid,
             reputation_gained: rep_gain,
         })
+    }
+
+    // ========================================================================
+    // v52 Priority 2b: Multi-Household Co-Op Guild Governance, Municipal
+    // Election Arcs & Adaptive Difficulty/Reward Pacing Tuner
+    // ========================================================================
+
+    pub fn active_municipal_ordinance(&self) -> Option<MunicipalOrdinanceKind> {
+        self.gameplay_loop.active_ordinance
+    }
+
+    /// Seed all `3` multi-household cooperative guilds (`FarmersGranaryCoOp`,
+    /// `ArtisansBuildersGuild`, `MerchantsMutualExchange`) with dedicated conserved
+    /// `AccountId::Business(escrow_hall_site)` escrow ledgers and resident household memberships.
+    pub fn seed_coop_guilds(&mut self) -> Vec<CoOpGuildLedger> {
+        self.ensure_player_agent();
+        let shop = self.ensure_playable_town_loop_seeded();
+
+        for kind in CoOpGuildKind::ALL {
+            if self.gameplay_loop.coop_guilds.contains_key(&kind) {
+                continue;
+            }
+            let (ox, oy) = kind.hall_offset();
+            let hall_site = Point::new(shop.x + ox, shop.y + oy);
+            let dues = kind.default_dues_cents();
+
+            let mut member_households = BTreeSet::new();
+            // Deterministically enroll multi-household cohorts across alive town citizens.
+            let guild_idx = match kind {
+                CoOpGuildKind::FarmersGranaryCoOp => 0_u64,
+                CoOpGuildKind::ArtisansBuildersGuild => 1_u64,
+                CoOpGuildKind::MerchantsMutualExchange => 2_u64,
+            };
+            let max_slots = self.agents.len().clamp(13, 64);
+            let mut total_dues = 0_i64;
+            for slot in 1..max_slots {
+                let hid = ((slot as u64 - 1) / 3) + 1;
+                if hid % 3 == guild_idx && member_households.insert(hid) {
+                    let hh_acc = AccountId::Household(10_000 + hid);
+                    if self.economy.accounts.balance(hh_acc) < dues * 4 {
+                        self.economy.accounts.seed_account(hh_acc, dues * 6);
+                    }
+                    if self
+                        .economy
+                        .accounts
+                        .transfer(hh_acc, AccountId::Business(hall_site), dues)
+                        .is_ok()
+                    {
+                        total_dues = total_dues.saturating_add(dues);
+                    }
+                }
+            }
+            // guarantee >= 4 member households per guild even on compact worlds
+            for extra in 0..4_u64 {
+                if member_households.len() >= 4 {
+                    break;
+                }
+                let hid = 100 + guild_idx * 10 + extra;
+                if member_households.insert(hid) {
+                    let hh_acc = AccountId::Household(10_000 + hid);
+                    if self.economy.accounts.balance(hh_acc) < dues * 4 {
+                        self.economy.accounts.seed_account(hh_acc, dues * 6);
+                    }
+                    if self
+                        .economy
+                        .accounts
+                        .transfer(hh_acc, AccountId::Business(hall_site), dues)
+                        .is_ok()
+                    {
+                        total_dues = total_dues.saturating_add(dues);
+                    }
+                }
+            }
+
+            let escrow_bal = self
+                .economy
+                .accounts
+                .balance(AccountId::Business(hall_site));
+            self.gameplay_loop.coop_guilds.insert(
+                kind,
+                CoOpGuildLedger {
+                    kind,
+                    escrow_hall_site: hall_site,
+                    player_enrolled: false,
+                    member_households,
+                    escrow_balance_cents: escrow_bal,
+                    total_dues_collected_cents: total_dues,
+                    total_dividends_disbursed_cents: 0,
+                    settled_dividend_weeks: BTreeSet::new(),
+                },
+            );
+        }
+
+        self.gameplay_loop.coop_guilds.values().cloned().collect()
+    }
+
+    /// Enroll the player in `guild` by paying conserved cooperative dues into the guild's escrow
+    /// account (`0` double-charge if already enrolled).
+    pub fn enroll_player_in_coop_guild(
+        &mut self,
+        guild: CoOpGuildKind,
+    ) -> Result<i64, EconomyError> {
+        let _ = self.seed_coop_guilds();
+        let snap = self
+            .gameplay_loop
+            .coop_guilds
+            .get(&guild)
+            .cloned()
+            .ok_or(EconomyError::InvalidAmount)?;
+        if snap.player_enrolled {
+            return Ok(0);
+        }
+        let dues = guild.default_dues_cents();
+        self.economy.accounts.transfer(
+            AccountId::Player,
+            AccountId::Business(snap.escrow_hall_site),
+            dues,
+        )?;
+        let new_bal = self
+            .economy
+            .accounts
+            .balance(AccountId::Business(snap.escrow_hall_site));
+        if let Some(g) = self.gameplay_loop.coop_guilds.get_mut(&guild) {
+            g.player_enrolled = true;
+            g.escrow_balance_cents = new_bal;
+            g.total_dues_collected_cents = g.total_dues_collected_cents.saturating_add(dues);
+        }
+        self.social.player_reputation.global_score = self
+            .social
+            .player_reputation
+            .global_score
+            .saturating_add(6)
+            .clamp(-1000, 1000);
+        self.gameplay_loop.push_ledger(DailyLedgerEntry {
+            day: u32::from(self.world_clock().day_of_year),
+            tick: self.inhabitant_tick(),
+            action: format!(
+                "Enrolled in {} (-${:.2} dues)",
+                guild.label(),
+                dues as f64 / 100.0
+            ),
+            cents_delta: -dues,
+            reputation_delta: 6,
+            hunger_delta: 0,
+            morale_delta: 4,
+            shock_active: self.gameplay_loop.supply_shock_active,
+        });
+        Ok(dues)
+    }
+
+    /// Contribute voluntary conserved capital into a guild's mutual-aid escrow pool.
+    pub fn contribute_coop_guild_escrow(
+        &mut self,
+        guild: CoOpGuildKind,
+        cents: i64,
+    ) -> Result<i64, EconomyError> {
+        if cents <= 0 {
+            return Err(EconomyError::InvalidAmount);
+        }
+        let _ = self.seed_coop_guilds();
+        let hall = self
+            .gameplay_loop
+            .coop_guilds
+            .get(&guild)
+            .map(|g| g.escrow_hall_site)
+            .ok_or(EconomyError::InvalidAmount)?;
+        self.economy
+            .accounts
+            .transfer(AccountId::Player, AccountId::Business(hall), cents)?;
+        let new_bal = self.economy.accounts.balance(AccountId::Business(hall));
+        if let Some(g) = self.gameplay_loop.coop_guilds.get_mut(&guild) {
+            g.escrow_balance_cents = new_bal;
+            g.total_dues_collected_cents = g.total_dues_collected_cents.saturating_add(cents);
+        }
+        Ok(new_bal)
+    }
+
+    /// Open a new municipal council election cycle across all `3` [`MunicipalOrdinanceKind`] planks.
+    pub fn open_municipal_election_cycle(&mut self) -> MunicipalElectionCycle {
+        let _ = self.seed_coop_guilds();
+        self.gameplay_loop.next_election_id = self.gameplay_loop.next_election_id.saturating_add(1);
+        let eid = self.gameplay_loop.next_election_id;
+        let mut initial_votes = BTreeMap::new();
+        for ord in MunicipalOrdinanceKind::ALL {
+            initial_votes.insert(ord, 0);
+        }
+        let cycle = MunicipalElectionCycle {
+            election_id: eid,
+            opened_tick: self.inhabitant_tick(),
+            term_week: self.gameplay_loop.current_week,
+            ballots_open: true,
+            tallied_and_settled: false,
+            player_vote: None,
+            ordinance_weighted_votes: initial_votes,
+            participating_households: 0,
+            participating_residents: 0,
+            winning_ordinance: None,
+            charter_dividend_disbursed_cents: 0,
+        };
+        self.gameplay_loop.election_cycles.push(cycle.clone());
+        cycle
+    }
+
+    /// Record the player's municipal ordinance ballot before the election cycle is tallied.
+    pub fn cast_player_municipal_ballot(
+        &mut self,
+        election_id: u32,
+        ordinance: MunicipalOrdinanceKind,
+    ) -> Result<(), QuestError> {
+        let cycle = self
+            .gameplay_loop
+            .election_cycles
+            .iter_mut()
+            .find(|e| e.election_id == election_id)
+            .ok_or(QuestError::NotFound)?;
+        if cycle.tallied_and_settled || !cycle.ballots_open {
+            return Err(QuestError::AlreadyCompleted);
+        }
+        cycle.player_vote = Some(ordinance);
+        Ok(())
+    }
+
+    /// Tally weighted multi-household resident ballots based on resident needs, career/guild
+    /// affiliation, active crises/freight, and player trust; enact the winning [`MunicipalOrdinanceKind`];
+    /// and disburse conserved co-op charter dividends once (`0` double-apply).
+    pub fn tally_and_settle_municipal_election(
+        &mut self,
+        election_id: u32,
+    ) -> Result<MunicipalElectionOutcome, QuestError> {
+        let _ = self.seed_coop_guilds();
+        let idx = self
+            .gameplay_loop
+            .election_cycles
+            .iter()
+            .position(|e| e.election_id == election_id)
+            .ok_or(QuestError::NotFound)?;
+        if self.gameplay_loop.election_cycles[idx].tallied_and_settled {
+            return Err(QuestError::AlreadyCompleted);
+        }
+
+        let player_vote = self.gameplay_loop.election_cycles[idx].player_vote;
+        let cold_active =
+            self.gameplay_loop.hazard.active_hazard == HazardKind::WinterColdSnap
+                || self.gameplay_loop.civic_crises.iter().any(|c| {
+                    !c.stage.is_terminal() && c.kind == CivicCrisisKind::WinterGridBrownout
+                });
+        let freight_or_shock_active = self.gameplay_loop.supply_shock_active
+            || self
+                .gameplay_loop
+                .freight_contracts
+                .iter()
+                .any(|f| !f.stage.is_delivered());
+
+        let mut votes: BTreeMap<MunicipalOrdinanceKind, u32> = BTreeMap::new();
+        for ord in MunicipalOrdinanceKind::ALL {
+            votes.insert(ord, 0);
+        }
+
+        let mut households_seen = BTreeSet::new();
+        let mut residents_counted = 0_u32;
+
+        for slot in 1..self.agents.len() {
+            if (self.agents.kinematics()[slot].flags & FLAG_ALIVE) == 0 {
+                continue;
+            }
+            let aid = AgentId(slot as u32);
+            let needs = self.agents.needs_of(aid);
+            let stable_id = self
+                .agents
+                .get_warm(aid)
+                .map_or(u64::from(slot as u32), |w| w.stable_id);
+            let hid = ((slot as u64 - 1) / 3) + 1;
+            households_seen.insert(hid);
+            residents_counted = residents_counted.saturating_add(1);
+
+            let trust = self.social.player_reputation.score_for_npc(stable_id, None);
+            let mut w_granary = 10_u32 + u32::from(needs.hunger) / 3;
+            let mut w_fuel = 10_u32 + u32::from(100_u8.saturating_sub(needs.warmth)) / 3;
+            let mut w_freight = 10_u32 + u32::from(needs.stress) / 4;
+
+            // Role / household guild affiliation weighting
+            match hid % 3 {
+                0 => w_granary += 12,
+                1 => w_fuel += 12,
+                _ => w_freight += 12,
+            }
+            if cold_active {
+                w_fuel += 16;
+            }
+            if freight_or_shock_active {
+                w_freight += 15;
+            }
+            if let Some(pv) = player_vote
+                && trust > 0
+            {
+                let trust_boost = (trust.unsigned_abs() as u32 / 8).clamp(2, 18);
+                match pv {
+                    MunicipalOrdinanceKind::GranaryDividendCharter => w_granary += trust_boost,
+                    MunicipalOrdinanceKind::WinterFuelMutualAid => w_fuel += trust_boost,
+                    MunicipalOrdinanceKind::RegionalFreightTollRelief => w_freight += trust_boost,
+                }
+            }
+
+            let chosen = if w_fuel > w_granary && w_fuel >= w_freight {
+                (MunicipalOrdinanceKind::WinterFuelMutualAid, w_fuel)
+            } else if w_freight > w_granary && w_freight > w_fuel {
+                (MunicipalOrdinanceKind::RegionalFreightTollRelief, w_freight)
+            } else {
+                (MunicipalOrdinanceKind::GranaryDividendCharter, w_granary)
+            };
+            *votes.entry(chosen.0).or_insert(0) += chosen.1;
+        }
+
+        // Include guild member households even when running headless with fewer spawned NPC slots.
+        for g in self.gameplay_loop.coop_guilds.values() {
+            for &hid in &g.member_households {
+                if households_seen.insert(hid) {
+                    *votes.entry(g.kind.sponsored_ordinance()).or_insert(0) += 14;
+                }
+            }
+        }
+
+        // Player household civic ballot weighted by career stewardship rank & guild enrollment.
+        if let Some(pv) = player_vote {
+            households_seen.insert(0);
+            residents_counted = residents_counted.saturating_add(1);
+            let career_weight = 24_u32 + u32::from(self.gameplay_loop.career.tier.rank()) * 14;
+            let enrolled_bonus = if self
+                .gameplay_loop
+                .coop_guilds
+                .get(&pv.sponsoring_guild())
+                .is_some_and(|g| g.player_enrolled)
+            {
+                28_u32
+            } else {
+                0
+            };
+            *votes.entry(pv).or_insert(0) += career_weight + enrolled_bonus;
+        }
+
+        let (winning_ordinance, winning_votes) = votes
+            .iter()
+            .max_by_key(|&(ord, &v)| (v, std::cmp::Reverse(*ord as u8)))
+            .map(|(&ord, &v)| (ord, v))
+            .unwrap_or((MunicipalOrdinanceKind::GranaryDividendCharter, 1));
+        let total_weighted_votes: u32 = votes.values().copied().sum();
+        let sponsoring_guild = winning_ordinance.sponsoring_guild();
+
+        // Conserved charter dividend disbursement from the sponsoring guild's escrow account (`0` ex-nihilo cents!).
+        let disbursed = self.disburse_guild_escrow_dividend_internal(
+            sponsoring_guild,
+            winning_ordinance.weekly_dividend_bps(),
+            Some(1_000_000 + election_id),
+        );
+
+        self.gameplay_loop.active_ordinance = Some(winning_ordinance);
+        self.gameplay_loop.elections_concluded =
+            self.gameplay_loop.elections_concluded.saturating_add(1);
+        {
+            let c = &mut self.gameplay_loop.election_cycles[idx];
+            c.ballots_open = false;
+            c.tallied_and_settled = true;
+            c.ordinance_weighted_votes = votes;
+            c.participating_households = households_seen.len() as u32;
+            c.participating_residents = residents_counted;
+            c.winning_ordinance = Some(winning_ordinance);
+            c.charter_dividend_disbursed_cents = disbursed;
+        }
+
+        self.gameplay_loop.push_ledger(DailyLedgerEntry {
+            day: u32::from(self.world_clock().day_of_year),
+            tick: self.inhabitant_tick(),
+            action: format!(
+                "Election #{} enacted {} ({}/{} votes, ${:.2} dividends)",
+                election_id,
+                winning_ordinance.label(),
+                winning_votes,
+                total_weighted_votes,
+                disbursed as f64 / 100.0
+            ),
+            cents_delta: 0,
+            reputation_delta: 5,
+            hunger_delta: 0,
+            morale_delta: 6,
+            shock_active: self.gameplay_loop.supply_shock_active,
+        });
+
+        Ok(MunicipalElectionOutcome {
+            election_id,
+            winning_ordinance,
+            sponsoring_guild,
+            winning_weighted_votes: winning_votes,
+            total_weighted_votes,
+            participating_households: households_seen.len() as u32,
+            participating_residents: residents_counted,
+            charter_dividend_disbursed_cents: disbursed,
+        })
+    }
+
+    /// Disburse weekly conserved cooperative dividends for the current `current_week` (`0` double-apply).
+    pub fn disburse_weekly_coop_charter_dividends(&mut self) -> i64 {
+        let Some(ord) = self.gameplay_loop.active_ordinance else {
+            return 0;
+        };
+        let week = self.gameplay_loop.current_week;
+        self.disburse_guild_escrow_dividend_internal(
+            ord.sponsoring_guild(),
+            ord.weekly_dividend_bps(),
+            Some(week),
+        )
+    }
+
+    fn disburse_guild_escrow_dividend_internal(
+        &mut self,
+        guild_kind: CoOpGuildKind,
+        rate_bps: u16,
+        dedup_week_tag: Option<u32>,
+    ) -> i64 {
+        let Some(snap) = self.gameplay_loop.coop_guilds.get(&guild_kind).cloned() else {
+            return 0;
+        };
+        if let Some(tag) = dedup_week_tag
+            && snap.settled_dividend_weeks.contains(&tag)
+        {
+            return 0;
+        }
+
+        let hall_acc = AccountId::Business(snap.escrow_hall_site);
+        let escrow_avail = self.economy.accounts.balance(hall_acc);
+        let recipients_count = snap.member_households.len() + usize::from(snap.player_enrolled);
+        if escrow_avail <= 0 || recipients_count == 0 {
+            return 0;
+        }
+
+        let pool = ((escrow_avail * i64::from(rate_bps)) / 10_000).clamp(0, escrow_avail);
+        let per_member = pool / (recipients_count as i64);
+        if per_member <= 0 {
+            return 0;
+        }
+
+        let mut paid_total = 0_i64;
+        if snap.player_enrolled
+            && self
+                .economy
+                .accounts
+                .transfer(hall_acc, AccountId::Player, per_member)
+                .is_ok()
+        {
+            paid_total = paid_total.saturating_add(per_member);
+        }
+        for &hid in &snap.member_households {
+            if self
+                .economy
+                .accounts
+                .transfer(hall_acc, AccountId::Household(10_000 + hid), per_member)
+                .is_ok()
+            {
+                paid_total = paid_total.saturating_add(per_member);
+            }
+        }
+
+        let new_bal = self.economy.accounts.balance(hall_acc);
+        if let Some(g) = self.gameplay_loop.coop_guilds.get_mut(&guild_kind) {
+            g.escrow_balance_cents = new_bal;
+            g.total_dividends_disbursed_cents =
+                g.total_dividends_disbursed_cents.saturating_add(paid_total);
+            if let Some(tag) = dedup_week_tag {
+                g.settled_dividend_weeks.insert(tag);
+            }
+        }
+        paid_total
+    }
+
+    /// Evaluate and update bounded adaptive difficulty & reward pacing multipliers (`v52` Priority `2b`).
+    pub fn update_adaptive_pacing_tuner(&mut self) -> AdaptivePacingState {
+        self.ensure_player_agent();
+        let pn = self.agents.needs_of(AgentId(0));
+        let prev_stress = u16::from(self.gameplay_loop.pacing.rolling_stress_avg);
+        let cur_stress = (prev_stress * 3 + u16::from(pn.stress)) / 4;
+
+        let h = &self.gameplay_loop.housing;
+        let weekly_cost = match h.tenure {
+            HousingTenure::Rented => h.tier.weekly_rent_cents(),
+            HousingTenure::Mortgaged => {
+                h.tier.weekly_mortgage_payment_cents() + h.tier.weekly_maintenance_cents()
+            }
+            HousingTenure::OwnedOutright => h.tier.weekly_maintenance_cents(),
+        }
+        .max(1_800);
+        let solvency_bps =
+            ((self.player_cents().max(0) * 10_000) / (weekly_cost * 2)).clamp(1_000, 30_000) as u16;
+
+        let active_crisis_count = self
+            .gameplay_loop
+            .civic_crises
+            .iter()
+            .filter(|c| !c.stage.is_terminal())
+            .count();
+
+        let (band, diff_bps, rew_bps) =
+            if cur_stress >= 62 || pn.hunger >= 75 || solvency_bps < 4_500 {
+                (
+                    AdaptivePacingBand::RecoveryCushion,
+                    (8_600_u16)
+                        .saturating_sub((cur_stress.saturating_sub(60)) * 25)
+                        .max(7_500),
+                    (11_400_u16 + (4_500_u16.saturating_sub(solvency_bps)) / 4).min(13_000),
+                )
+            } else if solvency_bps >= 16_000
+                && cur_stress <= 32
+                && self.gameplay_loop.career.tier >= CareerTier::SeniorArtisan
+            {
+                (
+                    AdaptivePacingBand::MasteryChallenge,
+                    (11_200_u16 + (active_crisis_count as u16) * 350).min(12_500),
+                    9_200_u16,
+                )
+            } else {
+                (AdaptivePacingBand::BalancedFlow, 10_000_u16, 10_200_u16)
+            };
+
+        let state = AdaptivePacingState {
+            band,
+            difficulty_pressure_bps: diff_bps.clamp(7_500, 12_500),
+            reward_pacing_bps: rew_bps.clamp(8_500, 13_000),
+            rolling_stress_avg: cur_stress as u8,
+            solvency_ratio_bps: solvency_bps,
+        };
+        self.gameplay_loop.pacing = state;
+        state
     }
 }
 
@@ -5369,5 +6129,290 @@ mod tests {
         assert!(rep.zero_double_apply_verified);
         assert!(rep.legacy_serde_default_compat);
         assert!(rep.slsave01_round_trip_exact);
+    }
+
+    #[test]
+    fn v52_coop_guild_elections_ordinances_and_28day_pacing_preserve_conservation_and_slsave01() {
+        let rep = simulate_28day_coop_governance_and_pacing_verification(42);
+        assert!(
+            rep.passed,
+            "expected v52 28-day co-op governance & pacing verification PASS: {rep:#?}"
+        );
+        assert_eq!(rep.days_simulated, 28);
+        assert_eq!(rep.guilds_seeded, 3);
+        assert_eq!(rep.elections_concluded, 4);
+        assert_eq!(rep.distinct_ordinances_enacted, 3);
+        assert!(rep.participating_households_max >= 12);
+        assert!(rep.total_dividends_disbursed_cents > 0);
+        assert!(rep.cent_conservation_exact);
+        assert!(rep.item_conservation_exact);
+        assert!(rep.zero_double_apply_verified);
+        assert!(rep.pacing_bounds_verified);
+        assert!(rep.legacy_serde_default_compat);
+        assert!(rep.slsave01_round_trip_exact);
+    }
+}
+
+/// Comprehensive `v52` Priority `2b` 28-day multi-household cooperative guild governance,
+/// weighted municipal election, ordinance modifier & adaptive pacing verification report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoOpGovernance28DayReport {
+    pub seed: u64,
+    pub days_simulated: u32,
+    pub guilds_seeded: usize,
+    pub elections_concluded: u32,
+    pub distinct_ordinances_enacted: usize,
+    pub participating_households_max: u32,
+    pub participating_residents_max: u32,
+    pub total_dividends_disbursed_cents: i64,
+    pub min_difficulty_bps: u16,
+    pub max_difficulty_bps: u16,
+    pub min_reward_bps: u16,
+    pub max_reward_bps: u16,
+    pub pacing_bounds_verified: bool,
+    pub cent_conservation_exact: bool,
+    pub item_conservation_exact: bool,
+    pub zero_double_apply_verified: bool,
+    pub legacy_serde_default_compat: bool,
+    pub slsave01_round_trip_exact: bool,
+    pub passed: bool,
+}
+
+/// Run a deterministic 28-day (`4`-week) multi-household simulation verifying all `3` [`CoOpGuildKind`]
+/// institutions, `4` weighted [`MunicipalElectionCycle`]s enacting all `3` [`MunicipalOrdinanceKind`]
+/// charters, conserved escrow dues & dividends (`0` double-apply), adaptive difficulty/reward pacing
+/// bounds, `#[serde(default)]` backward compatibility, and bit-exact `SLSAVE01` binary round-trip.
+pub fn simulate_28day_coop_governance_and_pacing_verification(
+    seed: u64,
+) -> CoOpGovernance28DayReport {
+    let mut world = Sandbox::new(seed);
+    world.populate_regional_living_world(64);
+    let shop = world.ensure_playable_town_loop_seeded();
+    world.seed_expanded_market_stock(shop);
+    let corridor = world.seed_v300_regional_freight_corridor();
+    if world.economy().accounts.balance(AccountId::Municipality) < 500_000 {
+        world
+            .economy_mut()
+            .accounts
+            .seed_account(AccountId::Municipality, 500_000);
+    }
+    if world.player_cents() < 25_000 {
+        let _ = world.economy_mut().accounts.transfer(
+            AccountId::Municipality,
+            AccountId::Player,
+            25_000,
+        );
+    }
+
+    let guilds = world.seed_coop_guilds();
+    let guilds_seeded = guilds.len();
+
+    let mut cent_ok = true;
+    let mut item_ok = true;
+    let mut zero_double_apply_ok = true;
+    let mut ordinances_seen = BTreeSet::new();
+    let mut max_households = 0_u32;
+    let mut max_residents = 0_u32;
+    let mut min_diff = u16::MAX;
+    let mut max_diff = 0_u16;
+    let mut min_rew = u16::MAX;
+    let mut max_rew = 0_u16;
+
+    for g in CoOpGuildKind::ALL {
+        let first_dues = world.enroll_player_in_coop_guild(g).expect("enroll guild");
+        if first_dues <= 0 {
+            zero_double_apply_ok = false;
+        }
+        // Re-enrolling MUST charge 0 cents (`0` double-apply)!
+        if world.enroll_player_in_coop_guild(g) != Ok(0) {
+            zero_double_apply_ok = false;
+        }
+    }
+
+    let check_conservation = |w: &Sandbox, c_ok: &mut bool, i_ok: &mut bool| {
+        if w.economy().accounts.sum_all_balances() != w.economy().accounts.total_cents_issued {
+            *c_ok = false;
+        }
+        if w.economy().spoilage.check_item_conservation().is_err() {
+            *i_ok = false;
+        }
+    };
+    check_conservation(&world, &mut cent_ok, &mut item_ok);
+
+    let weekly_election_targets = [
+        (1_u32, MunicipalOrdinanceKind::GranaryDividendCharter),
+        (8_u32, MunicipalOrdinanceKind::WinterFuelMutualAid),
+        (15_u32, MunicipalOrdinanceKind::RegionalFreightTollRelief),
+        (22_u32, MunicipalOrdinanceKind::GranaryDividendCharter),
+    ];
+
+    for day in 1..=28_u32 {
+        // Inject realistic context before each weekly election so resident household ballots respond
+        // naturally to winter chill, regional freight pressure, and player civic trust!
+        if day == 8 {
+            let _ = world.start_civic_crisis_arc(CivicCrisisKind::WinterGridBrownout, shop);
+        } else if day == 15 {
+            let _ = world.player_trigger_or_resolve_supply_shock(shop, false);
+            let farm_have = world
+                .economy()
+                .spoilage
+                .site_qty(corridor[0], ItemKind::Beans);
+            if farm_have < 5 {
+                world.economy_mut().spoilage.record_produced(
+                    corridor[0],
+                    ItemKind::Beans,
+                    8,
+                    false,
+                );
+            }
+            if let Ok(fc) = world.dispatch_regional_freight_contract(ItemKind::Beans, 4, corridor) {
+                let _ = world.advance_regional_freight_leg(fc.contract_id);
+            }
+        }
+
+        for &(election_day, target_ord) in &weekly_election_targets {
+            if day == election_day {
+                // Boost civic trust & guild capital so multi-household coalition rallies cleanly.
+                world.social.player_reputation.global_score = 180;
+                let _ = world.contribute_coop_guild_escrow(target_ord.sponsoring_guild(), 2_400);
+                let cyc = world.open_municipal_election_cycle();
+                world
+                    .cast_player_municipal_ballot(cyc.election_id, target_ord)
+                    .expect("cast ballot");
+                let out = world
+                    .tally_and_settle_municipal_election(cyc.election_id)
+                    .expect("tally election");
+                ordinances_seen.insert(out.winning_ordinance);
+                max_households = max_households.max(out.participating_households);
+                max_residents = max_residents.max(out.participating_residents);
+
+                // Re-tallying an already settled election MUST fail with AlreadyCompleted (`0` double-apply)!
+                if world.tally_and_settle_municipal_election(cyc.election_id)
+                    != Err(QuestError::AlreadyCompleted)
+                {
+                    zero_double_apply_ok = false;
+                }
+                check_conservation(&world, &mut cent_ok, &mut item_ok);
+            }
+        }
+
+        if day == 16 {
+            // Exercise freight leg settlement under active `RegionalFreightTollRelief` ordinance!
+            let active_fc = world
+                .gameplay_loop()
+                .freight_contracts
+                .iter()
+                .find(|c| !c.stage.is_delivered())
+                .map(|c| c.contract_id);
+            if let Some(cid) = active_fc {
+                let _ = world.advance_regional_freight_leg(cid);
+                let _ = world.advance_regional_freight_leg(cid);
+            }
+            let _ = world.player_trigger_or_resolve_supply_shock(shop, true);
+        }
+
+        // Exercise recovery pacing band on day 12 (high stress) and mastery band on day 25!
+        if day == 12 {
+            let mut pn = world.agents.needs_of(AgentId(0));
+            pn.stress = 82;
+            world.agents.set_needs(AgentId(0), pn);
+        } else if day == 24 {
+            world.gameplay_loop_mut().career.tier = CareerTier::CivicSteward;
+            let mut pn = world.agents.needs_of(AgentId(0));
+            pn.stress = 12;
+            pn.hunger = 15;
+            world.agents.set_needs(AgentId(0), pn);
+        }
+
+        let _ = world.advance_gameplay_day(16);
+        // Calling weekly dividend settlement a second time in the same week MUST disburse 0 (`0` double-apply)!
+        if day.is_multiple_of(DAYS_PER_GAMEPLAY_WEEK)
+            && world.disburse_weekly_coop_charter_dividends() != 0
+        {
+            zero_double_apply_ok = false;
+        }
+
+        let p = world.gameplay_loop().pacing;
+        min_diff = min_diff.min(p.difficulty_pressure_bps);
+        max_diff = max_diff.max(p.difficulty_pressure_bps);
+        min_rew = min_rew.min(p.reward_pacing_bps);
+        max_rew = max_rew.max(p.reward_pacing_bps);
+        check_conservation(&world, &mut cent_ok, &mut item_ok);
+    }
+
+    let pacing_bounds_ok = min_diff >= 7_500
+        && max_diff <= 12_500
+        && min_diff < 10_000
+        && max_diff > 10_000
+        && min_rew >= 8_500
+        && max_rew <= 13_000;
+
+    let total_dividends: i64 = world
+        .gameplay_loop()
+        .coop_guilds
+        .values()
+        .map(|g| g.total_dividends_disbursed_cents)
+        .sum();
+
+    let legacy_json = r#"{"active_commissions":[],"completed_commissions":1,"meals_cooked":1,"meals_shared":1,"trades_executed":2,"shocks_resolved":0,"supply_shock_active":false,"next_commission_id":1,"ledger":[]}"#;
+    let legacy_serde_default_compat = serde_json::from_str::<GameplayLoopState>(legacy_json)
+        .is_ok_and(|st| {
+            st.coop_guilds.is_empty()
+                && st.active_ordinance.is_none()
+                && st.election_cycles.is_empty()
+                && st.elections_concluded == 0
+                && st.pacing == AdaptivePacingState::default()
+        });
+
+    let expected_loop = world.gameplay_loop().clone();
+    let slsave01_round_trip_exact = world
+        .to_binary()
+        .ok()
+        .and_then(|bytes| Sandbox::from_binary(&bytes).ok())
+        .is_some_and(|reloaded| {
+            *reloaded.gameplay_loop() == expected_loop
+                && reloaded.economy().accounts.sum_all_balances()
+                    == reloaded.economy().accounts.total_cents_issued
+                && reloaded
+                    .economy()
+                    .spoilage
+                    .check_item_conservation()
+                    .is_ok()
+        });
+
+    let elections_concluded = world.gameplay_loop().elections_concluded;
+    let distinct_ordinances = ordinances_seen.len();
+    let passed = guilds_seeded == 3
+        && elections_concluded == 4
+        && distinct_ordinances == 3
+        && max_households >= 12
+        && total_dividends > 0
+        && pacing_bounds_ok
+        && cent_ok
+        && item_ok
+        && zero_double_apply_ok
+        && legacy_serde_default_compat
+        && slsave01_round_trip_exact;
+
+    CoOpGovernance28DayReport {
+        seed,
+        days_simulated: 28,
+        guilds_seeded,
+        elections_concluded,
+        distinct_ordinances_enacted: distinct_ordinances,
+        participating_households_max: max_households,
+        participating_residents_max: max_residents,
+        total_dividends_disbursed_cents: total_dividends,
+        min_difficulty_bps: min_diff,
+        max_difficulty_bps: max_diff,
+        min_reward_bps: min_rew,
+        max_reward_bps: max_rew,
+        pacing_bounds_verified: pacing_bounds_ok,
+        cent_conservation_exact: cent_ok,
+        item_conservation_exact: item_ok,
+        zero_double_apply_verified: zero_double_apply_ok,
+        legacy_serde_default_compat,
+        slsave01_round_trip_exact,
+        passed,
     }
 }

@@ -32,11 +32,26 @@ mod front;
 pub(super) mod hair;
 #[path = "portrait_lids.rs"]
 mod lids;
+#[path = "portrait_scalp.rs"]
+mod scalp;
 #[path = "portrait_skin.rs"]
 mod skin;
+#[path = "portrait_source.rs"]
+mod source;
 
 use fabric::Cut;
 pub(super) use filter::HAIR_CUTOFF;
+
+// Use the same person-specific pigment at the roots and along the locks.
+// Indirect fill separates very dark hair from unlit material.
+pub(super) fn hair_tone(hair: LinearRgba) -> Color {
+    let fill = (0.09 - hair.red).clamp(0., 0.082) * 0.43;
+    Color::linear_rgb(
+        hair.red + 0.015 + fill,
+        hair.green + 0.014 + fill * 0.90,
+        hair.blue + 0.014 + fill * 0.84,
+    )
+}
 
 #[derive(Clone, Copy)]
 struct Fit {
@@ -67,12 +82,37 @@ fn fit(name: &str) -> Option<Fit> {
     })
 }
 
+// Use the same saved record for the hair, clothing and face.
+#[derive(Clone, Copy)]
+pub(super) struct Look {
+    iris: u8,
+    hair: u8,
+    outfit: fabric::Outfit,
+    resident: bool,
+}
+
+impl Look {
+    pub(super) fn new(dna: &sandbox_world::resident_dna::ResidentDNA, resident: bool) -> Self {
+        Self {
+            iris: dna.eye_hair_color[0] / 64,
+            hair: (dna.hair_style_id / 3 % 4) as u8,
+            outfit: if resident {
+                fabric::Outfit::resident(dna)
+            } else {
+                fabric::Outfit::default()
+            },
+            resident,
+        }
+    }
+}
+
 #[derive(Default, Resource)]
 pub(super) struct PortraitCache {
     geometry: HashMap<(AssetId<Mesh>, u8), Handle<Mesh>>,
     filtered: HashMap<AssetId<Image>, Handle<Image>>,
     skin_orm: HashMap<AssetId<Image>, Handle<Image>>,
     cloth: Option<fabric::Cloth>,
+    roots: Option<Handle<Image>>,
 }
 
 #[derive(Component)]
@@ -709,23 +749,23 @@ impl PortraitCache {
         &mut self,
         mat: &mut StandardMaterial,
         images: &mut Assets<Image>,
-        id: Option<u64>,
+        look: Look,
     ) {
         self.cloth
             .get_or_insert_with(|| fabric::Cloth::new(images))
-            .scarf(mat, id);
+            .scarf(mat, look.outfit);
     }
 
     pub(super) fn dress(
         &mut self,
         mat: &mut StandardMaterial,
         images: &mut Assets<Image>,
-        id: Option<u64>,
+        look: Look,
         coat: bool,
     ) {
         self.cloth
             .get_or_insert_with(|| fabric::Cloth::new(images))
-            .apply(mat, id, coat);
+            .apply(mat, look.outfit, coat);
     }
 }
 
@@ -741,15 +781,16 @@ impl PortraitCache {
         name: &str,
         mesh: &Handle<Mesh>,
         meshes: &mut Assets<Mesh>,
-        iris: u8,
-        resident: Option<u64>,
+        look: Look,
         inverse: Option<&[Mat4]>,
     ) -> Option<Handle<Mesh>> {
-        // Bound the cache by the original mesh, with four iris tints
-        // and three folded neckline patterns. Keep all larger meshes shared.
-        let cut = Cut::for_wearer(resident);
+        // Cache by the relevant feature only, never by person or a
+        // cross-product of features. A given mesh has at most four fits.
+        let cut = look.outfit.cut;
         let slot = if name.contains("_Eyes") {
-            iris / 64
+            look.iris
+        } else if name.contains("_HairCards") {
+            look.hair
         } else if name.contains("_Collar") {
             cut as u8
         } else {
@@ -770,7 +811,9 @@ impl PortraitCache {
         } else if name.contains("_Eyes") {
             fit.eyes(&mut model, slot)
         } else if name.contains("_HairCards") {
-            hair::dress(fit, &mut model)
+            hair::dress(fit, &mut model, slot)
+        } else if name.contains("_ScalpCap") {
+            scalp::dress(fit, &mut model)
         } else if name.contains("_Collar") {
             drape_collar(&mut model, cut)
         } else if name.contains("_Belt") {
@@ -779,7 +822,7 @@ impl PortraitCache {
             boot::leather(&mut model)
         } else if name.contains("_Coat") {
             front::tailor(fit, &mut model)
-        } else if name.contains("_Trousers") && resident.is_none() {
+        } else if name.contains("_Trousers") && !look.resident {
             front::waistband(fit, &mut model)
         } else {
             false
@@ -1058,23 +1101,6 @@ pub(super) fn living_face(
         (false, false) => ActorArchetype::JulienParisian,
         (false, true) => ActorArchetype::MarcusEngineer,
     }
-}
-
-/// Dye the wool separately from skin and trim. The original saturated weave
-/// is baked into the albedo and cannot be tinted blue with a multiplier alone.
-fn wool(id: u64) -> [f32; 3] {
-    let colors = [
-        [0.36, 0.234, 0.205],
-        [0.18, 0.275, 0.285],
-        [0.36, 0.405, 0.33],
-        [0.54, 0.285, 0.175],
-        [0.19, 0.245, 0.315],
-        [0.40, 0.22, 0.265],
-        [0.47, 0.375, 0.285],
-        [0.255, 0.275, 0.22],
-    ];
-    let hash = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (id >> 17);
-    colors[((hash ^ (hash >> 39)) as usize) % colors.len()]
 }
 
 #[cfg(test)]

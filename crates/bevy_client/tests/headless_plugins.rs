@@ -170,7 +170,8 @@ fn async_streaming_bounds_inflight_tasks_and_drops_stale_epoch_results() {
         world.worldgen().chunk(ChunkCoord::new(0, 0))
     };
 
-    // 1. Bounded inflight tasks (MAX_INFLIGHT_CHUNK_TASKS == 8).
+    // 1. Bounded inflight tasks (`pool.thread_num().clamp(1, MAX_INFLIGHT_CHUNK_TASKS)`).
+    let limit = pool.thread_num().clamp(1, MAX_INFLIGHT_CHUNK_TASKS);
     for x in 0..12 {
         let coord = ChunkCoord::new(x, 0);
         let key = ChunkTaskKey {
@@ -191,9 +192,9 @@ fn async_streaming_bounds_inflight_tasks_and_drops_stale_epoch_results() {
                 })
             }),
         );
-        assert_eq!(accepted, x < MAX_INFLIGHT_CHUNK_TASKS as i32);
+        assert_eq!(accepted, x < limit as i32);
     }
-    assert_eq!(streaming.inflight_chunk_len(), MAX_INFLIGHT_CHUNK_TASKS);
+    assert_eq!(streaming.inflight_chunk_len(), limit);
 
     // 2. Stale epoch cancellation drops tasks from epoch 0 once epoch advances to 1.
     streaming.advance_epoch(1);
@@ -230,8 +231,9 @@ fn async_streaming_bounds_inflight_tasks_and_drops_stale_epoch_results() {
     }
     assert_eq!(streaming.dropped_stale_tasks(), 1);
 
-    // Re-queue current epoch desired tasks (> MAX_MAIN_COMMITS_PER_FRAME == 4).
-    for x in 0..6 {
+    // Re-queue current epoch desired tasks (bounded by `limit.min(6)`).
+    let batch_target = limit.min(6);
+    for x in 0..(batch_target as i32) {
         let coord = ChunkCoord::new(x, 3);
         let key = ChunkTaskKey {
             coord,
@@ -255,17 +257,17 @@ fn async_streaming_bounds_inflight_tasks_and_drops_stale_epoch_results() {
 
     let mut committed_total = Vec::new();
     let commit_deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < commit_deadline && committed_total.len() < 6 {
+    while Instant::now() < commit_deadline && committed_total.len() < batch_target {
         let batch = streaming.poll_completed(Instant::now());
         assert!(batch.len() <= MAX_MAIN_COMMITS_PER_FRAME);
         assert!(batch.iter().all(|c| c.key.request_epoch == 1));
         committed_total.extend(batch);
-        if committed_total.len() < 6 {
+        if committed_total.len() < batch_target {
             std::thread::sleep(Duration::from_millis(5));
         }
     }
     assert_eq!(streaming.dropped_stale_tasks(), 1);
-    assert_eq!(committed_total.len(), 6);
+    assert_eq!(committed_total.len(), batch_target);
     let _ = RegionalWorld::MAX_COASTAL_RELIEF;
 }
 

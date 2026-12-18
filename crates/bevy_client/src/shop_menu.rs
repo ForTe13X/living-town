@@ -269,11 +269,18 @@ impl Visit {
     pub(crate) fn focus_on(&mut self, id: u64) {
         self.focus = self.candidates.iter().find(|n| n.id == id).copied();
     }
+    fn prompted(&self) -> Option<Neighbor> {
+        self.feedback.as_ref().map(|r| r.person).or(self.focus)
+    }
     pub(crate) fn target(&self) -> Option<u64> {
-        self.feedback
-            .as_ref()
-            .map(|r| r.person.id)
-            .or_else(|| self.focus.map(|n| n.id))
+        self.prompted().map(|person| person.id)
+    }
+
+    // Refresh can replace the person between the last visible prompt and
+    // the press. Turning in place is harmless. A replacement gets a new call.
+    fn call_target(&self, prior: Option<Neighbor>) -> Option<Neighbor> {
+        self.focus
+            .filter(|now| prior.is_none_or(|was| was.id == now.id && was.at == now.at))
     }
     pub(crate) fn has_ideas(&self) -> bool {
         self.card.as_ref().is_some_and(|c| {
@@ -799,6 +806,7 @@ pub(super) fn input(exp: &mut Expedition, ctx: &super::InputContext) -> bool {
     if intent == Intent::None {
         return false;
     }
+    let prior = exp.visit.prompted();
     exp.visit.refresh(&exp.world);
     match intent {
         Intent::Activate => {
@@ -808,8 +816,12 @@ pub(super) fn input(exp: &mut Expedition, ctx: &super::InputContext) -> bool {
                 exp.visit.consumed = true;
                 return true;
             }
-            if let Some(n) = exp.visit.focus {
+            if let Some(n) = exp.visit.call_target(prior) {
                 greet(exp, n);
+            } else if prior.is_some() {
+                exp.visit.close(&mut exp.world);
+                exp.visit.waiting = 0.;
+                exp.status = "They moved away. Check who's nearby.".into();
             } else {
                 exp.status = "Stand beside someone to talk.".into();
             }

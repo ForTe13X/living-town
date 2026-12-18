@@ -2109,9 +2109,14 @@ mod tests {
                 }
             }),
         ));
-        std::thread::sleep(Duration::from_millis(20));
-        let committed = state.poll_completed(Instant::now());
-        assert!(committed.is_empty());
+        for _ in 0..300 {
+            std::thread::sleep(Duration::from_millis(10));
+            let committed = state.poll_completed(Instant::now());
+            assert!(committed.is_empty());
+            if state.dropped_stale_tasks() == 1 {
+                break;
+            }
+        }
         assert_eq!(state.dropped_stale_tasks(), 1);
     }
 }

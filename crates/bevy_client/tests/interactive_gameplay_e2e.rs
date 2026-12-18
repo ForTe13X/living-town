@@ -20,23 +20,66 @@ use std::fs;
 use std::path::PathBuf;
 
 use bevy::app::ScheduleRunnerPlugin;
-use bevy::math::DVec2;
+use bevy::math::{Affine2, DVec2};
 use bevy::prelude::*;
 use bevy::window::{PrimaryWindow, WindowResolution};
 use bevy_client::{
     ClientPlugins, Expedition, ensure_headless_primitives,
     footfall_audio::LiveAcoustics3dState,
-    gameplay_panel::{GameplayPanelState, GameplaySection},
+    gameplay_panel::{
+        GameplayPanelLaunch, GameplayPanelState, GameplaySection, PanelActionButton, PanelTabChip,
+    },
     region_map_ui::RegionMapState,
 };
 use sandbox_world::{
     Sandbox,
     acoustics_3d::VenueAcousticClass,
     evaluate_dialogue_lipsync_facs_24,
-    gameplay_loop::{CivicCrisisKind, FreightCustodyStage, HousingTenure, HousingTier},
+    gameplay_loop::{
+        CivicCrisisKind, CoOpGuildKind, FreightCustodyStage, HousingTenure, HousingTier,
+    },
 };
 
-fn build_interactive_e2e_app(seed: u64, save_path: PathBuf) -> App {
+// MinimalPlugins has no layout system. Give the real button entities test
+// rectangles. Production must never invent hit boxes for invisible UI.
+fn layout_fixture(app: &mut App) {
+    let world = app.world_mut();
+    let mut controls = world.query::<(
+        &mut ComputedNode,
+        &mut UiGlobalTransform,
+        Option<&PanelTabChip>,
+        Option<&PanelActionButton>,
+    )>();
+    for (mut node, mut tf, tab, button) in controls.iter_mut(world) {
+        let (point, size) = if let Some(tab) = tab {
+            (
+                tab_chip_center_logical(tab.0.index()),
+                Vec2::new(98.0, 24.0),
+            )
+        } else if let Some(button) = button {
+            (
+                action_button_center_logical(button.0),
+                Vec2::new(125.0, 24.0),
+            )
+        } else {
+            continue;
+        };
+        node.size = size;
+        *tf = Affine2::from_translation(point).into();
+    }
+}
+
+fn test_dir() -> PathBuf {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("time")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("v51-e2e-{}-{nonce}", std::process::id()));
+    fs::create_dir(&dir).expect("new private test directory");
+    dir
+}
+
+fn build_interactive_e2e_app(seed: u64, save_path: PathBuf, showcase: bool) -> App {
     let mut app = App::new();
     app.add_plugins(MinimalPlugins.set(ScheduleRunnerPlugin::run_once()));
     ensure_headless_primitives(&mut app);
@@ -55,6 +98,10 @@ fn build_interactive_e2e_app(seed: u64, save_path: PathBuf) -> App {
         PrimaryWindow,
     ));
 
+    app.insert_resource(GameplayPanelLaunch {
+        seed_showcase_state: showcase,
+        ..default()
+    });
     app.insert_resource(expedition).add_plugins(ClientPlugins {
         open_inventory: false,
         hide_hud: false,
@@ -64,6 +111,9 @@ fn build_interactive_e2e_app(seed: u64, save_path: PathBuf) -> App {
     app.cleanup();
     // Initial warmup frame so `LoadingPlugin` transitions `world_ready` -> true.
     app.update();
+    if showcase {
+        layout_fixture(&mut app);
+    }
     app
 }
 
@@ -109,7 +159,7 @@ fn click_mouse_left_logical(app: &mut App, pos: Vec2) {
 
 /// Canonical logical coordinates inside `GameplayPanelRoot` (`left=368, width=568, bottom=124` on `1440x900`).
 fn tab_chip_center_logical(tab_idx: usize) -> Vec2 {
-    let x = 368.0 + 14.0 + (tab_idx as f32 + 0.5) * (540.0 / 4.0);
+    let x = 368.0 + 14.0 + (tab_idx as f32 + 0.5) * (540.0 / 5.0);
     // panel_bottom = 900 - 124 = 776, panel_top = 776 - 224 = 552; tabs row is panel_top + [29..62]
     Vec2::new(x, 552.0 + 45.0)
 }
@@ -122,10 +172,8 @@ fn action_button_center_logical(slot_idx: usize) -> Vec2 {
 
 #[test]
 fn e2e_camera_v_toggle_and_worldview_map_m_g_h_keys() {
-    let dir = std::env::temp_dir().join(format!("v51-e2e-cam-map-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("temp dir");
-    let mut app = build_interactive_e2e_app(42, dir.join("slot.bin"));
+    let dir = test_dir();
+    let mut app = build_interactive_e2e_app(42, dir.join("slot.bin"), false);
 
     assert!(!app.world().resource::<Expedition>().is_archviz());
 
@@ -170,19 +218,42 @@ fn e2e_camera_v_toggle_and_worldview_map_m_g_h_keys() {
         "second [M] must close Worldview Atlas"
     );
 
-    let _ = fs::remove_dir_all(&dir);
+    // Ordinary journal with unmeasured UI. A click at the old synthetic
+    // mortgage location must not change any gameplay account or seed stock.
+    let before = app
+        .world()
+        .resource::<Expedition>()
+        .world
+        .gameplay_loop()
+        .clone();
+    let cash = app.world().resource::<Expedition>().world.player_cents();
+    press_keys_for_one_frame(&mut app, &[KeyCode::F12]);
+    click_mouse_left_logical(&mut app, action_button_center_logical(1));
+    press_keys_for_one_frame(&mut app, &[KeyCode::ShiftLeft, KeyCode::F12]);
+    let journal = app.world().resource::<GameplayPanelState>();
+    assert!(journal.visible && !journal.seeded_once);
+    assert_eq!(journal.section, GameplaySection::Housing);
+    assert_eq!(journal.actions_executed, 0);
+    assert_eq!(
+        app.world().resource::<Expedition>().world.gameplay_loop(),
+        &before
+    );
+    assert_eq!(
+        app.world().resource::<Expedition>().world.player_cents(),
+        cash
+    );
+    let _ = fs::remove_dir(&dir);
 }
 
 #[test]
 fn e2e_f12_shift_f12_mouse_and_keys_drive_mortgage_crisis_freight_dialogue_facs_and_48k_voice() {
-    let dir = std::env::temp_dir().join(format!("v51-e2e-q004-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("temp dir");
-    let mut app = build_interactive_e2e_app(42, dir.join("slot.bin"));
+    let dir = test_dir();
+    let mut app = build_interactive_e2e_app(42, dir.join("slot.bin"), true);
 
-    // 1. Open [F12] Q-004 interactive console; verify 64+ quests, Civic-Crisis, and Regional Freight seeded.
+    // Only an explicit showcase uses a fixture. Verify 64+ quests, Civic-Crisis, and Regional Freight seeded.
     assert!(!app.world().resource::<GameplayPanelState>().visible);
     press_keys_for_one_frame(&mut app, &[KeyCode::F12]);
+    app.update();
     {
         let panel = app.world().resource::<GameplayPanelState>();
         assert!(panel.visible, "[F12] must open Q-004 console");
@@ -196,11 +267,12 @@ fn e2e_f12_shift_f12_mouse_and_keys_drive_mortgage_crisis_freight_dialogue_facs_
         assert!(panel.snap.active_freight_id.is_some());
     }
 
-    // 2. [Shift+F12] cycles all 4 sections cleanly (0 -> 1 -> 2 -> 3 -> 0).
+    // 2. [Shift+F12] cycles all 5 sections cleanly (0 -> 1 -> 2 -> 3 -> 4 -> 0).
     let expected_order = [
         GameplaySection::Career,
         GameplaySection::Quests,
         GameplaySection::Dialogue,
+        GameplaySection::CoOpCouncil,
         GameplaySection::Housing,
     ];
     for expected in expected_order {
@@ -208,7 +280,7 @@ fn e2e_f12_shift_f12_mouse_and_keys_drive_mortgage_crisis_freight_dialogue_facs_
         assert_eq!(
             app.world().resource::<GameplayPanelState>().section,
             expected,
-            "[Shift+F12] must cycle through all 4 Q-004 console sections"
+            "[Shift+F12] must cycle through all 5 Q-004 console sections"
         );
     }
 
@@ -350,11 +422,35 @@ fn e2e_f12_shift_f12_mouse_and_keys_drive_mortgage_crisis_freight_dialogue_facs_
             0.25,
         );
         assert!(ac.doorway_transitions_count >= 1);
-        assert_eq!(ac.last_transition_stats.clipped_samples, 0);
-        assert_eq!(ac.last_transition_stats.nan_or_denormal_samples, 0);
-        assert!(ac.last_transition_stats.max_sample_step < 0.08);
+        let stats =
+            ac.transition_bus
+                .render_frames_48k(24_000, true, &mut Vec::new(), &mut Vec::new());
+        assert_eq!(stats.frames_rendered, 24_000);
+        assert_eq!(stats.clipped_samples, 0);
+        assert_eq!(stats.nan_or_denormal_samples, 0);
+        assert!(stats.max_sample_step < 0.08);
+        assert_eq!(ac.transition_bus.snapshot().hermite_blend_01, 1.);
     }
 
+    // Reading an old page cannot restart the previous voice.
+    let count = app
+        .world()
+        .resource::<LiveAcoustics3dState>()
+        .dialogue_voices_synthesized;
+    press_keys_for_one_frame(&mut app, &[KeyCode::F12]);
+    assert!(
+        app.world()
+            .resource::<LiveAcoustics3dState>()
+            .latest_voice_clip
+            .is_none()
+    );
+    press_keys_for_one_frame(&mut app, &[KeyCode::F12]);
+    assert_eq!(
+        app.world()
+            .resource::<LiveAcoustics3dState>()
+            .dialogue_voices_synthesized,
+        count
+    );
     // 7. Verify exact AccountLedger integer-cent & SpoilageLedger item conservation after full E2E session.
     {
         let world = &app.world().resource::<Expedition>().world;
@@ -369,19 +465,18 @@ fn e2e_f12_shift_f12_mouse_and_keys_drive_mortgage_crisis_freight_dialogue_facs_
         );
     }
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir(&dir);
 }
 
 #[test]
 fn e2e_key_u_share_bread_isolation_and_f5_f9_slsave01_round_trip() {
-    let dir = std::env::temp_dir().join(format!("v51-e2e-save-u-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).expect("temp dir");
+    let dir = test_dir();
     let save_path = dir.join("slsave01_roundtrip.bin");
-    let mut app = build_interactive_e2e_app(42, save_path.clone());
+    let mut app = build_interactive_e2e_app(42, save_path.clone(), true);
 
     // Open [F12] console, execute mortgage + 1 crisis step + 1 freight leg so non-trivial state exists.
     press_keys_for_one_frame(&mut app, &[KeyCode::F12]);
+    app.update();
     click_mouse_left_logical(&mut app, action_button_center_logical(1)); // Mortgage StudioFlat
     click_mouse_left_logical(&mut app, tab_chip_center_logical(1)); // Career & Crisis tab
     click_mouse_left_logical(&mut app, action_button_center_logical(2)); // Mobilize Crisis stage 1->2
@@ -450,6 +545,8 @@ fn e2e_key_u_share_bread_isolation_and_f5_f9_slsave01_round_trip() {
     {
         let exp = app.world().resource::<Expedition>();
         assert_eq!(exp.view_restore_epoch, epoch_before + 1);
+        let panel = app.world().resource::<GameplayPanelState>();
+        assert!(!panel.visible && !panel.seeded_once && panel.active_dialogue.is_none());
         assert_eq!(exp.world.player_cents(), saved_cents);
         assert_eq!(exp.world.player_reputation_at(None), saved_rep);
         assert_eq!(exp.world.gameplay_loop(), &saved_loop);
@@ -474,5 +571,182 @@ fn e2e_key_u_share_bread_isolation_and_f5_f9_slsave01_round_trip() {
         );
     }
 
-    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_file(save_path);
+    let _ = fs::remove_dir(&dir);
+}
+
+#[test]
+fn e2e_f12_coop_guild_enrollment_municipal_election_ballot_and_slsave01_round_trip() {
+    let dir = test_dir();
+    let save_path = dir.join("coop_election_roundtrip.bin");
+    let mut app = build_interactive_e2e_app(42, save_path.clone(), true);
+
+    // 1. Open [F12] and select Tab 5/5 (CoOpCouncil) via Alt+5 and mouse click on tab chip 4.
+    press_keys_for_one_frame(&mut app, &[KeyCode::F12]);
+    app.update();
+    press_keys_for_one_frame(&mut app, &[KeyCode::AltLeft, KeyCode::Digit5]);
+    assert_eq!(
+        app.world().resource::<GameplayPanelState>().section,
+        GameplaySection::CoOpCouncil,
+        "Alt+5 must select GameplaySection::CoOpCouncil"
+    );
+    click_mouse_left_logical(&mut app, tab_chip_center_logical(0));
+    assert_eq!(
+        app.world().resource::<GameplayPanelState>().section,
+        GameplaySection::Housing
+    );
+    click_mouse_left_logical(&mut app, tab_chip_center_logical(4));
+    assert_eq!(
+        app.world().resource::<GameplayPanelState>().section,
+        GameplaySection::CoOpCouncil,
+        "Mouse click on 5th tab chip must select GameplaySection::CoOpCouncil"
+    );
+
+    // 2. Enroll in Farmers & Granary Co-Op (slot 1) + contribute conserved +$12 escrow (slot 1),
+    //    then cycle to Artisans & Builders Guild (slot 0) and enroll (slot 1).
+    assert!(
+        !app.world()
+            .resource::<GameplayPanelState>()
+            .snap
+            .guild_enrolled
+    );
+    click_mouse_left_logical(&mut app, action_button_center_logical(1)); // Enroll FarmersGranaryCoOp
+    {
+        let snap = &app.world().resource::<GameplayPanelState>().snap;
+        assert_eq!(snap.selected_guild, CoOpGuildKind::FarmersGranaryCoOp);
+        assert!(
+            snap.guild_enrolled,
+            "LMB on slot 1 must enroll player in guild"
+        );
+        assert!(snap.guild_households >= 4);
+    }
+    let escrow_before = app
+        .world()
+        .resource::<GameplayPanelState>()
+        .snap
+        .guild_escrow_usd;
+    click_mouse_left_logical(&mut app, action_button_center_logical(1)); // Escrow +$12.00
+    {
+        let snap = &app.world().resource::<GameplayPanelState>().snap;
+        assert!(
+            (snap.guild_escrow_usd - (escrow_before + 12.0)).abs() < 0.02,
+            "expected +$12.00 escrow increase, before={escrow_before}, after={}",
+            snap.guild_escrow_usd
+        );
+    }
+    click_mouse_left_logical(&mut app, action_button_center_logical(0)); // Cycle -> ArtisansBuildersGuild
+    click_mouse_left_logical(&mut app, action_button_center_logical(1)); // Enroll ArtisansBuildersGuild
+    assert_eq!(
+        app.world()
+            .resource::<GameplayPanelState>()
+            .snap
+            .guilds_enrolled_count,
+        2
+    );
+
+    // 3. Cast/cycle municipal election ballot (slot 2) and tally & settle election (slot 3).
+    click_mouse_left_logical(&mut app, action_button_center_logical(2)); // Cast / cycle ballot
+    click_mouse_left_logical(&mut app, action_button_center_logical(3)); // Tally ballot #1
+    {
+        let snap = &app.world().resource::<GameplayPanelState>().snap;
+        assert_eq!(snap.elections_concluded, 1);
+        assert!(!snap.election_ballots_open);
+        assert_ne!(snap.active_ordinance_label, "None enacted");
+        assert!(
+            (7_500..=12_500).contains(&snap.pacing_difficulty_bps)
+                && (8_500..=13_000).contains(&snap.pacing_reward_bps),
+            "adaptive pacing bounds must hold ({} / {})",
+            snap.pacing_difficulty_bps,
+            snap.pacing_reward_bps
+        );
+    }
+
+    // 4. Drive 2nd municipal election cycle via keyboard hotkeys Alt+8 (Open ballot) & Alt+9 (Tally).
+    press_keys_for_one_frame(&mut app, &[KeyCode::AltLeft, KeyCode::Digit8]);
+    assert!(
+        app.world()
+            .resource::<GameplayPanelState>()
+            .snap
+            .election_ballots_open
+    );
+    press_keys_for_one_frame(&mut app, &[KeyCode::AltLeft, KeyCode::Digit9]);
+    assert_eq!(
+        app.world()
+            .resource::<GameplayPanelState>()
+            .snap
+            .elections_concluded,
+        2
+    );
+
+    // 5. Verify [U] ShareBread isolation while CoOpCouncil tab is active.
+    let actions_before_u = app
+        .world()
+        .resource::<GameplayPanelState>()
+        .actions_executed;
+    press_keys_for_one_frame(&mut app, &[KeyCode::KeyU]);
+    assert_eq!(
+        app.world()
+            .resource::<GameplayPanelState>()
+            .actions_executed,
+        actions_before_u
+    );
+
+    // 6. Verify [F5] / [F9] SLSAVE01 round-trip preserves exact Co-Op Guild, Election, Ordinance & Pacing state!
+    let (saved_cents, saved_loop, epoch_before) = {
+        let exp = app.world().resource::<Expedition>();
+        assert_eq!(
+            exp.world.economy().accounts.sum_all_balances(),
+            exp.world.economy().accounts.total_cents_issued
+        );
+        assert!(
+            exp.world
+                .economy()
+                .spoilage
+                .check_item_conservation()
+                .is_ok()
+        );
+        (
+            exp.world.player_cents(),
+            exp.world.gameplay_loop().clone(),
+            exp.view_restore_epoch,
+        )
+    };
+    press_keys_for_one_frame(&mut app, &[KeyCode::F5]);
+    assert!(save_path.exists());
+
+    // Open a 3rd ballot post-save to confirm divergence, then press [F9] to restore bit-identically.
+    click_mouse_left_logical(&mut app, action_button_center_logical(2));
+    assert_eq!(
+        app.world()
+            .resource::<Expedition>()
+            .world
+            .gameplay_loop()
+            .election_cycles
+            .len(),
+        saved_loop.election_cycles.len() + 1
+    );
+
+    press_keys_for_one_frame(&mut app, &[KeyCode::F9]);
+    {
+        let exp = app.world().resource::<Expedition>();
+        assert_eq!(exp.view_restore_epoch, epoch_before + 1);
+        assert_eq!(exp.world.player_cents(), saved_cents);
+        assert_eq!(exp.world.gameplay_loop(), &saved_loop);
+        assert_eq!(exp.world.gameplay_loop().elections_concluded, 2);
+        assert!(exp.world.active_municipal_ordinance().is_some());
+        assert_eq!(
+            exp.world.economy().accounts.sum_all_balances(),
+            exp.world.economy().accounts.total_cents_issued
+        );
+        assert!(
+            exp.world
+                .economy()
+                .spoilage
+                .check_item_conservation()
+                .is_ok()
+        );
+    }
+
+    let _ = fs::remove_file(save_path);
+    let _ = fs::remove_dir(&dir);
 }

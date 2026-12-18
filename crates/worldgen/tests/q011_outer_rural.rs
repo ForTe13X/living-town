@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 use worldgen::{
-    OuterRuralArchetype,
+    BARN_HAYLOFT_MEZZANINE_ELEVATION_M, CropGrowthStage, OuterRuralArchetype,
     regional::{
         Q010_MAX_RING3_DRAWS, Q010_MAX_SPLINE_GRADE_PCT, Q010_MIN_ROAD_CLEARANCE_M, RegionalWorld,
     },
@@ -64,6 +64,44 @@ fn q011_outer_rural_24_towns_streaming_batches_sockets_and_cold_boot() {
     assert!(summary.all_can_round_corner_ok);
     assert!(summary.within_ring3_draw_budget);
     assert!(summary.max_town_ring3_draw_calls <= Q010_MAX_RING3_DRAWS);
+    assert_eq!(summary.hayloft_barn_count, 24);
+    assert_eq!(summary.hayloft_bale_socket_count, 72);
+    assert_eq!(summary.max_hayloft_socket_error_mm, 0.0);
+    assert_eq!(summary.hayloft_sat_overlaps, 0);
+    assert!(summary.all_hayloft_ladders_traversable);
+    assert_eq!(summary.crop_plot_count, 48);
+
+    // Verify +3.20 m hayloft mezzanine elevation & bidirectional ladder traversal across all 24 TimberBarns.
+    for barn in world
+        .outer_rural_village_atlas()
+        .rural_interiors()
+        .iter()
+        .filter(|b| b.archetype == OuterRuralArchetype::TimberBarn)
+    {
+        let loft = barn
+            .hayloft_mezzanine
+            .as_ref()
+            .expect("TimberBarn +3.20 m hayloft mezzanine");
+        assert!((loft.floor_elevation_m - BARN_HAYLOFT_MEZZANINE_ELEVATION_M).abs() < 1.0e-5);
+        assert!(
+            (loft.world_floor_y_m - (barn.elevation_m + BARN_HAYLOFT_MEZZANINE_ELEVATION_M)).abs()
+                < 1.0e-4
+        );
+        assert_eq!(loft.internal_sat_overlaps, 0);
+        assert_eq!(loft.max_socket_error_mm, 0.0);
+    }
+
+    // Verify all 4 seasonal CropGrowthStage states across the 48 outer rural farmland plots.
+    for (day, expected_stage) in [
+        (95_u16, CropGrowthStage::SpringSeedling),
+        (195, CropGrowthStage::SummerCanopy),
+        (275, CropGrowthStage::AutumnGoldenHarvest),
+        (15, CropGrowthStage::WinterStubbleFallow),
+    ] {
+        let evals = world.evaluate_outer_rural_crops_at_day(day);
+        assert_eq!(evals.len(), 48);
+        assert!(evals.iter().all(|e| e.stage == expected_stage));
+    }
 
     for arch in OuterRuralArchetype::ALL {
         let count = world

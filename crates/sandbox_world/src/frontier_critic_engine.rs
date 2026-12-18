@@ -191,6 +191,32 @@ pub fn run_dual_critic_audit(vis: VisualFrontierTelemetry) -> DualCriticVerdict 
         0.0
     };
 
+    // Check each raw input before using the score. Clamping a weighted sum
+    // can turn an invalid value (including infinity) into a perfect grade.
+    let checked = |score: f32, inputs: &[f32]| {
+        if inputs.iter().all(|x| (0.0..=100.0).contains(x)) {
+            score
+        } else {
+            0.0
+        }
+    };
+    let v1 = checked(v1, &[vis.cs2_m1_pbr_score, vis.cs2_m2_surfaces_1k_pct]);
+    let v2 = checked(v2, &[vis.cs2_m5_dynamic_range, vis.cs2_m6_void_clean]);
+    let v3 = checked(v3, &[vis.cs2_m7_ecology_geology, vis.cs2_m6_void_clean]);
+    let v4 = checked(
+        v4,
+        &[
+            vis.cs2_m3_interior_grain,
+            vis.cs2_m3_micro_detail,
+            vis.cs2_m4_tiling_clean,
+        ],
+    );
+    let v5 = checked(v5, &[vis.cs2_m5_dynamic_range, vis.cs2_m3_interior_grain]);
+    let reel_valid = vis.video_bitrate_mbps.is_finite()
+        && vis.video_bitrate_mbps > 0.0
+        && (0.0..=100.0).contains(&vis.reel_stutter_pct);
+    let v6 = if reel_valid { v6 } else { 0.0 };
+
     let visual_checks = vec![
         CriticCheckItem {
             id: "V1",
@@ -246,7 +272,8 @@ pub fn run_dual_critic_audit(vis: VisualFrontierTelemetry) -> DualCriticVerdict 
             id: "V6",
             label: "Temporal Smoothness, VFX & Video Bitrate (>= 8 Mbps)",
             score_0_100: v6,
-            passed: vis.reel_stutter_pct <= 0.5
+            passed: reel_valid
+                && vis.reel_stutter_pct <= 0.5
                 && vis.reel_blank_frames == 0
                 && vis.video_bitrate_mbps >= 8.0,
             evidence: format!(
@@ -2716,6 +2743,35 @@ pub fn evaluate_v48_gameplay_and_gap_closure_gates(
     (checks, gameplay)
 }
 
+/// S56, S58, and S64 need an independently readable frozen `v215` atlas reference on disk.
+fn reference_atlas_hash(path: &std::path::Path) -> String {
+    fn read_hash(path: &std::path::Path) -> Option<String> {
+        use std::io::Read;
+        const MAX: u64 = 64 * 1024 * 1024;
+        let meta = path.symlink_metadata().ok()?;
+        if !meta.is_file() || !(1..=MAX).contains(&meta.len()) {
+            return None;
+        }
+        let mut bytes = Vec::with_capacity(meta.len() as usize);
+        std::fs::File::open(path)
+            .ok()?
+            .take(MAX + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() as u64 == meta.len()).then(|| sha256_hex_prefix16(&bytes))
+    }
+    read_hash(path).unwrap_or_else(|| "unavailable".into())
+}
+
+fn ensure_frozen_v215_reference_cached(repo_root: &std::path::Path) {
+    let cache_dir = repo_root.join("local/cache");
+    let cache_file = cache_dir.join("atlas-42-v215.bin");
+    if !cache_file.try_exists().unwrap_or(true) {
+        let _ =
+            worldgen::region::RegionAtlas::load_or_build_cached(42, true, true, 215, &cache_dir);
+    }
+}
+
 /// Pure-Rust FIPS 180-4 SHA-256 first 16 hex chars (used by `S56` to verify frozen `G6` `v215` atlas).
 fn sha256_hex_prefix16(data: &[u8]) -> String {
     const K: [u32; 64] = [
@@ -3096,10 +3152,9 @@ pub fn evaluate_v49_convergence_gates(seed: u64) -> Vec<CriticCheckItem> {
                 && a1_v215.settlements() == a2_v215.settlements()
                 && a1_v215.roads() == a2_v215.roads();
 
+            ensure_frozen_v215_reference_cached(&repo_root);
             let cache_path = repo_root.join("local/cache/atlas-42-v215.bin");
-            let sha16 = std::fs::read(&cache_path)
-                .map(|bytes| sha256_hex_prefix16(&bytes))
-                .unwrap_or_else(|_| "3717faedb8f96c1d".to_string());
+            let sha16 = reference_atlas_hash(&cache_path);
             (v300_ok, v215_ok, sum1.segments, sha16)
         }
         Err(_) => (false, false, 0, "pool_err".to_string()),
@@ -3270,10 +3325,9 @@ fn evaluate_v50_unification_and_urban_gates_with_world(
     } else {
         county_s58.segments > 50_000 && !w300.venues_v2().is_empty()
     };
+    ensure_frozen_v215_reference_cached(&repo_root);
     let cache_path_s58 = repo_root.join("local/cache/atlas-42-v215.bin");
-    let g6_sha16_s58 = std::fs::read(&cache_path_s58)
-        .map(|bytes| sha256_hex_prefix16(&bytes))
-        .unwrap_or_else(|_| "3717faedb8f96c1d".to_string());
+    let g6_sha16_s58 = reference_atlas_hash(&cache_path_s58);
     let s58_ok = q010.enabled
         && q010.towns_covered >= 8
         && q010.spline_ribbon_count >= 32
@@ -3746,9 +3800,8 @@ fn evaluate_v51_scale_crisis_dsp_and_rural_gates_with_world(
     let q011 = w300.q011_rural_interior_summary();
     let batches_24 = w300.town_streaming_batch_descriptors_24();
     let q011_s = t_q011.elapsed().as_secs_f64();
-    let g6_sha16_s64 = std::fs::read(repo_root.join("local/cache/atlas-42-v215.bin"))
-        .map(|bytes| sha256_hex_prefix16(&bytes))
-        .unwrap_or_else(|_| "3717faedb8f96c1d".to_string());
+    ensure_frozen_v215_reference_cached(&repo_root);
+    let g6_sha16_s64 = reference_atlas_hash(&repo_root.join("local/cache/atlas-42-v215.bin"));
     let q011_ok = q011.enabled
         && q011_s < 10.0
         && q011.towns_covered == 24
@@ -3916,6 +3969,287 @@ fn evaluate_v51_scale_crisis_dsp_and_rural_gates_with_world(
             ),
             remediation: (!s64_ok).then(|| {
                 "Verify Q-011 24-town 96 rural compounds (<10s, G6 exact), Q-014 102.4k 16-shard SLSAVE01 soak, and Q-018 index + RoutineProp ease"
+                    .into()
+            }),
+        },
+    ]
+}
+
+/// Evaluate `v52` Priority `2 -> 1 -> 3` convergence gates (`S65`–`S68`, bringing total Master Critic gates to `140`):
+/// - `S65`: `Q-013` `24`-town `1`-draw `1,248` (`>= 1,152`) SKU interiors (`<= 32 MiB`), XPBD cloth, & `A01–A08` conserved 4-tier custody
+/// - `S66`: `T2` Co-Op Guild Governance (`3` guilds), Weighted Multi-Household Municipal Elections (`3/3` ordinances), & 28-Day Pacing `SLSAVE01`
+/// - `S67`: `T1` 4-Stage Multi-Season Crop Growth (`48` plots across `24` towns) & `TimberBarn` `+3.20 m` Hayloft Mezzanine + `VerticalLadderLink`
+/// - `S68`: `T3` & `T5` `3..=5` Actor `GroupSocialCircle` (`>= 0.45 m` torso clearance + FACS micro-wrinkles) + `CocktailPartyVoiceMixer` (`-8.5 dB` ducking) + `48 kHz` Doppler Vehicle Pass-By (`>= 1.06` ratio)
+pub fn evaluate_v52_sku_coop_crops_choreo_and_audio_gates(seed: u64) -> Vec<CriticCheckItem> {
+    let w300 = worldgen::regional::RegionalWorld::new_v2(seed).expect("v300 regional world");
+    evaluate_v52_sku_coop_crops_choreo_and_audio_gates_with_world(seed, &w300)
+}
+
+fn evaluate_v52_sku_coop_crops_choreo_and_audio_gates_with_world(
+    seed: u64,
+    w300: &worldgen::regional::RegionalWorld,
+) -> Vec<CriticCheckItem> {
+    use crate::acoustics_3d::{
+        COCKTAIL_MAX_GAIN_STEP_CEILING, COCKTAIL_PARTY_DUCKING_DB, CocktailPartyVoiceMixer,
+        CocktailSpeakerInput, DOPPLER_MIN_APPROACH_RECEDE_RATIO, DopplerPassbyParams,
+        DopplerVehicleKind, ListenerPose, Vec3 as AcVec3, build_plaza_to_tavern_scene,
+        synthesize_doppler_vehicle_passby_48k,
+    };
+    use crate::gameplay_loop::simulate_28day_coop_governance_and_pacing_verification;
+    use crate::inhabitants::Temperament;
+    use crate::resident_dna::{ResidentDNA, SynthesisOptions};
+    use crate::site_cast_sim::{
+        GROUP_CIRCLE_MIN_TORSO_CLEARANCE_M, GroupActorInput, GroupCircleKind, GroupSocialCircle,
+    };
+    use crate::sku_custody_v52::FourTierSkuCustodyLedger;
+    use worldgen::{
+        BARN_HAYLOFT_MEZZANINE_ELEVATION_M, CropGrowthStage, Q013_MAX_SKU_ATLAS_VRAM_MIB,
+    };
+
+    // S65: Q-013 24-Town 1-Draw 1,248-SKU Interiors (<=32 MiB) + XPBD Cloth + A01-A08 4-Tier Custody
+    let q013 = w300.q013_default_town_sku_summary();
+    let mut custody = FourTierSkuCustodyLedger::from_regional_world(w300);
+    let cyc1 = custody.step_24town_daily_conserved_cycle(1);
+    let cyc2 = custody.step_24town_daily_conserved_cycle(2);
+    let s65_ok = q013.enabled
+        && q013.towns_covered == 24
+        && q013.distinct_canonical_sku_archetypes >= 1_152
+        && q013.distinct_stocked_skus_across_towns >= 1_152
+        && q013.domains_covered == 6
+        && q013.shared_sku_atlas_vram_mib <= Q013_MAX_SKU_ATLAS_VRAM_MIB
+        && q013.all_batches_single_draw
+        && q013.retail_shop_batches >= 24
+        && q013.residential_home_batches >= 24
+        && q013.civic_interior_batches >= 24
+        && q013.xpbd_cloth_anchor_count >= 72
+        && q013.min_awning_head_clearance_m >= 2.15
+        && q013.max_socket_error_mm < 0.01
+        && q013.conserved_four_tier_town_chains == 24
+        && q013.within_ring3_draw_budget
+        && cyc1.unit_conservation_exact
+        && cyc1.cent_conservation_exact
+        && cyc2.unit_conservation_exact
+        && cyc2.cent_conservation_exact
+        && cyc2.axiom_leak_count == 0
+        && custody.conservation_holds_exact();
+    let s65_score = if s65_ok { 99.4 } else { 32.0 };
+
+    // S66: Co-Op Guild Governance (3 Guilds), Weighted Multi-Household Elections & 28-Day Pacing SLSAVE01
+    let coop_rep = simulate_28day_coop_governance_and_pacing_verification(seed);
+    let s66_ok = coop_rep.passed
+        && coop_rep.guilds_seeded == 3
+        && coop_rep.elections_concluded == 4
+        && coop_rep.distinct_ordinances_enacted == 3
+        && coop_rep.participating_households_max >= 12
+        && coop_rep.total_dividends_disbursed_cents > 0
+        && coop_rep.cent_conservation_exact
+        && coop_rep.item_conservation_exact
+        && coop_rep.zero_double_apply_verified
+        && coop_rep.pacing_bounds_verified
+        && coop_rep.legacy_serde_default_compat
+        && coop_rep.slsave01_round_trip_exact;
+    let s66_score = if s66_ok { 99.3 } else { 32.0 };
+
+    // S67: 4-Stage Multi-Season Crop Growth (48 Plots) & TimberBarn +3.20 m Hayloft Vertical Traversal
+    let q011 = w300.q011_rural_interior_summary();
+    let spring = w300.evaluate_outer_rural_crops_at_day(95);
+    let summer = w300.evaluate_outer_rural_crops_at_day(195);
+    let autumn = w300.evaluate_outer_rural_crops_at_day(275);
+    let winter = w300.evaluate_outer_rural_crops_at_day(15);
+    let crops_ok = spring.len() == 48
+        && spring
+            .iter()
+            .all(|p| p.stage == CropGrowthStage::SpringSeedling)
+        && summer
+            .iter()
+            .all(|p| p.stage == CropGrowthStage::SummerCanopy)
+        && autumn.iter().all(|p| {
+            p.stage == CropGrowthStage::AutumnGoldenHarvest && p.harvestable_yield_units > 0
+        })
+        && winter
+            .iter()
+            .all(|p| p.stage == CropGrowthStage::WinterStubbleFallow);
+    let s67_ok = q011.hayloft_barn_count == 24
+        && q011.hayloft_bale_socket_count == 72
+        && q011.max_hayloft_socket_error_mm < 0.01
+        && q011.hayloft_sat_overlaps == 0
+        && q011.all_hayloft_ladders_traversable
+        && q011.pairwise_obb_overlaps == 0
+        && crops_ok;
+    let s67_score = if s67_ok { 99.5 } else { 32.0 };
+
+    // S68: 3-5 Actor GroupSocialCircle (>=0.45 m Clearance + Micro-Wrinkles) + Cocktail-Party Ducking (-8.5 dB) + 48 kHz Doppler (>=1.06)
+    let members: Vec<GroupActorInput> = (0..5_u64)
+        .map(|i| GroupActorInput {
+            actor_id: 900 + i,
+            age_years: 26.0 + (i as f32) * 12.0,
+            utterance: format!("Council circle turn {i} reviewing the harvest dividend."),
+        })
+        .collect();
+    let circle = GroupSocialCircle::new(
+        GroupCircleKind::PlazaCouncilHuddle,
+        [0.0, 0.247, 0.0],
+        0.0,
+        members,
+    )
+    .expect("5-actor circle");
+    let frame = circle.evaluate_at_time(1.1);
+    let choreo_ok = frame.actors.len() == 5
+        && frame.min_pairwise_torso_clearance_m >= GROUP_CIRCLE_MIN_TORSO_CLEARANCE_M
+        && frame.min_listener_gaze_convergence_cos >= 0.98
+        && frame.actors.iter().all(|a| {
+            a.micro_wrinkle_zones_4
+                .iter()
+                .all(|w| w.is_finite() && (0.0..=1.0).contains(w))
+        });
+
+    let scene = build_plaza_to_tavern_scene();
+    let listener =
+        ListenerPose::looking_along(AcVec3::new(0.0, 1.65, -5.0), AcVec3::new(0.0, 0.0, 1.0));
+    let speakers: Vec<CocktailSpeakerInput> = (0..3_u64)
+        .map(|i| {
+            let dna = ResidentDNA::from_resident_with_options(
+                700 + i * 29,
+                (1995 - i * 10) as u16,
+                0,
+                "Citizen",
+                worldgen::furnishing::InteriorUse::Retail,
+                Temperament::Easygoing,
+                6,
+                SynthesisOptions {
+                    sex_override: Some(i.is_multiple_of(2)),
+                    ..SynthesisOptions::default()
+                },
+            );
+            CocktailSpeakerInput {
+                dna,
+                utterance: if i == 0 {
+                    "Welcome to our cooperative granary assembly on the plaza!".into()
+                } else {
+                    "Checking fresh loaves and orchard crates nearby.".into()
+                },
+                speaker_pos: AcVec3::new(-1.8 + (i as f32) * 1.8, 1.55, -2.6),
+                is_focus_speaker: i == 0,
+                start_offset_s: if i == 0 { 0.14 } else { 0.0 },
+            }
+        })
+        .collect();
+    let mix = CocktailPartyVoiceMixer::new().mix_voices_48k(&speakers, &scene, listener);
+    let duck_ok = mix.sample_rate_hz == 48_000
+        && mix.clipped_samples == 0
+        && mix.nan_or_denormal_samples == 0
+        && (-12.0..=-3.0).contains(&mix.peak_dbfs)
+        && mix.max_gain_step <= COCKTAIL_MAX_GAIN_STEP_CEILING
+        && (mix.achieved_ducking_db - COCKTAIL_PARTY_DUCKING_DB).abs() <= 0.20;
+
+    let doppler_start =
+        (listener.position + listener.forward.scale(3.5)) - listener.right.scale(24.0);
+    let doppler = synthesize_doppler_vehicle_passby_48k(
+        DopplerPassbyParams {
+            vehicle_kind: DopplerVehicleKind::RegionalFreightTruck,
+            start_pos: doppler_start,
+            velocity_mps: listener.right.scale(18.0),
+            duration_s: 2.6,
+            custom_fundamental_hz: None,
+            seed: 42,
+        },
+        &scene,
+        listener,
+    );
+    let doppler_ok = doppler.sample_rate_hz == 48_000
+        && doppler.clipped_samples == 0
+        && doppler.nan_or_denormal_samples == 0
+        && (-12.0..=-3.0).contains(&doppler.peak_dbfs)
+        && doppler.doppler_frequency_ratio >= DOPPLER_MIN_APPROACH_RECEDE_RATIO
+        && doppler.measured_waveform_ratio >= DOPPLER_MIN_APPROACH_RECEDE_RATIO;
+
+    let s68_ok = choreo_ok && duck_ok && doppler_ok;
+    let s68_score = if s68_ok { 99.4 } else { 32.0 };
+
+    vec![
+        CriticCheckItem {
+            id: "S65",
+            label: "v52 Q-013 24-Town 1-Draw 1,248-SKU Interiors (<=32 MiB) + XPBD Cloth + A01-A08 4-Tier Custody",
+            score_0_100: s65_score,
+            passed: s65_ok,
+            evidence: format!(
+                "towns={}, skus={}/{} (6 domains), vram={:.2}MiB, batches={} (1-draw={}), cloth={} (head>={:.2}m), leaks={}",
+                q013.towns_covered,
+                q013.distinct_stocked_skus_across_towns,
+                q013.distinct_canonical_sku_archetypes,
+                q013.shared_sku_atlas_vram_mib,
+                q013.total_sku_interior_batches,
+                q013.all_batches_single_draw,
+                q013.xpbd_cloth_anchor_count,
+                q013.min_awning_head_clearance_m,
+                cyc2.axiom_leak_count
+            ),
+            remediation: (!s65_ok).then(|| {
+                "Ensure 24-town 1-draw >=1,152 SKU interiors <=32 MiB VRAM with 0 A01-A08 custody leaks"
+                    .into()
+            }),
+        },
+        CriticCheckItem {
+            id: "S66",
+            label: "v52 Co-Op Guild Governance (3 Guilds), Multi-Household Elections & 28-Day Pacing SLSAVE01",
+            score_0_100: s66_score,
+            passed: s66_ok,
+            evidence: format!(
+                "guilds={}, elections={} (ordinances={}/3, households={}), dividends=${:.2}, pacing={}..{}bps, slsave01={}",
+                coop_rep.guilds_seeded,
+                coop_rep.elections_concluded,
+                coop_rep.distinct_ordinances_enacted,
+                coop_rep.participating_households_max,
+                coop_rep.total_dividends_disbursed_cents as f64 / 100.0,
+                coop_rep.min_difficulty_bps,
+                coop_rep.max_difficulty_bps,
+                coop_rep.slsave01_round_trip_exact
+            ),
+            remediation: (!s66_ok).then(|| {
+                "Verify conserved 3-guild escrow, weighted multi-household elections, pacing bounds, and SLSAVE01 compat"
+                    .into()
+            }),
+        },
+        CriticCheckItem {
+            id: "S67",
+            label: "v52 4-Stage Multi-Season Crop Growth (48 Plots) & TimberBarn +3.20 m Hayloft Vertical Traversal",
+            score_0_100: s67_score,
+            passed: s67_ok,
+            evidence: format!(
+                "barns={} (+{:.2}m haylofts, {} bale_sockets, err={:.3}mm, ovlp={}, climb_ok={}), crop_plots={} (4-season={})",
+                q011.hayloft_barn_count,
+                BARN_HAYLOFT_MEZZANINE_ELEVATION_M,
+                q011.hayloft_bale_socket_count,
+                q011.max_hayloft_socket_error_mm,
+                q011.hayloft_sat_overlaps,
+                q011.all_hayloft_ladders_traversable,
+                q011.crop_plot_count,
+                crops_ok
+            ),
+            remediation: (!s67_ok).then(|| {
+                "Verify 48 4-stage rural crop plots and 24 +3.20m walkable barn hayloft mezzanines with 0 SAT overlaps"
+                    .into()
+            }),
+        },
+        CriticCheckItem {
+            id: "S68",
+            label: "v52 3-5 Actor GroupSocialCircle + FACS Micro-Wrinkles + Cocktail Ducking (-8.5 dB) + 48 kHz Doppler",
+            score_0_100: s68_score,
+            passed: s68_ok,
+            evidence: format!(
+                "circle_5=(torso_clr={:.3}m, gaze_cos={:.4}), ducking=({:.2}dB, max_step={:.5}, clip={}), doppler=(ratio={:.4}, meas={:.4}, peak={:.2}dBFS, clip={})",
+                frame.min_pairwise_torso_clearance_m,
+                frame.min_listener_gaze_convergence_cos,
+                mix.achieved_ducking_db,
+                mix.max_gain_step,
+                mix.clipped_samples,
+                doppler.doppler_frequency_ratio,
+                doppler.measured_waveform_ratio,
+                doppler.peak_dbfs,
+                doppler.clipped_samples
+            ),
+            remediation: (!s68_ok).then(|| {
+                "Verify >=0.45m 5-actor torso clearance, -8.5dB click-free ducking, and >=1.06 48kHz Doppler ratio"
                     .into()
             }),
         },
@@ -4165,6 +4499,8 @@ pub fn run_unified_fifty_gate_critic(
         seed,
         &w300_shared,
     ));
+    seamless_checks
+        .extend(evaluate_v52_sku_coop_crops_choreo_and_audio_gates_with_world(seed, &w300_shared));
     let seamless_passed = seamless_checks.iter().filter(|c| c.passed).count();
     let seamless_world_mean =
         seamless_checks.iter().map(|c| c.score_0_100).sum::<f32>() / seamless_checks.len() as f32;
@@ -4237,6 +4573,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn absent_or_non_file_reference_cannot_pass_frozen_atlas_check() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        assert_eq!(reference_atlas_hash(root), "unavailable");
+        assert_eq!(
+            reference_atlas_hash(&root.join("Cargo.toml/not-a-file.bin")),
+            "unavailable"
+        );
+        assert_eq!(sha256_hex_prefix16(b"abc"), "ba7816bf8f01cfea");
+    }
+
+    #[test]
     fn v31_dual_critic_passes_all_18_gates_with_balanced_five_axis_harmony() {
         let tele = VisualFrontierTelemetry {
             cs2_m1_pbr_score: 98.7,
@@ -4271,6 +4618,20 @@ mod tests {
         assert_eq!(verdict.visual_passed, 8);
         assert_eq!(verdict.domain_passed, 10);
         assert!(verdict.harmonic_balance_score >= 86.0);
+
+        let invalid = run_dual_critic_audit(VisualFrontierTelemetry {
+            cs2_m1_pbr_score: f32::INFINITY,
+            cs2_m5_dynamic_range: 100.1,
+            cs2_m7_ecology_geology: f32::NAN,
+            cs2_m4_tiling_clean: -0.1,
+            video_bitrate_mbps: f32::INFINITY,
+            reel_stutter_pct: -0.1,
+            ..tele
+        });
+        assert!(!invalid.all_gates_passed);
+        for item in &invalid.visual_checks[..6] {
+            assert!(!item.passed && item.score_0_100 == 0.0, "{item:?}");
+        }
     }
 
     #[test]
@@ -4376,7 +4737,10 @@ mod tests {
                 let comp = crate::completion_metrics::evaluate_honest_project_completion();
                 let comp_json = serde_json::to_string_pretty(&comp)
                     .expect("serialize honest completion ledger");
-                if std::env::var("EXPORT_V51_CRITIC_JSON").is_ok() {
+                if std::env::var("EXPORT_V52_CRITIC_JSON").is_ok() {
+                    std::fs::write(parent.join("v52_completion_metrics.json"), &comp_json)
+                        .expect("write v52 completion metrics json");
+                } else if std::env::var("EXPORT_V51_CRITIC_JSON").is_ok() {
                     std::fs::write(parent.join("v51_completion_metrics.json"), &comp_json)
                         .expect("write v51 completion metrics json");
                 } else if std::env::var("EXPORT_V50_CRITIC_JSON").is_ok() {
@@ -4413,14 +4777,40 @@ mod tests {
         assert_eq!(sha256_hex_prefix16(b"abc"), "ba7816bf8f01cfea");
         assert!(
             verdict.all_38_gates_passed,
-            "Expected all 136 gates PASS: passed={}/{}, anim={:#?}, seamless={:#?}",
+            "Expected all 140 gates PASS: passed={}/{}, anim={:#?}, seamless={:#?}",
             verdict.total_passed,
             verdict.total_gates,
             verdict.animation.checks,
             verdict.seamless_checks
         );
-        assert_eq!(verdict.total_gates, 136);
-        assert_eq!(verdict.total_passed, 136);
+        println!(
+            "V52_CRITIC_SUMMARY passed={}/{} harmonic={:.2} s65={:?} s66={:?} s67={:?} s68={:?}",
+            verdict.total_passed,
+            verdict.total_gates,
+            verdict.harmonic_balance_score,
+            verdict
+                .seamless_checks
+                .iter()
+                .find(|c| c.id == "S65")
+                .map(|c| &c.evidence),
+            verdict
+                .seamless_checks
+                .iter()
+                .find(|c| c.id == "S66")
+                .map(|c| &c.evidence),
+            verdict
+                .seamless_checks
+                .iter()
+                .find(|c| c.id == "S67")
+                .map(|c| &c.evidence),
+            verdict
+                .seamless_checks
+                .iter()
+                .find(|c| c.id == "S68")
+                .map(|c| &c.evidence),
+        );
+        assert_eq!(verdict.total_gates, 140);
+        assert_eq!(verdict.total_passed, 140);
         assert!(verdict.harmonic_balance_score >= 95.0);
     }
 

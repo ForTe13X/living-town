@@ -29,6 +29,8 @@ pub(super) struct ChunkGeometry {
     pub(super) bridge_crossings: Vec<worldgen::regional::BridgeCrossing>,
     pub(super) arterial: Option<arterial::ArterialSurface>,
     pub(super) frontage_clear_pts: Vec<[f64; 2]>,
+    pub(super) q013_sku_batch: sku_atlas::SkuAtlasBatch,
+    pub(super) xpbd_cloth_patches: Vec<(cloth_sim::DynamicClothPatch, Transform, usize)>,
 }
 
 pub(in crate::assembly_view) fn pavement_fascia(
@@ -326,6 +328,13 @@ pub(crate) fn build_chunk_cpu(
             }
             if let Some(ref q011_view) = q011_batch_early
                 && super::non_grid::point_inside_q011_rural_footprint(stem_pt, q011_view)
+            {
+                continue;
+            }
+            if let WorldSource::Region(region) = world.worldgen()
+                && super::non_grid::point_inside_q022_crop_or_civic_sku_footprint(
+                    stem_pt, region, coord,
+                )
             {
                 continue;
             }
@@ -763,7 +772,14 @@ pub(crate) fn build_chunk_cpu(
                 });
             let suppress_q011_foliage = q011_batch_early
                 .as_ref()
-                .is_some_and(|v| super::non_grid::point_inside_q011_rural_footprint(point, v));
+                .is_some_and(|v| super::non_grid::point_inside_q011_rural_footprint(point, v))
+                || matches!(
+                    world.worldgen(),
+                    WorldSource::Region(region)
+                        if super::non_grid::point_inside_q022_crop_or_civic_sku_footprint(
+                            point, region, coord
+                        )
+                );
             if let Some(terrain) = road_soil {
                 geom.tile(world, point, Tile { terrain, ..tile }, land, None, kit);
             } else {
@@ -1049,7 +1065,9 @@ pub(crate) fn build_chunk_cpu(
         && region.features().non_grid_towns
     {
         draw_non_grid_town_overlay(&mut geom, region, coord, lod, &ng_kept_ids, kit);
-        super::non_grid::emit_non_grid_buildings(&mut geom, region, coord, lod, ng_pinned, kit);
+        super::non_grid::emit_non_grid_buildings(
+            &mut geom, world, region, coord, lod, ng_pinned, kit,
+        );
     }
     if let WorldSource::Region(region) = world.worldgen()
         && region.features().pcg_v2
@@ -1429,6 +1447,26 @@ pub(crate) fn commit_built_chunk(
     );
     built.geom.foundation.spawn(commands, meshes, assets, root);
     built.geom.decor.spawn(commands, meshes, assets, root);
+    if let Some(sku_mesh) = built.geom.q013_sku_batch.build_mesh() {
+        commands.spawn((
+            Mesh3d(meshes.add(sku_mesh)),
+            MeshMaterial3d(assets.sku_atlas_material.clone()),
+            ChildOf(root),
+        ));
+    }
+    for (patch, pose, mat_idx) in built.geom.xpbd_cloth_patches {
+        let mesh = patch.build_mesh();
+        let mat =
+            assets.xpbd_awning_materials[mat_idx % assets.xpbd_awning_materials.len()].clone();
+        commands.spawn((
+            Mesh3d(meshes.add(mesh)),
+            MeshMaterial3d(mat),
+            pose,
+            Visibility::Inherited,
+            patch,
+            ChildOf(root),
+        ));
+    }
     if built.geom.lamp_bulbs.has_geometry() {
         let bulb_mesh = match built.geom.lamp_bulbs.prebuilt {
             Some((mesh, _)) => mesh,
@@ -2140,9 +2178,13 @@ pub(super) fn non_grid_mask_bitset_padded(
         Vec::new()
     };
     let q011_view = f.pcg_v2.then(|| region.chunk_streaming_batch_view(coord));
-    let has_q011 = q011_view
-        .as_ref()
-        .is_some_and(|v| !v.rural_interiors.is_empty() || !v.rural_lanes.is_empty());
+    let has_q011 = q011_view.as_ref().is_some_and(|v| {
+        !v.rural_interiors.is_empty()
+            || !v.rural_lanes.is_empty()
+            || !v.rotated_interiors.is_empty()
+    }) || (f.pcg_v2
+        && (!region.outer_rural_crop_plots_in_chunk(coord).is_empty()
+            || !region.sku_atlas_batches_in_chunk(coord).is_empty()));
     let has_mega = f.megaprojects && !region.megaprojects_in_chunk(coord).is_empty();
     let has_nts = (f.nts_micro && !region.nts_micro_units().is_empty())
         || (f.urban_planning_v1 && !region.third_places().is_empty())
@@ -2164,9 +2206,12 @@ pub(super) fn non_grid_mask_bitset_padded(
                     extra_parcel_m,
                 ))
                 || (has_q011
-                    && q011_view
+                    && (q011_view
                         .as_ref()
-                        .is_some_and(|v| super::non_grid::point_inside_q011_rural_footprint(p, v)))
+                        .is_some_and(|v| super::non_grid::point_inside_q011_rural_footprint(p, v))
+                        || super::non_grid::point_inside_q022_crop_or_civic_sku_footprint(
+                            p, region, coord,
+                        )))
                 || ((has_mega || has_nts)
                     && point_inside_megaproject_or_nts_region(
                         region,

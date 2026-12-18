@@ -105,6 +105,7 @@ mod modular_venues;
 mod motel;
 mod neighborhood_hall;
 pub(crate) mod non_grid;
+pub use non_grid::{effective_crop_day_of_year, set_crop_day_of_year_override};
 mod nts_micro;
 mod occlusion;
 pub(crate) mod oilseed_press;
@@ -1135,6 +1136,8 @@ mod tests {
                     panes: Default::default(),
                     hotel_diffuser: Handle::default(),
                     lamp_bulb: Handle::default(),
+                    sku_atlas_material: Handle::default(),
+                    xpbd_awning_materials: Default::default(),
                     kit: Kit::default(),
                     material: Handle::default(),
                     live: None,

@@ -127,13 +127,22 @@ fn point_shard(p: Point) -> usize {
     (p.x.wrapping_mul(31) ^ p.y.wrapping_mul(17)) as usize & (HOUSE_PLAN_SHARDS - 1)
 }
 
-pub(super) struct HousePlans([Mutex<LruCache<Point, HousePlanEntry>>; HOUSE_PLAN_SHARDS]);
+// A region carries many caches and crosses several by-value boundaries
+// during generation and restore. Keep the mutexes and the LRU headers on
+// the heap too, so tuning the number of shards cannot grow caller stacks.
+type Shards<K, V> = Box<[Mutex<LruCache<K, V>>]>;
+
+fn shards<K: Eq + Hash + Clone, V>(count: usize, capacity: usize) -> Shards<K, V> {
+    (0..count)
+        .map(|_| Mutex::new(LruCache::new(capacity)))
+        .collect()
+}
+
+pub(super) struct HousePlans(Shards<Point, HousePlanEntry>);
 
 impl Default for HousePlans {
     fn default() -> Self {
-        Self(std::array::from_fn(|_| {
-            Mutex::new(LruCache::new(HOUSE_PLANS_PER_SHARD))
-        }))
+        Self(shards(HOUSE_PLAN_SHARDS, HOUSE_PLANS_PER_SHARD))
     }
 }
 
@@ -247,7 +256,7 @@ fn neighboring_upper_cells(
 type Key = (u32, Point);
 
 pub(super) struct BlockCache<T> {
-    shards: [Mutex<LruCache<Key, Option<T>>>; BLOCK_CACHE_SHARDS],
+    shards: Shards<Key, Option<T>>,
 }
 
 impl<T: Clone> BlockCache<T> {
@@ -283,7 +292,7 @@ impl<T: Clone> BlockCache<T> {
 impl<T> Default for BlockCache<T> {
     fn default() -> Self {
         Self {
-            shards: std::array::from_fn(|_| Mutex::new(LruCache::new(BLOCKS_PER_SHARD))),
+            shards: shards(BLOCK_CACHE_SHARDS, BLOCKS_PER_SHARD),
         }
     }
 }
@@ -291,6 +300,38 @@ impl<T> Default for BlockCache<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_a_region_does_not_move_or_resize_its_cache_shards() {
+        use std::mem::size_of;
+        assert_eq!(size_of::<HousePlans>(), size_of::<Box<[u8]>>());
+        assert_eq!(size_of::<BlockCache<u32>>(), size_of::<Box<[u8]>>());
+        let houses = HousePlans::default();
+        assert_eq!(houses.0.len(), HOUSE_PLAN_SHARDS);
+        assert_eq!(
+            houses.0.iter().map(|s| s.lock().cap).sum::<usize>(),
+            MAX_HOUSE_PLANS
+        );
+        let cache = BlockCache::<u32>::default();
+        assert_eq!(cache.shards.len(), BLOCK_CACHE_SHARDS);
+        assert_eq!(
+            cache.shards.iter().map(|s| s.lock().cap).sum::<usize>(),
+            MAX_CACHED_BLOCKS
+        );
+        let key = (12, Point::new(-37, 54));
+        let slot = std::ptr::from_ref(cache.shard(key));
+        assert_eq!(cache.fit(key, || Some(10)), Some(10));
+        let moved = Box::new(cache);
+        assert!(std::ptr::eq(slot, moved.shard(key)));
+        assert_eq!(moved.fit(key, || panic!("lost a resident block")), Some(10));
+        let empty = (13, key.1);
+        assert_eq!(moved.fit(empty, || None), None);
+        assert_eq!(moved.fit(empty, || panic!("lost an empty block")), None);
+        moved.clear();
+        assert!(std::ptr::eq(slot, moved.shard(key)));
+        assert_eq!(moved.fit(key, || Some(11)), Some(11));
+        assert_eq!(moved.fit(empty, || Some(13)), Some(13));
+    }
 
     #[test]
     fn lru_cache_evicts_least_recently_used_in_o1() {

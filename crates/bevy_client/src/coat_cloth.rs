@@ -5,6 +5,85 @@ use bevy::{image::ImageAddressMode, math::Affine2, prelude::*};
 
 const SIDE: usize = 64;
 
+// Each 6-bit dye code selects one of eight families and eight values.
+// Keep the repeat textures shared across all the dyes of a single weave.
+fn dye(code: u8, families: &[[f32; 3]; 8]) -> [f32; 3] {
+    let swatch = families[((code >> 3) & 7) as usize];
+    let light = 0.93 + 0.02 * f32::from(code & 7);
+    swatch.map(|c| c * light)
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(super) struct Outfit {
+    pub(super) cut: Cut,
+    pub(super) coat: [f32; 3],
+    pub(super) scarf: [f32; 3],
+    trousers: [f32; 3],
+}
+
+impl Outfit {
+    pub(super) fn resident(dna: &sandbox_world::resident_dna::ResidentDNA) -> Self {
+        let codes = dna.fabric_palettes;
+        Self {
+            cut: match dna.wardrobe_slots[5] & 7 {
+                1 | 4 | 6 => Cut::Wrap,
+                3 | 5 => Cut::Kerchief,
+                _ => Cut::Stand,
+            },
+            coat: dye(
+                codes[2],
+                &[
+                    [0.41, 0.218, 0.252],
+                    [0.235, 0.31, 0.39],
+                    [0.52, 0.30, 0.196],
+                    [0.22, 0.254, 0.273],
+                    [0.505, 0.388, 0.235],
+                    [0.176, 0.312, 0.303],
+                    [0.38, 0.428, 0.347],
+                    [0.351, 0.252, 0.208],
+                ],
+            ),
+            scarf: dye(
+                codes[5],
+                &[
+                    [0.14, 0.325, 0.38],
+                    [0.606, 0.331, 0.158],
+                    [0.527, 0.415, 0.324],
+                    [0.42, 0.232, 0.168],
+                    [0.259, 0.302, 0.41],
+                    [0.36, 0.403, 0.238],
+                    [0.548, 0.19, 0.146],
+                    [0.395, 0.222, 0.291],
+                ],
+            ),
+            trousers: dye(
+                codes[1],
+                &[
+                    [0.22, 0.196, 0.182],
+                    [0.179, 0.202, 0.236],
+                    [0.228, 0.224, 0.186],
+                    [0.205, 0.196, 0.219],
+                    [0.179, 0.183, 0.202],
+                    [0.208, 0.246, 0.259],
+                    [0.211, 0.234, 0.209],
+                    [0.273, 0.22, 0.19],
+                ],
+            ),
+        }
+    }
+}
+
+impl Default for Outfit {
+    fn default() -> Self {
+        Self {
+            cut: Cut::Stand,
+            coat: [0.23, 0.26, 0.325],
+            scarf: [0.195, 0.25, 0.29],
+            trousers: [0.205, 0.20, 0.215],
+        }
+    }
+}
+
 pub(super) struct Cloth {
     value: Handle<Image>,
     normal: Handle<Image>,
@@ -85,29 +164,17 @@ impl Cloth {
             rib_normal: images.add(map(true, true)),
         }
     }
-    pub(super) fn scarf(&self, mat: &mut StandardMaterial, live: Option<u64>) {
-        // Cooler or warmer accents break up the ochre bounce of the room.
-        let rgb = match live.map(|id| (id ^ (id >> 21)) % 4) {
-            Some(0) => [0.32, 0.365, 0.275],
-            Some(1) => [0.145, 0.34, 0.385],
-            Some(2) => [0.56, 0.315, 0.16],
-            Some(_) => [0.51, 0.168, 0.136],
-            None => [0.195, 0.25, 0.29],
-        };
-        mat.base_color = Color::srgb(rgb[0], rgb[1], rgb[2]);
+    pub(super) fn scarf(&self, mat: &mut StandardMaterial, wear: Outfit) {
+        let [r, g, b] = wear.scarf;
+        mat.base_color = Color::srgb(r, g, b);
         mat.base_color_texture = Some(self.rib.clone());
         mat.normal_map_texture = Some(self.rib_normal.clone());
         mat.reflectance = 0.25;
         mat.uv_transform = Affine2::IDENTITY;
     }
 
-    pub(super) fn apply(&self, mat: &mut StandardMaterial, live: Option<u64>, coat: bool) {
-        let dye = if coat {
-            live.map(super::wool).unwrap_or([0.23, 0.26, 0.325])
-        } else {
-            [0.205, 0.20, 0.215]
-        };
-        let [r, g, b] = dye;
+    pub(super) fn apply(&self, mat: &mut StandardMaterial, wear: Outfit, coat: bool) {
+        let [r, g, b] = if coat { wear.coat } else { wear.trousers };
         mat.base_color = Color::srgb(r, g, b);
         mat.base_color_texture = Some(self.value.clone());
         mat.normal_map_texture = Some(self.normal.clone());
@@ -133,14 +200,6 @@ pub(super) enum Cut {
 }
 
 impl Cut {
-    pub(super) fn for_wearer(resident: Option<u64>) -> Self {
-        match resident.map(|id| (id >> 17) % 3) {
-            Some(1) => Self::Wrap,
-            Some(2) => Self::Kerchief,
-            _ => Self::Stand,
-        }
-    }
-
     pub(super) fn drape(self, center_z: f32, angle: f32, tuck: f32, t: f32) -> (Vec3, f32) {
         let (s, c) = angle.sin_cos();
         let face = c.max(0.);

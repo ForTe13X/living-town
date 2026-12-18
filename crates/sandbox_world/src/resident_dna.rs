@@ -11,6 +11,7 @@
 use serde::{Deserialize, Serialize};
 use worldgen::furnishing::InteriorUse;
 
+pub use crate::ai::social_acting::evaluate_facs_micro_wrinkle_zones_4;
 use crate::biomech_v12::{FootwearSpecV12, pcg_hash_u32};
 use crate::inhabitants::Temperament;
 use crate::weather::PrecipitationState;

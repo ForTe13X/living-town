@@ -3426,7 +3426,10 @@ pub fn evaluate_dialogue_lipsync_facs_24(utterance: &str, elapsed_s: f32) -> [f3
     if !elapsed_s.is_finite() || elapsed_s < 0.0 {
         return [0.0; 24];
     }
-    let frames = parse_utterance_viseme_timeline(utterance);
+    sample_timeline(&parse_utterance_viseme_timeline(utterance), elapsed_s)
+}
+
+pub(crate) fn sample_timeline(frames: &[VisemeFrame], elapsed_s: f32) -> [f32; 24] {
     if frames.is_empty() {
         return [0.0; 24];
     }
@@ -3488,11 +3491,29 @@ pub fn evaluate_dialogue_lipsync_facs_24(utterance: &str, elapsed_s: f32) -> [f3
 /// Layer live phoneme lip-sync viseme channels onto an affective [`MicroActingDirective`] while
 /// preserving blinks (`0..2`), eye gaze (`16..20`), and baseline emotion channels.
 pub fn blend_lipsync_into_directive(
-    mut base: MicroActingDirective,
+    base: MicroActingDirective,
     utterance: &str,
     elapsed_s: f32,
 ) -> MicroActingDirective {
-    let lip = evaluate_dialogue_lipsync_facs_24(utterance, elapsed_s);
+    blend_viseme_timeline(base, &parse_utterance_viseme_timeline(utterance), elapsed_s)
+}
+
+/// Sample a prepared performance without parsing text or allocating per frame.
+/// Preserve the resident's underlying expression when the line has finished.
+pub fn blend_viseme_timeline(
+    mut base: MicroActingDirective,
+    frames: &[VisemeFrame],
+    elapsed_s: f32,
+) -> MicroActingDirective {
+    if !elapsed_s.is_finite()
+        || elapsed_s < 0.0
+        || frames
+            .last()
+            .is_none_or(|f| elapsed_s >= f.start_s + f.duration_s)
+    {
+        return base;
+    }
+    let lip = sample_timeline(frames, elapsed_s);
     // Phoneme mouth channels override static placeholder jaw/pucker while blending softly with smile.
     base.facs_24[4] = base.facs_24[4].max(lip[4]).clamp(0.0, 1.0);
     base.facs_24[5] = base.facs_24[5].max(lip[5]).clamp(0.0, 1.0);
@@ -3552,6 +3573,109 @@ pub fn compose_civic_crisis_or_freight_utterance(
         ));
     }
     None
+}
+
+/// Compose a strictly provenance-backed NPC campaign or town-council spoken line summarizing
+/// live [`crate::gameplay_loop::CoOpGuildLedger`] escrow, [`crate::gameplay_loop::MunicipalElectionCycle`]
+/// ballots, and active [`crate::gameplay_loop::MunicipalOrdinanceKind`] charters (`0` fabricated world facts).
+pub fn compose_coop_guild_or_election_utterance(
+    guild: Option<&crate::gameplay_loop::CoOpGuildLedger>,
+    election: Option<&crate::gameplay_loop::MunicipalElectionCycle>,
+    active_ordinance: Option<crate::gameplay_loop::MunicipalOrdinanceKind>,
+) -> Option<String> {
+    if let Some(cyc) = election {
+        if cyc.ballots_open && !cyc.tallied_and_settled {
+            let plank = cyc
+                .player_vote
+                .or_else(|| guild.map(|g| g.kind.sponsored_ordinance()))
+                .unwrap_or(crate::gameplay_loop::MunicipalOrdinanceKind::GranaryDividendCharter);
+            return Some(format!(
+                "Council ballot #{} is open this week; our neighbors are rallying behind {}.",
+                cyc.election_id,
+                plank.label()
+            ));
+        }
+        if let Some(winner) = cyc.winning_ordinance {
+            return Some(format!(
+                "Town households ratified {} across {} households with ${:.2} in charter dividends.",
+                winner.label(),
+                cyc.participating_households,
+                cyc.charter_dividend_disbursed_cents as f64 / 100.0
+            ));
+        }
+    }
+    if let Some(g) = guild {
+        return Some(format!(
+            "{} holds ${:.2} in conserved mutual escrow across {} member households.",
+            g.kind.label(),
+            g.escrow_balance_cents as f64 / 100.0,
+            g.member_households.len()
+        ));
+    }
+    active_ordinance.map(|ord| {
+        format!(
+            "Our municipal council is operating under the {} charter.",
+            ord.label()
+        )
+    })
+}
+
+/// Evaluate `4`-zone dynamic facial micro-wrinkle weights `[forehead_brow, glabellar_frown,
+/// crows_feet_squint, nasolabial_smile]` in `[0.0, 1.0]` from `24`-channel ARKit FACS weights
+/// ([`MicroActingDirective::facs_24`]) and resident chronological `age_years` (`v52` Priority `3a`).
+///
+/// Anatomical zone mapping:
+/// - `0` (`forehead_brow`): frontalis transverse furrows driven by `browInnerUp` (`4`) & `browOuterUp` (`5`)
+/// - `1` (`glabellar_frown`): corrugator/procerus vertical furrows driven by `browDownL/R` (`6..8`) & `noseSneer` (`15`)
+/// - `2` (`crows_feet_squint`): orbicularis oculi lateral folds driven by `eyeSquintL/R` (`2..4`) & `cheekSquintL/R` (`13..15`)
+/// - `3` (`nasolabial_smile`): nasolabial folds driven by `mouthSmileL/R` (`8..10`), `mouthDimpleL/R` (`22..24`), `noseSneer` (`15`), & `jawOpen` (`12`)
+pub fn evaluate_facs_micro_wrinkle_zones_4(facs_24: &[f32; 24], age_years: f32) -> [f32; 4] {
+    #[inline]
+    fn clean01(x: f32) -> f32 {
+        if x.is_finite() {
+            x.clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    }
+
+    let safe_age = if age_years.is_finite() {
+        age_years.clamp(8.0, 95.0)
+    } else {
+        30.0
+    };
+    // Static dermal resting furrow baseline rises smoothly after age 24 (`0.0` at <=24 -> `0.42` at 85)
+    // and dynamic wrinkle compression gain increases with collagen stiffening (`0.58` young -> `1.00` elder).
+    let age_u = ((safe_age - 24.0) / 61.0).clamp(0.0, 1.0);
+    let age_smooth = age_u * age_u * (3.0 - 2.0 * age_u);
+    let rest_base = 0.40 * age_smooth;
+    let dyn_gain = 0.60 + 0.40 * age_smooth;
+
+    let brow_up = 0.58 * clean01(facs_24[4]) + 0.42 * clean01(facs_24[5]);
+    let brow_down = 0.5 * (clean01(facs_24[6]) + clean01(facs_24[7]));
+    let nose_sneer = clean01(facs_24[15]);
+    let eye_squint = 0.5 * (clean01(facs_24[2]) + clean01(facs_24[3]));
+    let cheek_squint = 0.5 * (clean01(facs_24[13]) + clean01(facs_24[14]));
+    let smile = 0.5 * (clean01(facs_24[8]) + clean01(facs_24[9]));
+    let dimple = 0.5 * (clean01(facs_24[22]) + clean01(facs_24[23]));
+    let jaw_open = clean01(facs_24[12]);
+
+    let forehead_brow = (rest_base * 0.95 + dyn_gain * brow_up * 0.88).clamp(0.0, 1.0);
+    let glabellar_frown =
+        (rest_base * 0.85 + dyn_gain * (0.82 * brow_down + 0.24 * nose_sneer)).clamp(0.0, 1.0);
+    let crows_feet_squint = (rest_base * 1.05
+        + dyn_gain * (0.56 * eye_squint + 0.36 * cheek_squint + 0.16 * smile))
+        .clamp(0.0, 1.0);
+    let nasolabial_smile = (rest_base * 1.00
+        + dyn_gain * (0.64 * smile + 0.20 * dimple + 0.16 * nose_sneer + 0.10 * jaw_open))
+        .clamp(0.0, 1.0);
+
+    [
+        forehead_brow,
+        glabellar_frown,
+        crows_feet_squint,
+        nasolabial_smile,
+    ]
 }
 
 #[cfg(test)]
@@ -3826,5 +3950,94 @@ mod tests {
                 .iter()
                 .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
         );
+    }
+
+    #[test]
+    fn prepared_speech_preserves_expression_outside_the_utterance() {
+        let text = "Fresh warm bread is ready!";
+        let frames = parse_utterance_viseme_timeline(text);
+        let mut base = MicroActingDirective::default();
+        base.facs_24[8] = 0.38;
+        base.facs_24[12] = 0.21;
+        for t in [-1.0, f32::NAN, 100.0] {
+            assert_eq!(
+                blend_viseme_timeline(base, &frames, t).facs_24,
+                base.facs_24
+            );
+        }
+        assert_eq!(blend_viseme_timeline(base, &[], 0.0).facs_24, base.facs_24);
+        for f in &frames {
+            for u in [0.01, 0.5, 0.99] {
+                let t = f.start_s + f.duration_s * u;
+                assert_eq!(
+                    sample_timeline(&frames, t),
+                    evaluate_dialogue_lipsync_facs_24(text, t)
+                );
+                assert_eq!(
+                    blend_viseme_timeline(base, &frames, t).facs_24,
+                    blend_lipsync_into_directive(base, text, t).facs_24
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn v52_facs_micro_wrinkle_zones_4_and_coop_election_utterance_are_grounded_and_bounded() {
+        let neutral_young = evaluate_facs_micro_wrinkle_zones_4(&[0.0; 24], 22.0);
+        let neutral_elder = evaluate_facs_micro_wrinkle_zones_4(&[0.0; 24], 78.0);
+        assert_eq!(neutral_young, [0.0; 4]);
+        for ch in 0..4 {
+            assert!(neutral_elder[ch] > neutral_young[ch]);
+            assert!((0.0..=1.0).contains(&neutral_elder[ch]));
+        }
+
+        let mut smile_squint = [0.0_f32; 24];
+        smile_squint[2] = 0.85;
+        smile_squint[3] = 0.85;
+        smile_squint[8] = 0.90;
+        smile_squint[9] = 0.90;
+        smile_squint[13] = 0.70;
+        smile_squint[14] = 0.70;
+        let w_smile = evaluate_facs_micro_wrinkle_zones_4(&smile_squint, 46.0);
+        assert!(w_smile[2] > 0.45 && w_smile[3] > 0.45);
+        assert!(w_smile[2] > w_smile[0] && w_smile[3] > w_smile[1]);
+
+        let mut brow_frown = [0.0_f32; 24];
+        brow_frown[6] = 0.92;
+        brow_frown[7] = 0.92;
+        let w_frown = evaluate_facs_micro_wrinkle_zones_4(&brow_frown, 46.0);
+        assert!(w_frown[1] > 0.50 && w_frown[1] > w_frown[3]);
+
+        // NaN / Infinity safety check
+        let nan_safe = evaluate_facs_micro_wrinkle_zones_4(&[f32::NAN; 24], f32::INFINITY);
+        assert!(
+            nan_safe
+                .iter()
+                .all(|v| v.is_finite() && (0.0..=1.0).contains(v))
+        );
+
+        let mut world = crate::Sandbox::new(42);
+        world.populate_regional_living_world(24);
+        let _ = world.seed_coop_guilds();
+        let cyc = world.open_municipal_election_cycle();
+        let line_open = compose_coop_guild_or_election_utterance(
+            world
+                .gameplay_loop()
+                .coop_guilds
+                .get(&crate::gameplay_loop::CoOpGuildKind::FarmersGranaryCoOp),
+            Some(&cyc),
+            None,
+        )
+        .expect("campaign utterance");
+        assert!(line_open.contains("Granary Dividend Charter"));
+        let _ = world.tally_and_settle_municipal_election(cyc.election_id);
+        let settled = &world.gameplay_loop().election_cycles[0];
+        let line_settled = compose_coop_guild_or_election_utterance(
+            None,
+            Some(settled),
+            world.active_municipal_ordinance(),
+        )
+        .expect("ratified utterance");
+        assert!(line_settled.contains("ratified"));
     }
 }

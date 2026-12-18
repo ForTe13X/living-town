@@ -116,6 +116,7 @@ type CueScope = (
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn update_occlusion_cue(
     expedition: Option<Res<crate::Expedition>>,
+    hud_vis: Option<Res<crate::hud::HudVisibility>>,
     cutaway_epoch: Option<Res<CutawayEpoch>>,
     viewer: Query<&Transform, With<OcclusionViewer>>,
     camera: Query<(&Transform, Option<&GlobalTransform>, Ref<Transform>), With<Camera3d>>,
@@ -157,6 +158,7 @@ pub(crate) fn update_occlusion_cue(
     cache.last_key = Some(key);
 
     let hide_for_exterior = std::env::var_os("HIDE_ARCHVIZ_PLAYER").is_some()
+        || hud_vis.as_ref().is_some_and(|h| h.0 == Visibility::Hidden)
         || expedition.as_ref().is_some_and(|e| {
             e.is_archviz() || (e.force_exterior && e.world.active_building_plan().is_some())
         });

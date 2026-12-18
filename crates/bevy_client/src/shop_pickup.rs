@@ -208,7 +208,7 @@ impl Pickup {
         Some(())
     }
 
-    const RELEASE: f32 = 0.948;
+    const RELEASE: f32 = ShelfReach::RELEASE;
 
     // Bring the palm above the scored surface. A straight interpolation
     // of the arm from rest enters the tray from below before the grasp.
@@ -255,8 +255,9 @@ impl Pickup {
             // Fall from the released hand into the real opening, with the
             // paper held steady until the entire crust is below the rim.
             let seconds = (self.t - Self::RELEASE) * ShelfReach::PICKUP_DURATION;
-            let seat = 0.009 - 4.905 * seconds * seconds;
-            if seat < -0.184 {
+            let fall = 4.905 * seconds * seconds;
+            let seat = 0.009 - fall;
+            if fall > ShelfReach::DROP {
                 return None;
             }
             let center = paper?.transform_point(super::bag::MOUTH + Vec3::Y * seat);

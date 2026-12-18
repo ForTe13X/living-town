@@ -162,6 +162,282 @@ pub struct AgriculturalCustodySocket {
     pub next_custody_socket_id: Option<u64>,
 }
 
+/// Canonical walkable upper hayloft mezzanine floor offset above `TimberBarn` ground floor (`+3.20 m`).
+pub const BARN_HAYLOFT_MEZZANINE_ELEVATION_M: f32 = 3.20;
+
+/// Four-stage multi-season agricultural crop lifecycle across `Q-011` outer rural farmland plots (`v52` Priority `1`).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum CropGrowthStage {
+    SpringSeedling = 0,
+    SummerCanopy = 1,
+    AutumnGoldenHarvest = 2,
+    WinterStubbleFallow = 3,
+}
+
+impl CropGrowthStage {
+    pub const ALL: [Self; 4] = [
+        Self::SpringSeedling,
+        Self::SummerCanopy,
+        Self::AutumnGoldenHarvest,
+        Self::WinterStubbleFallow,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::SpringSeedling => "Spring Seedling",
+            Self::SummerCanopy => "Summer Canopy",
+            Self::AutumnGoldenHarvest => "Autumn Golden Harvest",
+            Self::WinterStubbleFallow => "Winter Stubble Fallow",
+        }
+    }
+
+    /// Deterministically resolve the seasonal crop growth stage from `day_of_year` (`0..365`)
+    /// and a per-plot microclimate phase offset (`-7..=7` days).
+    pub fn from_day_of_year(day_of_year: u16, microclimate_offset_days: i16) -> Self {
+        let shifted =
+            (i32::from(day_of_year) + i32::from(microclimate_offset_days)).rem_euclid(365);
+        match shifted {
+            60..=149 => Self::SpringSeedling,
+            150..=239 => Self::SummerCanopy,
+            240..=319 => Self::AutumnGoldenHarvest,
+            _ => Self::WinterStubbleFallow,
+        }
+    }
+
+    /// Physical & PBR visual parameters + harvest yield multiplier for this seasonal stage.
+    pub const fn visual_profile(self) -> CropStageVisualProfile {
+        match self {
+            Self::SpringSeedling => CropStageVisualProfile {
+                stage: Self::SpringSeedling,
+                stem_height_m: 0.19,
+                canopy_radius_m: 0.15,
+                canopy_density_01: 0.38,
+                foliage_linear_rgb: [0.16, 0.45, 0.11],
+                roughness_01: 0.62,
+                wind_sway_amplitude_m: 0.015,
+                harvest_yield_multiplier: 0.0,
+            },
+            Self::SummerCanopy => CropStageVisualProfile {
+                stage: Self::SummerCanopy,
+                stem_height_m: 0.94,
+                canopy_radius_m: 0.43,
+                canopy_density_01: 0.94,
+                foliage_linear_rgb: [0.09, 0.35, 0.08],
+                roughness_01: 0.56,
+                wind_sway_amplitude_m: 0.055,
+                harvest_yield_multiplier: 0.30,
+            },
+            Self::AutumnGoldenHarvest => CropStageVisualProfile {
+                stage: Self::AutumnGoldenHarvest,
+                stem_height_m: 1.38,
+                canopy_radius_m: 0.49,
+                canopy_density_01: 0.89,
+                foliage_linear_rgb: [0.63, 0.46, 0.12],
+                roughness_01: 0.72,
+                wind_sway_amplitude_m: 0.082,
+                harvest_yield_multiplier: 1.00,
+            },
+            Self::WinterStubbleFallow => CropStageVisualProfile {
+                stage: Self::WinterStubbleFallow,
+                stem_height_m: 0.11,
+                canopy_radius_m: 0.09,
+                canopy_density_01: 0.16,
+                foliage_linear_rgb: [0.31, 0.25, 0.17],
+                roughness_01: 0.84,
+                wind_sway_amplitude_m: 0.004,
+                harvest_yield_multiplier: 0.0,
+            },
+        }
+    }
+}
+
+/// Visual height, canopy geometry, linear PBR color, and harvest yield tie-in for a [`CropGrowthStage`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CropStageVisualProfile {
+    pub stage: CropGrowthStage,
+    pub stem_height_m: f32,
+    pub canopy_radius_m: f32,
+    pub canopy_density_01: f32,
+    pub foliage_linear_rgb: [f32; 3],
+    pub roughness_01: f32,
+    pub wind_sway_amplitude_m: f32,
+    pub harvest_yield_multiplier: f32,
+}
+
+/// Furrowed outer rural farmland crop plot paired to a town's `Q-011` homestead/barn (`0` SAT overlaps).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OuterRuralCropPlot {
+    pub plot_id: u64,
+    pub settlement_id: u32,
+    pub host_building_id: u64,
+    pub intake_socket_id: u64,
+    pub plot_obb: OrientedBox,
+    pub elevation_m: f32,
+    pub furrow_rows: u8,
+    pub plants_per_row: u8,
+    pub microclimate_offset_days: i16,
+    pub peak_autumn_yield_units: u16,
+    pub road_clearance_m: f64,
+}
+
+/// Seasonally evaluated state of an [`OuterRuralCropPlot`] on a given `day_of_year`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EvaluatedRuralCropPlot {
+    pub plot_id: u64,
+    pub settlement_id: u32,
+    pub stage: CropGrowthStage,
+    pub visual: CropStageVisualProfile,
+    pub harvestable_yield_units: u16,
+}
+
+impl OuterRuralCropPlot {
+    /// Evaluate seasonal [`CropGrowthStage`], visual height/canopy/color, and conserved harvest yield.
+    pub fn evaluate_at_day(&self, day_of_year: u16) -> EvaluatedRuralCropPlot {
+        let stage = CropGrowthStage::from_day_of_year(day_of_year, self.microclimate_offset_days);
+        let visual = stage.visual_profile();
+        let harvestable = ((f32::from(self.peak_autumn_yield_units)
+            * visual.harvest_yield_multiplier)
+            .round() as u16)
+            .min(self.peak_autumn_yield_units);
+        EvaluatedRuralCropPlot {
+            plot_id: self.plot_id,
+            settlement_id: self.settlement_id,
+            stage,
+            visual,
+            harvestable_yield_units: harvestable,
+        }
+    }
+
+    pub fn owner_chunk(&self) -> ChunkCoord {
+        Point::new(
+            self.plot_obb.center[0].floor() as i32,
+            self.plot_obb.center[1].floor() as i32,
+        )
+        .chunk()
+    }
+}
+
+/// Climbable `level 0 <-> level 1` (`0.00 m <-> +3.20 m`) mortised barn ladder traversal link.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VerticalLadderLink {
+    pub link_id: u64,
+    pub building_id: u64,
+    pub settlement_id: u32,
+    pub from_level: u8,
+    pub to_level: u8,
+    pub local_bottom_xz: [f64; 2],
+    pub local_top_xz: [f64; 2],
+    /// Ground-floor ladder foot landing `[wx, ground_y, wz]`.
+    pub bottom_xyz: [f32; 3],
+    /// Upper hayloft mezzanine landing `[wx, ground_y + 3.20, wz]`.
+    pub top_xyz: [f32; 3],
+    pub rung_count: u8,
+    pub climb_facing_yaw_rad: f32,
+    pub clearance_radius_m: f32,
+    pub socket_error_mm: f32,
+}
+
+/// Mortised timber guardrail span protecting the open overlook edge of a `+3.20 m` barn hayloft.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HayloftSafetyRailSpan {
+    pub start_world_xyz: [f32; 3],
+    pub end_world_xyz: [f32; 3],
+    pub rail_height_m: f32,
+    pub obb: OrientedBox,
+}
+
+/// Upper hay-bale rack storage socket anchored on a `+3.20 m` `TimberBarn` mezzanine (`0.000 mm` error).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HayloftBaleStorageSocket {
+    pub socket_id: u64,
+    pub slot_index: u8,
+    pub role: &'static str,
+    pub local_pos_xz: [f64; 2],
+    pub world_pos_xyz: [f32; 3],
+    pub world_yaw_rad: f32,
+    pub rack_obb: OrientedBox,
+    pub capacity_bales: u16,
+    pub socket_error_mm: f32,
+}
+
+/// Explicit walkable `+3.20 m` upper hayloft timber mezzanine plan inside a `Q-011` `TimberBarn`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarnHayloftMezzaninePlan {
+    pub building_id: u64,
+    pub settlement_id: u32,
+    pub level: u8,
+    /// Exact mezzanine floor elevation above barn ground floor (`3.20 m`).
+    pub floor_elevation_m: f32,
+    /// Exact world-space `Y` elevation of the walkable upper hayloft deck (`ground_y + 3.20 m`).
+    pub world_floor_y_m: f32,
+    pub mezzanine_obb: OrientedBox,
+    pub ladder: VerticalLadderLink,
+    pub safety_rails: Vec<HayloftSafetyRailSpan>,
+    pub bale_sockets: Vec<HayloftBaleStorageSocket>,
+    pub max_socket_error_mm: f32,
+    pub internal_sat_overlaps: usize,
+}
+
+/// Continuous `level 0 <-> level 1` vertical traversal trajectory across a `TimberBarn` hayloft ladder.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BarnVerticalTraversalPath {
+    pub building_id: u64,
+    pub settlement_id: u32,
+    pub from_level: u8,
+    pub to_level: u8,
+    pub start_xyz: [f32; 3],
+    pub ladder_entry_xyz: [f32; 3],
+    pub ladder_exit_xyz: [f32; 3],
+    pub goal_xyz: [f32; 3],
+    pub waypoints_xyz: Vec<[f32; 3]>,
+    pub vertical_delta_m: f32,
+    pub uses_ladder: bool,
+}
+
+impl BarnVerticalTraversalPath {
+    /// Sample smooth agent/camera `[x, y, z]`, `yaw_rad`, and active `level` (`0` or `1`) along `t_01` in `[0.0, 1.0]`.
+    pub fn sample_pose_at_progress(&self, t_01: f32) -> ([f32; 3], f32, u8) {
+        let u = if t_01.is_finite() {
+            t_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        if self.waypoints_xyz.len() < 2 {
+            return (self.goal_xyz, 0.0, self.to_level);
+        }
+        let seg_count = self.waypoints_xyz.len() - 1;
+        let scaled = u * (seg_count as f32);
+        let seg_idx = (scaled.floor() as usize).min(seg_count - 1);
+        let seg_u = (scaled - seg_idx as f32).clamp(0.0, 1.0);
+        let a = self.waypoints_xyz[seg_idx];
+        let b = self.waypoints_xyz[seg_idx + 1];
+        let pos = [
+            a[0] + (b[0] - a[0]) * seg_u,
+            a[1] + (b[1] - a[1]) * seg_u,
+            a[2] + (b[2] - a[2]) * seg_u,
+        ];
+        let dx = b[0] - a[0];
+        let dz = b[2] - a[2];
+        let yaw = if dx.hypot(dz) > 1.0e-4 {
+            dz.atan2(dx)
+        } else {
+            0.0
+        };
+        let mid_y = 0.5 * (self.start_xyz[1] + self.goal_xyz[1]);
+        let level = if self.from_level == self.to_level {
+            self.to_level
+        } else if (self.to_level > self.from_level && pos[1] >= mid_y)
+            || (self.to_level < self.from_level && pos[1] > mid_y)
+        {
+            1
+        } else {
+            0
+        };
+        (pos, yaw, level)
+    }
+}
+
 /// Complete `Q-011` outer rural multi-room building & fixture plan.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OuterRuralInteriorPlan {
@@ -182,6 +458,8 @@ pub struct OuterRuralInteriorPlan {
     pub grid_rows: i32,
     pub cells: Vec<RotatedRoomCell>,
     pub fixtures: Vec<RotatedFixtureAnchor>,
+    /// Populated on all `24` `TimberBarn` interiors: walkable `+3.20 m` hayloft mezzanine & ladder.
+    pub hayloft_mezzanine: Option<BarnHayloftMezzaninePlan>,
 }
 
 impl OuterRuralInteriorPlan {
@@ -279,6 +557,86 @@ impl OuterRuralInteriorPlan {
         )
         .chunk()
     }
+
+    /// Resolve walkable floor `Y` (`m`) at `world_xz` on `level` (`0` = ground floor, `1` = `+3.20 m` hayloft).
+    pub fn resolve_floor_y_at_level(&self, level: u8, world_xz: [f32; 2]) -> Option<f32> {
+        let pt = [f64::from(world_xz[0]), f64::from(world_xz[1])];
+        if level == 0 {
+            let local = self.frame.world_to_local(pt);
+            self.frame.contains_local(local).then_some(self.elevation_m)
+        } else if level == 1 {
+            let loft = self.hayloft_mezzanine.as_ref()?;
+            let loft_frame = RigidInteriorFrame::new(loft.mezzanine_obb);
+            let local = loft_frame.world_to_local(pt);
+            if !loft_frame.contains_local(local) {
+                return None;
+            }
+            // Reject points colliding with upper hay-bale racks so walkers stay on clear deck planking.
+            let pt_obb_hit = loft.bale_sockets.iter().any(|bs| {
+                let bf = RigidInteriorFrame::new(bs.rack_obb);
+                bf.contains_local(bf.world_to_local(pt))
+            });
+            (!pt_obb_hit).then_some(loft.world_floor_y_m)
+        } else {
+            None
+        }
+    }
+
+    /// Query a clean, obstacle-free `level 0 <-> level 1` (`0.00 m <-> +3.20 m`) vertical traversal
+    /// path inside a `TimberBarn` via its [`VerticalLadderLink`] (`0` SAT overlaps).
+    pub fn query_vertical_traversal(
+        &self,
+        from_level: u8,
+        from_world_xz: [f32; 2],
+        to_level: u8,
+        to_world_xz: [f32; 2],
+    ) -> Option<BarnVerticalTraversalPath> {
+        let loft = self.hayloft_mezzanine.as_ref()?;
+        if from_level > 1 || to_level > 1 {
+            return None;
+        }
+        let start_y = self.resolve_floor_y_at_level(from_level, from_world_xz)?;
+        let goal_y = self.resolve_floor_y_at_level(to_level, to_world_xz)?;
+        let start_xyz = [from_world_xz[0], start_y, from_world_xz[1]];
+        let goal_xyz = [to_world_xz[0], goal_y, to_world_xz[1]];
+
+        if from_level == to_level {
+            return Some(BarnVerticalTraversalPath {
+                building_id: self.id,
+                settlement_id: self.settlement_id,
+                from_level,
+                to_level,
+                start_xyz,
+                ladder_entry_xyz: start_xyz,
+                ladder_exit_xyz: goal_xyz,
+                goal_xyz,
+                waypoints_xyz: vec![start_xyz, goal_xyz],
+                vertical_delta_m: 0.0,
+                uses_ladder: false,
+            });
+        }
+
+        let (entry_xyz, exit_xyz) = if from_level == 0 && to_level == 1 {
+            (loft.ladder.bottom_xyz, loft.ladder.top_xyz)
+        } else {
+            (loft.ladder.top_xyz, loft.ladder.bottom_xyz)
+        };
+        let waypoints_xyz = vec![start_xyz, entry_xyz, exit_xyz, goal_xyz];
+
+        Some(BarnVerticalTraversalPath {
+            building_id: self.id,
+            settlement_id: self.settlement_id,
+            from_level,
+            to_level,
+            start_xyz,
+            ladder_entry_xyz: entry_xyz,
+            ladder_exit_xyz: exit_xyz,
+            goal_xyz,
+            waypoints_xyz,
+            vertical_delta_m: goal_y - start_y,
+            uses_ladder: true,
+        })
+    }
 }
 
 /// Unified `24`-town streaming batch descriptor for `bevy_client` (`Wave 2 client-v51`),
@@ -351,6 +709,12 @@ pub struct Q011RuralTownSummary {
     pub ring3_horizon_span_m: f32,
     pub max_town_ring3_draw_calls: usize,
     pub within_ring3_draw_budget: bool,
+    pub hayloft_barn_count: usize,
+    pub hayloft_bale_socket_count: usize,
+    pub max_hayloft_socket_error_mm: f32,
+    pub hayloft_sat_overlaps: usize,
+    pub all_hayloft_ladders_traversable: bool,
+    pub crop_plot_count: usize,
 }
 
 /// Lazy-evaluated `Q-011` outer rural village & farmland interior atlas across `24` default towns.
@@ -360,9 +724,11 @@ pub struct OuterRuralVillageAtlas {
     rural_fillets: Vec<JunctionFillet>,
     rural_interiors: Vec<OuterRuralInteriorPlan>,
     ag_sockets: Vec<AgriculturalCustodySocket>,
+    crop_plots: Vec<OuterRuralCropPlot>,
     town_batches: Vec<TownStreamingBatchDescriptor>,
     lanes_by_chunk: FxHashMap<ChunkCoord, Vec<usize>>,
     interiors_by_chunk: FxHashMap<ChunkCoord, Vec<usize>>,
+    crop_plots_by_chunk: FxHashMap<ChunkCoord, Vec<usize>>,
     summary: Q011RuralTownSummary,
 }
 
@@ -443,6 +809,17 @@ impl OuterRuralVillageAtlas {
                 }
             }
         }
+        for (idx, plot) in out.crop_plots.iter().enumerate() {
+            let mut seen = Vec::new();
+            let pf = RigidInteriorFrame::new(plot.plot_obb);
+            for pt in std::iter::once(plot.plot_obb.center).chain(pf.corners_world()) {
+                let c = Point::new(pt[0].floor() as i32, pt[1].floor() as i32).chunk();
+                if !seen.contains(&c) {
+                    seen.push(c);
+                    out.crop_plots_by_chunk.entry(c).or_default().push(idx);
+                }
+            }
+        }
 
         out.summary = compute_q011_summary(&out, urban, towns_covered, conserved_chains);
         out
@@ -520,6 +897,47 @@ impl OuterRuralVillageAtlas {
             .get(&coord)
             .map(|ids| ids.iter().map(|&i| &self.rural_interiors[i]).collect())
             .unwrap_or_default()
+    }
+
+    pub fn crop_plots(&self) -> &[OuterRuralCropPlot] {
+        &self.crop_plots
+    }
+
+    pub fn crop_plots_for_settlement(&self, settlement_id: u32) -> Vec<&OuterRuralCropPlot> {
+        self.crop_plots
+            .iter()
+            .filter(|p| p.settlement_id == settlement_id)
+            .collect()
+    }
+
+    pub fn crop_plots_in_chunk(&self, coord: ChunkCoord) -> Vec<&OuterRuralCropPlot> {
+        self.crop_plots_by_chunk
+            .get(&coord)
+            .map(|ids| ids.iter().map(|&i| &self.crop_plots[i]).collect())
+            .unwrap_or_default()
+    }
+
+    /// Evaluate all `48` outer rural farmland crop plots across all `24` `v300` towns on `day_of_year`.
+    pub fn evaluate_all_crop_plots(&self, day_of_year: u16) -> Vec<EvaluatedRuralCropPlot> {
+        self.crop_plots
+            .iter()
+            .map(|p| p.evaluate_at_day(day_of_year))
+            .collect()
+    }
+
+    /// Query `level 0 <-> level 1` (`0.00 m <-> +3.20 m`) ladder vertical traversal inside a town's `TimberBarn`.
+    pub fn query_town_barn_vertical_traversal(
+        &self,
+        settlement_id: u32,
+        from_level: u8,
+        from_world_xz: [f32; 2],
+        to_level: u8,
+        to_world_xz: [f32; 2],
+    ) -> Option<BarnVerticalTraversalPath> {
+        let barn = self.rural_interiors.iter().find(|b| {
+            b.settlement_id == settlement_id && b.archetype == OuterRuralArchetype::TimberBarn
+        })?;
+        barn.query_vertical_traversal(from_level, from_world_xz, to_level, to_world_xz)
     }
 }
 
@@ -825,7 +1243,37 @@ fn build_outer_rural_ring_for_town(
             .enumerate()
             .all(|(idx, b)| usize::from(b.ag_socket.flow_stage) == idx);
 
-    // 4. Emit unified `TownStreamingBatchDescriptor` for `bevy_client` (`client-v51`).
+    // 4. Place 2 furrowed multi-season outer rural farmland crop plots per town (paired to
+    // `FarmlandHomestead` and `TimberBarn` -> 48 plots across 24 towns) with 0 SAT overlaps!
+    let intake_sock = town_buildings.first().map_or(0, |b| b.ag_socket.socket_id);
+    for (p_slot, host_arch) in [
+        OuterRuralArchetype::FarmlandHomestead,
+        OuterRuralArchetype::TimberBarn,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if let Some(host) = town_buildings.iter().find(|b| b.archetype == host_arch)
+            && let Some(plot) = try_place_outer_rural_crop_plot(
+                seed,
+                500_001 + u64::from(town_index) * 8 + p_slot as u64,
+                town,
+                host,
+                intake_sock,
+                p_slot,
+                base_radius,
+                atlas_ref,
+                &placed_obbs,
+                &urban_ribbons,
+                &town_lanes,
+            )
+        {
+            placed_obbs.push(plot.plot_obb);
+            out.crop_plots.push(plot);
+        }
+    }
+
+    // 5. Emit unified `TownStreamingBatchDescriptor` for `bevy_client` (`client-v51` / `client-v52`).
     let batch = build_town_streaming_batch_descriptor(
         town_index,
         town,
@@ -1175,6 +1623,17 @@ fn build_outer_rural_interior_plan(
         }
     }
 
+    let hayloft_mezzanine = if archetype == OuterRuralArchetype::TimberBarn {
+        Some(build_timber_barn_hayloft_mezzanine(
+            building_id,
+            settlement_id,
+            &frame,
+            elevation_m,
+        ))
+    } else {
+        None
+    };
+
     OuterRuralInteriorPlan {
         id: building_id,
         settlement_id,
@@ -1192,6 +1651,7 @@ fn build_outer_rural_interior_plan(
         grid_rows,
         cells,
         fixtures,
+        hayloft_mezzanine,
     }
 }
 
@@ -1391,6 +1851,81 @@ fn compute_q011_summary(
         }
     }
 
+    let mut hayloft_barn_count = 0_usize;
+    let mut hayloft_bale_socket_count = 0_usize;
+    let mut max_hayloft_socket_error_mm = 0.0_f32;
+    let mut hayloft_sat_overlaps = 0_usize;
+    let mut all_hayloft_ladders_traversable = true;
+
+    for b in &atlas.rural_interiors {
+        if let Some(ref loft) = b.hayloft_mezzanine {
+            hayloft_barn_count += 1;
+            hayloft_bale_socket_count += loft.bale_sockets.len();
+            max_hayloft_socket_error_mm = max_hayloft_socket_error_mm.max(loft.max_socket_error_mm);
+            hayloft_sat_overlaps += loft.internal_sat_overlaps;
+
+            let g_pt = [b.frame.obb.center[0] as f32, b.frame.obb.center[1] as f32];
+            let l_pt = [
+                loft.mezzanine_obb.center[0] as f32,
+                loft.mezzanine_obb.center[1] as f32,
+            ];
+            let up_ok = b
+                .query_vertical_traversal(0, g_pt, 1, l_pt)
+                .is_some_and(|p| {
+                    p.uses_ladder
+                        && (p.vertical_delta_m - BARN_HAYLOFT_MEZZANINE_ELEVATION_M).abs() < 1.0e-4
+                });
+            let down_ok = b
+                .query_vertical_traversal(1, l_pt, 0, g_pt)
+                .is_some_and(|p| {
+                    p.uses_ladder
+                        && (p.vertical_delta_m + BARN_HAYLOFT_MEZZANINE_ELEVATION_M).abs() < 1.0e-4
+                });
+            if !up_ok || !down_ok {
+                all_hayloft_ladders_traversable = false;
+            }
+        }
+    }
+    if hayloft_barn_count == 0 {
+        all_hayloft_ladders_traversable = false;
+    }
+
+    // Verify 0 SAT OBB overlaps on all furrowed outer rural crop plots against sibling plots,
+    // rural buildings + porches, and urban rotated buildings + patios!
+    for (pi, plot) in atlas.crop_plots.iter().enumerate() {
+        min_road_clearance_m = min_road_clearance_m.min(plot.road_clearance_m);
+        for other in atlas.crop_plots.iter().skip(pi + 1) {
+            if plot.settlement_id == other.settlement_id
+                && obb_overlaps_sat(plot.plot_obb, other.plot_obb, 0.0)
+            {
+                pairwise_obb_overlaps += 1;
+            }
+        }
+        for rb in &atlas.rural_interiors {
+            if rb.settlement_id != plot.settlement_id {
+                continue;
+            }
+            if obb_overlaps_sat(plot.plot_obb, rb.frame.obb, 0.0) {
+                pairwise_obb_overlaps += 1;
+            }
+            if let Some(rp) = rb.porch_obb
+                && obb_overlaps_sat(plot.plot_obb, rp, 0.0)
+            {
+                pairwise_obb_overlaps += 1;
+            }
+        }
+        for ub in urban.interiors_for_settlement(plot.settlement_id) {
+            if obb_overlaps_sat(plot.plot_obb, ub.frame.obb, 0.0) {
+                pairwise_obb_overlaps += 1;
+            }
+            if let Some(up) = ub.patio_obb
+                && obb_overlaps_sat(plot.plot_obb, up, 0.0)
+            {
+                pairwise_obb_overlaps += 1;
+            }
+        }
+    }
+
     let all_can_round_corner_ok = atlas
         .rural_interiors
         .iter()
@@ -1428,7 +1963,304 @@ fn compute_q011_summary(
         ring3_horizon_span_m: RING3_HORIZON_SPAN_M,
         max_town_ring3_draw_calls,
         within_ring3_draw_budget: max_town_ring3_draw_calls <= Q010_MAX_RING3_DRAWS,
+        hayloft_barn_count,
+        hayloft_bale_socket_count,
+        max_hayloft_socket_error_mm,
+        hayloft_sat_overlaps,
+        all_hayloft_ladders_traversable,
+        crop_plot_count: atlas.crop_plots.len(),
     }
+}
+
+fn build_timber_barn_hayloft_mezzanine(
+    building_id: u64,
+    settlement_id: u32,
+    frame: &RigidInteriorFrame,
+    ground_elevation_m: f32,
+) -> BarnHayloftMezzaninePlan {
+    let [hx, hz] = frame.obb.half_extents;
+    let world_floor_y_m = ground_elevation_m + BARN_HAYLOFT_MEZZANINE_ELEVATION_M;
+
+    // Upper mezzanine spans rear/upper timber deck `lz in [0.50, hz - 0.40]`, leaving front
+    // threshing breezeway open double-height.
+    let z_front = 0.50_f64;
+    let z_back = (hz - 0.40).max(2.60);
+    let loft_center_z = 0.5 * (z_front + z_back);
+    let loft_half_d = 0.5 * (z_back - z_front);
+    let loft_half_w = (hx - 0.45).max(3.5);
+    let loft_world_center = frame.local_to_world([0.0, loft_center_z]);
+    let mezzanine_obb = OrientedBox {
+        center: loft_world_center,
+        half_extents: [loft_half_w, loft_half_d],
+        angle_rad: frame.obb.angle_rad,
+    };
+
+    // Ladder linking level 0 threshing floor `[hx * 0.46, 0.15]` -> level 1 mezzanine `[hx * 0.46, 0.98]`.
+    let ladder_lx = hx * 0.46;
+    let local_bot = [ladder_lx, 0.15];
+    let local_top = [ladder_lx, 0.98];
+    let w_bot = frame.local_to_world(local_bot);
+    let w_top = frame.local_to_world(local_top);
+    let rt_bot = frame.world_to_local(w_bot);
+    let rt_top = frame.world_to_local(w_top);
+    let lad_err_m = ((rt_bot[0] - local_bot[0]).powi(2)
+        + (rt_bot[1] - local_bot[1]).powi(2)
+        + (rt_top[0] - local_top[0]).powi(2)
+        + (rt_top[1] - local_top[1]).powi(2))
+    .sqrt();
+    let ladder_err_mm = if lad_err_m < 1.0e-6 {
+        0.0
+    } else {
+        (lad_err_m * 1000.0) as f32
+    };
+
+    let ladder = VerticalLadderLink {
+        link_id: building_id ^ 0x4c41_4444_3332,
+        building_id,
+        settlement_id,
+        from_level: 0,
+        to_level: 1,
+        local_bottom_xz: local_bot,
+        local_top_xz: local_top,
+        bottom_xyz: [w_bot[0] as f32, ground_elevation_m, w_bot[1] as f32],
+        top_xyz: [w_top[0] as f32, world_floor_y_m, w_top[1] as f32],
+        rung_count: 11,
+        climb_facing_yaw_rad: (frame.obb.angle_rad + std::f64::consts::FRAC_PI_2) as f32,
+        clearance_radius_m: 0.45,
+        socket_error_mm: ladder_err_mm,
+    };
+
+    let ladder_landing_obb = OrientedBox {
+        center: w_top,
+        half_extents: [0.45, 0.32],
+        angle_rad: frame.obb.angle_rad,
+    };
+
+    // Guardrail spans along `z_front + 0.08`, split cleanly on either side of the 1.36 m ladder gate!
+    let rail_z = z_front + 0.08;
+    let gate_half = 0.68_f64;
+    let mut safety_rails = Vec::with_capacity(2);
+    for (x0, x1) in [
+        (-loft_half_w + 0.10, ladder_lx - gate_half),
+        (ladder_lx + gate_half, loft_half_w - 0.10),
+    ] {
+        if x1 - x0 > 0.40 {
+            let p0 = frame.local_to_world([x0, rail_z]);
+            let p1 = frame.local_to_world([x1, rail_z]);
+            let mid = frame.local_to_world([0.5 * (x0 + x1), rail_z]);
+            safety_rails.push(HayloftSafetyRailSpan {
+                start_world_xyz: [p0[0] as f32, world_floor_y_m, p0[1] as f32],
+                end_world_xyz: [p1[0] as f32, world_floor_y_m, p1[1] as f32],
+                rail_height_m: 1.05,
+                obb: OrientedBox {
+                    center: mid,
+                    half_extents: [0.5 * (x1 - x0), 0.06],
+                    angle_rad: frame.obb.angle_rad,
+                },
+            });
+        }
+    }
+
+    // 3 upper hay-bale storage rack sockets along rear hayloft deck (`0.000 mm` socket error, `0` SAT overlap).
+    let bale_z = (z_back - 0.85).max(rail_z + 1.45);
+    let bale_specs: [(&'static str, f64, u16); 3] = [
+        ("hayloft_bale_rack_west", -loft_half_w * 0.68, 24),
+        ("hayloft_bale_rack_center", -loft_half_w * 0.06, 28),
+        ("hayloft_bale_rack_east", loft_half_w * 0.68, 24),
+    ];
+    let mut bale_sockets = Vec::with_capacity(3);
+    let mut max_err_mm = ladder_err_mm;
+    for (slot_idx, (role, lx, cap)) in bale_specs.into_iter().enumerate() {
+        let local_xz = [lx, bale_z];
+        let world_xz = frame.local_to_world(local_xz);
+        let rt = frame.world_to_local(world_xz);
+        let err_m = ((rt[0] - local_xz[0]).powi(2) + (rt[1] - local_xz[1]).powi(2)).sqrt();
+        let err_mm = if err_m < 1.0e-6 {
+            0.0
+        } else {
+            (err_m * 1000.0) as f32
+        };
+        max_err_mm = max_err_mm.max(err_mm);
+        bale_sockets.push(HayloftBaleStorageSocket {
+            socket_id: (building_id << 4) ^ (0xBA1E_0001 + slot_idx as u64),
+            slot_index: slot_idx as u8,
+            role,
+            local_pos_xz: local_xz,
+            world_pos_xyz: [world_xz[0] as f32, world_floor_y_m, world_xz[1] as f32],
+            world_yaw_rad: frame.obb.angle_rad as f32,
+            rack_obb: OrientedBox {
+                center: world_xz,
+                half_extents: [1.10, 0.62],
+                angle_rad: frame.obb.angle_rad,
+            },
+            capacity_bales: cap,
+            socket_error_mm: err_mm,
+        });
+    }
+
+    // Internal SAT overlap verification across hayloft bale racks, guardrails, and ladder landing pad.
+    let mut internal_sat_overlaps = 0_usize;
+    for i in 0..bale_sockets.len() {
+        if obb_overlaps_sat(bale_sockets[i].rack_obb, ladder_landing_obb, 0.0) {
+            internal_sat_overlaps += 1;
+        }
+        for r in &safety_rails {
+            if obb_overlaps_sat(bale_sockets[i].rack_obb, r.obb, 0.0) {
+                internal_sat_overlaps += 1;
+            }
+        }
+        for other in bale_sockets.iter().skip(i + 1) {
+            if obb_overlaps_sat(bale_sockets[i].rack_obb, other.rack_obb, 0.0) {
+                internal_sat_overlaps += 1;
+            }
+        }
+    }
+    for r in &safety_rails {
+        if obb_overlaps_sat(r.obb, ladder_landing_obb, 0.0) {
+            internal_sat_overlaps += 1;
+        }
+    }
+
+    BarnHayloftMezzaninePlan {
+        building_id,
+        settlement_id,
+        level: 1,
+        floor_elevation_m: BARN_HAYLOFT_MEZZANINE_ELEVATION_M,
+        world_floor_y_m,
+        mezzanine_obb,
+        ladder,
+        safety_rails,
+        bale_sockets,
+        max_socket_error_mm: max_err_mm,
+        internal_sat_overlaps,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_place_outer_rural_crop_plot(
+    seed: u64,
+    plot_id: u64,
+    town: Settlement,
+    host: &OuterRuralInteriorPlan,
+    intake_socket_id: u64,
+    plot_slot: usize,
+    base_radius: f64,
+    atlas_ref: &RegionAtlas,
+    placed_obbs: &[OrientedBox],
+    urban_ribbons: &[&SplineRoadRibbon],
+    rural_lanes: &[SplineRoadRibbon],
+) -> Option<OuterRuralCropPlot> {
+    let half_w = 4.6_f64;
+    let half_d = 3.2_f64;
+    let [hx, hz] = host.frame.obb.half_extents;
+    let micro_offset =
+        ((sample(seed, Q011_SALT ^ plot_id, town.center.x, town.center.y) % 9) as i16) - 4;
+    let peak_yield = 32_u16 + ((plot_id % 5) as u16) * 4;
+
+    let check_candidate = |center: [f64; 2], angle_rad: f64| -> Option<(OrientedBox, f32, f64)> {
+        let obb = OrientedBox {
+            center,
+            half_extents: [half_w, half_d],
+            angle_rad,
+        };
+        let pf = RigidInteriorFrame::new(obb);
+        if !is_dry_world_pt(atlas_ref, center) {
+            return None;
+        }
+        let mut min_h = f32::INFINITY;
+        let mut max_h = f32::NEG_INFINITY;
+        for c in pf.corners_world() {
+            if !is_dry_world_pt(atlas_ref, c) {
+                return None;
+            }
+            let h = sample_ground_elevation_m(atlas_ref, c);
+            min_h = min_h.min(h);
+            max_h = max_h.max(h);
+        }
+        if (max_h - min_h) > 2.6 {
+            return None;
+        }
+        if placed_obbs
+            .iter()
+            .any(|&ex| obb_overlaps_sat(obb, ex, 0.65))
+        {
+            return None;
+        }
+        let mut min_clr = f64::INFINITY;
+        for r in urban_ribbons.iter().copied().chain(rural_lanes.iter()) {
+            let d = obb_min_distance_to_ribbon(&pf, r) - r.curb.total_corridor_half_width_m();
+            if d < Q010_MIN_ROAD_CLEARANCE_M {
+                return None;
+            }
+            min_clr = min_clr.min(d);
+        }
+        if !min_clr.is_finite() {
+            min_clr = 12.0;
+        }
+        let elev = sample_ground_elevation_m(atlas_ref, center).max(max_h);
+        Some((obb, elev, min_clr))
+    };
+
+    // Pass A: try adjacent farmland offsets around the host Homestead or TimberBarn.
+    let side_sign = if plot_slot.is_multiple_of(2) {
+        1.0
+    } else {
+        -1.0
+    };
+    for &(ox, oz) in &[
+        (side_sign * (hx + half_w + 3.2), 0.0),
+        (-side_sign * (hx + half_w + 3.2), 0.0),
+        (0.0, hz + half_d + 3.6),
+        (side_sign * (hx + half_w + 6.5), hz + half_d + 2.5),
+        (-side_sign * (hx + half_w + 6.5), hz + half_d + 2.5),
+    ] {
+        let world_c = host.frame.local_to_world([ox, oz]);
+        if let Some((obb, elev, clr)) = check_candidate(world_c, host.frame.obb.angle_rad) {
+            return Some(OuterRuralCropPlot {
+                plot_id,
+                settlement_id: town.id,
+                host_building_id: host.id,
+                intake_socket_id,
+                plot_obb: obb,
+                elevation_m: elev,
+                furrow_rows: 6,
+                plants_per_row: 12,
+                microclimate_offset_days: micro_offset,
+                peak_autumn_yield_units: peak_yield,
+                road_clearance_m: clr,
+            });
+        }
+    }
+
+    // Pass B: deterministic dry outer farmland ring fallback.
+    let cx = f64::from(town.center.x);
+    let cz = f64::from(town.center.y);
+    let seed_ang = ((sample(seed, Q011_SALT ^ 0xC209, plot_id as i32, town.center.y) % 360) as f64)
+        .to_radians();
+    for r_mult in [1.48_f64, 1.75, 2.05, 2.38, 2.72] {
+        let rad = (base_radius * r_mult).max(82.0);
+        for step in 0..36 {
+            let a = seed_ang + (step as f64) * (TAU / 36.0);
+            let center = [cx + a.cos() * rad, cz + a.sin() * rad];
+            let angle_rad = ensure_non_cardinal_angle(a + 0.33);
+            if let Some((obb, elev, clr)) = check_candidate(center, angle_rad) {
+                return Some(OuterRuralCropPlot {
+                    plot_id,
+                    settlement_id: town.id,
+                    host_building_id: host.id,
+                    intake_socket_id,
+                    plot_obb: obb,
+                    elevation_m: elev,
+                    furrow_rows: 6,
+                    plants_per_row: 12,
+                    microclimate_offset_days: micro_offset,
+                    peak_autumn_yield_units: peak_yield,
+                    road_clearance_m: clr,
+                });
+            }
+        }
+    }
+    None
 }
 
 #[inline]
@@ -1760,6 +2592,45 @@ mod tests {
         let view = world.chunk_streaming_batch_view(sample_b.owner_chunk());
         assert!(!view.is_empty());
         assert!(view.rural_interiors.iter().any(|r| r.id == sample_b.id));
+
+        // Verify v52 Priority 1: 24 TimberBarn +3.20 m haylofts + ladders + 4-stage multi-season crops!
+        assert_eq!(summary.hayloft_barn_count, 24);
+        assert_eq!(summary.hayloft_bale_socket_count, 72);
+        assert_eq!(summary.max_hayloft_socket_error_mm, 0.0);
+        assert_eq!(summary.hayloft_sat_overlaps, 0);
+        assert!(summary.all_hayloft_ladders_traversable);
+        assert_eq!(summary.crop_plot_count, 48);
+
+        let atlas = world.outer_rural_village_atlas();
+        let spring = atlas.evaluate_all_crop_plots(95);
+        let summer = atlas.evaluate_all_crop_plots(195);
+        let autumn = atlas.evaluate_all_crop_plots(275);
+        let winter = atlas.evaluate_all_crop_plots(15);
+        assert!(
+            spring
+                .iter()
+                .all(|p| p.stage == CropGrowthStage::SpringSeedling
+                    && p.harvestable_yield_units == 0)
+        );
+        assert!(
+            summer
+                .iter()
+                .all(|p| p.stage == CropGrowthStage::SummerCanopy && p.harvestable_yield_units > 0)
+        );
+        assert!(
+            autumn
+                .iter()
+                .all(|p| p.stage == CropGrowthStage::AutumnGoldenHarvest
+                    && p.harvestable_yield_units >= 32)
+        );
+        assert!(
+            winter
+                .iter()
+                .all(|p| p.stage == CropGrowthStage::WinterStubbleFallow
+                    && p.harvestable_yield_units == 0)
+        );
+        assert!(autumn[0].visual.stem_height_m > summer[0].visual.stem_height_m);
+        assert!(summer[0].visual.stem_height_m > spring[0].visual.stem_height_m);
     }
 
     #[test]

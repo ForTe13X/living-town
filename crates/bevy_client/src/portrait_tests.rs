@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used)]
+
 use super::*;
 
 #[test]
@@ -143,14 +145,14 @@ fn hair_cards_taper_without_moving_roots_or_mutating_other_topologies() {
     mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, points);
     mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0., 0., 1.]; 6]);
     let body = fit("char_elena_alpine_").expect("a supported portrait has a fit");
-    assert!(!hair::dress(body, &mut mesh));
+    assert!(!hair::dress(body, &mut mesh, 0));
     let uv: Vec<[f32; 2]> = [0., 1.]
         .into_iter()
         .flat_map(|v| [0., 0.5, 1.].map(|u| [u, v]))
         .collect();
     mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv);
-    assert!(hair::dress(body, &mut mesh));
-    assert!(!hair::dress(body, &mut mesh));
+    assert!(hair::dress(body, &mut mesh, 0));
+    assert!(!hair::dress(body, &mut mesh, 0));
     let Some(VertexAttributeValues::Float32x3(p)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
         panic!()
     };
@@ -364,4 +366,146 @@ fn eyelid_edges_close_together_without_moving_the_jaw_or_shirt() {
         );
     }
     assert!(fit("unknown_Body").is_none());
+}
+
+#[test]
+fn saved_dyes_and_groom_have_independent_bounded_variants() {
+    let mut dna = sandbox_world::resident_dna::ResidentDNA::default();
+    let player = Look::new(&dna, false);
+    let first = Look::new(&dna, true);
+    dna.fabric_palettes[2] ^= 32;
+    let jacket = Look::new(&dna, true);
+    assert_ne!(jacket.outfit.coat, first.outfit.coat);
+    assert_eq!(jacket.outfit.scarf, first.outfit.scarf);
+    dna.fabric_palettes[5] ^= 8;
+    let edge = Look::new(&dna, true);
+    assert_eq!(jacket.outfit.coat, edge.outfit.coat);
+    assert_ne!(jacket.outfit.scarf, edge.outfit.scarf);
+    let mut styles = [false; 4];
+    for i in 0..48 {
+        dna.hair_style_id = i;
+        dna.wardrobe_slots[5] = i % 8;
+        let current = Look::new(&dna, true);
+        assert_eq!(current.iris, first.iris);
+        assert_eq!(current.outfit.coat, edge.outfit.coat);
+        assert_eq!(Look::new(&dna, false).outfit, player.outfit);
+        styles[current.hair as usize] = true;
+    }
+    assert!(styles.into_iter().all(|seen| seen));
+}
+
+#[test]
+fn four_grooms_keep_shipping_hair_vertices_clear_of_the_eyes() {
+    use bevy::{asset::RenderAssetUsages, mesh::PrimitiveTopology};
+    use std::{fs, path::Path};
+
+    // Read only the packed float attributes of the shipped cards.
+    fn floats<const N: usize>(g: &serde_json::Value, bin: &[u8], id: usize) -> Vec<[f32; N]> {
+        let a = &g["accessors"][id];
+        let b = &g["bufferViews"][a["bufferView"].as_u64().unwrap() as usize];
+        assert_eq!(a["componentType"], 5126);
+        assert_eq!(b["buffer"], 0);
+        let stride = 4 * N;
+        assert_eq!(
+            b["byteStride"].as_u64().unwrap_or(stride as u64),
+            stride as u64
+        );
+        let start = b["byteOffset"].as_u64().unwrap_or(0) as usize
+            + a["byteOffset"].as_u64().unwrap_or(0) as usize;
+        let n = a["count"].as_u64().unwrap() as usize;
+        assert!(n <= 32_000 && stride * n <= b["byteLength"].as_u64().unwrap() as usize);
+        bin[start..start + stride * n]
+            .chunks_exact(stride)
+            .map(|v| {
+                std::array::from_fn(|i| f32::from_le_bytes(v[i * 4..][..4].try_into().unwrap()))
+            })
+            .collect()
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/kits/models");
+    for actor in [
+        "claire_parisian",
+        "elena_alpine",
+        "julien_parisian",
+        "marcus_engineer",
+    ] {
+        let file = fs::read(root.join(format!("char_{actor}.glb"))).unwrap();
+        let n = u32::from_le_bytes(file[12..16].try_into().unwrap()) as usize;
+        let json: serde_json::Value = serde_json::from_slice(&file[20..20 + n]).unwrap();
+        let bin = &file[28 + n..];
+        let name = format!("char_{actor}_HairCardsMesh");
+        let fit = fit(&name).unwrap();
+        let hair = json["meshes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == name)
+            .unwrap();
+        let index = |key: &str| hair["primitives"][0]["attributes"][key].as_u64().unwrap() as usize;
+        let positions = floats::<3>(&json, bin, index("POSITION"));
+        let uv = floats::<2>(&json, bin, index("TEXCOORD_0"));
+        let mut source = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::MAIN_WORLD,
+        );
+        source.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions.clone());
+        source.insert_attribute(
+            Mesh::ATTRIBUTE_NORMAL,
+            floats::<3>(&json, bin, index("NORMAL")),
+        );
+        source.insert_attribute(Mesh::ATTRIBUTE_UV_0, uv.clone());
+        let mut samples: Vec<Vec<Vec3>> = Vec::new();
+        for style in 0..4 {
+            let mut mesh = source.clone();
+            assert!(hair::dress(fit, &mut mesh, style), "{name}");
+            let Some(VertexAttributeValues::Float32x3(points)) =
+                mesh.attribute(Mesh::ATTRIBUTE_POSITION)
+            else {
+                panic!()
+            };
+            let Some(VertexAttributeValues::Float32x3(normals)) =
+                mesh.attribute(Mesh::ATTRIBUTE_NORMAL)
+            else {
+                panic!()
+            };
+            let Some(VertexAttributeValues::Float32x4(tints)) =
+                mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+            else {
+                panic!()
+            };
+            assert_eq!(points.len(), positions.len());
+            assert_eq!(tints.len(), points.len());
+            assert!(tints.iter().all(|rgba| rgba[3] == 1.));
+            let mut gap = f32::INFINITY;
+            let mut fringe = vec![];
+            for (i, &p) in points.iter().enumerate() {
+                let q = Vec3::from_array(p) * 1000.;
+                let eye = fit.eye.with_x(fit.eye.x.copysign(q.x));
+                assert!(
+                    q.is_finite() && Vec3::from_array(normals[i]).is_normalized(),
+                    "{name} {style} {i}"
+                );
+                gap = gap.min(q.distance(eye));
+                if uv[i][1] == 0. && positions[i][1] * 1000. > fit.eye.y + 40. {
+                    assert!(
+                        q.distance(Vec3::from_array(positions[i]) * 1000.) < 0.01,
+                        "root {name} {style} {i}"
+                    );
+                }
+                if uv[i][0] == 0.5 && uv[i][1] == 1. && positions[i][2] * 1000. > eye.z - 31. {
+                    fringe.push(q);
+                }
+            }
+            assert!(gap > 12., "{name} {style} nearest point {gap} mm");
+            for other in &samples {
+                let changed = other
+                    .iter()
+                    .zip(&fringe)
+                    .filter(|(a, b)| a.distance(**b) > 6.)
+                    .count();
+                assert!(changed > 16, "{name} {style} only {changed} changed tips");
+            }
+            samples.push(fringe);
+        }
+    }
 }

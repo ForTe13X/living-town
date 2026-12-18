@@ -2368,6 +2368,384 @@ impl CrowdGroundingScratch {
     }
 }
 
+// ============================================================================
+// v52 Priority 1 Bridge: Multi-Season Rural Crops & +3.20 m Barn Hayloft Query
+// ============================================================================
+
+/// Evaluate all `48` outer rural farmland crop plots across the `24` `v300` towns at the
+/// [`crate::Sandbox`]'s current seasonal `day_of_year`.
+pub fn evaluate_sandbox_seasonal_crops(
+    world: &crate::Sandbox,
+) -> Vec<worldgen::EvaluatedRuralCropPlot> {
+    let day = world.world_clock().day_of_year;
+    match world.worldgen() {
+        crate::WorldSource::Region(region) => region.evaluate_outer_rural_crops_at_day(day),
+        crate::WorldSource::Expedition(_) => Vec::new(),
+    }
+}
+
+/// Query `level 0 <-> level 1` (`0.00 m <-> +3.20 m`) vertical ladder traversal inside a town's
+/// `Q-011` `TimberBarn` directly from [`crate::Sandbox`].
+pub fn query_sandbox_barn_vertical_traversal(
+    world: &crate::Sandbox,
+    settlement_id: u32,
+    from_level: u8,
+    from_world_xz: [f32; 2],
+    to_level: u8,
+    to_world_xz: [f32; 2],
+) -> Option<worldgen::BarnVerticalTraversalPath> {
+    match world.worldgen() {
+        crate::WorldSource::Region(region) => region.query_barn_hayloft_vertical_traversal(
+            settlement_id,
+            from_level,
+            from_world_xz,
+            to_level,
+            to_world_xz,
+        ),
+        crate::WorldSource::Expedition(_) => None,
+    }
+}
+
+/// Resolve walkable `TimberBarn` floor `Y` (`m`) on `level` (`0` = ground floor, `1` = `+3.20 m`
+/// upper hayloft mezzanine) for NPC agents and cutaway/first-person cameras.
+pub fn resolve_sandbox_barn_floor_y(
+    world: &crate::Sandbox,
+    settlement_id: u32,
+    level: u8,
+    world_xz: [f32; 2],
+) -> Option<f32> {
+    match world.worldgen() {
+        crate::WorldSource::Region(region) => region
+            .outer_rural_interiors_for_settlement(settlement_id)
+            .into_iter()
+            .find(|b| b.archetype == worldgen::OuterRuralArchetype::TimberBarn)
+            .and_then(|barn| barn.resolve_floor_y_at_level(level, world_xz)),
+        crate::WorldSource::Expedition(_) => None,
+    }
+}
+
+// ============================================================================
+// v52 Priority 3a: 3–5 Actor Group Social Choreography & FACS Micro-Wrinkles
+// ============================================================================
+
+/// Minimum required surface-to-surface pairwise torso clearance (`0.45 m`) across a `3..=5` actor circle.
+pub const GROUP_CIRCLE_MIN_TORSO_CLEARANCE_M: f32 = 0.45;
+/// Anatomical torso capsule radius (`0.24 m`, matching [`HANDOFF_TORSO_RADIUS_M`]).
+pub const GROUP_ACTOR_TORSO_RADIUS_M: f32 = HANDOFF_TORSO_RADIUS_M;
+
+/// Contextual social formation geometry for `3..=5` actors (`v52` Priority `3a`).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
+pub enum GroupCircleKind {
+    /// Closed `360°` council huddle on Civic Plaza masonry slabs (`3..=5` actors).
+    PlazaCouncilHuddle,
+    /// Open `210°` market stall conversational arc (`3..=5` actors, camera/counter facing).
+    MarketTrioArc,
+    /// Semi-closed `275°` cooperative guild charter circle (`3..=5` actors).
+    CoOpGuildCircle,
+}
+
+impl GroupCircleKind {
+    pub const ALL: [Self; 3] = [
+        Self::PlazaCouncilHuddle,
+        Self::MarketTrioArc,
+        Self::CoOpGuildCircle,
+    ];
+
+    pub const fn arc_span_rad(self) -> f32 {
+        match self {
+            Self::PlazaCouncilHuddle => std::f32::consts::TAU,
+            Self::MarketTrioArc => 210.0_f32.to_radians(),
+            Self::CoOpGuildCircle => 275.0_f32.to_radians(),
+        }
+    }
+
+    pub const fn is_closed_ring(self) -> bool {
+        matches!(self, Self::PlazaCouncilHuddle)
+    }
+}
+
+/// Input participant descriptor for [`GroupSocialCircle`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GroupActorInput {
+    pub actor_id: u64,
+    pub age_years: f32,
+    pub utterance: String,
+}
+
+/// Per-actor posed choreography, VOR head/eye gaze, `24`-ch FACS, and `4`-zone micro-wrinkle state.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct GroupActorPoseState {
+    pub slot_index: u8,
+    pub actor_id: u64,
+    pub world_pos: [f32; 3],
+    pub body_yaw_rad: f32,
+    pub head_yaw_offset_rad: f32,
+    pub eye_yaw_offset_rad: f32,
+    pub combined_gaze_yaw_rad: f32,
+    pub gaze_target_actor_id: u64,
+    /// Cosine alignment (`[-1.0, 1.0]`) of combined head+eye gaze vector onto target actor (`>= 0.98` for listeners).
+    pub gaze_convergence_cos: f32,
+    pub is_active_speaker: bool,
+    pub speaking_weight_01: f32,
+    pub facs_24: [f32; 24],
+    /// `[forehead_brow, glabellar_frown, crows_feet_squint, nasolabial_smile]` in `[0.0, 1.0]`.
+    pub micro_wrinkle_zones_4: [f32; 4],
+}
+
+/// Instantaneous evaluated frame of a `3..=5` actor [`GroupSocialCircle`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GroupSocialCircleFrame {
+    pub kind: GroupCircleKind,
+    pub active_speaker_slot: usize,
+    pub active_speaker_id: u64,
+    pub min_pairwise_torso_clearance_m: f32,
+    pub min_listener_gaze_convergence_cos: f32,
+    pub actors: Vec<GroupActorPoseState>,
+}
+
+/// Deterministic `3..=5` actor social ring/arc solver with `>= 0.45 m` pairwise torso clearance,
+/// smooth active-speaker turn rotation, VOR listener head/eye gaze convergence, and FACS micro-wrinkles.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GroupSocialCircle {
+    pub kind: GroupCircleKind,
+    pub center_xyz: [f32; 3],
+    pub facing_yaw_rad: f32,
+    pub radius_m: f32,
+    pub members: Vec<GroupActorInput>,
+    slot_positions: Vec<[f32; 3]>,
+    slot_inward_yaws: Vec<f32>,
+    turn_durations_s: Vec<f32>,
+    cycle_duration_s: f32,
+    pub min_pairwise_torso_clearance_m: f32,
+}
+
+impl GroupSocialCircle {
+    /// Construct a `3..=5` actor social circle or conversational arc at `center_xyz`.
+    /// Returns `None` if `members.len()` is outside `3..=5`.
+    pub fn new(
+        kind: GroupCircleKind,
+        center_xyz: [f32; 3],
+        facing_yaw_rad: f32,
+        members: Vec<GroupActorInput>,
+    ) -> Option<Self> {
+        let n = members.len();
+        if !(3..=5).contains(&n) {
+            return None;
+        }
+
+        let arc = kind.arc_span_rad();
+        let min_step_angle = if kind.is_closed_ring() {
+            arc / (n as f32)
+        } else {
+            arc / ((n - 1) as f32)
+        };
+        // Required chord >= 2 * torso_radius (0.48 m) + 0.45 m clearance + 0.25 m comfort margin = 1.18 m.
+        let required_chord_m =
+            2.0 * GROUP_ACTOR_TORSO_RADIUS_M + GROUP_CIRCLE_MIN_TORSO_CLEARANCE_M + 0.28;
+        let half_sin = (0.5 * min_step_angle).sin().max(0.18);
+        let radius_m = (required_chord_m / (2.0 * half_sin)).max(1.22);
+
+        let mut slot_positions = Vec::with_capacity(n);
+        let mut slot_inward_yaws = Vec::with_capacity(n);
+        for i in 0..n {
+            let theta = if kind.is_closed_ring() {
+                facing_yaw_rad + (i as f32) * (arc / n as f32)
+            } else {
+                facing_yaw_rad - 0.5 * arc + (i as f32) * (arc / (n - 1) as f32)
+            };
+            let px = center_xyz[0] + radius_m * theta.cos();
+            let pz = center_xyz[2] + radius_m * theta.sin();
+            slot_positions.push([px, center_xyz[1], pz]);
+            let inward = (center_xyz[2] - pz).atan2(center_xyz[0] - px);
+            slot_inward_yaws.push(inward);
+        }
+
+        let mut min_clearance = f32::INFINITY;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let dx = slot_positions[j][0] - slot_positions[i][0];
+                let dz = slot_positions[j][2] - slot_positions[i][2];
+                let dist = dx.hypot(dz);
+                let clearance = dist - 2.0 * GROUP_ACTOR_TORSO_RADIUS_M;
+                min_clearance = min_clearance.min(clearance);
+            }
+        }
+
+        let turn_durations_s: Vec<f32> = members
+            .iter()
+            .map(|m| {
+                crate::ai::social_acting::estimate_utterance_duration_s(&m.utterance)
+                    .clamp(1.4, 5.0)
+                    + 0.35
+            })
+            .collect();
+        let cycle_duration_s = turn_durations_s.iter().sum::<f32>().max(1.0);
+
+        Some(Self {
+            kind,
+            center_xyz,
+            facing_yaw_rad,
+            radius_m,
+            members,
+            slot_positions,
+            slot_inward_yaws,
+            turn_durations_s,
+            cycle_duration_s,
+            min_pairwise_torso_clearance_m: min_clearance,
+        })
+    }
+
+    /// Evaluate deterministic speaker turn-taking, torso rotation, VOR listener head/eye gaze
+    /// convergence onto the current speaker, `24`-channel FACS, and `4`-zone micro-wrinkle weights.
+    pub fn evaluate_at_time(&self, elapsed_s: f32) -> GroupSocialCircleFrame {
+        let t = if elapsed_s.is_finite() && elapsed_s >= 0.0 {
+            elapsed_s % self.cycle_duration_s
+        } else {
+            0.0
+        };
+        let n = self.members.len();
+
+        let mut acc = 0.0_f32;
+        let mut active_slot = 0_usize;
+        let mut turn_local_s = 0.0_f32;
+        for (idx, &dur) in self.turn_durations_s.iter().enumerate() {
+            if t < acc + dur || idx + 1 == n {
+                active_slot = idx;
+                turn_local_s = (t - acc).max(0.0);
+                break;
+            }
+            acc += dur;
+        }
+
+        let speaker_pos = self.slot_positions[active_slot];
+        let speaker_id = self.members[active_slot].actor_id;
+        let turn_dur = self.turn_durations_s[active_slot].max(0.5);
+        let u_turn = (turn_local_s / turn_dur).clamp(0.0, 1.0);
+        // Smooth rise/fall speaking weight across the turn.
+        let fade_in = (turn_local_s / 0.22).clamp(0.0, 1.0);
+        let fade_out = ((turn_dur - turn_local_s) / 0.25).clamp(0.0, 1.0);
+        let active_speak_w = {
+            let s = fade_in.min(fade_out);
+            s * s * (3.0 - 2.0 * s)
+        };
+
+        // Speaker sweeps gaze smoothly across listeners during their turn.
+        let listener_idx = if n > 1 {
+            let step = ((u_turn * ((n - 1) as f32)).floor() as usize).min(n - 2);
+            if step >= active_slot { step + 1 } else { step }
+        } else {
+            0
+        };
+        let speaker_target_pos = self.slot_positions[listener_idx];
+        let speaker_target_id = self.members[listener_idx].actor_id;
+
+        let mut actors = Vec::with_capacity(n);
+        let mut min_listener_cos = 1.0_f32;
+
+        for i in 0..n {
+            let my_pos = self.slot_positions[i];
+            let base_yaw = self.slot_inward_yaws[i];
+            let is_speaker = i == active_slot;
+            let (tgt_pos, tgt_id) = if is_speaker {
+                (speaker_target_pos, speaker_target_id)
+            } else {
+                (speaker_pos, speaker_id)
+            };
+
+            let desired_yaw = (tgt_pos[2] - my_pos[2]).atan2(tgt_pos[0] - my_pos[0]);
+            let delta = wrap_angle_pi(desired_yaw - base_yaw);
+
+            // Partition yaw delta across torso pivot + physiological neck yaw (`±0.62 rad`) + VOR eye lead (`±0.38 rad`).
+            let body_assist = if is_speaker {
+                (delta * 0.45 * active_speak_w).clamp(-0.40, 0.40)
+            } else if delta.abs() > 0.72 {
+                delta - delta.signum() * 0.72
+            } else {
+                delta * 0.22
+            };
+            let body_yaw = wrap_angle_pi(base_yaw + body_assist);
+            let rem_after_body = wrap_angle_pi(desired_yaw - body_yaw);
+            let head_offset = (rem_after_body * 0.72).clamp(-0.65, 0.65);
+            let eye_offset = wrap_angle_pi(rem_after_body - head_offset).clamp(-0.42, 0.42);
+            let combined_yaw = wrap_angle_pi(body_yaw + head_offset + eye_offset);
+            let conv_cos = wrap_angle_pi(desired_yaw - combined_yaw).cos();
+            if !is_speaker {
+                min_listener_cos = min_listener_cos.min(conv_cos);
+            }
+
+            let mut facs = if is_speaker {
+                let mut f = crate::ai::social_acting::evaluate_dialogue_lipsync_facs_24(
+                    &self.members[i].utterance,
+                    turn_local_s,
+                );
+                f[4] = f[4].max(0.24 * active_speak_w);
+                f[5] = f[5].max(0.18 * active_speak_w);
+                f[8] = f[8].max(0.28 * active_speak_w);
+                f[9] = f[9].max(0.28 * active_speak_w);
+                f
+            } else {
+                let mut f = [0.0_f32; 24];
+                // Natural listener attentive expression: periodic asynchronous blink + warm engagement smile + squint.
+                let phase = (elapsed_s.max(0.0) * 0.85 + i as f32 * 1.37) % 4.2;
+                let blink = if phase < 0.14 {
+                    (1.0 - (phase - 0.07).abs() / 0.07).clamp(0.0, 0.92)
+                } else {
+                    0.04
+                };
+                f[0] = blink;
+                f[1] = blink;
+                f[2] = 0.18;
+                f[3] = 0.18;
+                f[8] = 0.22;
+                f[9] = 0.22;
+                f
+            };
+            // Map horizontal VOR ocular offset into eyeLookIn / eyeLookOut (`16..18`).
+            let eye_norm = (eye_offset / 0.42).clamp(-1.0, 1.0);
+            if eye_norm >= 0.0 {
+                facs[16] = eye_norm * 0.65;
+            } else {
+                facs[17] = (-eye_norm) * 0.65;
+            }
+
+            let wrinkles = crate::ai::social_acting::evaluate_facs_micro_wrinkle_zones_4(
+                &facs,
+                self.members[i].age_years,
+            );
+
+            actors.push(GroupActorPoseState {
+                slot_index: i as u8,
+                actor_id: self.members[i].actor_id,
+                world_pos: my_pos,
+                body_yaw_rad: body_yaw,
+                head_yaw_offset_rad: head_offset,
+                eye_yaw_offset_rad: eye_offset,
+                combined_gaze_yaw_rad: combined_yaw,
+                gaze_target_actor_id: tgt_id,
+                gaze_convergence_cos: conv_cos,
+                is_active_speaker: is_speaker,
+                speaking_weight_01: if is_speaker { active_speak_w } else { 0.0 },
+                facs_24: facs,
+                micro_wrinkle_zones_4: wrinkles,
+            });
+        }
+
+        GroupSocialCircleFrame {
+            kind: self.kind,
+            active_speaker_slot: active_slot,
+            active_speaker_id: speaker_id,
+            min_pairwise_torso_clearance_m: self.min_pairwise_torso_clearance_m,
+            min_listener_gaze_convergence_cos: min_listener_cos,
+            actors,
+        }
+    }
+}
+
+#[inline]
+fn wrap_angle_pi(angle_rad: f32) -> f32 {
+    (angle_rad + PI).rem_euclid(std::f32::consts::TAU) - PI
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2682,6 +3060,83 @@ mod tests {
             let z = oz + ((i / 64) as f32) * 0.5 - 8.0;
             let (y, _) = scratch.resolve_world_surface_y(&world, [x, z]);
             assert!(y.is_finite() && y >= 0.0);
+        }
+    }
+
+    #[test]
+    fn v52_group_social_circle_3_to_5_actors_enforces_045m_torso_clearance_gaze_and_wrinkles() {
+        // Reject invalid actor counts (<3 or >5)
+        assert!(
+            GroupSocialCircle::new(
+                GroupCircleKind::MarketTrioArc,
+                [0.0, 0.247, 0.0],
+                0.0,
+                vec![
+                    GroupActorInput {
+                        actor_id: 1,
+                        age_years: 30.0,
+                        utterance: "Hi".into()
+                    },
+                    GroupActorInput {
+                        actor_id: 2,
+                        age_years: 35.0,
+                        utterance: "Hello".into()
+                    },
+                ]
+            )
+            .is_none()
+        );
+
+        for kind in GroupCircleKind::ALL {
+            for count in 3..=5_usize {
+                let members: Vec<GroupActorInput> = (0..count)
+                    .map(|i| GroupActorInput {
+                        actor_id: 1_000 + i as u64,
+                        age_years: 24.0 + (i as f32) * 14.0,
+                        utterance: format!(
+                            "Neighbor {i} reporting on the granary harvest and council ballot!"
+                        ),
+                    })
+                    .collect();
+                let circle = GroupSocialCircle::new(kind, [12.0, 0.247, -8.0], 0.35, members)
+                    .expect("3..=5 actor GroupSocialCircle");
+                assert!(
+                    circle.min_pairwise_torso_clearance_m >= GROUP_CIRCLE_MIN_TORSO_CLEARANCE_M,
+                    "expected >= 0.45 m pairwise torso clearance on {kind:?} n={count}, got {:.3} m",
+                    circle.min_pairwise_torso_clearance_m
+                );
+
+                let mut speakers_seen = std::collections::BTreeSet::new();
+                for step in 0..32 {
+                    let t = step as f32 * 0.65;
+                    let frame = circle.evaluate_at_time(t);
+                    speakers_seen.insert(frame.active_speaker_id);
+                    assert_eq!(frame.actors.len(), count);
+                    assert!(
+                        frame.min_pairwise_torso_clearance_m >= GROUP_CIRCLE_MIN_TORSO_CLEARANCE_M
+                    );
+                    assert!(
+                        frame.min_listener_gaze_convergence_cos >= 0.98,
+                        "listeners must converge head+eye gaze onto active speaker: cos={:.4}",
+                        frame.min_listener_gaze_convergence_cos
+                    );
+                    for a in &frame.actors {
+                        if !a.is_active_speaker {
+                            assert_eq!(a.gaze_target_actor_id, frame.active_speaker_id);
+                        }
+                        assert!(
+                            a.micro_wrinkle_zones_4
+                                .iter()
+                                .all(|w| w.is_finite() && (0.0..=1.0).contains(w))
+                        );
+                    }
+                }
+                assert_eq!(
+                    speakers_seen.len(),
+                    count,
+                    "all {count} group members should take speaking turns across conversation cycle"
+                );
+            }
         }
     }
 }

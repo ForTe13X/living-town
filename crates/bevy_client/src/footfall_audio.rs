@@ -4,10 +4,12 @@ use bevy::prelude::*;
 use sandbox_world::WeatherKind;
 use sandbox_world::acoustics_3d::{
     self, AcousticMaterial, AcousticObvh, AcousticSourceInput, AdaptiveMusicStemMix,
-    InteriorTransitionDspBus, ListenerPose, OnePoleLpf, SAMPLE_RATE_HZ, SourceAcousticState,
-    SpatialDialogueVoiceClip, StereoFdnReverb, TransitionBusRenderStats, Vec3 as AcVec3,
-    VenueAcousticClass, VenueMixerPreset,
+    CocktailPartyMixClip, CocktailPartyVoiceMixer, CocktailSpeakerInput, DopplerPassbyParams,
+    DopplerVehicleKind, DopplerVehiclePassbyClip, InteriorTransitionDspBus, ListenerPose,
+    OnePoleLpf, SAMPLE_RATE_HZ, SourceAcousticState, SpatialDialogueVoiceClip, StereoFdnReverb,
+    Vec3 as AcVec3, VenueAcousticClass, VenueMixerPreset, synthesize_doppler_vehicle_passby_48k,
 };
+#[cfg(test)]
 use sandbox_world::inhabitants::Temperament;
 use sandbox_world::resident_dna::ResidentDNA;
 use sandbox_world::television::TelevisionChannel;
@@ -185,8 +187,10 @@ mod upright_host {
 
 pub(crate) const RATE: u32 = 48_000;
 const RATE_SCALE: usize = (RATE / 24_000) as usize;
+const STOW_ONSET: usize = 8680;
+pub(crate) const STOW_DELAY: f32 = (STOW_ONSET * RATE_SCALE) as f32 / RATE as f32;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Message, Clone, Copy, Debug)]
 pub(crate) struct SpatialSound {
     pub(crate) sound: Sound,
     pub(crate) world_pos: [f32; 3],
@@ -194,6 +198,69 @@ pub(crate) struct SpatialSound {
     pub(crate) intensity: f32,
     pub(crate) gain_l: f32,
     pub(crate) gain_r: f32,
+}
+
+// The pairs share the same early reflection feed, including in the live
+// shop. The film's mastering and limiter are downstream of these gains.
+impl SpatialSound {
+    pub(crate) fn channel_gains(&self) -> [f32; 2] {
+        let cross = 0.06 * f32::from(self.sound.enclosure);
+        [
+            self.gain_l + self.gain_r * cross,
+            self.gain_r + self.gain_l * cross,
+        ]
+    }
+}
+
+#[derive(Component, PartialEq)]
+pub(crate) enum CounterSource {
+    Paper(Vec3),
+    Loaf,
+}
+
+#[derive(Default)]
+struct Counter {
+    paper: Option<Vec3>,
+    loaf: Option<Vec3>,
+}
+impl Counter {
+    fn observe(
+        &mut self,
+        tag: &CounterSource,
+        transform: &GlobalTransform,
+        visibility: &Visibility,
+    ) {
+        if *visibility == Visibility::Hidden {
+            return;
+        }
+        match *tag {
+            CounterSource::Paper(mouth) => self.paper = Some(transform.transform_point(mouth)),
+            CounterSource::Loaf => self.loaf = Some(transform.translation()),
+        }
+    }
+
+    fn source(&self, cue: Cue) -> Option<Vec3> {
+        match cue {
+            Cue::ShelfToBag | Cue::BagRustle => self.paper,
+            Cue::ShelfHandling | Cue::ClothRustle => self.loaf,
+            _ => None,
+        }
+        .filter(|v| v.is_finite())
+    }
+}
+
+pub(crate) fn movie_cues(
+    mut resolved: MessageReader<SpatialSound>,
+    movie: Option<Res<MovieCapture>>,
+    time: Res<Time<Real>>,
+) {
+    if let Some(movie) = movie {
+        for &cue in resolved.read() {
+            movie.sound_spatial(time.elapsed(), cue);
+        }
+    } else {
+        resolved.clear();
+    }
 }
 
 /// Computes `(pan_hint, attenuation, gain_l, gain_r)` from world positions and listener right axis.
@@ -913,8 +980,8 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                 ],
             );
             if cue == Cue::ShelfToBag {
-                impact(&mut out, 8680, 2080, 112, 15, 66);
-                impact(&mut out, 8880, 1240, 455, 9, 90);
+                impact(&mut out, STOW_ONSET, 2080, 112, 15, 66);
+                impact(&mut out, STOW_ONSET + 200, 1240, 455, 9, 90);
             }
         }
         Cue::LiftPlanter | Cue::SetPlanter => {
@@ -1225,7 +1292,7 @@ fn synthesize(cue: Cue) -> Vec<i16> {
         .collect()
 }
 
-fn wave_stereo(samples: &[i16]) -> AudioSource {
+fn wave_stereo(samples: &[i16], gains: [f32; 2]) -> AudioSource {
     let channels: u16 = 2;
     let byte_rate = RATE * u32::from(channels) * 2;
     let block_align = channels * 2;
@@ -1243,10 +1310,19 @@ fn wave_stereo(samples: &[i16]) -> AudioSource {
     wav.extend(16_u16.to_le_bytes());
     wav.extend(b"data");
     wav.extend(len.to_le_bytes());
-    for &s in samples {
-        let bytes = s.to_le_bytes();
-        wav.extend(bytes);
-        wav.extend(bytes);
+    if gains == [1.; 2] {
+        for &s in samples {
+            let b = s.to_le_bytes();
+            wav.extend(b);
+            wav.extend(b);
+        }
+    } else {
+        for &s in samples {
+            for gain in gains {
+                let n = (f32::from(s) * gain).round() as i16;
+                wav.extend(n.to_le_bytes());
+            }
+        }
     }
     AudioSource { bytes: wav.into() }
 }
@@ -1412,11 +1488,17 @@ pub struct LiveAcoustics3dState {
     pub active_room_label: String,
     pub latest_state: SourceAcousticState,
     pub transition_bus: InteriorTransitionDspBus,
-    pub last_transition_stats: TransitionBusRenderStats,
+    controls_remaining_s: f32,
     pub doorway_transitions_count: u32,
     pub latest_voice_clip: Option<SpatialDialogueVoiceClip>,
     pub last_voiced_utterance_sig: u64,
     pub dialogue_voices_synthesized: u32,
+    pub cocktail_mixer: CocktailPartyVoiceMixer,
+    pub latest_cocktail_clip: Option<CocktailPartyMixClip>,
+    pub cocktail_mixes_synthesized: u32,
+    pub latest_doppler_clip: Option<DopplerVehiclePassbyClip>,
+    pub doppler_passbys_synthesized: u32,
+    pub last_doppler_contract_key: u64,
 }
 
 impl Default for LiveAcoustics3dState {
@@ -1467,10 +1549,6 @@ impl Default for LiveAcoustics3dState {
         let mut transition_bus = InteriorTransitionDspBus::new(active_venue);
         transition_bus.set_target_occlusion_db(latest_state.occlusion_db);
         transition_bus.update_music_context(12.0, WeatherKind::Clear, 0.0);
-        let mut init_l = Vec::new();
-        let mut init_r = Vec::new();
-        let last_transition_stats =
-            transition_bus.render_frames_48k(240, true, &mut init_l, &mut init_r);
         Self {
             indoor_wood_room,
             indoor_stone_hall,
@@ -1482,11 +1560,17 @@ impl Default for LiveAcoustics3dState {
             active_room_label: "Outdoor Plaza".to_string(),
             latest_state,
             transition_bus,
-            last_transition_stats,
+            controls_remaining_s: 0.35,
             doorway_transitions_count: 0,
             latest_voice_clip: None,
             last_voiced_utterance_sig: 0,
             dialogue_voices_synthesized: 0,
+            cocktail_mixer: CocktailPartyVoiceMixer::new(),
+            latest_cocktail_clip: None,
+            cocktail_mixes_synthesized: 0,
+            latest_doppler_clip: None,
+            doppler_passbys_synthesized: 0,
+            last_doppler_contract_key: 0,
         }
     }
 }
@@ -1591,27 +1675,41 @@ impl LiveAcoustics3dState {
         self.transition_bus.set_target_occlusion_db(st.occlusion_db);
         self.transition_bus
             .update_music_context(world_hour, weather, supply_shock_01);
-        let mut step_l = Vec::with_capacity(240);
-        let mut step_r = Vec::with_capacity(240);
-        self.last_transition_stats =
-            self.transition_bus
-                .render_frames_48k(240, true, &mut step_l, &mut step_r);
-        let bus_snap = self.transition_bus.snapshot();
-        let mut preset = venue.preset().blend_with_live_state(&st, 0.50);
-        preset.direct_lpf_hz = bus_snap.direct_lpf_hz;
-        preset.rt60_s = bus_snap.rt60_s;
-        preset.reverb_wet_gain = bus_snap.reverb_wet_gain;
-        preset.enclosure_factor = bus_snap.enclosure_factor;
-        let mix = bus_snap.stem_mix;
+        // Cues in the same frame all hear the same doorway position.
+        self.controls_remaining_s = if venue != prev_venue {
+            0.38 + 0.35
+        } else {
+            self.controls_remaining_s.max(0.35)
+        };
         self.active_venue = venue;
-        self.active_preset = preset;
-        self.active_music_mix = mix;
+        self.active_preset = venue.preset().blend_with_live_state(&st, 0.50);
+        self.publish_controls();
         let label = venue.label();
         if self.active_room_label != label {
             self.active_room_label = label.to_string();
         }
         self.latest_state = st;
-        (st, preset, mix)
+        (st, self.active_preset, self.active_music_mix)
+    }
+
+    fn publish_controls(&mut self) {
+        let snapshot = self.transition_bus.snapshot();
+        self.active_preset.direct_lpf_hz = snapshot.direct_lpf_hz;
+        self.active_preset.reflection_damping_hz = snapshot.reflection_damping_hz;
+        self.active_preset.early_reflection_gain = snapshot.early_reflection_gain;
+        self.active_preset.rt60_s = snapshot.rt60_s;
+        self.active_preset.reverb_wet_gain = snapshot.reverb_wet_gain;
+        self.active_preset.enclosure_factor = snapshot.enclosure_factor;
+        self.active_music_mix = snapshot.stem_mix;
+    }
+
+    fn advance_room(&mut self, dt: f32) {
+        if self.controls_remaining_s > 0.0 && dt.is_finite() && dt > 0.0 {
+            let elapsed = self.controls_remaining_s.min(dt);
+            self.transition_bus.advance_controls(elapsed);
+            self.controls_remaining_s -= elapsed;
+            self.publish_controls();
+        }
     }
 
     /// Synthesize spatialized `48 kHz` stereo procedural formant dialogue speech coupled to
@@ -1625,7 +1723,7 @@ impl LiveAcoustics3dState {
         listener_pos: Vec3,
         listener_fwd: Vec3,
         speaker_pos: Vec3,
-    ) -> SpatialDialogueVoiceClip {
+    ) -> &SpatialDialogueVoiceClip {
         let v_idx = usize::from(venue_index(venue));
         let obvh = &self.venue_obvhs[v_idx];
         let base_listener = match venue {
@@ -1634,8 +1732,16 @@ impl LiveAcoustics3dState {
             _ => AcVec3::new(0.0, 1.55, 0.6),
         };
         let rel = speaker_pos - listener_pos;
+        let raw_x = base_listener.x + rel.x.clamp(-6.5, 6.5);
+        // Keep outdoor `CivicPlaza` interlocutors on the open plaza side (`x <= -0.65`) of
+        // `build_plaza_to_tavern_scene()` (`x = 0.0` masonry facade) rather than behind the wall.
+        let clamped_x = if venue == VenueAcousticClass::CivicPlaza {
+            (base_listener.x + rel.x.clamp(-4.5, 3.85)).min(-0.65)
+        } else {
+            raw_x
+        };
         let src_ac = AcVec3::new(
-            base_listener.x + rel.x.clamp(-6.5, 6.5),
+            clamped_x,
             (base_listener.y + rel.y.clamp(-1.2, 2.2)).max(0.2),
             base_listener.z + rel.z.clamp(-6.5, 6.5),
         );
@@ -1644,8 +1750,91 @@ impl LiveAcoustics3dState {
         let clip =
             acoustics_3d::synthesize_spatial_dialogue_voice_48k(dna, utterance, obvh, pose, src_ac);
         self.dialogue_voices_synthesized = self.dialogue_voices_synthesized.saturating_add(1);
-        self.latest_voice_clip = Some(clip.clone());
-        clip
+        self.latest_voice_clip.insert(clip)
+    }
+
+    /// Synthesize a multi-speaker (`2..=6` voices) `48 kHz` cocktail-party mix with `-8.50 dB`
+    /// focus-speaker sidechain ducking (`max_gain_step <= 0.005`, `0` clicks/clipping).
+    pub fn synthesize_live_cocktail_party_mix(
+        &mut self,
+        speakers: &[(ResidentDNA, String, Vec3, bool, f32)],
+        venue: VenueAcousticClass,
+        listener_pos: Vec3,
+        listener_fwd: Vec3,
+    ) -> &CocktailPartyMixClip {
+        let v_idx = usize::from(venue_index(venue));
+        let obvh = &self.venue_obvhs[v_idx];
+        let base_listener = match venue {
+            VenueAcousticClass::CivicPlaza => AcVec3::new(-4.5, 1.55, 0.0),
+            VenueAcousticClass::AlpineGlacier => AcVec3::new(0.0, 1.60, 0.0),
+            _ => AcVec3::new(0.0, 1.55, 0.6),
+        };
+        let inputs: Vec<CocktailSpeakerInput> = speakers
+            .iter()
+            .take(6)
+            .map(|(dna, utt, pos, is_focus, offset_s)| {
+                let rel = *pos - listener_pos;
+                let sx = if venue == VenueAcousticClass::CivicPlaza {
+                    (base_listener.x + rel.x.clamp(-4.5, 3.85)).min(-0.65)
+                } else {
+                    base_listener.x + rel.x.clamp(-6.5, 6.5)
+                };
+                CocktailSpeakerInput {
+                    dna: *dna,
+                    utterance: utt.clone(),
+                    speaker_pos: AcVec3::new(
+                        sx,
+                        (base_listener.y + rel.y.clamp(-1.2, 2.2)).max(0.2),
+                        base_listener.z + rel.z.clamp(-6.5, 6.5),
+                    ),
+                    is_focus_speaker: *is_focus,
+                    start_offset_s: *offset_s,
+                }
+            })
+            .collect();
+        let fwd_ac = AcVec3::new(listener_fwd.x, listener_fwd.y, listener_fwd.z);
+        let pose = ListenerPose::looking_along(base_listener, fwd_ac);
+        let clip = self.cocktail_mixer.mix_voices_48k(&inputs, obvh, pose);
+        self.cocktail_mixes_synthesized = self.cocktail_mixes_synthesized.saturating_add(1);
+        self.latest_cocktail_clip.insert(clip)
+    }
+
+    /// Synthesize a physical `48 kHz` Doppler vehicle pass-by (`RegionalFreightTruck`,
+    /// `RuralFarmTractor`, `DeliveryUtilityVan`, `TouringSedan`, `f_app / f_rec >= 1.06`, `0` clip).
+    pub fn synthesize_live_doppler_passby(
+        &mut self,
+        vehicle_kind: DopplerVehicleKind,
+        start_rel: Vec3,
+        velocity_mps: Vec3,
+        duration_s: f32,
+        seed: u64,
+        venue: VenueAcousticClass,
+        listener_fwd: Vec3,
+    ) -> &DopplerVehiclePassbyClip {
+        let v_idx = usize::from(venue_index(venue));
+        let obvh = &self.venue_obvhs[v_idx];
+        let base_listener = match venue {
+            VenueAcousticClass::CivicPlaza => AcVec3::new(-4.5, 1.55, 0.0),
+            VenueAcousticClass::AlpineGlacier => AcVec3::new(0.0, 1.60, 0.0),
+            _ => AcVec3::new(0.0, 1.55, 0.6),
+        };
+        let params = DopplerPassbyParams {
+            vehicle_kind,
+            start_pos: AcVec3::new(
+                base_listener.x + start_rel.x,
+                (base_listener.y + start_rel.y).max(0.45),
+                base_listener.z + start_rel.z,
+            ),
+            velocity_mps: AcVec3::new(velocity_mps.x, velocity_mps.y, velocity_mps.z),
+            duration_s,
+            custom_fundamental_hz: None,
+            seed,
+        };
+        let fwd_ac = AcVec3::new(listener_fwd.x, listener_fwd.y, listener_fwd.z);
+        let pose = ListenerPose::looking_along(base_listener, fwd_ac);
+        let clip = synthesize_doppler_vehicle_passby_48k(params, obvh, pose);
+        self.doppler_passbys_synthesized = self.doppler_passbys_synthesized.saturating_add(1);
+        self.latest_doppler_clip.insert(clip)
     }
 
     /// Concise telemetry badge for Tab `5/5` HUD showing dominant adaptive music stem and LPF.
@@ -1906,7 +2095,6 @@ impl LivingSoundscape {
 
 fn estimate_cue_world_pos(
     cue: Cue,
-    expedition: &Expedition,
     listener_pos: Vec3,
     listener_right: Vec3,
     tick: u64,
@@ -1935,10 +2123,209 @@ fn estimate_cue_world_pos(
         | Cue::AdaptiveMusicBed { .. } => (listener_pos, true),
         _ => {
             let phase = ((tick.wrapping_mul(2654435761) & 255) as f32 / 255.0 - 0.5) * 1.4;
-            let _ = expedition;
             (listener_pos + listener_right * phase, false)
         }
     }
+}
+
+#[derive(Component)]
+pub(crate) struct JournalVoice;
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn dialogue_voice(
+    mut commands: Commands,
+    expedition: Res<Expedition>,
+    gameplay_panel: Option<Res<crate::gameplay_panel::GameplayPanelState>>,
+    life_hud: Option<Res<crate::life_sim_hud::LifeSimHudState>>,
+    mut acoustics: ResMut<LiveAcoustics3dState>,
+    camera_q: Query<&GlobalTransform, With<Camera3d>>,
+    actors: Query<(
+        &crate::character_cast::LivingResidentActorRoot,
+        &crate::character_cast::SimCastActor,
+        &GlobalTransform,
+        Option<&Visibility>,
+    )>,
+    current: Query<Entity, With<JournalVoice>>,
+    bank: Option<Res<Sounds>>,
+    mut audio_assets: Option<ResMut<Assets<AudioSource>>>,
+    time: Res<Time<Real>>,
+    movie: Option<Res<MovieCapture>>,
+    mut playing: Local<Option<(u64, u64, u64)>>,
+) {
+    let panel = gameplay_panel.as_deref();
+    let line = crate::gameplay_panel::spoken_line(
+        crate::shop_encounter::in_shop(&expedition),
+        panel,
+        life_hud.as_deref(),
+    )
+    .filter(|(_, text, _)| !text.trim().is_empty());
+    let key = line.map(|(id, text, _)| {
+        let turn = panel.map_or_else(|| fnv1a_utterance_sig(id, text), |p| p.turn_id);
+        (expedition.view_restore_epoch, id, turn)
+    });
+    if *playing == key {
+        return;
+    }
+    if playing.is_some() {
+        for entity in &current {
+            commands.entity(entity).try_despawn();
+        }
+        if let Some(movie) = movie.as_deref() {
+            movie.end_dialogue(time.elapsed());
+        }
+        acoustics.latest_voice_clip = None;
+    }
+    *playing = key;
+    let Some((id, text, age)) = line else { return };
+    // Reopening a page shows the transcript. Only a newly chosen turn
+    // starts playback, even if its wording matches a previous reply.
+    if age.is_some_and(|t| t > 0.0) {
+        return;
+    }
+    let origin = crate::ground(expedition.render_origin);
+    let camera = camera_q.single().ok();
+    let ear = camera.map_or_else(
+        || crate::ground(expedition.world.player()) - origin + Vec3::Y * 1.55,
+        GlobalTransform::translation,
+    );
+    let forward = camera.map_or(Vec3::NEG_Z, |tf| tf.forward().as_vec3());
+    let right = camera.map_or(Vec3::X, |tf| tf.right().as_vec3());
+    let matching = actors
+        .iter()
+        .find(|(r, _, _, vis)| r.0 == id && *vis != Some(&Visibility::Hidden));
+    let fallback;
+    let (dna, mouth) = if let Some((_, actor, root, _)) = matching {
+        (
+            &actor.dna,
+            crate::character_cast::acting_eye_position(actor, root) - Vec3::Y * 0.075,
+        )
+    } else {
+        // Unrendered nearby actors still have an authoritative tile and age.
+        let store = expedition.world.agent_store();
+        let Some(dialogue) = panel
+            .and_then(|p| p.active_dialogue.as_ref())
+            .or_else(|| life_hud.as_deref()?.active_dialogue.as_ref())
+        else {
+            return;
+        };
+        let disposition = dialogue.context.npc_temperament;
+        if let Some(slot) = store.slot_for_stable_id(id).filter(|s| store.is_alive(*s))
+            && let Some(profile) = store.get_warm(slot)
+        {
+            fallback = ResidentDNA::from_stable_id(id, profile.age_years, disposition);
+            let tile = expedition.world.agent_position(slot).point;
+            let raw_mouth = crate::ground(tile) - origin + Vec3::Y * 1.48;
+            let mouth_pos =
+                if panel.is_some_and(|p| p.seeded_once) && raw_mouth.distance_squared(ear) > 6.25 {
+                    ear + forward * 1.85
+                } else {
+                    raw_mouth
+                };
+            (&fallback, mouth_pos)
+        } else if panel.is_some_and(|p| p.seeded_once) {
+            // Explicit sample dialogue has no world actor. Keep it centred.
+            fallback = ResidentDNA::from_stable_id(id, 30, disposition);
+            (&fallback, ear + forward * 1.85)
+        } else {
+            return;
+        }
+    };
+    if !mouth.is_finite() || !ear.is_finite() {
+        return;
+    }
+    acoustics.last_voiced_utterance_sig = fnv1a_utterance_sig(id, text);
+    let venue = classify_live_venue(&expedition);
+    let dna_val = *dna;
+    let clip = acoustics
+        .synthesize_live_dialogue_voice(&dna_val, text, venue, ear, forward, mouth)
+        .clone();
+    // When multiple nearby citizens share the social space (< 8.0 m), evaluate the live `-8.50 dB`
+    // `CocktailPartyVoiceMixer` focus-ducking bus alongside the primary dialogue utterance (`0` clicks).
+    let mut chatter: Vec<(ResidentDNA, String, Vec3, bool, f32)> =
+        vec![(dna_val, text.to_string(), mouth, true, 0.0)];
+    for (r_tag, other_actor, other_root, vis) in &actors {
+        if r_tag.0 == id || vis == Some(&Visibility::Hidden) {
+            continue;
+        }
+        let opos = crate::character_cast::acting_eye_position(other_actor, other_root);
+        if opos.is_finite() && opos.distance_squared(ear) <= 64.0 {
+            chatter.push((
+                other_actor.dna,
+                "Good harvest down by the granary hall today.".to_string(),
+                opos,
+                false,
+                0.08 * chatter.len() as f32,
+            ));
+            if chatter.len() >= 4 {
+                break;
+            }
+        }
+    }
+    if chatter.len() >= 2 {
+        let _ = acoustics.synthesize_live_cocktail_party_mix(&chatter, venue, ear, forward);
+    }
+    // Also synthesize a live `48 kHz` Doppler freight-truck pass-by whenever a RegionalFreightContract
+    // leg advances while outdoors so supply-chain freight hauling carries real acoustic Doppler shift.
+    if let Some(fc) = expedition.world.gameplay_loop().freight_contracts.last() {
+        let contract_key = (u64::from(fc.contract_id) << 8) | u64::from(fc.stage as u8 + 1);
+        if contract_key != acoustics.last_doppler_contract_key
+            && expedition.world.active_building_plan().is_none()
+        {
+            acoustics.last_doppler_contract_key = contract_key;
+            let passby = acoustics
+                .synthesize_live_doppler_passby(
+                    DopplerVehicleKind::RegionalFreightTruck,
+                    Vec3::new(-18.0, 0.0, -3.2),
+                    Vec3::new(14.5, 0.0, 0.0),
+                    2.4,
+                    expedition.world.seed() ^ contract_key,
+                    venue,
+                    forward,
+                )
+                .clone();
+            if let Some(movie) = movie.as_deref() {
+                movie.sound_stereo_pcm_48k(
+                    time.elapsed(),
+                    &passby.samples_left,
+                    &passby.samples_right,
+                    (ear + Vec3::new(0.0, -0.4, -3.2) + origin).to_array(),
+                    0.5,
+                    venue.preset().enclosure_factor,
+                    passby.approach_observed_hz,
+                );
+            }
+        }
+    }
+    if bank.is_some()
+        && let Some(assets) = audio_assets.as_deref_mut()
+    {
+        let handle = assets.add(wave_stereo_lr(&clip.samples_left, &clip.samples_right));
+        commands.spawn((
+            JournalVoice,
+            AudioPlayer(handle),
+            PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(0.88)),
+        ));
+    }
+    if let Some(movie) = movie.as_deref() {
+        movie.sound_stereo_pcm_48k(
+            time.elapsed(),
+            &clip.samples_left,
+            &clip.samples_right,
+            (mouth + origin).to_array(),
+            spatial_pan_gains(mouth, ear, right).0,
+            clip.acoustic_state.enclosure_factor,
+            clip.fundamental_f0_hz,
+        );
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) struct RoomSample {
+    restore_epoch: u64,
+    venue: u8,
+    minute: u16,
+    weather: WeatherKind,
+    supply_shock: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1950,11 +2337,11 @@ pub(crate) fn dispatch(
     mut bank: Option<ResMut<Sounds>>,
     mut audio_assets: Option<ResMut<Assets<AudioSource>>>,
     mut acoustics: Option<ResMut<LiveAcoustics3dState>>,
-    gameplay_panel: Option<Res<crate::gameplay_panel::GameplayPanelState>>,
-    life_hud: Option<Res<crate::life_sim_hud::LifeSimHudState>>,
+    time: Res<Time>,
     camera_q: Query<&GlobalTransform, With<Camera3d>>,
-    movie: Option<Res<MovieCapture>>,
-    time: Res<Time<Real>>,
+    mut sounds: MessageWriter<SpatialSound>,
+    scene: Query<(&CounterSource, &GlobalTransform, &Visibility)>,
+    mut previous_room: Local<Option<RoomSample>>,
     mut contacts: Local<(
         Option<u64>,
         super::pottery::Contacts,
@@ -1973,109 +2360,76 @@ pub(crate) fn dispatch(
     for queued in queued_cues.read() {
         super::sound(&mut expedition, queued.0);
     }
-    let listener_pos = crate::ground(expedition.world.player())
-        - crate::ground(expedition.render_origin)
-        + Vec3::Y * 1.55;
-    let (listener_right, listener_fwd) = camera_q.single().map_or((Vec3::X, Vec3::NEG_Z), |gtf| {
-        (gtf.right().as_vec3(), gtf.forward().as_vec3())
-    });
     let venue = classify_live_venue(&expedition);
-    let world_hour = f32::from(expedition.world.world_clock().minute_of_day % 1440) / 60.0;
+    let minute = expedition.world.world_clock().minute_of_day % 1440;
+    let world_hour = f32::from(minute) / 60.;
     let weather = expedition.world.weather().kind;
     let supply_shock_01 = if expedition.world.gameplay_loop().supply_shock_active {
         0.85
     } else {
         0.0
     };
-    if let Some(ac) = acoustics.as_deref_mut() {
-        let probe_src = listener_pos + listener_fwd.normalize_or(Vec3::NEG_Z) * 2.2;
-        let _ = ac.evaluate_live_venue_acoustics_and_music(
-            venue,
-            listener_pos,
-            listener_fwd,
-            probe_src,
-            world_hour,
-            weather,
-            supply_shock_01,
-        );
 
-        // Active multi-turn NPC dialogue emits spatialized 48 kHz formant speech synchronized with
-        // live 24-ch ARKit FACS jaw/lip trajectories (`-12..-3 dBFS`, `0` clip, `r >= 0.85`).
-        let active_utt = gameplay_panel
-            .as_deref()
-            .and_then(|p| p.active_lipsync_utterance().map(|(id, u, _)| (id, u)))
-            .or_else(|| {
-                life_hud
-                    .as_deref()
-                    .and_then(|lh| lh.active_dialogue.as_ref())
-                    .and_then(|dlg| {
-                        dlg.history
-                            .last()
-                            .map(|t| (dlg.context.npc_stable_id, t.npc_utterance.as_str()))
-                    })
-            });
-        if let Some((npc_id, utterance)) = active_utt
-            && !utterance.trim().is_empty()
-        {
-            let sig = fnv1a_utterance_sig(npc_id, utterance);
-            if sig != ac.last_voiced_utterance_sig {
-                ac.last_voiced_utterance_sig = sig;
-                let dna = ResidentDNA::from_stable_id(
-                    npc_id,
-                    24 + ((npc_id % 38) as u8),
-                    Temperament::Steady,
-                );
-                let speaker_pos = listener_pos
-                    + listener_fwd.normalize_or(Vec3::NEG_Z) * 1.85
-                    + listener_right.normalize_or(Vec3::X)
-                        * (if npc_id.is_multiple_of(2) {
-                            0.42
-                        } else {
-                            -0.42
-                        });
-                let clip = ac.synthesize_live_dialogue_voice(
-                    &dna,
-                    utterance,
-                    venue,
-                    listener_pos,
-                    listener_fwd,
-                    speaker_pos,
-                );
-                if let Some(assets) = audio_assets.as_deref_mut() {
-                    let handle =
-                        assets.add(wave_stereo_lr(&clip.samples_left, &clip.samples_right));
-                    commands.spawn((
-                        AudioPlayer(handle),
-                        PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(0.88)),
-                    ));
-                }
-                if let Some(movie) = &movie {
-                    let world_offset = crate::ground(expedition.render_origin);
-                    let world_abs = speaker_pos + world_offset;
-                    let (pan, _, _, _) =
-                        spatial_pan_gains(speaker_pos, listener_pos, listener_right);
-                    movie.sound_stereo_pcm_48k(
-                        time.elapsed(),
-                        &clip.samples_left,
-                        &clip.samples_right,
-                        [world_abs.x, world_abs.y, world_abs.z],
-                        pan,
-                        clip.acoustic_state.enclosure_factor,
-                        clip.fundamental_f0_hz,
-                    );
-                }
-            }
+    // The music inspector tracks time, supply, venue and weather. Refresh on
+    // those changes or an actual source. Silence does not need a ray per frame.
+    let room = acoustics.as_ref().map(|_| RoomSample {
+        restore_epoch: expedition.view_restore_epoch,
+        venue: venue_index(venue),
+        minute,
+        weather,
+        supply_shock: supply_shock_01 > 0.,
+    });
+    if let Some(ac) = acoustics.as_deref_mut() {
+        ac.advance_room(time.delta_secs());
+    }
+    if expedition.sounds.is_empty() && *previous_room == room {
+        return;
+    }
+    *previous_room = room;
+    let player = crate::ground(expedition.world.player()) - crate::ground(expedition.render_origin)
+        + Vec3::Y * 1.55;
+    let camera = camera_q.single().ok();
+    let (listener_right, listener_fwd) = camera.map_or((Vec3::X, Vec3::NEG_Z), |gtf| {
+        (gtf.right().as_vec3(), gtf.forward().as_vec3())
+    });
+    if expedition.sounds.is_empty() {
+        if let Some(ac) = acoustics.as_deref_mut() {
+            let probe_src = player + listener_fwd.normalize_or(Vec3::NEG_Z) * 2.2;
+            let _ = ac.evaluate_live_venue_acoustics_and_music(
+                venue,
+                player,
+                listener_fwd,
+                probe_src,
+                world_hour,
+                weather,
+                supply_shock_01,
+            );
+        }
+        return;
+    }
+    let mut counter = Counter::default();
+    if expedition.is_archviz() && crate::shop_encounter::in_shop(&expedition) {
+        for (tag, global, visibility) in &scene {
+            counter.observe(tag, global, visibility);
         }
     }
     let tick = expedition.world.inhabitant_tick();
-    let drained: Vec<Sound> = expedition.sounds.drain(..).collect();
-    for cue in drained {
-        let (source_pos, centered) =
-            estimate_cue_world_pos(cue.cue, &expedition, listener_pos, listener_right, tick);
+    let origin = crate::ground(expedition.render_origin);
+    // The source estimate for other activities uses only the listener and
+    // the current tick. Drain in place so the queue keeps its allocation.
+    for cue in expedition.sounds.drain(..) {
+        let located = counter.source(cue.cue);
+        let (source_pos, centered, listener_pos) = if let Some(source) = located {
+            let ear = camera.map_or(player, GlobalTransform::translation);
+            (source, false, ear)
+        } else {
+            let (position, center) = estimate_cue_world_pos(cue.cue, player, listener_right, tick);
+            (position, center, player)
+        };
         let (pan, base_att, base_gl, base_gr) = if centered {
             (
-                0.0,
-                1.0,
+                0.,
+                1.,
                 std::f32::consts::FRAC_1_SQRT_2,
                 std::f32::consts::FRAC_1_SQRT_2,
             )
@@ -2096,34 +2450,38 @@ pub(crate) fn dispatch(
                 cue, &ac_state, &preset, base_gl, base_gr, base_att,
             )
         } else {
-            (cue, 1.0, base_gl, base_gr, base_att)
+            (cue, 1., base_gl, base_gr, base_att)
+        };
+        let spatial = SpatialSound {
+            sound: eff_cue,
+            world_pos: (source_pos + origin).to_array(),
+            pan_hint: pan,
+            intensity: att,
+            gain_l: gl,
+            gain_r: gr,
         };
         if let (Some(bank), Some(assets)) = (bank.as_deref_mut(), audio_assets.as_deref_mut()) {
-            let handle = bank
-                .0
-                .entry(eff_cue)
-                .or_insert_with(|| assets.add(wave_stereo(eff_cue.samples())))
-                .clone();
+            let (handle, volume) = if located.is_some() {
+                // A one-shot owns this short stereo buffer. The player drops
+                // the last handle on despawn. Never cache by world position.
+                (
+                    assets.add(wave_stereo(eff_cue.samples(), spatial.channel_gains())),
+                    1.,
+                )
+            } else {
+                let handle = bank
+                    .0
+                    .entry(eff_cue)
+                    .or_insert_with(|| assets.add(wave_stereo(eff_cue.samples(), [1.; 2])))
+                    .clone();
+                (handle, live_vol)
+            };
             commands.spawn((
                 AudioPlayer(handle),
-                PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(live_vol)),
+                PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(volume)),
             ));
         }
-        if let Some(movie) = &movie {
-            let world_offset = crate::ground(expedition.render_origin);
-            let world_abs = source_pos + world_offset;
-            movie.sound_spatial(
-                time.elapsed(),
-                SpatialSound {
-                    sound: eff_cue,
-                    world_pos: [world_abs.x, world_abs.y, world_abs.z],
-                    pan_hint: pan,
-                    intensity: att,
-                    gain_l: gl,
-                    gain_r: gr,
-                },
-            );
-        }
+        sounds.write(spatial);
     }
 }
 
@@ -2254,6 +2612,77 @@ mod tests {
             assert_eq!(household_step(&world, &person, previous, || false), None);
         }
     }
+    #[test]
+    fn shop_foley_tracks_the_lift_and_the_mouth_of_the_moving_bag() {
+        let mut scene = Counter::default();
+        let loaf = GlobalTransform::from(Transform::from_xyz(0.51, 1.12, -0.95));
+        let bag = GlobalTransform::from(
+            Transform::from_xyz(-0.23, 0.85, -0.55).with_rotation(Quat::from_rotation_y(0.79)),
+        );
+        let mouth = Vec3::new(-0.13, -0.14, 0.);
+        let paper = CounterSource::Paper(mouth);
+        scene.observe(&paper, &bag, &Visibility::Hidden);
+        assert_eq!(scene.source(Cue::BagRustle), None);
+        scene.observe(&paper, &bag, &Visibility::Inherited);
+        scene.observe(&CounterSource::Loaf, &loaf, &Visibility::Inherited);
+        assert_eq!(scene.source(Cue::ShelfHandling), Some(loaf.translation()));
+        assert_eq!(scene.source(Cue::ClothRustle), Some(loaf.translation()));
+        assert_eq!(
+            scene.source(Cue::ShelfToBag),
+            Some(bag.transform_point(mouth))
+        );
+        assert_eq!(scene.source(Cue::UiTick), None);
+        let moved = GlobalTransform::from(Transform::from_xyz(0.42, 1.1, -0.41));
+        scene.observe(&paper, &moved, &Visibility::Visible);
+        assert_eq!(
+            scene.source(Cue::BagRustle),
+            Some(moved.transform_point(mouth))
+        );
+    }
+
+    #[test]
+    fn shop_foley_pcm_and_movie_share_the_same_stereo_image() {
+        let mut room = LiveAcoustics3dState::default();
+        let ear = Vec3::new(-0.5, 29.4, 3.2);
+        for side in [-1., 1.] {
+            let source = ear + Vec3::new(side * 1.35, -0.32, -0.97);
+            let (pan, att, l, r) = spatial_pan_gains(source, ear, Vec3::X);
+            let response =
+                room.evaluate_live_acoustics_for_cue(true, false, ear, Vec3::NEG_Z, source);
+            let (sound, _, gl, gr, intensity) = apply_acoustics_to_enclosure_and_gains(
+                Sound::new(Cue::ShelfHandling, Some(0.84)),
+                &response,
+                l,
+                r,
+                att,
+            );
+            let mix = SpatialSound {
+                sound,
+                world_pos: source.to_array(),
+                pan_hint: pan,
+                intensity,
+                gain_l: gl,
+                gain_r: gr,
+            }
+            .channel_gains();
+            assert!((mix[1] - mix[0]) * side > 0.01);
+            let input = [20000, -12034, 0];
+            let pcm = wave_stereo(&input, mix);
+            assert_eq!(pcm.bytes.len(), 44 + input.len() * 4);
+            for (block, sample) in pcm.bytes[44..].chunks_exact(4).zip(input) {
+                for (channel, gain) in block.chunks_exact(2).zip(mix) {
+                    let n = i16::from_le_bytes([channel[0], channel[1]]);
+                    assert!((f32::from(n) - f32::from(sample) * gain).abs() <= 0.51);
+                }
+            }
+        }
+        let passthrough = wave_stereo(&[i16::MIN, i16::MAX], [1., 1.]);
+        assert_eq!(
+            &passthrough.bytes[44..],
+            &[0, 128, 0, 128, 255, 127, 255, 127]
+        );
+    }
+
     #[test]
     fn paper_fabric_and_hands_have_soft_attacks_and_distinct_spectra() {
         let brightness = |cue: Cue| {
@@ -2486,6 +2915,45 @@ mod tests {
             );
         }
         assert!(!live.music_hud_summary().is_empty());
+    }
+
+    #[test]
+    fn silent_ticks_advance_the_doorway_and_extra_cues_do_not() {
+        let mut live = LiveAcoustics3dState::default();
+        let target = if live.active_venue == VenueAcousticClass::TavernPub {
+            VenueAcousticClass::Domestic
+        } else {
+            VenueAcousticClass::TavernPub
+        };
+        let cue = |bus: &mut LiveAcoustics3dState| {
+            bus.evaluate_live_venue_acoustics_and_music(
+                target,
+                Vec3::Y,
+                Vec3::NEG_Z,
+                Vec3::Y - Vec3::Z,
+                17.5,
+                WeatherKind::Rain,
+                0.,
+            );
+        };
+        cue(&mut live);
+        for _ in 0..24 {
+            cue(&mut live);
+        }
+        assert_eq!(live.transition_bus.snapshot().hermite_blend_01, 0.);
+        live.advance_room(0.19);
+        let mid = live.transition_bus.snapshot();
+        assert!((mid.hermite_blend_01 - 0.5).abs() < 0.0001);
+        for _ in 0..8 {
+            cue(&mut live);
+        }
+        assert_eq!(live.transition_bus.snapshot(), mid);
+        live.advance_room(0.55);
+        let end = live.transition_bus.snapshot();
+        assert_eq!(end.hermite_blend_01, 1.);
+        assert_eq!(live.active_preset.enclosure_factor, end.enclosure_factor);
+        assert_eq!(live.active_music_mix, end.stem_mix);
+        assert_eq!(live.doorway_transitions_count, 1);
     }
 
     #[test]

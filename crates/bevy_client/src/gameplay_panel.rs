@@ -1,24 +1,7 @@
-//! `v50` Dedicated Interactive `Q-004` Mortgage, 4-Tier Career, 50+ Quest & Multi-Turn Dialogue Panel.
-//!
-//! Toggleable via `[F12]` (routed strictly through `session_keys::Shortcut::GameplayPanel` so
-//! `F5`/`F9`/`M`/`U`/`F11` preserve single-owner non-forging guarantees) or launched open via
-//! `--gameplay-panel [0..3]` for crisp ArchViz & ISO showcase captures.
-//!
-//! Layout contract (`1440x900` canonical viewport, zero overlap):
-//! - Left Vitals (`hud/interact.rs`): `x = [24, 349]`, `y = [97, ~490]`
-//! - Center Compass (`region_map_ui.rs`): `y = [86, 118]`
-//! - Right `LifeSimHud` Tab `5/5` (`life_sim_hud.rs`): `x = [956, 1424]`, `y = [118, ~385]`
-//! - Bottom Controls (`hud.rs`): `y = [788, 900]`
-//! - **This panel:** `left: px(368)`, `width: px(568)` (`x = [368, 936]`, `19 px` clear of left
-//!   Vitals & `20 px` clear of right Tab `5/5`), `bottom: px(124)` (`y <= 776`, `12 px` clear above
-//!   bottom controls and `300+ px` clear below center Compass).
-//!
-//! Schedule contract (`0` ambiguities in `headless_plugins`):
-//! - World mutations & read-only snapshots execute strictly in `SimSet::Input`
-//!   (`GameplayPanelInputSet`, `.after(crate::input)` and `.before(LifeSimInputSet)`).
-//! - UI synchronization executes strictly in `SimSet::Hud`
-//!   (`GameplayPanelHudSet`, `.after(RegionMapHudSet)`, `.after(hud::toggle_hud)`,
-//!   `.after(LifeSimHudSet)`) without mutating `Expedition`.
+//! The town journal. F12 toggles the panel, Ctrl+F12 captures a frame.
+//! The separate --gameplay-panel walkthrough on a fresh world may set up a
+//! sample household. Browsing during ordinary play must preserve the save.
+//! Read input once after world controls and draw after the map and inspector.
 #![warn(clippy::unwrap_used)]
 
 use bevy::prelude::*;
@@ -28,21 +11,24 @@ use sandbox_world::{
     ai::social_acting::{
         DialogueProvenance, DialogueWorldContext, MultiTurnDialogueSession, WorldFactKind,
     },
-    compose_civic_crisis_or_freight_utterance,
+    compose_civic_crisis_or_freight_utterance, compose_coop_guild_or_election_utterance,
     gameplay_loop::{
-        CareerTier, CivicCrisisKind, CivicCrisisStage, FreightCustodyStage, HousingStanding,
-        HousingTenure, HousingTier, QUEST_TEMPLATE_CATALOG, QuestDomain, QuestObjectiveKind,
-        QuestStatus,
+        AdaptivePacingBand, CareerTier, CivicCrisisKind, CivicCrisisStage, CoOpGuildKind,
+        FreightCustodyStage, HousingStanding, HousingTenure, HousingTier, MunicipalOrdinanceKind,
+        QUEST_TEMPLATE_CATALOG, QuestDomain, QuestObjectiveKind, QuestStatus,
     },
     stock::ItemKind,
 };
 
 use crate::{
-    ACCENT, ACCENT_COOL, ACCENT_WARM, Expedition, INK, MUTED, PANEL, PANEL_BORDER, PANEL_DIVIDER,
-    PANEL_ELEVATED, PANEL_SHADOW, SimSet, life_sim_hud::LifeSimHudState,
+    Expedition, PANEL_SHADOW, SimSet,
+    hud::print::{
+        self, HAZE as MUTED, IVORY as INK, RULE as PANEL_DIVIDER, SEA as ACCENT, SUN as ACCENT_WARM,
+    },
+    life_sim_hud::LifeSimHudState,
 };
 
-pub const SECTION_COUNT: usize = 4;
+pub const SECTION_COUNT: usize = 5;
 const PROGRESS_CELLS: usize = 12;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -52,18 +38,25 @@ pub enum GameplaySection {
     Career,
     Quests,
     Dialogue,
+    CoOpCouncil,
 }
 
 impl GameplaySection {
-    pub const ALL: [Self; SECTION_COUNT] =
-        [Self::Housing, Self::Career, Self::Quests, Self::Dialogue];
+    pub const ALL: [Self; SECTION_COUNT] = [
+        Self::Housing,
+        Self::Career,
+        Self::Quests,
+        Self::Dialogue,
+        Self::CoOpCouncil,
+    ];
 
     pub const fn from_index(idx: usize) -> Self {
         match idx % SECTION_COUNT {
             0 => Self::Housing,
             1 => Self::Career,
             2 => Self::Quests,
-            _ => Self::Dialogue,
+            3 => Self::Dialogue,
+            _ => Self::CoOpCouncil,
         }
     }
 
@@ -73,24 +66,27 @@ impl GameplaySection {
             Self::Career => 1,
             Self::Quests => 2,
             Self::Dialogue => 3,
+            Self::CoOpCouncil => 4,
         }
     }
 
     pub const fn short_label(self) -> &'static str {
         match self {
-            Self::Housing => "1 Housing",
-            Self::Career => "2 Career",
-            Self::Quests => "3 Quests",
-            Self::Dialogue => "4 Dialogue",
+            Self::Housing => "1 Home",
+            Self::Career => "2 Work",
+            Self::Quests => "3 Notices",
+            Self::Dialogue => "4 People",
+            Self::CoOpCouncil => "5 Guilds",
         }
     }
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Housing => "Q-004 HOUSING & MORTGAGE LEDGER",
-            Self::Career => "Q-004 CAREER & CIVIC-CRISIS RESPONSE",
-            Self::Quests => "Q-004 64-QUEST & REGIONAL FREIGHT",
-            Self::Dialogue => "Q-004 FACS VOICE & 3-5 TURN DIALOGUE",
+            Self::Housing => "Home & mortgage",
+            Self::Career => "Work & standing",
+            Self::Quests => "Town noticeboard",
+            Self::Dialogue => "People nearby",
+            Self::CoOpCouncil => "Co-op guilds & ballot",
         }
     }
 
@@ -98,8 +94,9 @@ impl GameplaySection {
         match self {
             Self::Housing => ACCENT,
             Self::Career => ACCENT_WARM,
-            Self::Quests => ACCENT_COOL,
-            Self::Dialogue => Color::srgb(0.84, 0.58, 0.98),
+            Self::Quests => Color::srgb(0.62, 0.81, 0.88),
+            Self::Dialogue => Color::srgb(1.0, 0.72, 0.62),
+            Self::CoOpCouncil => Color::srgb(0.56, 0.84, 0.66),
         }
     }
 }
@@ -123,6 +120,10 @@ pub enum GameplayPanelAction {
     AdvanceRegionalFreight,
     StartNextDialogue,
     DialogueReply(usize),
+    CycleCoOpGuild,
+    EnrollOrEscrowCoOpGuild,
+    CastOrOpenMunicipalBallot,
+    TallyMunicipalElection,
 }
 
 #[derive(Resource, Default, Clone, Copy, Debug)]
@@ -132,8 +133,9 @@ pub struct GameplayPanelLaunch {
     pub seed_showcase_state: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct GameplayPanelSnapshot {
+    pub showcase: bool,
     pub cash_usd: f64,
     pub reputation: i16,
     pub current_week: u32,
@@ -196,11 +198,29 @@ pub struct GameplayPanelSnapshot {
     pub dialogue_discount_bps: i16,
     pub dialogue_choices: Vec<String>,
     pub dialogue_memories_count: usize,
+    // v52 Co-Op Guild Governance, Municipal Election Ballot & Adaptive Pacing
+    pub selected_guild: CoOpGuildKind,
+    pub guild_enrolled: bool,
+    pub guild_households: usize,
+    pub guild_escrow_usd: f64,
+    pub guild_dividends_usd: f64,
+    pub guilds_enrolled_count: usize,
+    pub active_election_id: Option<u32>,
+    pub election_ballots_open: bool,
+    pub election_households: u32,
+    pub player_vote_label: &'static str,
+    pub active_ordinance_label: &'static str,
+    pub elections_concluded: u32,
+    pub pacing_band_label: &'static str,
+    pub pacing_difficulty_bps: u16,
+    pub pacing_reward_bps: u16,
+    pub coop_election_brief: Option<String>,
 }
 
 impl Default for GameplayPanelSnapshot {
     fn default() -> Self {
         Self {
+            showcase: false,
             cash_usd: 120.0,
             reputation: 0,
             current_week: 0,
@@ -247,7 +267,7 @@ impl Default for GameplayPanelSnapshot {
             freight_conserved: true,
             crisis_freight_brief: None,
             dialogue_npc: "Neighborhood Resident".to_string(),
-            dialogue_npc_stable_id: 10_042,
+            dialogue_npc_stable_id: 0,
             dialogue_stage: "Ready",
             dialogue_turn: 0,
             dialogue_finished: false,
@@ -260,6 +280,22 @@ impl Default for GameplayPanelSnapshot {
             dialogue_discount_bps: 0,
             dialogue_choices: Vec::new(),
             dialogue_memories_count: 0,
+            selected_guild: CoOpGuildKind::FarmersGranaryCoOp,
+            guild_enrolled: false,
+            guild_households: 0,
+            guild_escrow_usd: 0.0,
+            guild_dividends_usd: 0.0,
+            guilds_enrolled_count: 0,
+            active_election_id: None,
+            election_ballots_open: false,
+            election_households: 0,
+            player_vote_label: "Uncommitted",
+            active_ordinance_label: "None enacted",
+            elections_concluded: 0,
+            pacing_band_label: "Balanced Flow",
+            pacing_difficulty_bps: 10_000,
+            pacing_reward_bps: 10_000,
+            coop_election_brief: None,
         }
     }
 }
@@ -270,12 +306,16 @@ pub struct GameplayPanelState {
     pub section: GameplaySection,
     pub quest_domain_filter: Option<QuestDomain>,
     pub selected_quest_idx: usize,
+    pub selected_guild_idx: usize,
     pub active_dialogue: Option<MultiTurnDialogueSession>,
     pub dialogue_turn_elapsed_s: f32,
     pub dialogue_npc_cursor: usize,
     pub last_feedback: String,
     pub actions_executed: u32,
     pub seeded_once: bool,
+    /// A journal reply is audible only while this journal owns the view.
+    pub(crate) speaking: bool,
+    pub(crate) turn_id: u64,
     pub dirty: bool,
     pub snap: GameplayPanelSnapshot,
 }
@@ -287,13 +327,15 @@ impl GameplayPanelState {
             section: GameplaySection::from_index(initial_section),
             quest_domain_filter: None,
             selected_quest_idx: 0,
+            selected_guild_idx: 0,
             active_dialogue: None,
             dialogue_turn_elapsed_s: 0.0,
             dialogue_npc_cursor: 0,
-            last_feedback: "Ready: click any button or press [F12] to toggle Q-004 console."
-                .to_string(),
+            last_feedback: "Choose a page. F12 closes the town journal.".to_string(),
             actions_executed: 0,
             seeded_once: false,
+            speaking: false,
+            turn_id: 0,
             dirty: true,
             snap: GameplayPanelSnapshot::default(),
         }
@@ -311,6 +353,30 @@ impl GameplayPanelState {
     }
 }
 
+/// Speech and the face rig consume the same visible turn. The journal
+/// mirrors a dialogue into the inspector for reading. It is still one
+/// conversation and it falls silent when hidden, covered or at the shop.
+pub(crate) fn spoken_line<'a>(
+    at_counter: bool,
+    panel: Option<&'a GameplayPanelState>,
+    inspector: Option<&'a LifeSimHudState>,
+) -> Option<(u64, &'a str, Option<f32>)> {
+    if at_counter {
+        return None;
+    }
+    if let Some(panel) = panel {
+        if !panel.speaking || !panel.visible || panel.section != GameplaySection::Dialogue {
+            return None;
+        }
+        let (id, text, age) = panel.active_lipsync_utterance()?;
+        return Some((id, text, Some(age)));
+    }
+    let hud = inspector.filter(|h| h.visible && h.active_tab == 4)?;
+    let dlg = hud.active_dialogue.as_ref()?;
+    let turn = dlg.history.last()?;
+    Some((dlg.context.npc_stable_id, turn.npc_utterance.as_str(), None))
+}
+
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct GameplayPanelInputSet;
 
@@ -321,10 +387,10 @@ pub(crate) struct GameplayPanelHudSet;
 pub struct GameplayPanelRoot;
 
 #[derive(Component, Clone, Copy)]
-struct PanelTabChip(GameplaySection);
+pub struct PanelTabChip(pub GameplaySection);
 
 #[derive(Component, Clone, Copy)]
-struct PanelActionButton(usize);
+pub struct PanelActionButton(pub usize);
 
 #[derive(Component)]
 struct PanelActionButtonLabel(usize);
@@ -445,43 +511,20 @@ fn freight_stage_label(s: FreightCustodyStage) -> &'static str {
     }
 }
 
-/// Canonical logical-pixel hit-test fallback for headless `MinimalPlugins` tests where `UiPlugin`
-/// layout has not populated `ComputedNode` sizes (`left=368, width=568, bottom=124`).
-pub fn canonical_panel_hit_test(
-    cursor_logical: Vec2,
-    win_size: Vec2,
-    section: GameplaySection,
-    snap: &GameplayPanelSnapshot,
-) -> Option<GameplayPanelAction> {
-    let left = 368.0_f32;
-    let right = 936.0_f32;
-    if cursor_logical.x < left || cursor_logical.x > right {
-        return None;
+fn pacing_band_label(b: AdaptivePacingBand) -> &'static str {
+    match b {
+        AdaptivePacingBand::RecoveryCushion => "Recovery Cushion",
+        AdaptivePacingBand::BalancedFlow => "Balanced Flow",
+        AdaptivePacingBand::MasteryChallenge => "Mastery Challenge",
     }
-    let panel_bottom = (win_size.y - 124.0).max(220.0);
-    let panel_top = (panel_bottom - 224.0).max(0.0);
-    if cursor_logical.y < panel_top || cursor_logical.y > panel_bottom {
-        return None;
+}
+
+fn short_ordinance_label(o: MunicipalOrdinanceKind) -> &'static str {
+    match o {
+        MunicipalOrdinanceKind::GranaryDividendCharter => "Granary Dividend",
+        MunicipalOrdinanceKind::WinterFuelMutualAid => "Winter Fuel Aid",
+        MunicipalOrdinanceKind::RegionalFreightTollRelief => "Freight Toll Relief",
     }
-    // Header row (Close chip on right)
-    if cursor_logical.y <= panel_top + 28.0 && cursor_logical.x >= right - 96.0 {
-        return Some(GameplayPanelAction::ClosePanel);
-    }
-    // 4 clickable section tabs row
-    if cursor_logical.y > panel_top + 28.0 && cursor_logical.y <= panel_top + 62.0 {
-        let rel_x = ((cursor_logical.x - (left + 14.0)) / 540.0).clamp(0.0, 0.999);
-        let tab_idx = (rel_x * 4.0) as usize;
-        return Some(GameplayPanelAction::SelectSection(
-            GameplaySection::from_index(tab_idx),
-        ));
-    }
-    // 4 interactive action buttons row near bottom of card
-    if cursor_logical.y >= panel_bottom - 56.0 && cursor_logical.y <= panel_bottom - 22.0 {
-        let rel_x = ((cursor_logical.x - (left + 14.0)) / 540.0).clamp(0.0, 0.999);
-        let slot = (rel_x * 4.0) as usize;
-        return Some(button_action_for_slot(section, slot, snap).0);
-    }
-    None
 }
 
 fn next_housing_tier(tier: HousingTier) -> HousingTier {
@@ -598,7 +641,82 @@ fn format_provenance(prov: &[DialogueProvenance]) -> String {
     format!("{} verified: {}", prov.len(), tags.join(", "))
 }
 
-fn start_grounded_dialogue(world: &Sandbox, npc_cursor: usize) -> MultiTurnDialogueSession {
+// The journal may introduce an adjacent resident. The counter owns shop
+// conversations so that a rebuff, an unreturned greeting or a boundary
+// cannot be bypassed by asking through a second UI.
+fn journal_invitation(world: &Sandbox) -> &'static str {
+    if world.active_building_kind() == Some(worldgen::BuildingKind::Shop) {
+        "Close the journal. Stand beside someone and press A or Enter."
+    } else {
+        "Stand beside someone and choose Next person."
+    }
+}
+
+fn journal_listener(world: &Sandbox, cursor: usize) -> Option<MultiTurnDialogueSession> {
+    if world.active_building_kind() == Some(worldgen::BuildingKind::Shop) {
+        return None;
+    }
+    let mut nearby = world.nearby_interactable_npcs(1);
+    nearby.retain(|(_, _, at)| *at != world.player());
+    let (who, _, _) = nearby.get(cursor % nearby.len().max(1))?;
+    world.start_npc_dialogue_session(*who)
+}
+
+fn still_beside(world: &Sandbox, id: u64) -> bool {
+    if world.active_building_kind() == Some(worldgen::BuildingKind::Shop) {
+        return false;
+    }
+    let agents = world.agent_store();
+    let Some(slot) = agents.slot_for_stable_id(id) else {
+        return false;
+    };
+    if slot == AgentId(0) || !agents.is_alive(slot) {
+        return false;
+    }
+    let pos = world.agent_position(slot);
+    let p = world.player();
+    pos.level == world.player_level()
+        && pos
+            .point
+            .x
+            .abs_diff(p.x)
+            .saturating_add(pos.point.y.abs_diff(p.y))
+            == 1
+}
+
+fn retire_distant_listener(
+    world: &Sandbox,
+    state: &mut GameplayPanelState,
+    life: Option<&mut LifeSimHudState>,
+) {
+    if state.seeded_once {
+        return;
+    }
+    let Some(id) = state
+        .active_dialogue
+        .as_ref()
+        .map(|d| d.context.npc_stable_id)
+    else {
+        return;
+    };
+    if still_beside(world, id) {
+        return;
+    }
+    state.active_dialogue = None;
+    state.dirty = true;
+    state.last_feedback = "You are out of earshot.".to_string();
+    if let Some(life) = life
+        && life
+            .active_dialogue
+            .as_ref()
+            .is_some_and(|d| d.context.npc_stable_id == id)
+    {
+        life.active_dialogue = None;
+        life.dirty = true;
+    }
+}
+
+fn start_showcase_dialogue(world: &Sandbox, npc_cursor: usize) -> MultiTurnDialogueSession {
     let mut live_ids: Vec<AgentId> = world
         .nearby_interactable_npcs(48)
         .into_iter()
@@ -645,8 +763,8 @@ fn start_grounded_dialogue(world: &Sandbox, npc_cursor: usize) -> MultiTurnDialo
     MultiTurnDialogueSession::start(ctx, None, world.social_ledger(), prev_mem)
 }
 
-/// Seed authoritative 54-quest 6-domain board + market stock + opening grounded multi-turn dialogue
-/// once when the interactive `Q-004` console opens (exact integer-cent & item conservation!).
+/// Seed a sample noticeboard + market stock + opening grounded multi-turn dialogue
+/// only on explicit showcase launch in a fresh world.
 pub fn seed_gameplay_panel_session(
     world: &mut Sandbox,
     state: &mut GameplayPanelState,
@@ -656,7 +774,7 @@ pub fn seed_gameplay_panel_session(
     world.seed_expanded_market_stock(shop);
     if world.gameplay_loop().quests.len() < 64 {
         let need = 68_usize.saturating_sub(world.gameplay_loop().quests.len());
-        let _ = world.populate_quest_board(need.max(64));
+        let _ = world.populate_quest_board(need);
     }
     if world.gameplay_loop().civic_crises.is_empty() {
         let _ = world.start_civic_crisis_arc(CivicCrisisKind::WinterGridBrownout, shop);
@@ -665,14 +783,27 @@ pub fn seed_gameplay_panel_session(
         let corridor = world.seed_v300_regional_freight_corridor();
         let _ = world.dispatch_regional_freight_contract(ItemKind::Beans, 8, corridor);
     }
+    let _ = world.seed_coop_guilds();
+    if world.gameplay_loop().election_cycles.is_empty() {
+        let cyc = world.open_municipal_election_cycle();
+        let _ = world.cast_player_municipal_ballot(
+            cyc.election_id,
+            MunicipalOrdinanceKind::GranaryDividendCharter,
+        );
+    }
+    let _ = world.update_adaptive_pacing_tuner();
+    if state.section == GameplaySection::CoOpCouncil {
+        let _ = world.enroll_player_in_coop_guild(CoOpGuildKind::FarmersGranaryCoOp);
+    }
     if state.active_dialogue.is_none() {
-        let dlg = start_grounded_dialogue(world, state.dialogue_npc_cursor);
+        let dlg = start_showcase_dialogue(world, state.dialogue_npc_cursor);
         if let Some(lh) = life_hud {
             lh.active_dialogue = Some(dlg.clone());
             lh.dirty = true;
         }
         state.active_dialogue = Some(dlg);
         state.dialogue_turn_elapsed_s = 0.0;
+        state.turn_id = state.turn_id.wrapping_add(1);
     }
     state.seeded_once = true;
     state.dirty = true;
@@ -689,41 +820,42 @@ fn filtered_quest_indices(world: &Sandbox, domain_filter: Option<QuestDomain>) -
         .collect()
 }
 
-/// Execute one authoritative interactive `Q-004` action against `Sandbox` with exact cent & item
-/// conservation (`0` double-apply, `0` forging). Pure and directly unit-testable!
+/// Execute one journal action. Only successful operations advance the action counter.
 pub fn execute_gameplay_panel_action(
     world: &mut Sandbox,
     state: &mut GameplayPanelState,
     life_hud: Option<&mut LifeSimHudState>,
     action: GameplayPanelAction,
 ) -> String {
-    let shop = world.ensure_playable_town_loop_seeded();
-    world.seed_expanded_market_stock(shop);
-    if world.gameplay_loop().quests.len() < 64 {
-        let _ = world.populate_quest_board(68);
-    }
-
+    // Browsing is entirely local. In particular it must not bootstrap
+    // a remote shop, fabricate inventory, or trigger an outdoor handoff.
+    let mut life_hud = life_hud;
+    retire_distant_listener(world, state, life_hud.as_deref_mut());
+    let mut performed = false;
     let msg = match action {
         GameplayPanelAction::SelectSection(sec) => {
             state.section = sec;
-            format!("Switched Q-004 console to {}.", sec.short_label())
+            format!("Viewing {}.", sec.short_label())
         }
         GameplayPanelAction::CycleNextSection => {
             state.section = GameplaySection::from_index(state.section.index() + 1);
-            format!("Cycled Q-004 console to {}.", state.section.short_label())
+            format!("Viewing {}.", state.section.short_label())
         }
         GameplayPanelAction::ClosePanel => {
             state.visible = false;
-            "Closed Q-004 console ([F12] to reopen).".to_string()
+            "Press F12 to open the town journal.".to_string()
         }
         GameplayPanelAction::LeaseHousingNext => {
             let next = next_housing_tier(world.gameplay_loop().housing.tier);
             match world.player_lease_housing(next) {
-                Ok(deposit) => format!(
-                    "Leased {} (-${:.2} conserved rent deposit).",
-                    next.label(),
-                    deposit as f64 / 100.0
-                ),
+                Ok(deposit) => {
+                    performed = true;
+                    format!(
+                        "Leased {} (-${:.2} conserved rent deposit).",
+                        next.label(),
+                        deposit as f64 / 100.0
+                    )
+                }
                 Err(e) => format!("Lease {} unavailable: {e:?}.", next.label()),
             }
         }
@@ -731,12 +863,15 @@ pub fn execute_gameplay_panel_action(
             let h = &world.gameplay_loop().housing;
             let target = next_mortgage_tier(h.tier, h.tenure);
             match world.player_take_mortgage(target) {
-                Ok(down) => format!(
-                    "Opened {} mortgage (-${:.2} down, ${:.2} principal).",
-                    target.label(),
-                    down as f64 / 100.0,
-                    world.gameplay_loop().housing.mortgage_principal_cents as f64 / 100.0
-                ),
+                Ok(down) => {
+                    performed = true;
+                    format!(
+                        "Opened {} mortgage (-${:.2} down, ${:.2} principal).",
+                        target.label(),
+                        down as f64 / 100.0,
+                        world.gameplay_loop().housing.mortgage_principal_cents as f64 / 100.0
+                    )
+                }
                 Err(e) => format!(
                     "Mortgage {} needs ${:.2} down ({e:?}).",
                     target.label(),
@@ -748,23 +883,29 @@ pub fn execute_gameplay_panel_action(
             let arrears = world.gameplay_loop().housing.arrears_cents;
             if arrears > 0 {
                 match world.player_pay_housing_arrears(arrears) {
-                    Ok(paid) => format!("Cleared ${:.2} housing arrears.", paid as f64 / 100.0),
+                    Ok(paid) => {
+                        performed = true;
+                        format!("Cleared ${:.2} housing arrears.", paid as f64 / 100.0)
+                    }
                     Err(e) => format!("Arrears payment declined: {e:?}."),
                 }
             } else {
                 match world.player_pay_extra_mortgage_principal(2_000) {
-                    Ok(paid) => format!(
-                        "Prepaid ${:.2} mortgage principal (rem ${:.2}).",
-                        paid as f64 / 100.0,
-                        world.gameplay_loop().housing.mortgage_principal_cents as f64 / 100.0
-                    ),
+                    Ok(paid) => {
+                        performed = true;
+                        format!(
+                            "Prepaid ${:.2} mortgage principal (rem ${:.2}).",
+                            paid as f64 / 100.0,
+                            world.gameplay_loop().housing.mortgage_principal_cents as f64 / 100.0
+                        )
+                    }
                     Err(_) => "No active mortgage principal or arrears to pay.".to_string(),
                 }
             }
         }
         GameplayPanelAction::SettleWeek => {
-            world.step_active_civic_crises_daily();
             let out = world.process_weekly_housing_and_career();
+            performed = true;
             if let Some(promo) = out.promoted_to {
                 format!(
                     "Week {}: stipend +${:.2}, housing -${:.2}, PROMOTED to {}!",
@@ -785,6 +926,7 @@ pub fn execute_gameplay_panel_action(
         }
         GameplayPanelAction::EvaluatePromotion => {
             if let Some(tier) = world.evaluate_career_promotion() {
+                performed = true;
                 format!(
                     "Promoted to {} (+${:.2}/wk stipend)!",
                     tier.label(),
@@ -806,53 +948,43 @@ pub fn execute_gameplay_panel_action(
             }
         }
         GameplayPanelAction::ContributeCivicCrisis => {
-            let active_crisis = world
+            let active = world
                 .gameplay_loop()
                 .civic_crises
                 .iter()
                 .rev()
-                .find(|c| !c.stage.is_terminal())
-                .map(|c| (c.crisis_id, c.kind));
-            let (cid, kind) = if let Some(pair) = active_crisis {
-                pair
+                .find(|c| !c.stage.is_terminal());
+            if !current_terms(world, &state.snap, action) {
+                "The relief roster changed. Check the current call.".to_owned()
+            } else if let Some(arc) = active {
+                let id = arc.crisis_id;
+                // The button explicitly offers time. Never purchase materials,
+                // spend the player's stock or start another emergency here.
+                match world.contribute_to_civic_crisis_arc(id, None, 8) {
+                    Ok(out) => {
+                        performed = true;
+                        format!(
+                            "Crisis #{id} · {} · 8 hours volunteered · +${:.2}",
+                            crisis_stage_label(out.stage_after),
+                            out.grant_paid_cents as f64 / 100.
+                        )
+                    }
+                    Err(e) => format!("Unable to volunteer for #{id} ({e:?})."),
+                }
+            } else if state.seeded_once {
+                let kinds = CivicCrisisKind::ALL;
+                let next = kinds[world.gameplay_loop().civic_crises.len() % kinds.len()];
+                let shop = world.ensure_playable_town_loop_seeded();
+                let arc = world.start_civic_crisis_arc(next, shop);
+                performed = true;
+                format!("Practice call #{} · {}", arc.crisis_id, next.label())
             } else {
-                let next_idx =
-                    world.gameplay_loop().civic_crises.len() % CivicCrisisKind::ALL.len();
-                let next_kind = CivicCrisisKind::ALL[next_idx];
-                let arc = world.start_civic_crisis_arc(next_kind, shop);
-                (arc.crisis_id, arc.kind)
-            };
-            let item = kind.primary_supply_item();
-            let req = kind.stage_units_required();
-            let p_site = world.player();
-            let have = world.economy().spoilage.site_qty(p_site, item);
-            if have < req {
-                let need = req - have;
-                let _ = world.player_buy_item(shop, item, need);
-            }
-            let have_now = world.economy().spoilage.site_qty(p_site, item);
-            let res = if have_now >= req {
-                world.contribute_to_civic_crisis_arc(cid, Some((item, req)), 4)
-            } else {
-                world.contribute_to_civic_crisis_arc(cid, None, 8)
-            };
-            match res {
-                Ok(out) => format!(
-                    "Crisis #{} {}: {} -> {} (+${:.2}, +{} rep, +{} protected).",
-                    out.crisis_id,
-                    out.kind.label(),
-                    crisis_stage_label(out.stage_before),
-                    crisis_stage_label(out.stage_after),
-                    out.grant_paid_cents as f64 / 100.0,
-                    out.reputation_delta,
-                    out.citizens_protected_delta
-                ),
-                Err(e) => format!("Crisis #{cid} mobilization unavailable: {e:?}."),
+                "No volunteer shifts are open.".to_owned()
             }
         }
         GameplayPanelAction::AdvanceShelteredDay => {
             let sum = world.advance_gameplay_day(24);
-            world.step_active_civic_crises_daily();
+            performed = true;
             if let Some(wk) = sum.weekly_settlement {
                 format!(
                     "Day {} settled Week {} (stipend +${:.2}, housing -${:.2}).",
@@ -886,7 +1018,7 @@ pub fn execute_gameplay_panel_action(
             state.selected_quest_idx = 0;
             let label = state
                 .quest_domain_filter
-                .map_or("All 6 Domains", short_domain);
+                .map_or("All notices", short_domain);
             format!("Quest filter: {label}.")
         }
         GameplayPanelAction::NextQuest => {
@@ -904,14 +1036,26 @@ pub fn execute_gameplay_panel_action(
                 )
             }
         }
+        GameplayPanelAction::AcceptSelectedQuest if world.gameplay_loop().quests.is_empty() => {
+            let _ = world.populate_quest_board(68);
+            performed = true;
+            "Board posted. Select a quest, then choose Accept.".to_string()
+        }
         GameplayPanelAction::AcceptSelectedQuest => {
             let indices = filtered_quest_indices(world, state.quest_domain_filter);
             if let Some(&q_idx) = indices.get(state.selected_quest_idx % indices.len().max(1)) {
                 let qid = world.gameplay_loop().quests[q_idx].quest_id;
-                let title = world.gameplay_loop().quests[q_idx].title.clone();
-                match world.accept_quest(qid) {
-                    Ok(()) => format!("Accepted quest #{qid}: {}.", ascii_clean(&title, 32)),
-                    Err(e) => format!("Cannot accept #{qid}: {e:?}."),
+                if state.snap.selected_quest_id != Some(qid) {
+                    "Selection changed. Choose the quest again.".to_string()
+                } else {
+                    let title = world.gameplay_loop().quests[q_idx].title.clone();
+                    match world.accept_quest(qid) {
+                        Ok(()) => {
+                            performed = true;
+                            format!("Accepted quest #{qid}: {}.", ascii_clean(&title, 32))
+                        }
+                        Err(e) => format!("Cannot accept #{qid}: {e:?}."),
+                    }
                 }
             } else {
                 "No quest selected on board.".to_string()
@@ -919,17 +1063,11 @@ pub fn execute_gameplay_panel_action(
         }
         GameplayPanelAction::CompleteSelectedQuest => {
             let indices = filtered_quest_indices(world, state.quest_domain_filter);
-            let target = indices
-                .get(state.selected_quest_idx % indices.len().max(1))
-                .copied()
-                .filter(|&i| world.gameplay_loop().quests[i].status == QuestStatus::Active)
-                .or_else(|| {
-                    world
-                        .gameplay_loop()
-                        .quests
-                        .iter()
-                        .position(|q| q.status == QuestStatus::Active)
-                });
+            let target = indices.get(state.selected_quest_idx).copied().filter(|&i| {
+                let quest = &world.gameplay_loop().quests[i];
+                quest.status == QuestStatus::Active
+                    && Some(quest.quest_id) == state.snap.selected_quest_id
+            });
             if let Some(q_idx) = target {
                 let qid = world.gameplay_loop().quests[q_idx].quest_id;
                 let objective = world.gameplay_loop().quests[q_idx].objective;
@@ -958,94 +1096,95 @@ pub fn execute_gameplay_panel_action(
                 };
                 if let Some((item, qty)) = needed {
                     let have = world.economy().spoilage.site_qty(p_site, item);
-                    if have < qty {
+                    if have < qty && state.seeded_once {
+                        let shop = world.ensure_playable_town_loop_seeded();
                         let _ = world.player_buy_item(shop, item, qty - have);
                     }
                 }
                 match world.complete_quest(qid) {
-                    Ok(out) => format!(
-                        "Completed #{qid} [{}]: +${:.2}, +{} rep!",
-                        short_domain(out.domain),
-                        out.reward_cents as f64 / 100.0,
-                        out.reputation_gained
-                    ),
+                    Ok(out) => {
+                        performed = true;
+                        format!(
+                            "Completed #{qid} [{}]: +${:.2}, +{} rep!",
+                            short_domain(out.domain),
+                            out.reward_cents as f64 / 100.0,
+                            out.reputation_gained
+                        )
+                    }
                     Err(e) => format!("Quest #{qid} incomplete: {e:?}."),
                 }
             } else {
-                "Accept a quest first before completing.".to_string()
+                "Select an active quest first.".to_string()
             }
         }
         GameplayPanelAction::AdvanceRegionalFreight => {
-            let active_id = world
+            let active = world
                 .gameplay_loop()
                 .freight_contracts
                 .iter()
                 .rev()
-                .find(|c| !c.stage.is_delivered())
-                .map(|c| c.contract_id);
-            let cid = if let Some(id) = active_id {
-                id
-            } else {
-                let corridor = world.seed_v300_regional_freight_corridor();
-                let commodities = [
-                    ItemKind::Beans,
-                    ItemKind::Bread,
-                    ItemKind::Apple,
-                    ItemKind::Preserves,
-                ];
-                let pick =
-                    commodities[world.gameplay_loop().freight_contracts.len() % commodities.len()];
-                match world.dispatch_regional_freight_contract(pick, 6, corridor) {
-                    Ok(c) => c.contract_id,
-                    Err(e) => {
-                        return format!("Freight charter declined: {e:?}.");
+                .find(|c| !c.stage.is_delivered());
+            if !current_terms(world, &state.snap, action) {
+                "The shipment changed. Check the current leg.".to_owned()
+            } else if let Some(shipment) = active {
+                let id = shipment.contract_id;
+                match world.advance_regional_freight_leg(id) {
+                    Ok(out) => {
+                        performed = true;
+                        format!(
+                            "Freight #{id} · {} {} · {} · +${:.2}",
+                            out.units_moved,
+                            out.commodity.label(),
+                            freight_stage_label(out.stage_after),
+                            out.tariff_paid_cents as f64 / 100.
+                        )
                     }
+                    Err(e) => format!("Freight #{id} could not move ({e:?})."),
                 }
-            };
-            match world.advance_regional_freight_leg(cid) {
-                Ok(out) => format!(
-                    "Freight #{} {}x {}: {} -> {} (+${:.2}, +{} rep).",
-                    out.contract_id,
-                    out.units_moved,
-                    out.commodity.label(),
-                    freight_stage_label(out.stage_before),
-                    freight_stage_label(out.stage_after),
-                    out.tariff_paid_cents as f64 / 100.0,
-                    out.reputation_gained
-                ),
-                Err(e) => format!("Freight #{cid} leg advance failed: {e:?}."),
+            } else if state.seeded_once {
+                let corridor = world.seed_v300_regional_freight_corridor();
+                match world.dispatch_regional_freight_contract(ItemKind::Beans, 6, corridor) {
+                    Ok(c) => {
+                        performed = true;
+                        format!(
+                            "Freight #{} · Six units of beans ready at the farm.",
+                            c.contract_id
+                        )
+                    }
+                    Err(e) => format!("Charter declined ({e:?})."),
+                }
+            } else {
+                "No shipments await collection.".to_owned()
             }
         }
         GameplayPanelAction::StartNextDialogue => {
-            state.dialogue_npc_cursor = state.dialogue_npc_cursor.wrapping_add(1);
-            let dlg = start_grounded_dialogue(world, state.dialogue_npc_cursor);
-            let npc_name = dlg.context.npc_name.clone();
-            if let Some(lh) = life_hud {
-                lh.active_dialogue = Some(dlg.clone());
-                lh.dirty = true;
-            }
-            state.active_dialogue = Some(dlg);
-            state.dialogue_turn_elapsed_s = 0.0;
-            format!("Opened provenanced dialogue with {npc_name} (Turn 1/5).")
-        }
-        GameplayPanelAction::DialogueReply(choice_idx) => {
-            if state
-                .active_dialogue
-                .as_ref()
-                .is_none_or(MultiTurnDialogueSession::is_finished)
-            {
-                let dlg = start_grounded_dialogue(world, state.dialogue_npc_cursor);
+            let cursor = state.dialogue_npc_cursor;
+            let candidate = if state.seeded_once {
+                Some(start_showcase_dialogue(world, cursor))
+            } else {
+                journal_listener(world, cursor)
+            };
+            if let Some(dlg) = candidate {
+                state.dialogue_npc_cursor = cursor.wrapping_add(1);
                 let npc_name = dlg.context.npc_name.clone();
                 if let Some(lh) = life_hud {
                     lh.active_dialogue = Some(dlg.clone());
                     lh.dirty = true;
                 }
                 state.active_dialogue = Some(dlg);
+                performed = true;
                 state.dialogue_turn_elapsed_s = 0.0;
-                format!("Started fresh conversation with {npc_name}.")
-            } else if let Some(dlg) = state.active_dialogue.as_mut() {
+                state.turn_id = state.turn_id.wrapping_add(1);
+                format!("Talking with {npc_name} (1/5).")
+            } else {
+                journal_invitation(world).to_string()
+            }
+        }
+        GameplayPanelAction::DialogueReply(choice_idx) => {
+            if let Some(dlg) = state.active_dialogue.as_mut().filter(|d| !d.is_finished()) {
                 let choices = dlg.available_choices();
-                if let Some(choice) = choices.get(choice_idx).or_else(|| choices.first()) {
+                if let Some(choice) = choices.get(choice_idx) {
+                    performed = true;
                     let kind = choice.kind;
                     let choice_lbl = ascii_clean(&choice.label, 28);
                     let mem_ring = world
@@ -1054,6 +1193,7 @@ pub fn execute_gameplay_panel_action(
                         .and_then(|slot| world.agent_memory_ring(slot));
                     let _ = dlg.choose(kind, mem_ring, world.social_ledger());
                     state.dialogue_turn_elapsed_s = 0.0;
+                    state.turn_id = state.turn_id.wrapping_add(1);
                     if let Some(outcome) = dlg.outcome().cloned() {
                         world.commit_npc_dialogue_outcome(&outcome);
                     }
@@ -1065,15 +1205,136 @@ pub fn execute_gameplay_panel_action(
                     }
                     format!("Reply '{choice_lbl}' -> {stage} (T{turn}/5).")
                 } else {
-                    "Dialogue concluded; click [New NPC Talk].".to_string()
+                    "That reply is unavailable. Choose another line.".to_string()
                 }
             } else {
-                "Dialogue session unavailable.".to_string()
+                journal_invitation(world).to_string()
+            }
+        }
+        GameplayPanelAction::CycleCoOpGuild => {
+            state.selected_guild_idx = (state.selected_guild_idx + 1) % CoOpGuildKind::ALL.len();
+            let g = CoOpGuildKind::ALL[state.selected_guild_idx];
+            format!(
+                "Selected {} (sponsors {}).",
+                g.label(),
+                short_ordinance_label(g.sponsored_ordinance())
+            )
+        }
+        GameplayPanelAction::EnrollOrEscrowCoOpGuild => {
+            let g = CoOpGuildKind::ALL[state.selected_guild_idx % CoOpGuildKind::ALL.len()];
+            if !current_terms(world, &state.snap, action) {
+                "Guild roster changed. Review terms before confirming.".to_string()
+            } else {
+                let enrolled = world
+                    .gameplay_loop()
+                    .coop_guilds
+                    .get(&g)
+                    .is_some_and(|l| l.player_enrolled);
+                if !enrolled {
+                    match world.enroll_player_in_coop_guild(g) {
+                        Ok(dues) => {
+                            performed = true;
+                            let _ = world.update_adaptive_pacing_tuner();
+                            format!(
+                                "Enrolled in {} (-${:.2} conserved dues).",
+                                g.label(),
+                                dues as f64 / 100.0
+                            )
+                        }
+                        Err(e) => format!("Cannot enroll in {}: {e:?}.", g.label()),
+                    }
+                } else {
+                    match world.contribute_coop_guild_escrow(g, 1_200) {
+                        Ok(new_bal) => {
+                            performed = true;
+                            let _ = world.update_adaptive_pacing_tuner();
+                            format!(
+                                "Escrow +$12.00 -> {} pool ${:.2}.",
+                                g.label(),
+                                new_bal as f64 / 100.0
+                            )
+                        }
+                        Err(e) => format!("Escrow contribution declined: {e:?}."),
+                    }
+                }
+            }
+        }
+        GameplayPanelAction::CastOrOpenMunicipalBallot => {
+            let g = CoOpGuildKind::ALL[state.selected_guild_idx % CoOpGuildKind::ALL.len()];
+            let open_info = world
+                .gameplay_loop()
+                .election_cycles
+                .iter()
+                .rev()
+                .find(|c| c.ballots_open && !c.tallied_and_settled)
+                .map(|c| (c.election_id, c.player_vote));
+            if let Some((eid, prev_vote)) = open_info {
+                let next_ord = match prev_vote {
+                    None => g.sponsored_ordinance(),
+                    Some(cur) => {
+                        let pos = MunicipalOrdinanceKind::ALL
+                            .iter()
+                            .position(|&o| o == cur)
+                            .unwrap_or(0);
+                        MunicipalOrdinanceKind::ALL[(pos + 1) % MunicipalOrdinanceKind::ALL.len()]
+                    }
+                };
+                match world.cast_player_municipal_ballot(eid, next_ord) {
+                    Ok(()) => {
+                        performed = true;
+                        format!(
+                            "Ballot #{eid}: voted for {}.",
+                            short_ordinance_label(next_ord)
+                        )
+                    }
+                    Err(e) => format!("Ballot #{eid} closed ({e:?})."),
+                }
+            } else {
+                let cyc = world.open_municipal_election_cycle();
+                let ord = g.sponsored_ordinance();
+                let _ = world.cast_player_municipal_ballot(cyc.election_id, ord);
+                performed = true;
+                format!(
+                    "Opened Election #{} · voted {}.",
+                    cyc.election_id,
+                    short_ordinance_label(ord)
+                )
+            }
+        }
+        GameplayPanelAction::TallyMunicipalElection => {
+            let open_id = world
+                .gameplay_loop()
+                .election_cycles
+                .iter()
+                .rev()
+                .find(|c| c.ballots_open && !c.tallied_and_settled)
+                .map(|c| c.election_id);
+            if !current_terms(world, &state.snap, action) {
+                "The council docket changed. Review the open ballot.".to_string()
+            } else if let Some(eid) = open_id {
+                match world.tally_and_settle_municipal_election(eid) {
+                    Ok(out) => {
+                        performed = true;
+                        let _ = world.update_adaptive_pacing_tuner();
+                        format!(
+                            "Election #{eid} enacted {} ({}/{} votes, ${:.2} div).",
+                            short_ordinance_label(out.winning_ordinance),
+                            out.winning_weighted_votes,
+                            out.total_weighted_votes,
+                            out.charter_dividend_disbursed_cents as f64 / 100.0
+                        )
+                    }
+                    Err(e) => format!("Election #{eid} tally failed: {e:?}."),
+                }
+            } else {
+                "Open a municipal ballot before tallying.".to_string()
             }
         }
     };
 
-    state.actions_executed = state.actions_executed.saturating_add(1);
+    if performed {
+        state.actions_executed = state.actions_executed.saturating_add(1);
+    }
     state.last_feedback = msg.clone();
     state.dirty = true;
     msg
@@ -1130,7 +1391,7 @@ pub fn snapshot_gameplay_panel(
             QUEST_TEMPLATE_CATALOG[0].base_reward_cents as f64 / 100.0,
             QUEST_TEMPLATE_CATALOG[0].base_reputation,
             QUEST_TEMPLATE_CATALOG[0].min_career_tier.label(),
-            "Click [Accept] to populate 54-quest board".to_string(),
+            "Choose Get notices to collect requests.".to_string(),
         )
     };
 
@@ -1175,12 +1436,12 @@ pub fn snapshot_gameplay_panel(
         )
     } else {
         (
-            "Neighborhood NPC".to_string(),
-            10_042,
+            "No conversation".to_string(),
+            0,
             "Ready",
             0,
             false,
-            "Click [New NPC Talk] to start a grounded 3-5 turn conversation.".to_string(),
+            journal_invitation(world).to_string(),
             format!(
                 "{} remembered NPC histories",
                 gl.npc_dialogue_memories.len()
@@ -1204,7 +1465,7 @@ pub fn snapshot_gameplay_panel(
             cr.kind.label(),
             crisis_stage_label(cr.stage),
             format!(
-                "{}/{} {}, {}h vol, {} safe",
+                "{}/{} {} equivalents · {} hours · {} people safe",
                 cr.stage_units_contributed,
                 cr.stage_units_target,
                 cr.kind.primary_supply_item().label(),
@@ -1261,7 +1522,53 @@ pub fn snapshot_gameplay_panel(
         compose_civic_crisis_or_freight_utterance(active_crisis, active_freight)
             .map(|s| ascii_clean(&s, 84));
 
-    state.snap = GameplayPanelSnapshot {
+    let selected_guild = CoOpGuildKind::ALL[state.selected_guild_idx % CoOpGuildKind::ALL.len()];
+    let guild_ledger = gl.coop_guilds.get(&selected_guild);
+    let (guild_enrolled, guild_households, guild_escrow_usd, guild_dividends_usd) =
+        if let Some(g) = guild_ledger {
+            (
+                g.player_enrolled,
+                g.member_households.len() + usize::from(g.player_enrolled),
+                g.escrow_balance_cents as f64 / 100.0,
+                g.total_dividends_disbursed_cents as f64 / 100.0,
+            )
+        } else {
+            (false, 0, 0.0, 0.0)
+        };
+    let guilds_enrolled_count = gl
+        .coop_guilds
+        .values()
+        .filter(|g| g.player_enrolled)
+        .count();
+    let active_election = gl
+        .election_cycles
+        .iter()
+        .rev()
+        .find(|e| e.ballots_open && !e.tallied_and_settled)
+        .or_else(|| gl.election_cycles.last());
+    let (active_election_id, election_ballots_open, election_households, player_vote_label) =
+        if let Some(el) = active_election {
+            (
+                Some(el.election_id),
+                el.ballots_open && !el.tallied_and_settled,
+                el.participating_households,
+                el.player_vote.map_or("Uncommitted", short_ordinance_label),
+            )
+        } else {
+            (None, false, 0, "No ballot")
+        };
+    let active_ordinance_label = gl
+        .active_ordinance
+        .map_or("None enacted", short_ordinance_label);
+    let coop_election_brief = compose_coop_guild_or_election_utterance(
+        guild_ledger,
+        active_election,
+        gl.active_ordinance,
+    )
+    .map(|s| ascii_clean(&s, 84));
+
+    let snap = GameplayPanelSnapshot {
+        showcase: state.seeded_once,
         cash_usd: world.player_cents() as f64 / 100.0,
         reputation: world.player_reputation_at(None),
         current_week: gl.current_week,
@@ -1327,7 +1634,27 @@ pub fn snapshot_gameplay_panel(
         dialogue_discount_bps: dlg_disc,
         dialogue_choices: dlg_choices,
         dialogue_memories_count: gl.npc_dialogue_memories.len(),
+        selected_guild,
+        guild_enrolled,
+        guild_households,
+        guild_escrow_usd,
+        guild_dividends_usd,
+        guilds_enrolled_count,
+        active_election_id,
+        election_ballots_open,
+        election_households,
+        player_vote_label,
+        active_ordinance_label,
+        elections_concluded: gl.elections_concluded,
+        pacing_band_label: pacing_band_label(gl.pacing.band),
+        pacing_difficulty_bps: gl.pacing.difficulty_pressure_bps,
+        pacing_reward_bps: gl.pacing.reward_pacing_bps,
+        coop_election_brief,
     };
+    if snap != state.snap {
+        state.snap = snap;
+        state.dirty = true;
+    }
 }
 
 fn button_action_for_slot(
@@ -1350,82 +1677,218 @@ fn button_action_for_slot(
             ),
             2 => (
                 GameplayPanelAction::PayMortgageOrArrears,
-                if snap.housing_arrears_usd > 0.01 {
-                    format!("Clear Arrears ${:.0}", snap.housing_arrears_usd)
+                if snap.housing_arrears_usd > 0.0 {
+                    format!("Pay ${:.2} due", snap.housing_arrears_usd)
                 } else {
-                    "Prepay -$20 Debt".to_string()
+                    "Prepay $20".to_string()
                 },
             ),
             _ => (GameplayPanelAction::SettleWeek, "Settle Week".to_string()),
         },
         GameplaySection::Career => match slot {
-            0 => (
-                GameplayPanelAction::SettleWeek,
-                "Work Shift / Wk".to_string(),
-            ),
+            0 => (GameplayPanelAction::SettleWeek, "Settle week".to_string()),
             1 => (
                 GameplayPanelAction::EvaluatePromotion,
-                "Check Promotion".to_string(),
+                "Promotion".to_string(),
+            ),
+            2 if snap.active_crisis_id.is_some()
+                && !matches!(snap.active_crisis_stage, "Resolved" | "Escalated") =>
+            {
+                (
+                    GameplayPanelAction::ContributeCivicCrisis,
+                    "Volunteer 8h".into(),
+                )
+            }
+            2 if snap.showcase => (
+                GameplayPanelAction::ContributeCivicCrisis,
+                "Next drill".into(),
             ),
             2 => (
-                GameplayPanelAction::ContributeCivicCrisis,
-                if snap.active_crisis_stage == "Resolved" || snap.active_crisis_id.is_none() {
-                    "Next Crisis Arc".to_string()
-                } else {
-                    "Mobilize Crisis".to_string()
-                },
+                GameplayPanelAction::SelectSection(GameplaySection::Quests),
+                "View notices".into(),
             ),
             _ => (
                 GameplayPanelAction::AdvanceShelteredDay,
-                "Advance Day 24h".to_string(),
+                "Rest 24h".to_string(),
             ),
         },
         GameplaySection::Quests => match slot {
-            0 => (GameplayPanelAction::NextQuest, "Next Quest".to_string()),
+            0 => (GameplayPanelAction::NextQuest, "Next notice".to_string()),
             1 => (
                 GameplayPanelAction::AcceptSelectedQuest,
-                "Accept Quest".to_string(),
+                if snap.quests_total == 0 {
+                    "Get notices"
+                } else {
+                    "Accept notice"
+                }
+                .to_string(),
             ),
             2 => (
                 GameplayPanelAction::CompleteSelectedQuest,
-                "Complete Quest".to_string(),
+                "Finish notice".to_string(),
+            ),
+            _ if snap.active_freight_id.is_some() && snap.active_freight_stage != "4/4 Retail" => (
+                GameplayPanelAction::AdvanceRegionalFreight,
+                "Haul next leg".into(),
+            ),
+            _ if snap.showcase => (
+                GameplayPanelAction::AdvanceRegionalFreight,
+                "Charter beans".into(),
             ),
             _ => (
-                GameplayPanelAction::AdvanceRegionalFreight,
-                if snap.active_freight_stage == "4/4 Retail" || snap.active_freight_id.is_none() {
-                    "Charter Freight".to_string()
-                } else {
-                    "Haul Freight Leg".to_string()
-                },
+                GameplayPanelAction::CycleQuestDomain,
+                "Filter notices".into(),
             ),
         },
         GameplaySection::Dialogue => match slot {
             0 => (
                 GameplayPanelAction::DialogueReply(0),
-                snap.dialogue_choices.first().map_or_else(
-                    || "Start Talk".to_string(),
-                    |s| format!("1: {}", ascii_clean(s, 17)),
-                ),
+                snap.dialogue_choices
+                    .first()
+                    .map_or_else(|| "No reply".to_string(), |s| ascii_clean(s, 17)),
             ),
             1 => (
                 GameplayPanelAction::DialogueReply(1),
-                snap.dialogue_choices.get(1).map_or_else(
-                    || "Ask Gossip".to_string(),
-                    |s| format!("2: {}", ascii_clean(s, 17)),
-                ),
+                snap.dialogue_choices
+                    .get(1)
+                    .map_or_else(|| "No reply".to_string(), |s| ascii_clean(s, 17)),
             ),
             2 => (
                 GameplayPanelAction::DialogueReply(2),
-                snap.dialogue_choices.get(2).map_or_else(
-                    || "Business".to_string(),
-                    |s| format!("3: {}", ascii_clean(s, 17)),
-                ),
+                snap.dialogue_choices
+                    .get(2)
+                    .map_or_else(|| "No reply".to_string(), |s| ascii_clean(s, 17)),
             ),
             _ => (
                 GameplayPanelAction::StartNextDialogue,
-                "New NPC Talk".to_string(),
+                "Next person".to_string(),
             ),
         },
+        GameplaySection::CoOpCouncil => match slot {
+            0 => (
+                GameplayPanelAction::CycleCoOpGuild,
+                "Next guild".to_string(),
+            ),
+            1 => (
+                GameplayPanelAction::EnrollOrEscrowCoOpGuild,
+                if snap.guild_enrolled {
+                    "Escrow +$12".to_string()
+                } else {
+                    format!(
+                        "Enroll ${:.0}",
+                        snap.selected_guild.default_dues_cents() as f64 / 100.0
+                    )
+                },
+            ),
+            2 => (
+                GameplayPanelAction::CastOrOpenMunicipalBallot,
+                if snap.election_ballots_open {
+                    "Cast / cycle".to_string()
+                } else {
+                    "Open ballot".to_string()
+                },
+            ),
+            _ => (
+                GameplayPanelAction::TallyMunicipalElection,
+                if snap.election_ballots_open {
+                    "Tally ballot".to_string()
+                } else {
+                    "Ballot closed".to_string()
+                },
+            ),
+        },
+    }
+}
+
+#[derive(bevy::ecs::system::SystemParam)]
+struct JournalLayers<'w> {
+    hud: Option<Res<'w, crate::HudVisibility>>,
+    map: Option<Res<'w, crate::region_map_ui::RegionMapState>>,
+    visuals: Option<Res<'w, crate::LaunchVisuals>>,
+    bag: Option<Res<'w, crate::gameplay::InventoryPanel>>,
+}
+
+impl JournalLayers<'_> {
+    // One visibility rule for both hit-testing and presentation. Input can
+    // also require the previous frame to have shown the same menu.
+    fn available(&self, exp: &Expedition) -> bool {
+        exp.ordinary_play
+            && exp.proc_interior.is_none()
+            && exp.desk_draft.is_none()
+            && !crate::region_map_ui::is_open(self.map.as_deref())
+            && !self.visuals.as_deref().is_some_and(|v| v.demo_active)
+            && !self
+                .hud
+                .as_deref()
+                .is_some_and(|h| h.0 == Visibility::Hidden)
+            && !self.bag.as_deref().is_some_and(|i| i.open)
+            && !crate::shop_encounter::quiet_hud(exp)
+    }
+}
+
+#[derive(Default)]
+struct JournalRefresh {
+    epoch: Option<u64>,
+    until_refresh: f32,
+    covered: bool,
+}
+
+fn current_terms(
+    world: &Sandbox,
+    snap: &GameplayPanelSnapshot,
+    action: GameplayPanelAction,
+) -> bool {
+    use GameplayPanelAction::*;
+    let h = &world.gameplay_loop().housing;
+    match action {
+        LeaseHousingNext | TakeMortgageNext | PayMortgageOrArrears => {
+            h.tier == snap.housing_tier
+                && h.tenure == snap.housing_tenure
+                && h.arrears_cents as f64 / 100.0 == snap.housing_arrears_usd
+                && h.mortgage_principal_cents as f64 / 100.0 == snap.mortgage_principal_usd
+        }
+        ContributeCivicCrisis => {
+            let calls = &world.gameplay_loop().civic_crises;
+            let current = calls
+                .iter()
+                .rev()
+                .find(|c| !c.stage.is_terminal())
+                .or_else(|| calls.last());
+            current.map(|c| c.crisis_id) == snap.active_crisis_id
+                && current.is_none_or(|c| crisis_stage_label(c.stage) == snap.active_crisis_stage)
+        }
+        AdvanceRegionalFreight => {
+            let shipments = &world.gameplay_loop().freight_contracts;
+            let current = shipments
+                .iter()
+                .rev()
+                .find(|c| !c.stage.is_delivered())
+                .or_else(|| shipments.last());
+            current.map(|c| c.contract_id) == snap.active_freight_id
+                && current.is_none_or(|c| freight_stage_label(c.stage) == snap.active_freight_stage)
+        }
+        EnrollOrEscrowCoOpGuild => {
+            let enrolled = world
+                .gameplay_loop()
+                .coop_guilds
+                .get(&snap.selected_guild)
+                .is_some_and(|g| g.player_enrolled);
+            enrolled == snap.guild_enrolled
+        }
+        TallyMunicipalElection => {
+            let current = world
+                .gameplay_loop()
+                .election_cycles
+                .iter()
+                .rev()
+                .find(|c| c.ballots_open && !c.tallied_and_settled)
+                .or_else(|| world.gameplay_loop().election_cycles.last());
+            current.map(|c| c.election_id) == snap.active_election_id
+                && current.is_none_or(|c| {
+                    (c.ballots_open && !c.tallied_and_settled) == snap.election_ballots_open
+                })
+        }
+        _ => true,
     }
 }
 
@@ -1439,105 +1902,93 @@ fn handle_gameplay_panel_input(
     mut state: ResMut<GameplayPanelState>,
     mut life_hud: Option<ResMut<LifeSimHudState>>,
     launch: Option<Res<GameplayPanelLaunch>>,
-    map: Option<Res<crate::region_map_ui::RegionMapState>>,
-    visuals: Option<Res<crate::LaunchVisuals>>,
+    layers: JournalLayers,
+    mut refresh: Local<JournalRefresh>,
+    panel_visibility: Query<&Visibility, With<GameplayPanelRoot>>,
     tab_q: Query<(&ComputedNode, &UiGlobalTransform, &PanelTabChip)>,
     btn_q: Query<(&ComputedNode, &UiGlobalTransform, &PanelActionButton)>,
     close_q: Query<(&ComputedNode, &UiGlobalTransform), With<PanelCloseButton>>,
 ) {
+    // Never carry a fixture, pending reply or quest cursor across a load.
+    if refresh
+        .epoch
+        .replace(expedition.view_restore_epoch)
+        .is_some_and(|old| old != expedition.view_restore_epoch)
+    {
+        let section = state.section.index();
+        let count = state.actions_executed;
+        *state = GameplayPanelState::new(false, section);
+        state.actions_executed = count;
+        if let Some(life) = life_hud.as_deref_mut() {
+            life.active_dialogue = None;
+            life.dirty = true;
+        }
+        return;
+    }
+    retire_distant_listener(&expedition.world, &mut state, life_hud.as_deref_mut());
     if state.active_dialogue.is_some() {
         state.dialogue_turn_elapsed_s += time.delta_secs().clamp(0.0, 0.1);
     }
 
-    let interactive = expedition.ordinary_play
-        && expedition.proc_interior.is_none()
-        && expedition.desk_draft.is_none()
-        && !crate::region_map_ui::is_open(map.as_deref())
-        && !visuals.is_some_and(|v| v.demo_active);
+    let available = layers.available(&expedition);
+    let interactive =
+        available && !keys.any_just_pressed([KeyCode::F2, KeyCode::F5, KeyCode::F9, KeyCode::KeyM]);
 
-    // Seed once cleanly when launched open via `--gameplay-panel` so showcase captures reflect
-    // live authoritative 54-quest board + provenanced multi-turn dialogue state.
+    // Only the explicit launch fixture on a new world may seed stock.
     if state.visible
         && !state.seeded_once
+        && expedition.view_restore_epoch == 0
+        && available
         && launch.as_deref().is_some_and(|l| l.seed_showcase_state)
     {
         seed_gameplay_panel_session(&mut expedition.world, &mut state, life_hud.as_deref_mut());
     }
 
-    // Strict `session_keys` non-forging check: `F5`/`F9`/`KeyM`/`KeyU` retain single ownership!
     let sc = crate::shortcut(&keys);
-    let ctrl_held = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
-    let shift_held = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    let mut toggled_this_frame = false;
-    if interactive && !ctrl_held && sc == Some(crate::Shortcut::GameplayPanel) {
-        if shift_held {
-            if !state.visible {
-                state.visible = true;
-                if !state.seeded_once {
-                    seed_gameplay_panel_session(
-                        &mut expedition.world,
-                        &mut state,
-                        life_hud.as_deref_mut(),
-                    );
-                }
-            } else {
+    if interactive {
+        use crate::session_keys::{PanelCommand, panel_command};
+        match panel_command(&keys) {
+            Some(PanelCommand::Toggle) => {
+                state.visible = !state.visible;
+                state.dirty = true;
+            }
+            Some(PanelCommand::Showcase) if state.visible && state.seeded_once => {
                 state.section = GameplaySection::from_index(state.section.index() + 1);
+                state.dirty = true;
             }
-            state.last_feedback = format!(
-                "Cycled Q-004 console via [Shift+F12] to {}.",
-                state.section.short_label()
-            );
-            state.dirty = true;
-            toggled_this_frame = true;
-        } else {
-            state.visible = !state.visible;
-            if state.visible && !state.seeded_once {
-                seed_gameplay_panel_session(
-                    &mut expedition.world,
-                    &mut state,
-                    life_hud.as_deref_mut(),
-                );
-            }
-            state.dirty = true;
-            toggled_this_frame = true;
+            _ => {}
         }
     }
 
-    if state.visible && interactive && !toggled_this_frame {
+    // The last displayed panel owns its hit boxes. A click on the opening
+    // frame or on the return from an exchange belongs to neither panel.
+    if state.visible
+        && interactive
+        && sc.is_none()
+        && !expedition.visit.consumed
+        && !keys.just_pressed(KeyCode::KeyI)
+        && !keys.just_pressed(KeyCode::F12)
+        && panel_visibility
+            .single()
+            .is_ok_and(|vis| *vis != Visibility::Hidden)
+    {
         let mut pending_action: Option<GameplayPanelAction> = None;
 
         // Mouse clicks on section tabs, close chip, and 4 interactive action buttons.
-        let click_info = mouse
-            .just_pressed(MouseButton::Left)
-            .then(|| {
-                windows.single().ok().and_then(|w| {
-                    w.cursor_position().map(|logical| {
-                        (
-                            logical * w.scale_factor(),
-                            logical,
-                            Vec2::new(w.width().max(1.0), w.height().max(1.0)),
-                        )
-                    })
-                })
-            })
-            .flatten();
-        if let Some((pt, pt_logical, win_size)) = click_info {
-            let mut has_computed_ui = false;
+        if mouse.just_pressed(MouseButton::Left)
+            && let Ok(window) = windows.single()
+            && let Some(logical) = window.cursor_position()
+        {
+            let pt = logical * window.scale_factor();
             for (node, tf) in &close_q {
-                if node.size().length_squared() > 1.0 {
-                    has_computed_ui = true;
-                }
-                if node.contains_point(*tf, pt) {
+                if node.size().min_element() > 1.0 && node.contains_point(*tf, pt) {
                     pending_action = Some(GameplayPanelAction::ClosePanel);
                     break;
                 }
             }
             if pending_action.is_none() {
                 for (node, tf, chip) in &tab_q {
-                    if node.size().length_squared() > 1.0 {
-                        has_computed_ui = true;
-                    }
-                    if node.contains_point(*tf, pt) {
+                    if node.size().min_element() > 1.0 && node.contains_point(*tf, pt) {
                         pending_action = Some(GameplayPanelAction::SelectSection(chip.0));
                         break;
                     }
@@ -1545,19 +1996,12 @@ fn handle_gameplay_panel_input(
             }
             if pending_action.is_none() {
                 for (node, tf, btn) in &btn_q {
-                    if node.size().length_squared() > 1.0 {
-                        has_computed_ui = true;
-                    }
-                    if node.contains_point(*tf, pt) {
+                    if node.size().min_element() > 1.0 && node.contains_point(*tf, pt) {
                         let (act, _) = button_action_for_slot(state.section, btn.0, &state.snap);
                         pending_action = Some(act);
                         break;
                     }
                 }
-            }
-            if pending_action.is_none() && !has_computed_ui {
-                pending_action =
-                    canonical_panel_hit_test(pt_logical, win_size, state.section, &state.snap);
             }
         }
 
@@ -1565,7 +2009,7 @@ fn handle_gameplay_panel_input(
         let lift_active = expedition.world.subway_lift_rider().is_some()
             || expedition.world.hospital_lift_rider().is_some();
         let alt_held = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
-        if pending_action.is_none() && sc.is_none() && !lift_active {
+        if pending_action.is_none() && !lift_active {
             if keys.just_pressed(KeyCode::Escape) {
                 pending_action = Some(GameplayPanelAction::ClosePanel);
             } else if alt_held && keys.just_pressed(KeyCode::Digit1) {
@@ -1579,12 +2023,16 @@ fn handle_gameplay_panel_input(
                     GameplaySection::Dialogue,
                 ));
             } else if alt_held && keys.just_pressed(KeyCode::Digit5) {
-                pending_action = Some(button_action_for_slot(state.section, 0, &state.snap).0);
+                pending_action = Some(GameplayPanelAction::SelectSection(
+                    GameplaySection::CoOpCouncil,
+                ));
             } else if alt_held && keys.just_pressed(KeyCode::Digit6) {
-                pending_action = Some(button_action_for_slot(state.section, 1, &state.snap).0);
+                pending_action = Some(button_action_for_slot(state.section, 0, &state.snap).0);
             } else if alt_held && keys.just_pressed(KeyCode::Digit7) {
-                pending_action = Some(button_action_for_slot(state.section, 2, &state.snap).0);
+                pending_action = Some(button_action_for_slot(state.section, 1, &state.snap).0);
             } else if alt_held && keys.just_pressed(KeyCode::Digit8) {
+                pending_action = Some(button_action_for_slot(state.section, 2, &state.snap).0);
+            } else if alt_held && keys.just_pressed(KeyCode::Digit9) {
                 pending_action = Some(button_action_for_slot(state.section, 3, &state.snap).0);
             } else if alt_held && keys.just_pressed(KeyCode::KeyD) {
                 pending_action = Some(GameplayPanelAction::CycleQuestDomain);
@@ -1592,6 +2040,16 @@ fn handle_gameplay_panel_input(
         }
 
         if let Some(action) = pending_action {
+            if !current_terms(&expedition.world, &state.snap, action) {
+                state.last_feedback = "The terms changed. Review them before confirming.".into();
+                state.dirty = true;
+                snapshot_gameplay_panel(
+                    &expedition.world,
+                    expedition.camera_mode.badge(),
+                    &mut state,
+                );
+                return;
+            }
             let feedback = execute_gameplay_panel_action(
                 &mut expedition.world,
                 &mut state,
@@ -1603,23 +2061,26 @@ fn handle_gameplay_panel_input(
         }
     }
 
-    if state.visible || state.dirty {
-        let mode_badge = expedition.camera_mode.badge();
-        snapshot_gameplay_panel(&expedition.world, mode_badge, &mut state);
-        state.dirty = true;
+    // Formatting the entire ledger for every rendered frame also dirtied
+    // every tab, border and meter under a conversation. Refresh incidental
+    // changes at 5 Hz. Player choices and a newly exposed page are immediate.
+    let visible = state.visible && available;
+    refresh.until_refresh -= time.delta_secs();
+    if visible && (state.dirty || refresh.covered || refresh.until_refresh <= 0.0) {
+        snapshot_gameplay_panel(
+            &expedition.world,
+            expedition.camera_mode.badge(),
+            &mut state,
+        );
+        refresh.until_refresh = 0.2;
     }
-}
-
-fn text_bundle(s: &str, size: f32, color: Color) -> impl Bundle {
-    (
-        Text::new(s),
-        TextFont::from_font_size(size),
-        TextColor(color),
-    )
+    state.speaking = visible && state.section == GameplaySection::Dialogue;
+    refresh.covered = !visible;
 }
 
 fn setup_gameplay_panel(
     mut commands: Commands,
+    ink: Res<print::Print>,
     launch: Option<Res<GameplayPanelLaunch>>,
     mut state: ResMut<GameplayPanelState>,
 ) {
@@ -1636,8 +2097,7 @@ fn setup_gameplay_panel(
         Visibility::Hidden
     };
 
-    // Zero-overlap center-lower console: x=[368..936] (19px clear of left Vitals, 20px clear of
-    // right Tab 5/5), bottom=124px (12px clear above bottom bar, 300+px below center Compass).
+    // Leave the action strip and inspector clear at the reference 1440 x 900 size.
     commands
         .spawn((
             Node {
@@ -1662,12 +2122,12 @@ fn setup_gameplay_panel(
                 row_gap: px(6),
                 ..default()
             },
-            BackgroundColor(PANEL),
+            print::panel(),
             BorderColor {
                 left: ACCENT,
                 top: Color::srgba(0.76, 0.88, 0.96, 0.30),
-                right: PANEL_BORDER,
-                bottom: PANEL_BORDER,
+                right: PANEL_DIVIDER,
+                bottom: PANEL_DIVIDER,
             },
             BoxShadow::new(PANEL_SHADOW, px(0), px(12), px(0), px(26)),
             GlobalZIndex(14),
@@ -1684,7 +2144,7 @@ fn setup_gameplay_panel(
             })
             .with_children(|hdr| {
                 hdr.spawn((
-                    text_bundle(state.section.title(), 12.2, ACCENT),
+                    ink.title(state.section.title(), 20., INK),
                     PanelTextSlot::SectionTitle,
                 ));
                 hdr.spawn((
@@ -1694,12 +2154,12 @@ fn setup_gameplay_panel(
                         border_radius: BorderRadius::all(px(6)),
                         ..default()
                     },
-                    BackgroundColor(Color::srgba(0.14, 0.18, 0.24, 0.92)),
-                    BorderColor::all(PANEL_BORDER),
+                    BackgroundColor(Color::srgba(0.14, 0.20, 0.18, 0.92)),
+                    BorderColor::all(PANEL_DIVIDER),
                     PanelCloseButton,
                 ))
                 .with_children(|c| {
-                    c.spawn(text_bundle("Close [F12]", 9.8, MUTED));
+                    c.spawn(ink.label("F12   Close", 12., MUTED));
                 });
             });
 
@@ -1724,9 +2184,9 @@ fn setup_gameplay_panel(
                             ..default()
                         },
                         BackgroundColor(if active {
-                            Color::srgba(0.16, 0.30, 0.28, 0.96)
+                            Color::srgba(0.24, 0.34, 0.30, 0.98)
                         } else {
-                            Color::srgba(0.08, 0.11, 0.15, 0.88)
+                            Color::srgba(0.085, 0.129, 0.12, 0.94)
                         }),
                         BorderColor::all(if active {
                             sec.accent_color()
@@ -1736,16 +2196,13 @@ fn setup_gameplay_panel(
                         PanelTabChip(sec),
                     ))
                     .with_children(|chip| {
-                        chip.spawn(text_bundle(sec.short_label(), 10.6, INK));
+                        chip.spawn(ink.label(sec.short_label(), 13., INK));
                     });
                 }
             });
 
             // Primary economic & progression strip
-            root.spawn((
-                text_bundle("Cash / Rep / Week / Standing", 10.6, INK),
-                PanelTextSlot::TopSummary,
-            ));
+            root.spawn((ink.label("", 12., ACCENT), PanelTextSlot::TopSummary));
 
             // Elevated live details card
             root.spawn((
@@ -1758,22 +2215,13 @@ fn setup_gameplay_panel(
                     row_gap: px(4),
                     ..default()
                 },
-                BackgroundColor(PANEL_ELEVATED),
+                BackgroundColor(Color::srgba(0.19, 0.26, 0.23, 0.88)),
                 BorderColor::all(PANEL_DIVIDER),
             ))
             .with_children(|card| {
-                card.spawn((
-                    text_bundle("Live detail line 1", 10.6, INK),
-                    PanelTextSlot::BodyPrimary,
-                ));
-                card.spawn((
-                    text_bundle("Live detail line 2", 10.1, MUTED),
-                    PanelTextSlot::BodySecondary,
-                ));
-                card.spawn((
-                    text_bundle("Progress", 9.8, ACCENT_WARM),
-                    PanelTextSlot::MeterCaption,
-                ));
+                card.spawn((ink.label("", 13., INK), PanelTextSlot::BodyPrimary));
+                card.spawn((ink.label("", 12., MUTED), PanelTextSlot::BodySecondary));
+                card.spawn((ink.label("", 12., ACCENT_WARM), PanelTextSlot::MeterCaption));
                 card.spawn((
                     Node {
                         width: percent(100),
@@ -1819,24 +2267,18 @@ fn setup_gameplay_panel(
                             align_items: AlignItems::Center,
                             ..default()
                         },
-                        BackgroundColor(Color::srgba(0.11, 0.18, 0.22, 0.94)),
-                        BorderColor::all(Color::srgba(0.46, 0.78, 0.72, 0.45)),
+                        BackgroundColor(Color::srgba(0.14, 0.22, 0.19, 0.96)),
+                        BorderColor::all(PANEL_DIVIDER),
                         PanelActionButton(slot),
                     ))
                     .with_children(|btn| {
-                        btn.spawn((
-                            text_bundle("Action", 10.0, INK),
-                            PanelActionButtonLabel(slot),
-                        ));
+                        btn.spawn((ink.label("", 12., INK), PanelActionButtonLabel(slot)));
                     });
                 }
             });
 
             // Footer feedback line
-            root.spawn((
-                text_bundle(&state.last_feedback, 9.6, MUTED),
-                PanelTextSlot::FeedbackLine,
-            ));
+            root.spawn((ink.label("", 12., MUTED), PanelTextSlot::FeedbackLine));
         });
 }
 
@@ -1844,8 +2286,7 @@ fn setup_gameplay_panel(
 fn refresh_gameplay_panel(
     mut state: ResMut<GameplayPanelState>,
     expedition: Option<Res<Expedition>>,
-    hud: Option<Res<crate::HudVisibility>>,
-    map: Option<Res<crate::region_map_ui::RegionMapState>>,
+    layers: JournalLayers,
     mut root_q: Query<(&mut Visibility, &mut BorderColor), With<GameplayPanelRoot>>,
     mut tab_q: Query<
         (&PanelTabChip, &mut BackgroundColor, &mut BorderColor),
@@ -1855,12 +2296,11 @@ fn refresh_gameplay_panel(
     mut btn_lbl_q: Query<(&PanelActionButtonLabel, &mut Text), Without<PanelTextSlot>>,
     mut cell_q: Query<(&PanelMeterCell, &mut BackgroundColor), Without<PanelTabChip>>,
 ) {
-    let clean = hud.is_some_and(|h| h.0 == Visibility::Hidden)
-        || crate::region_map_ui::is_open(map.as_deref())
-        || expedition
+    let target_vis = if state.visible
+        && expedition
             .as_deref()
-            .is_some_and(crate::shop_encounter::quiet_hud);
-    let target_vis = if state.visible && !clean {
+            .is_some_and(|exp| layers.available(exp))
+    {
         Visibility::Inherited
     } else {
         Visibility::Hidden
@@ -1868,10 +2308,12 @@ fn refresh_gameplay_panel(
     let accent = state.section.accent_color();
     for (mut vis, mut border) in &mut root_q {
         vis.set_if_neq(target_vis);
-        border.left = accent;
+        if border.left != accent {
+            border.left = accent;
+        }
     }
 
-    if !state.dirty {
+    if !state.dirty || target_vis == Visibility::Hidden {
         return;
     }
     state.dirty = false;
@@ -1879,9 +2321,9 @@ fn refresh_gameplay_panel(
     for (chip, mut bg, mut border) in &mut tab_q {
         let active = chip.0 == state.section;
         bg.0 = if active {
-            Color::srgba(0.16, 0.30, 0.28, 0.96)
+            Color::srgba(0.24, 0.34, 0.30, 0.98)
         } else {
-            Color::srgba(0.08, 0.11, 0.15, 0.88)
+            Color::srgba(0.085, 0.129, 0.12, 0.94)
         };
         *border = BorderColor::all(if active {
             chip.0.accent_color()
@@ -1892,8 +2334,12 @@ fn refresh_gameplay_panel(
 
     let s = &state.snap;
     let top_summary = format!(
-        "Cash: ${:.2}  |  Rep: {:+}  |  Week {} (Day {})  |  {}  |  Alt+1..4 Tabs",
-        s.cash_usd, s.reputation, s.current_week, s.days_elapsed, s.mode_badge
+        "{}${:.2}     Reputation {:+}     Week {} · Day {}     Alt + 1-5",
+        if s.showcase { "Practice     " } else { "" },
+        s.cash_usd,
+        s.reputation,
+        s.current_week,
+        s.days_elapsed
     );
 
     let (body_a, body_b, meter_caption, fill_01) = match state.section {
@@ -1906,7 +2352,7 @@ fn refresh_gameplay_panel(
             };
             (
                 format!(
-                    "Residence: {} ({}, {})  |  Weekly Cost: ${:.2}  |  Paid Total: ${:.2}",
+                    "{} · {} · {}     ${:.2}/week     Paid ${:.2}",
                     s.housing_tier.label(),
                     tenure_label(s.housing_tenure),
                     standing_label(s.housing_standing),
@@ -1914,7 +2360,7 @@ fn refresh_gameplay_panel(
                     s.housing_paid_total_usd
                 ),
                 format!(
-                    "Mortgage Debt: ${:.2}  |  Equity: ${:.2}  |  Arrears: ${:.2}  |  Perks: +{} Warmth, +{} Rest, {} Host",
+                    "Owed ${:.2} · Equity ${:.2} · Due ${:.2}\nWarmth +{}     Rest +{}     Hosting {}",
                     s.mortgage_principal_usd,
                     s.housing_equity_usd,
                     s.housing_arrears_usd,
@@ -1923,7 +2369,7 @@ fn refresh_gameplay_panel(
                     s.housing_tier.hosting_capacity()
                 ),
                 format!(
-                    "Ownership Equity / Tier Progression: {:.0}%  (Tier {}/4)",
+                    "Equity {:.0}%     Home level {} of 4",
                     eq_ratio * 100.0,
                     s.housing_tier.rank() + 1
                 ),
@@ -1932,10 +2378,10 @@ fn refresh_gameplay_panel(
         }
         GameplaySection::Career => {
             let next_req = s.career_tier.next().map_or_else(
-                || "MAX TIER REACHED".to_string(),
+                || "Top rank".to_string(),
                 |n| {
                     format!(
-                        "Next {}: {}/{} comm, {}/{} rep",
+                        "{} · {}/{} jobs · {}/{} rep",
                         n.label(),
                         s.completed_commissions,
                         n.min_completed_commissions(),
@@ -1945,113 +2391,150 @@ fn refresh_gameplay_panel(
                 },
             );
             let fill = ((f32::from(s.career_tier.rank()) + 1.0) / 4.0).clamp(0.25, 1.0);
-            let cr_id = s
-                .active_crisis_id
-                .map_or_else(|| "#--".to_string(), |id| format!("#{id}"));
+            let roster = if let Some(id) = s.active_crisis_id {
+                format!(
+                    "Call #{id} · {} · {}\n{}",
+                    s.active_crisis_kind, s.active_crisis_stage, s.active_crisis_progress
+                )
+            } else {
+                "No calls for volunteers today.".to_owned()
+            };
             (
                 format!(
-                    "Career: {} (Tier {}/4, ${:.0}/wk, +{}% Comm)  |  {}",
+                    "{} · Level {} of 4     ${:.0}/week     Bonus +{}%",
                     s.career_tier.label(),
                     s.career_tier.rank() + 1,
                     s.career_tier.weekly_stipend_cents() as f64 / 100.0,
-                    s.career_tier.commission_bonus_bps() / 100,
-                    next_req
+                    s.career_tier.commission_bonus_bps() / 100
                 ),
+                roster,
                 format!(
-                    "Civic Crisis {cr_id}: {} [{}]  |  {}  |  Resolved: {}",
-                    s.active_crisis_kind,
-                    s.active_crisis_stage,
-                    s.active_crisis_progress,
-                    s.crises_resolved
-                ),
-                format!(
-                    "Ladder: {} Wks, {} Promos  |  6 Dom: Cul {} Log {} Med {} Cft {} Sal {} Rur {}",
-                    s.career_weeks_served,
-                    s.career_promotions,
-                    s.domain_counts[0],
-                    s.domain_counts[1],
-                    s.domain_counts[2],
-                    s.domain_counts[3],
-                    s.domain_counts[4],
-                    s.domain_counts[5],
+                    "{} weeks served · {} promotions     {}",
+                    s.career_weeks_served, s.career_promotions, next_req
                 ),
                 fill,
             )
         }
         GameplaySection::Quests => {
-            let filter_lbl = state
+            let filter = state
                 .quest_domain_filter
-                .map_or("All 6 Domains", short_domain);
-            let q_id_str = s
-                .selected_quest_id
-                .map_or_else(|| "#--".to_string(), |id| format!("#{id}"));
-            let fc_id = s
-                .active_freight_id
-                .map_or_else(|| "#--".to_string(), |id| format!("#{id}"));
-            let fill = if s.quests_total > 0 {
-                ((s.quests_completed as f32
-                    + s.quests_active as f32 * 0.5
-                    + s.freight_delivered as f32)
-                    / (s.quests_total as f32).max(1.0)
-                    * 4.0
-                    + 0.16)
-                    .clamp(0.16, 1.0)
+                .map_or("All notices", short_domain);
+            let (title, detail) = if let Some(id) = s.selected_quest_id {
+                (
+                    format!(
+                        "{} · {filter}     #{id}  {}     +${:.2}\n{} · {} · {}",
+                        s.filtered_quest_count,
+                        s.selected_quest_title,
+                        s.selected_quest_reward_usd,
+                        s.selected_quest_domain,
+                        s.selected_quest_status,
+                        s.selected_quest_min_tier
+                    ),
+                    s.selected_quest_objective.clone(),
+                )
+            } else if s.quests_total > 0 {
+                (
+                    format!("{filter} · No notices"),
+                    "Alt + D changes the filter.".to_owned(),
+                )
             } else {
-                0.16
+                (
+                    "Town notices".to_owned(),
+                    "Choose Get notices to collect the latest requests.".to_owned(),
+                )
             };
-            (
+            let summary = if let Some(id) = s.active_freight_id {
                 format!(
-                    "Quests: {} ({} Act, {} Done, {})  |  {q_id_str} {} [{} | {}] +${:.0}",
-                    s.quests_total,
-                    s.quests_active,
-                    s.quests_completed,
-                    filter_lbl,
-                    ascii_clean(&s.selected_quest_title, 22),
-                    s.selected_quest_domain,
-                    s.selected_quest_status,
-                    s.selected_quest_reward_usd,
-                ),
-                format!(
-                    "Freight {fc_id}: {}x {} [{}]  |  {}  |  Deliv: {}",
+                    "Freight #{id} · {} {} · {}    {} delivered{}",
                     s.active_freight_units,
                     s.active_freight_commodity,
                     s.active_freight_stage,
-                    s.active_freight_custody,
                     s.freight_delivered,
-                ),
+                    if s.freight_conserved {
+                        ""
+                    } else {
+                        "    Missing cargo"
+                    }
+                )
+            } else {
                 format!(
-                    "Objective: {}  |  Conserved: {}  |  Hazard: {} (Aid T{})",
-                    ascii_clean(&s.selected_quest_objective, 38),
-                    if s.freight_conserved { "EXACT" } else { "ERR" },
-                    s.active_hazard,
-                    s.mutual_aid_tier
-                ),
-                fill,
+                    "{} completed     {} active     {} · Aid level {}",
+                    s.quests_completed, s.quests_active, s.active_hazard, s.mutual_aid_tier
+                )
+            };
+            // This row measures notices completed. An unrelated freight leg
+            // cannot fill it. A blank board starts empty.
+            (
+                title,
+                detail,
+                summary,
+                s.quests_completed as f32 / s.quests_total.max(1) as f32,
             )
         }
-        GameplaySection::Dialogue => {
-            let fill = (f32::from(s.dialogue_turn) / 5.0).clamp(0.16, 1.0);
-            let brief_suffix = s
-                .crisis_freight_brief
-                .as_deref()
-                .map_or(String::new(), |b| {
-                    format!("  |  Live Arc: {}", ascii_clean(b, 38))
-                });
+        GameplaySection::Dialogue if s.dialogue_npc_stable_id == 0 => (
+            "Meet someone nearby".to_owned(),
+            s.dialogue_utterance.clone(),
+            format!("People remembered    {}", s.dialogue_memories_count),
+            0.0,
+        ),
+        GameplaySection::Dialogue => (
+            format!(
+                "{} · {} · {}/5",
+                s.dialogue_npc, s.dialogue_stage, s.dialogue_turn
+            ),
+            format!("“{}”", s.dialogue_utterance),
+            format!(
+                "{}     Memories {}",
+                s.dialogue_provenance_summary, s.dialogue_memories_count
+            ),
+            f32::from(s.dialogue_turn) / 5.0,
+        ),
+        GameplaySection::CoOpCouncil => {
+            let status_tag = if s.guild_enrolled {
+                "Enrolled"
+            } else {
+                "Open Charter"
+            };
+            let ballot_line = if let Some(eid) = s.active_election_id {
+                format!(
+                    "Ballot #{eid} ({}) · Vote: {} · Enacted: {}",
+                    if s.election_ballots_open {
+                        "Open"
+                    } else {
+                        "Settled"
+                    },
+                    s.player_vote_label,
+                    s.active_ordinance_label
+                )
+            } else {
+                format!(
+                    "Council Docket Standby · Enacted: {}",
+                    s.active_ordinance_label
+                )
+            };
+            let fill = ((s.guilds_enrolled_count as f32 * 0.25)
+                + (s.elections_concluded as f32 * 0.18)
+                + if s.election_ballots_open { 0.20 } else { 0.0 })
+            .clamp(0.0, 1.0);
             (
                 format!(
-                    "NPC: {} [{} | Turn {}/5]  |  Trust {:+} / Aff {:+} / Disc {} bps",
-                    s.dialogue_npc,
-                    s.dialogue_stage,
-                    s.dialogue_turn,
-                    s.dialogue_trust_delta,
-                    s.dialogue_affection_delta,
-                    s.dialogue_discount_bps
+                    "{} · {status_tag} · {} HH · Escrow ${:.2} (Div ${:.2})",
+                    s.selected_guild.label(),
+                    s.guild_households,
+                    s.guild_escrow_usd,
+                    s.guild_dividends_usd
                 ),
-                format!("\"{}\"", s.dialogue_utterance),
                 format!(
-                    "Provenance: {}  |  Memories: {}{brief_suffix}",
-                    ascii_clean(&s.dialogue_provenance_summary, 40),
-                    s.dialogue_memories_count
+                    "{ballot_line}\nPacing: {} (Diff {:.2}x · Reward {:.2}x)",
+                    s.pacing_band_label,
+                    f32::from(s.pacing_difficulty_bps) / 10_000.0,
+                    f32::from(s.pacing_reward_bps) / 10_000.0
+                ),
+                format!(
+                    "{}/3 Co-Ops Enrolled · {} Elections Settled · {} HH Cohort",
+                    s.guilds_enrolled_count,
+                    s.elections_concluded,
+                    s.election_households.max(s.guild_households as u32)
                 ),
                 fill,
             )
@@ -2094,6 +2577,158 @@ fn refresh_gameplay_panel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_journal_and_shop_never_share_an_old_speaker() {
+        let world = Sandbox::new(42);
+        let mut state = GameplayPanelState::new(true, 3);
+        let line = start_showcase_dialogue(&world, 0);
+        let mut inspector = LifeSimHudState::new(true, 4);
+        inspector.active_dialogue = Some(line.clone());
+        state.active_dialogue = Some(line);
+        let hear = |panel: &GameplayPanelState, shop| {
+            spoken_line(shop, Some(panel), Some(&inspector)).map(|u| u.0)
+        };
+        assert!(hear(&state, false).is_none());
+        state.speaking = true;
+        assert!(hear(&state, false).is_some());
+        assert!(hear(&state, true).is_none());
+        state.visible = false;
+        assert!(hear(&state, false).is_none());
+        state.visible = true;
+        state.section = GameplaySection::Housing;
+        assert!(hear(&state, false).is_none());
+    }
+
+    #[test]
+    fn a_missing_partner_and_an_absent_choice_cannot_substitute_a_reply() {
+        let mut world = Sandbox::new(42);
+        let mut panel = GameplayPanelState::new(true, 3);
+        panel.active_dialogue = Some(start_showcase_dialogue(&world, 0));
+        if let Some(dlg) = panel.active_dialogue.as_mut() {
+            dlg.context.npc_stable_id = u64::MAX;
+        }
+        let original = world.to_binary_serial().expect("save");
+        execute_gameplay_panel_action(
+            &mut world,
+            &mut panel,
+            None,
+            GameplayPanelAction::DialogueReply(0),
+        );
+        assert!(panel.active_dialogue.is_none());
+        assert_eq!(panel.actions_executed, 0);
+        panel.seeded_once = true;
+        panel.active_dialogue = Some(start_showcase_dialogue(&world, 0));
+        let before = panel.active_dialogue.as_ref().map(|d| d.turn_count());
+        execute_gameplay_panel_action(
+            &mut world,
+            &mut panel,
+            None,
+            GameplayPanelAction::DialogueReply(usize::MAX),
+        );
+        assert_eq!(
+            panel.active_dialogue.as_ref().map(|d| d.turn_count()),
+            before
+        );
+        assert_eq!(panel.actions_executed, 0);
+        assert_eq!(world.to_binary_serial().expect("save"), original);
+    }
+
+    #[test]
+    fn unchanged_journal_does_not_require_layout_and_stale_terms_are_inert() {
+        let world = Sandbox::new(42);
+        let mut state = GameplayPanelState::new(true, 0);
+        snapshot_gameplay_panel(&world, "ISO", &mut state);
+        state.dirty = false;
+        snapshot_gameplay_panel(&world, "ISO", &mut state);
+        assert!(!state.dirty);
+        let pay = GameplayPanelAction::PayMortgageOrArrears;
+        assert!(current_terms(&world, &state.snap, pay));
+        state.snap.housing_arrears_usd += 0.01;
+        assert!(!current_terms(&world, &state.snap, pay));
+        assert!(!current_terms(
+            &world,
+            &state.snap,
+            GameplayPanelAction::TakeMortgageNext
+        ));
+        assert!(current_terms(
+            &world,
+            &state.snap,
+            GameplayPanelAction::ClosePanel
+        ));
+        snapshot_gameplay_panel(&world, "ISO", &mut state);
+        assert!(state.dirty);
+    }
+
+    #[test]
+    fn browsing_the_town_panel_preserves_the_world_and_stays_out_of_acting() {
+        let mut world = Sandbox::new(42);
+        let mut panel = GameplayPanelState::new(true, 0);
+        let original = world.to_binary_serial().expect("panel state");
+        for action in [
+            GameplayPanelAction::SelectSection(GameplaySection::Quests),
+            GameplayPanelAction::CycleQuestDomain,
+            GameplayPanelAction::NextQuest,
+            GameplayPanelAction::CompleteSelectedQuest,
+            GameplayPanelAction::SelectSection(GameplaySection::Dialogue),
+            GameplayPanelAction::ContributeCivicCrisis,
+            GameplayPanelAction::AdvanceRegionalFreight,
+            GameplayPanelAction::DialogueReply(3),
+            GameplayPanelAction::SelectSection(GameplaySection::CoOpCouncil),
+            GameplayPanelAction::CycleCoOpGuild,
+            GameplayPanelAction::TallyMunicipalElection,
+            GameplayPanelAction::ClosePanel,
+        ] {
+            execute_gameplay_panel_action(&mut world, &mut panel, None, action);
+            snapshot_gameplay_panel(&world, "ISO", &mut panel);
+            assert_eq!(
+                world.to_binary_serial().expect("panel state"),
+                original,
+                "{action:?}"
+            );
+            assert_eq!(panel.actions_executed, 0);
+            assert!(!panel.seeded_once);
+        }
+        assert!(!panel.visible);
+    }
+
+    #[test]
+    fn relief_and_cargo_require_the_displayed_job_and_never_buy_supplies() {
+        let mut world = Sandbox::new(42);
+        let mut panel = GameplayPanelState::new(true, 1);
+        seed_gameplay_panel_session(&mut world, &mut panel, None);
+        panel.seeded_once = false;
+        panel.active_dialogue = None;
+        snapshot_gameplay_panel(&world, "ISO", &mut panel);
+        let goods = world
+            .economy()
+            .spoilage
+            .site_qty(world.player(), ItemKind::Timber);
+        let cash = world.player_cents();
+        let volunteer = GameplayPanelAction::ContributeCivicCrisis;
+        let freight = GameplayPanelAction::AdvanceRegionalFreight;
+        execute_gameplay_panel_action(&mut world, &mut panel, None, volunteer);
+        assert!(world.player_cents() >= cash);
+        assert_eq!(
+            world
+                .economy()
+                .spoilage
+                .site_qty(world.player(), ItemKind::Timber),
+            goods
+        );
+        assert_eq!(
+            world.gameplay_loop().civic_crises[0].volunteer_hours_logged,
+            8
+        );
+        execute_gameplay_panel_action(&mut world, &mut panel, None, freight);
+        let before = world.to_binary_serial().expect("save");
+        for action in [volunteer, freight] {
+            assert!(!current_terms(&world, &panel.snap, action));
+            execute_gameplay_panel_action(&mut world, &mut panel, None, action);
+        }
+        assert_eq!(panel.actions_executed, 2);
+        assert_eq!(world.to_binary_serial().expect("save"), before);
+    }
 
     #[test]
     fn v50_gameplay_panel_executes_mortgage_career_quests_and_dialogue_with_exact_conservation() {
@@ -2158,6 +2793,7 @@ mod tests {
         assert!(q_msg.contains("Completed #"), "{q_msg}");
 
         for _ in 0..3 {
+            snapshot_gameplay_panel(&world, "ISO", &mut panel);
             let cr_msg = execute_gameplay_panel_action(
                 &mut world,
                 &mut panel,
@@ -2167,6 +2803,7 @@ mod tests {
             assert!(cr_msg.contains("Crisis #"), "{cr_msg}");
         }
         for _ in 0..3 {
+            snapshot_gameplay_panel(&world, "ISO", &mut panel);
             let fr_msg = execute_gameplay_panel_action(
                 &mut world,
                 &mut panel,

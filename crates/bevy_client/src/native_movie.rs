@@ -93,12 +93,10 @@ unsafe fn compact_rgba8_to_rgb24_avx2_intrinsics(rgba: &[u8], rgb: &mut [u8], nu
         return;
     }
     #[rustfmt::skip]
-    let shuf = unsafe {
-        _mm256_setr_epi8(
-            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
-            0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
-        )
-    };
+    let shuf = _mm256_setr_epi8(
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+        0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1,
+    );
     let mut i = 0usize;
     let safe_limit = num_pixels - 4;
     while i + 8 <= safe_limit {
@@ -228,6 +226,7 @@ struct SpatialCue {
 #[derive(Clone, Debug)]
 struct StereoPcmClip {
     onset: u64,
+    audible: usize,
     samples_l: Arc<[i16]>,
     samples_r: Arc<[i16]>,
     world_pos: [f32; 3],
@@ -252,15 +251,29 @@ impl MovieCapture {
         );
     }
 
-    pub(crate) fn sound_spatial(&self, now: Duration, spatial: SpatialSound) {
-        let offset = if self.fixed.is_some() {
+    fn sound_offset(&self, now: Duration) -> Option<u64> {
+        if self.fixed.is_some() {
             Some(self.last_slot.map_or(0, |s| s + 1) * self.rate.samples())
         } else {
             self.epoch.map(|epoch| {
                 (now.saturating_sub(epoch).as_nanos() * u128::from(RATE) / 1_000_000_000) as u64
             })
-        };
-        if let Some(offset) = offset
+        }
+    }
+
+    /// The journal has one voice. Retire the previous reply at the exact
+    /// time the live entity left the scene, including when loading a save.
+    pub(crate) fn end_dialogue(&self, now: Duration) {
+        if let Some(offset) = self.sound_offset(now)
+            && let Ok(mut enc) = self.encoder.lock()
+            && let Some(clip) = enc.stereo_clips.last_mut()
+        {
+            clip.audible = clip.audible.min(offset.saturating_sub(clip.onset) as usize);
+        }
+    }
+
+    pub(crate) fn sound_spatial(&self, now: Duration, spatial: SpatialSound) {
+        if let Some(offset) = self.sound_offset(now)
             && let Ok(mut enc) = self.encoder.lock()
         {
             enc.cues.push(SpatialCue {
@@ -285,14 +298,7 @@ impl MovieCapture {
         if len == 0 {
             return;
         }
-        let offset = if self.fixed.is_some() {
-            Some(self.last_slot.map_or(0, |s| s + 1) * self.rate.samples())
-        } else {
-            self.epoch.map(|epoch| {
-                (now.saturating_sub(epoch).as_nanos() * u128::from(RATE) / 1_000_000_000) as u64
-            })
-        };
-        if let Some(offset) = offset
+        if let Some(offset) = self.sound_offset(now)
             && let Ok(mut enc) = self.encoder.lock()
         {
             let sl: Arc<[i16]> = samples_left[..len]
@@ -307,6 +313,7 @@ impl MovieCapture {
                 .into();
             enc.stereo_clips.push(StereoPcmClip {
                 onset: offset,
+                audible: len,
                 samples_l: sl,
                 samples_r: sr,
                 world_pos,
@@ -817,31 +824,34 @@ impl Encoder {
         synthesized_cues: &[SpatialCue],
     ) -> Result<(), String> {
         let duration_s = self.frames as f64 / f64::from(self.rate as u32);
-        let mut events: Vec<SoundEventRecord> = synthesized_cues
+        let events: Vec<SoundEventRecord> = synthesized_cues
             .iter()
             .map(cue_to_sound_event_record)
             .collect();
-        for clip in &self.stereo_clips {
-            events.push(SoundEventRecord {
-                time_s: ((clip.onset as f64 / f64::from(RATE) * 10_000.0).round() / 10_000.0)
-                    as f32,
-                kind: SoundEventKind::PropImpact,
-                world_pos: clip.world_pos,
-                pan_hint: clip.pan_hint.clamp(-1.0, 1.0),
-                footwear_class: FootwearGaitClass::FlatDress,
-                surface: AcousticSurfaceKind::OakParquet,
-                enclosure_01: clip.enclosure_01.clamp(0.0, 1.0),
-                intensity: 0.85,
-                resonant_hz: clip.fundamental_f0_hz.clamp(75.0, 1_200.0),
-                decay_rate: 4.5,
-            });
-        }
+        // A voice has neither a floor surface nor a gait. Keep dialogue
+        // separate so event importers never replay it as a prop impact.
+        let dialogue: Vec<_> = self
+            .stereo_clips
+            .iter()
+            .filter(|clip| clip.audible > 0)
+            .map(|clip| {
+                serde_json::json!({
+                    "onset_samples": clip.onset,
+                    "samples": clip.audible,
+                    "world_pos": clip.world_pos,
+                    "pan_hint": clip.pan_hint,
+                    "enclosure_01": clip.enclosure_01,
+                    "fundamental_hz": clip.fundamental_f0_hz,
+                })
+            })
+            .collect();
         let sound_events_doc = serde_json::json!({
             "sample_rate_hz": RATE,
             "channels": 2,
             "fps": self.rate as u32,
             "duration_s": (duration_s * 1000.0).round() / 1000.0,
             "events": events,
+            "dialogue": dialogue,
         });
         let sound_bytes =
             serde_json::to_vec_pretty(&sound_events_doc).map_err(|e| e.to_string())?;
@@ -1247,9 +1257,7 @@ fn mix_slot_into(
             .iter()
             .skip(start.saturating_sub(entry.onset) as usize);
         let skip_out = entry.onset.saturating_sub(start) as usize;
-        let cross = 0.06 * f32::from(entry.spatial.sound.enclosure);
-        let gl = entry.spatial.gain_l + entry.spatial.gain_r * cross;
-        let gr = entry.spatial.gain_r + entry.spatial.gain_l * cross;
+        let [gl, gr] = entry.spatial.channel_gains();
         for ((out_l, out_r), &input) in left[skip_out..]
             .iter_mut()
             .zip(right[skip_out..].iter_mut())
@@ -1261,22 +1269,26 @@ fn mix_slot_into(
         }
     }
     for clip in stereo_clips {
-        let clip_len = clip.samples_l.len().min(clip.samples_r.len()) as u64;
-        if clip.onset + clip_len <= start || clip.onset >= start + frame_samples {
+        let available = clip.samples_l.len().min(clip.samples_r.len());
+        let len = clip.audible.min(available);
+        if clip.onset + len as u64 <= start || clip.onset >= start + frame_samples {
             continue;
         }
         let skip_in = start.saturating_sub(clip.onset) as usize;
         let skip_out = clip.onset.saturating_sub(start) as usize;
-        let src_l = clip.samples_l.iter().skip(skip_in);
-        let src_r = clip.samples_r.iter().skip(skip_in);
-        for (((out_l, out_r), &in_l), &in_r) in left[skip_out..]
-            .iter_mut()
-            .zip(right[skip_out..].iter_mut())
-            .zip(src_l)
-            .zip(src_r)
+        for (i, (out_l, out_r)) in
+            (skip_in..len).zip(left[skip_out..].iter_mut().zip(&mut right[skip_out..]))
         {
-            *out_l += f32::from(in_l) / 32768.0;
-            *out_r += f32::from(in_r) / 32768.0;
+            // Fade the last 6 ms only for an interrupted reply. The normal
+            // release and reverb are already part of the synthesised clip.
+            let envelope = if len < available {
+                ((len - i - 1) as f32 / 288.).min(1.)
+            } else {
+                1.
+            };
+            let gain = 0.88 * envelope / 32768.;
+            *out_l += f32::from(clip.samples_l[i]) * gain;
+            *out_r += f32::from(clip.samples_r[i]) * gain;
         }
     }
 }
@@ -1539,6 +1551,38 @@ mod tests {
             FrameRate::Fps15.finalization_timeout(3600),
             Duration::from_secs(180)
         );
+    }
+
+    #[test]
+    fn audio_respects_subframe_end_of_interrupted_dialogue() {
+        let clip = StereoPcmClip {
+            onset: 7,
+            audible: 510,
+            samples_l: vec![15000; 600].into(),
+            samples_r: vec![-5000; 600].into(),
+            world_pos: [1., 0., 0.],
+            pan_hint: 0.25,
+            enclosure_01: 0.4,
+            fundamental_f0_hz: 171.,
+        };
+        let mut left = [0.; 512];
+        let mut right = [0.; 512];
+        let mut oldest = 0;
+        mix_slot_into(
+            0,
+            512,
+            &[],
+            std::slice::from_ref(&clip),
+            &mut oldest,
+            &mut left,
+            &mut right,
+        );
+        assert_eq!(left[6], 0.);
+        assert!(left[7] > 0.4 && right[7] < -0.13);
+        assert!(left[511] > 0. && left[511] < 0.01);
+        mix_slot_into(1, 512, &[], &[clip], &mut oldest, &mut left, &mut right);
+        assert!(left[0] > 0.);
+        assert!(left[4..].iter().chain(&right[4..]).all(|v| *v == 0.));
     }
 
     #[test]

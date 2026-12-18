@@ -1,6 +1,30 @@
 use super::*;
 
 #[test]
+fn carrying_shows_the_direction_of_the_answer_through_the_dip() {
+    let start = carry_path(1.06, true);
+    let bottom = carry_path(1.44, true);
+    let lift = carry_path(1.68, true);
+    assert!(lift.0 - start.0 > 0.07 && bottom.1 < -0.01 && lift.1 > 0.01);
+    assert!(carry_path(2.06, false).0 < carry_path(1.29, false).0 - 0.04);
+    for accepted in [true, false] {
+        let mut previous = carry_path(0., accepted);
+        for f in 1..=66 {
+            let point = carry_path(f as f32 / 24., accepted);
+            let distance = (point.0 - previous.0).hypot(point.1 - previous.1);
+            // At most a fingertip of movement relative to the actors per frame.
+            assert!(distance < 0.015 && (point.2 - previous.2).abs() < 0.024);
+            if accepted {
+                assert!(point.0 >= previous.0)
+            } else {
+                assert!(point.0 <= previous.0)
+            }
+            previous = point;
+        }
+    }
+}
+
+#[test]
 fn service_glance_tracks_the_counter_and_ignores_people_space_or_a_different_floor() {
     use worldgen::furnishing::affordance::{FurnAffordanceSDF, FurnKind};
     let at = |k, x, y, z| FurnAffordanceSDF::for_kind(k, [x, y, z], 0);

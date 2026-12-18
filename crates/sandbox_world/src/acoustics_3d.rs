@@ -2770,12 +2770,37 @@ impl InteriorTransitionDspBus {
         }
     }
 
-    #[inline]
-    fn step_parameter_slews(&mut self) {
-        if self.progress_01 < 1.0 {
-            self.progress_01 = (self.progress_01 + self.step_per_sample).min(1.0);
+    /// Advance a control-only bus at gameplay rate. Use this OR sample rendering
+    /// for an interval. Rendering silence would also advance the oscillators,
+    /// fill the delay lines and incur the full cost of an audio callback.
+    pub fn advance_controls(&mut self, elapsed_s: f32) {
+        if !elapsed_s.is_finite() || elapsed_s <= 0.0 {
+            return;
         }
-        let w = Self::hermite01(self.progress_01);
+        // The longest fade lasts four seconds. Another 300 ms exceeds
+        // sixteen time constants. Bound the work after a paused window.
+        let samples = elapsed_s.min(4.3) * SAMPLE_RATE_HZ;
+        let blocks = (samples / 120.0).ceil().max(1.0) as usize;
+        let stride = samples / blocks as f32;
+        for _ in 0..blocks {
+            self.step_parameter_slews(stride);
+        }
+    }
+
+    #[inline]
+    fn step_parameter_slews(&mut self, samples: f32) {
+        let start = self.progress_01;
+        if self.progress_01 < 1.0 {
+            self.progress_01 = (start + samples * self.step_per_sample).min(1.0);
+        }
+        // Evaluate a moving target at the block midpoint. The audio path
+        // retains its original one-sample stepping and end-sample target.
+        let progress = if samples > 1.0 {
+            (start + 0.5 * (samples + 1.0) * self.step_per_sample).min(1.0)
+        } else {
+            self.progress_01
+        };
+        let w = Self::hermite01(progress);
         let inv = 1.0 - w;
         let p0 = self.from_venue.preset();
         let p1 = self.to_venue.preset();
@@ -2827,15 +2852,20 @@ impl InteriorTransitionDspBus {
 
         // ~18 ms exponential 1-pole time constant at 48 kHz (`alpha ~ 0.00115`) guarantees C1 click-free slewing.
         const SLEW: f32 = 0.00115;
-        self.cur_direct_lpf_hz += SLEW * (tgt_lpf - self.cur_direct_lpf_hz);
-        self.cur_refl_damp_hz += SLEW * (tgt_damp - self.cur_refl_damp_hz);
-        self.cur_early_gain += SLEW * (tgt_early - self.cur_early_gain);
-        self.cur_rt60_s += SLEW * (tgt_rt60 - self.cur_rt60_s);
-        self.cur_wet_gain += SLEW * (tgt_wet - self.cur_wet_gain);
-        self.cur_enclosure += SLEW * (tgt_enc - self.cur_enclosure);
-        self.cur_occlusion_db += SLEW * (self.target_occlusion_db - self.cur_occlusion_db);
+        let slew = if samples == 1.0 {
+            SLEW
+        } else {
+            -((-SLEW).ln_1p() * samples).exp_m1()
+        };
+        self.cur_direct_lpf_hz += slew * (tgt_lpf - self.cur_direct_lpf_hz);
+        self.cur_refl_damp_hz += slew * (tgt_damp - self.cur_refl_damp_hz);
+        self.cur_early_gain += slew * (tgt_early - self.cur_early_gain);
+        self.cur_rt60_s += slew * (tgt_rt60 - self.cur_rt60_s);
+        self.cur_wet_gain += slew * (tgt_wet - self.cur_wet_gain);
+        self.cur_enclosure += slew * (tgt_enc - self.cur_enclosure);
+        self.cur_occlusion_db += slew * (self.target_occlusion_db - self.cur_occlusion_db);
         for (cur, &tgt) in self.cur_stems.iter_mut().zip(&tgt_stems) {
-            *cur = flush_denormal_f32(*cur + SLEW * (tgt - *cur));
+            *cur = flush_denormal_f32(*cur + slew * (tgt - *cur));
         }
     }
 
@@ -2848,7 +2878,7 @@ impl InteriorTransitionDspBus {
         dry_in_r: f32,
         include_adaptive_music: bool,
     ) -> (f32, f32) {
-        self.step_parameter_slews();
+        self.step_parameter_slews(1.0);
         let tau = std::f64::consts::TAU;
         let ph = self.phase_s;
         self.phase_s += 1.0 / f64::from(SAMPLE_RATE_HZ);
@@ -3031,8 +3061,14 @@ pub fn synthesize_spatial_dialogue_voice_48k(
     listener: ListenerPose,
     speaker_pos: Vec3,
 ) -> SpatialDialogueVoiceClip {
-    let spoken_dur_s =
-        crate::ai::social_acting::estimate_utterance_duration_s(utterance).clamp(0.32, 12.0);
+    // One parse per spoken line. Re-parsing at 400 Hz stalls the game thread
+    // on long journal turns and makes allocation scale quadratically.
+    let frames = crate::ai::social_acting::parse_utterance_viseme_timeline(utterance);
+    let spoken_dur_s = frames
+        .last()
+        .map_or(0.0, |f| f.start_s + f.duration_s)
+        .clamp(0.32, 12.0);
+    let blank = utterance.trim().is_empty();
     let tail_s = 0.045_f32;
     let total_dur_s = spoken_dur_s + tail_s;
     let total_samples = ((total_dur_s * SAMPLE_RATE_HZ).ceil() as usize).max(1_024);
@@ -3057,14 +3093,14 @@ pub fn synthesize_spatial_dialogue_voice_48k(
     let mut ctrl_facs: Vec<[f32; 24]> = Vec::with_capacity(ctrl_len);
     for c in 0..ctrl_len {
         let t_s = (c * CTRL_STRIDE) as f32 / SAMPLE_RATE_HZ;
-        let f = if utterance.trim().is_empty() && t_s < spoken_dur_s {
+        let f = if blank && t_s < spoken_dur_s {
             // Fallback gentle vowel pulse if caller passed an empty string.
             let mut synth = [0.0_f32; 24];
             let u = (t_s / spoken_dur_s).clamp(0.0, 1.0);
             synth[12] = 0.65 * (PI * u).sin();
             synth
         } else {
-            crate::ai::social_acting::evaluate_dialogue_lipsync_facs_24(utterance, t_s)
+            crate::ai::social_acting::sample_timeline(&frames, t_s)
         };
         ctrl_facs.push(f);
     }
@@ -3284,6 +3320,610 @@ fn pearson_correlation(xs: &[f64], ys: &[f64]) -> f32 {
     } else {
         0.0
     }
+}
+
+// ============================================================================
+// v52 Priority 3b: Multi-Speaker Cocktail-Party Voice Ducking & 48 kHz
+// Physical Radial-Velocity Doppler Vehicle Pass-By Synthesizer
+// ============================================================================
+
+/// Canonical background speaker sidechain ducking depth (`-8.5 dB`) when focus speaker is active.
+pub const COCKTAIL_PARTY_DUCKING_DB: f32 = -8.5;
+/// Hard per-sample gain-step ceiling (`<= 0.005`) guaranteeing click-free sidechain envelope transitions.
+pub const COCKTAIL_MAX_GAIN_STEP_CEILING: f32 = 0.005;
+/// Minimum required approach-vs-recede Doppler frequency ratio (`>= 1.06`).
+pub const DOPPLER_MIN_APPROACH_RECEDE_RATIO: f32 = 1.06;
+
+/// One spatialized NPC voice channel fed into [`CocktailPartyVoiceMixer`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CocktailSpeakerInput {
+    pub dna: crate::resident_dna::ResidentDNA,
+    pub utterance: String,
+    pub speaker_pos: Vec3,
+    pub is_focus_speaker: bool,
+    pub start_offset_s: f32,
+}
+
+/// Output stereo `48 kHz` clip and sidechain telemetry from [`CocktailPartyVoiceMixer`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct CocktailPartyMixClip {
+    pub sample_rate_hz: u32,
+    pub speaker_count: usize,
+    pub samples_left: Vec<f32>,
+    pub samples_right: Vec<f32>,
+    pub target_ducking_db: f32,
+    pub min_background_gain_linear: f32,
+    pub achieved_ducking_db: f32,
+    pub max_gain_step: f32,
+    pub peak_abs: f32,
+    pub peak_dbfs: f32,
+    pub clipped_samples: usize,
+    pub nan_or_denormal_samples: usize,
+}
+
+/// Multi-speaker (`2..=6` simultaneous `48 kHz` spatialized formant voices + ambient crowd bed)
+/// sidechain ducking mixer (`-8.5 dB` background attenuation when focus speaker is active,
+/// `max_gain_step <= 0.005`, `0` clicks/pumping, `0` clip, `0` NaN/denormals).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CocktailPartyVoiceMixer {
+    pub target_ducking_db: f32,
+    pub ambient_crowd_bed_gain: f32,
+    pub max_gain_step_per_sample: f32,
+    pub hold_time_s: f32,
+}
+
+impl Default for CocktailPartyVoiceMixer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CocktailPartyVoiceMixer {
+    pub const fn new() -> Self {
+        Self {
+            target_ducking_db: COCKTAIL_PARTY_DUCKING_DB,
+            ambient_crowd_bed_gain: 0.042,
+            max_gain_step_per_sample: 0.0009,
+            hold_time_s: 0.110,
+        }
+    }
+
+    /// Mix `2..=6` simultaneous `48 kHz` spatialized NPC formant voices + ambient crowd murmur bed
+    /// with smooth envelope-follower sidechain ducking on background speakers & bed.
+    pub fn mix_voices_48k(
+        &self,
+        speakers: &[CocktailSpeakerInput],
+        scene: &AcousticObvh,
+        listener: ListenerPose,
+    ) -> CocktailPartyMixClip {
+        let count = speakers.len().clamp(2, 6);
+        let active_slice = &speakers[..speakers.len().min(6)];
+
+        let mut rendered: Vec<(usize, bool, SpatialDialogueVoiceClip)> =
+            Vec::with_capacity(active_slice.len());
+        let mut total_samples = 24_000_usize; // >= 0.5 s minimum window
+        for sp in active_slice {
+            let offset_samples = if sp.start_offset_s.is_finite() && sp.start_offset_s > 0.0 {
+                (sp.start_offset_s.min(8.0) * SAMPLE_RATE_HZ).round() as usize
+            } else {
+                0
+            };
+            let clip = synthesize_spatial_dialogue_voice_48k(
+                &sp.dna,
+                &sp.utterance,
+                scene,
+                listener,
+                sp.speaker_pos,
+            );
+            total_samples = total_samples.max(offset_samples + clip.samples_left.len());
+            rendered.push((offset_samples, sp.is_focus_speaker, clip));
+        }
+
+        let mut focus_l = vec![0.0_f32; total_samples];
+        let mut focus_r = vec![0.0_f32; total_samples];
+        let mut bg_l = vec![0.0_f32; total_samples];
+        let mut bg_r = vec![0.0_f32; total_samples];
+
+        let any_focus = rendered.iter().any(|(_, is_f, _)| *is_f);
+        for (idx, (offset, is_focus, clip)) in rendered.iter().enumerate() {
+            let treat_as_focus = if any_focus { *is_focus } else { idx == 0 };
+            for i in 0..clip.samples_left.len() {
+                let dst = offset + i;
+                if treat_as_focus {
+                    focus_l[dst] += clip.samples_left[i];
+                    focus_r[dst] += clip.samples_right[i];
+                } else {
+                    bg_l[dst] += clip.samples_left[i] * 0.82;
+                    bg_r[dst] += clip.samples_right[i] * 0.82;
+                }
+            }
+        }
+
+        // Layer a deterministic, warm low-passed stereo plaza/tavern ambient crowd murmur bed.
+        let mut prng = 0x51C0_C7A1_1D0C_BEEF_u64;
+        let mut bed_lpf_l = OnePoleLpf::default();
+        let mut bed_lpf_r = OnePoleLpf::default();
+        let tau = std::f64::consts::TAU;
+        for n in 0..total_samples {
+            prng = prng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = prng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            let n1 = (((z >> 40) as f32) * (2.0 / 16_777_216.0)) - 1.0;
+            let n2 = ((((z >> 16) & 0xFF_FFFF) as f32) * (2.0 / 16_777_216.0)) - 1.0;
+            let t = n as f64 / f64::from(SAMPLE_RATE_HZ);
+            let murmur =
+                (0.65 + 0.35 * (tau * 1.15 * t).sin() as f32) * self.ambient_crowd_bed_gain;
+            bg_l[n] = flush_denormal_f32(bg_l[n] + bed_lpf_l.process(n1 * murmur, 720.0));
+            bg_r[n] = flush_denormal_f32(bg_r[n] + bed_lpf_r.process(n2 * murmur, 690.0));
+        }
+
+        // Envelope-follower sidechain ducker (`-8.5 dB` background target, hold timer prevents syllable pumping,
+        // per-sample step clamped strictly `<= 0.0009 <= 0.005` -> `0` clicks).
+        let duck_floor_lin = db_to_linear(self.target_ducking_db).clamp(0.05, 1.0);
+        let max_step = self
+            .max_gain_step_per_sample
+            .clamp(1.0e-5, COCKTAIL_MAX_GAIN_STEP_CEILING);
+        let hold_samples = (self.hold_time_s.clamp(0.02, 0.50) * SAMPLE_RATE_HZ).round() as usize;
+
+        let focus_peak = focus_l
+            .iter()
+            .chain(focus_r.iter())
+            .fold(0.0_f32, |a, &v| a.max(v.abs()));
+        let active_thresh = (focus_peak * 0.075).max(0.008);
+
+        let mut focus_env = 0.0_f32;
+        let mut hold_left = 0_usize;
+        let mut bg_gain = 1.0_f32;
+        let mut min_bg_gain = 1.0_f32;
+        let mut max_gain_step = 0.0_f32;
+
+        let mut raw_l = Vec::with_capacity(total_samples);
+        let mut raw_r = Vec::with_capacity(total_samples);
+
+        for n in 0..total_samples {
+            let inst_focus = std::f32::consts::FRAC_1_SQRT_2
+                * (focus_l[n] * focus_l[n] + focus_r[n] * focus_r[n]).sqrt();
+            let env_coeff = if inst_focus > focus_env {
+                0.0042 // ~5 ms smooth attack
+            } else {
+                0.00035 // ~60 ms envelope decay
+            };
+            focus_env = flush_denormal_f32(focus_env + env_coeff * (inst_focus - focus_env));
+
+            if focus_env >= active_thresh {
+                hold_left = hold_samples;
+            } else {
+                hold_left = hold_left.saturating_sub(1);
+            }
+
+            let target_bg_gain = if hold_left > 0 {
+                duck_floor_lin
+            } else {
+                let ratio = (focus_env / active_thresh.max(1.0e-5)).clamp(0.0, 1.0);
+                let s = ratio * ratio * (3.0 - 2.0 * ratio);
+                1.0 - s * (1.0 - duck_floor_lin)
+            };
+
+            let desired_delta = 0.0022 * (target_bg_gain - bg_gain);
+            let step = desired_delta.clamp(-max_step, max_step);
+            bg_gain = (bg_gain + step).clamp(duck_floor_lin, 1.0);
+            max_gain_step = max_gain_step.max(step.abs());
+            min_bg_gain = min_bg_gain.min(bg_gain);
+
+            raw_l.push(flush_denormal_f32(focus_l[n] + bg_gain * bg_l[n]));
+            raw_r.push(flush_denormal_f32(focus_r[n] + bg_gain * bg_r[n]));
+        }
+
+        // Normalize into `-5.8 dBFS` (`-12.0..-3.0 dBFS` target window) with soft limiter & denormal guard.
+        let target_peak_lin = db_to_linear(-5.8);
+        let raw_peak = raw_l
+            .iter()
+            .chain(raw_r.iter())
+            .fold(0.0_f32, |a, &v| a.max(v.abs()));
+        let norm_scale = if raw_peak > 1.0e-7 {
+            target_peak_lin / raw_peak
+        } else {
+            1.0
+        };
+
+        let mut samples_left = Vec::with_capacity(total_samples);
+        let mut samples_right = Vec::with_capacity(total_samples);
+        let mut peak_abs = 0.0_f32;
+        let mut clipped_samples = 0_usize;
+        let mut nan_or_denormal_samples = 0_usize;
+
+        for (&l, &r) in raw_l.iter().zip(raw_r.iter()) {
+            let (sl, sr) = soft_limit_stereo(l * norm_scale, r * norm_scale);
+            let fl = flush_denormal_f32(sl);
+            let fr = flush_denormal_f32(sr);
+            if !fl.is_finite()
+                || !fr.is_finite()
+                || (fl != 0.0 && fl.is_subnormal())
+                || (fr != 0.0 && fr.is_subnormal())
+            {
+                nan_or_denormal_samples += 1;
+            }
+            if fl.abs() >= 1.0 || fr.abs() >= 1.0 {
+                clipped_samples += 1;
+            }
+            peak_abs = peak_abs.max(fl.abs()).max(fr.abs());
+            samples_left.push(fl);
+            samples_right.push(fr);
+        }
+
+        let peak_dbfs = if peak_abs > 1.0e-9 {
+            20.0 * peak_abs.log10()
+        } else {
+            -120.0
+        };
+        let achieved_ducking_db = 20.0 * min_bg_gain.max(1.0e-6).log10();
+
+        CocktailPartyMixClip {
+            sample_rate_hz: SAMPLE_RATE_U32,
+            speaker_count: count,
+            samples_left,
+            samples_right,
+            target_ducking_db: self.target_ducking_db,
+            min_background_gain_linear: min_bg_gain,
+            achieved_ducking_db,
+            max_gain_step,
+            peak_abs,
+            peak_dbfs,
+            clipped_samples,
+            nan_or_denormal_samples,
+        }
+    }
+}
+
+/// Vehicle acoustic source archetype for `48 kHz` physical Doppler pass-by synthesis.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum DopplerVehicleKind {
+    RegionalFreightTruck,
+    DeliveryUtilityVan,
+    RuralFarmTractor,
+    TouringSedan,
+}
+
+impl DopplerVehicleKind {
+    pub const fn default_fundamental_hz(self) -> f32 {
+        match self {
+            Self::RegionalFreightTruck => 92.0,
+            Self::DeliveryUtilityVan => 114.0,
+            Self::RuralFarmTractor => 68.0,
+            Self::TouringSedan => 128.0,
+        }
+    }
+
+    pub const fn tyre_noise_mix(self) -> f32 {
+        match self {
+            Self::RegionalFreightTruck => 0.16,
+            Self::DeliveryUtilityVan => 0.20,
+            Self::RuralFarmTractor => 0.12,
+            Self::TouringSedan => 0.22,
+        }
+    }
+}
+
+/// Kinematic & source parameters for [`synthesize_doppler_vehicle_passby_48k`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DopplerPassbyParams {
+    pub vehicle_kind: DopplerVehicleKind,
+    pub start_pos: Vec3,
+    pub velocity_mps: Vec3,
+    pub duration_s: f32,
+    pub custom_fundamental_hz: Option<f32>,
+    pub seed: u64,
+}
+
+/// Synthesized `48 kHz` stereo Doppler vehicle pass-by clip & physical telemetry.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DopplerVehiclePassbyClip {
+    pub sample_rate_hz: u32,
+    pub samples_left: Vec<f32>,
+    pub samples_right: Vec<f32>,
+    pub source_fundamental_hz: f32,
+    pub approach_observed_hz: f32,
+    pub recede_observed_hz: f32,
+    pub doppler_frequency_ratio: f32,
+    pub measured_waveform_ratio: f32,
+    pub closest_approach_distance_m: f32,
+    pub early_lr_balance_db: f32,
+    pub late_lr_balance_db: f32,
+    pub peak_abs: f32,
+    pub peak_dbfs: f32,
+    pub clipped_samples: usize,
+    pub nan_or_denormal_samples: usize,
+}
+
+/// Deterministic `48 kHz` stereo physical radial-velocity Doppler vehicle/freight-truck pass-by
+/// synthesizer (`f_obs = f_src * SPEED_OF_SOUND_MPS / (SPEED_OF_SOUND_MPS + v_radial)`):
+/// - Multi-harmonic engine firing signature + speed-coupled tyre-asphalt rolling noise
+/// - 3D OBVH wall occlusion + distance spherical spreading + atmospheric air-absorption LPF
+/// - Woodworth binaural stereo ITD/ILD pan sweep across pass-by
+/// - Headroom staged strictly into `-12.0..=-3.0 dBFS`, `0` clip, `0` NaN/denormals, verified
+///   `f_approach / f_recede >= 1.06`.
+pub fn synthesize_doppler_vehicle_passby_48k(
+    params: DopplerPassbyParams,
+    scene: &AcousticObvh,
+    listener: ListenerPose,
+) -> DopplerVehiclePassbyClip {
+    let dur_s = if params.duration_s.is_finite() {
+        params.duration_s.clamp(0.8, 12.0)
+    } else {
+        3.0
+    };
+    let total_samples = ((dur_s * SAMPLE_RATE_HZ).ceil() as usize).max(4_800);
+    let f_src = params
+        .custom_fundamental_hz
+        .unwrap_or_else(|| params.vehicle_kind.default_fundamental_hz())
+        .clamp(45.0, 260.0);
+    let tyre_mix = params.vehicle_kind.tyre_noise_mix();
+    let speed_mps = params.velocity_mps.length();
+
+    // Pre-evaluate 3D OBVH acoustic states along the vehicle trajectory every 240 samples (5.0 ms).
+    const CTRL_STRIDE: usize = 240;
+    let ctrl_count = total_samples.div_ceil(CTRL_STRIDE) + 1;
+    let mut ctrl_states = Vec::with_capacity(ctrl_count);
+    for c in 0..ctrl_count {
+        let t_s = (c * CTRL_STRIDE) as f32 / SAMPLE_RATE_HZ;
+        let pos = params.start_pos.add(params.velocity_mps.scale(t_s));
+        let mut st = scene.evaluate_source(
+            listener,
+            AcousticSourceInput {
+                source_id: ((params.seed as u32) | 0x4000_0000).max(1),
+                position: pos,
+                gain: 1.0,
+            },
+        );
+        // Combine OBVH wall occlusion LPF with physical distance air-absorption LPF.
+        let air_lpf_hz = (18_500.0 * (-0.016 * st.direct_distance_m).exp()).clamp(450.0, 19_000.0);
+        st.direct_lpf_hz = st.direct_lpf_hz.min(air_lpf_hz);
+        ctrl_states.push(st);
+    }
+
+    let mut dsp = SpatialSourceDsp::new();
+    dsp.snap_to_state(&ctrl_states[0]);
+    let mut tyre_lpf = OnePoleLpf::default();
+
+    let mut engine_phase = 0.0_f64;
+    let mut prng = params.seed ^ 0xD099_1E24_8000_F1A7;
+    let tau = std::f64::consts::TAU;
+
+    let mut raw_l = Vec::with_capacity(total_samples);
+    let mut raw_r = Vec::with_capacity(total_samples);
+    let mut mono_source_shifted = Vec::with_capacity(total_samples);
+
+    let mut f_approach_max = 0.0_f32;
+    let mut f_recede_min = f32::INFINITY;
+    let mut closest_dist_m = f32::INFINITY;
+    let mut mean_occ_db = 0.0_f64;
+
+    for n in 0..total_samples {
+        let t_s = n as f32 / SAMPLE_RATE_HZ;
+        let pos = params.start_pos.add(params.velocity_mps.scale(t_s));
+        let rel = pos.sub(listener.position);
+        let dist = rel.length().max(0.85);
+        closest_dist_m = closest_dist_m.min(dist);
+
+        // Radial velocity along listener -> vehicle line of sight (`< 0` approaching, `> 0` receding).
+        let u_los = rel.scale(1.0 / dist);
+        let v_radial = params.velocity_mps.dot(u_los).clamp(-120.0, 120.0);
+
+        // Exact physical Doppler frequency shift: f_obs = f_src * c / (c + v_radial)
+        let f_obs = (f_src * SPEED_OF_SOUND_MPS / (SPEED_OF_SOUND_MPS + v_radial))
+            .clamp(f_src * 0.55, f_src * 1.85);
+        f_approach_max = f_approach_max.max(f_obs);
+        f_recede_min = f_recede_min.min(f_obs);
+
+        engine_phase = (engine_phase + f64::from(f_obs) / f64::from(SAMPLE_RATE_HZ)).fract();
+
+        // Multi-harmonic engine cylinder firing + exhaust resonance (`k = 1..=9`).
+        let mut eng = 0.0_f32;
+        let mut norm_sq = 0.0_f32;
+        for k in 1..=9_u32 {
+            let fk = f_obs * (k as f32);
+            if fk >= 6_400.0 {
+                break;
+            }
+            let w = match k {
+                1 => 1.00,
+                2 => 0.78,
+                3 => 0.52,
+                4 => 0.36,
+                _ => 0.85 / (k as f32).powf(1.35),
+            };
+            norm_sq += w * w * 0.5;
+            let ph_k = tau * f64::from(k) * engine_phase + f64::from(k) * 0.23;
+            eng += w * (ph_k.sin() as f32);
+        }
+        let eng_norm = eng / norm_sq.sqrt().max(1.0e-4);
+
+        // Speed-coupled Doppler-modulated tyre-on-asphalt rolling contact noise.
+        prng = prng.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = prng;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let white = (((z >> 40) as f32) * (2.0 / 16_777_216.0)) - 1.0;
+        let tyre_cutoff =
+            (540.0 * (f_obs / f_src) * (1.0 + 0.02 * speed_mps)).clamp(220.0, 3_200.0);
+        let tyre =
+            tyre_lpf.process(white, tyre_cutoff) * tyre_mix * (speed_mps / 14.0).clamp(0.15, 1.35);
+
+        // Smooth fade-in/fade-out edges (`25 ms`) so clip endpoints have zero boundary click.
+        let edge_in = (t_s / 0.025).clamp(0.0, 1.0);
+        let edge_out = ((dur_s - t_s) / 0.025).clamp(0.0, 1.0);
+        let edge = edge_in.min(edge_out);
+
+        let mono_vehicle = flush_denormal_f32(edge * (eng_norm * 0.86 + tyre));
+        mono_source_shifted.push(mono_vehicle);
+
+        let st = &ctrl_states[(n / CTRL_STRIDE).min(ctrl_states.len() - 1)];
+        mean_occ_db += f64::from(st.occlusion_db);
+
+        let (de_l, de_r, wet_l, wet_r) = dsp.process_sample(mono_vehicle, st);
+        raw_l.push(flush_denormal_f32(de_l + wet_l * 0.14));
+        raw_r.push(flush_denormal_f32(de_r + wet_r * 0.14));
+    }
+
+    mean_occ_db /= total_samples as f64;
+    let occ_ratio = (mean_occ_db as f32 / 28.0).clamp(0.0, 1.0);
+    let target_peak_dbfs = -5.6 - 4.8 * occ_ratio; // strictly inside `[-12.0, -3.0] dBFS`
+    let target_peak_lin = db_to_linear(target_peak_dbfs);
+
+    let raw_peak = raw_l
+        .iter()
+        .chain(raw_r.iter())
+        .fold(0.0_f32, |a, &v| a.max(v.abs()));
+    let scale = if raw_peak > 1.0e-7 {
+        target_peak_lin / raw_peak
+    } else {
+        1.0
+    };
+
+    let mut samples_left = Vec::with_capacity(total_samples);
+    let mut samples_right = Vec::with_capacity(total_samples);
+    let mut peak_abs = 0.0_f32;
+    let mut clipped_samples = 0_usize;
+    let mut nan_or_denormal_samples = 0_usize;
+
+    for (&l, &r) in raw_l.iter().zip(raw_r.iter()) {
+        let (sl, sr) = soft_limit_stereo(l * scale, r * scale);
+        let fl = flush_denormal_f32(sl);
+        let fr = flush_denormal_f32(sr);
+        if !fl.is_finite()
+            || !fr.is_finite()
+            || (fl != 0.0 && fl.is_subnormal())
+            || (fr != 0.0 && fr.is_subnormal())
+        {
+            nan_or_denormal_samples += 1;
+        }
+        if fl.abs() >= 1.0 || fr.abs() >= 1.0 {
+            clipped_samples += 1;
+        }
+        peak_abs = peak_abs.max(fl.abs()).max(fr.abs());
+        samples_left.push(fl);
+        samples_right.push(fr);
+    }
+
+    let peak_dbfs = if peak_abs > 1.0e-9 {
+        20.0 * peak_abs.log10()
+    } else {
+        -120.0
+    };
+
+    // Independently verify physical Doppler frequency shift directly from autocorrelation pitch
+    // estimation on the approach segment (`8%..24%`) vs recede segment (`76%..92%`)!
+    let w_a0 = total_samples * 8 / 100;
+    let w_a1 = (total_samples * 24 / 100)
+        .max(w_a0 + 2_048)
+        .min(total_samples);
+    let w_r0 = (total_samples * 76 / 100).min(total_samples.saturating_sub(2_048));
+    let w_r1 = (total_samples * 92 / 100)
+        .max(w_r0 + 2_048)
+        .min(total_samples);
+    let meas_app_hz = estimate_autocorrelation_f0_hz(
+        &mono_source_shifted[w_a0..w_a1],
+        f_src * 0.65,
+        f_src * 1.65,
+    );
+    let meas_rec_hz = estimate_autocorrelation_f0_hz(
+        &mono_source_shifted[w_r0..w_r1],
+        f_src * 0.65,
+        f_src * 1.65,
+    );
+    let measured_waveform_ratio = if meas_rec_hz > 1.0 {
+        meas_app_hz / meas_rec_hz
+    } else {
+        1.0
+    };
+
+    let lr_balance_db = |lo: usize, hi: usize| -> f32 {
+        let mut el = 1.0e-12_f64;
+        let mut er = 1.0e-12_f64;
+        for i in lo..hi {
+            el += f64::from(samples_left[i]) * f64::from(samples_left[i]);
+            er += f64::from(samples_right[i]) * f64::from(samples_right[i]);
+        }
+        (10.0 * (er / el).log10()) as f32
+    };
+    let early_lr_balance_db = lr_balance_db(w_a0, w_a1);
+    let late_lr_balance_db = lr_balance_db(w_r0, w_r1);
+
+    let doppler_frequency_ratio = if f_recede_min > 1.0e-3 && f_recede_min.is_finite() {
+        f_approach_max / f_recede_min
+    } else {
+        1.0
+    };
+
+    DopplerVehiclePassbyClip {
+        sample_rate_hz: SAMPLE_RATE_U32,
+        samples_left,
+        samples_right,
+        source_fundamental_hz: f_src,
+        approach_observed_hz: f_approach_max,
+        recede_observed_hz: f_recede_min,
+        doppler_frequency_ratio,
+        measured_waveform_ratio,
+        closest_approach_distance_m: closest_dist_m,
+        early_lr_balance_db,
+        late_lr_balance_db,
+        peak_abs,
+        peak_dbfs,
+        clipped_samples,
+        nan_or_denormal_samples,
+    }
+}
+
+/// Parabolic-interpolated normalized autocorrelation pitch estimator (`Hz` at `48 kHz`).
+fn estimate_autocorrelation_f0_hz(samples: &[f32], min_hz: f32, max_hz: f32) -> f32 {
+    let min_lag = (SAMPLE_RATE_HZ / max_hz.max(20.0)).floor().max(8.0) as usize;
+    let max_lag = (SAMPLE_RATE_HZ / min_hz.max(15.0)).ceil() as usize;
+    if samples.len() <= max_lag + 4 || min_lag >= max_lag {
+        return 0.0;
+    }
+    let n = samples.len() - max_lag - 1;
+    let mut best_lag = min_lag;
+    let mut best_corr = f64::NEG_INFINITY;
+    let mut corrs = vec![0.0_f64; max_lag + 2];
+
+    for (lag, slot) in corrs
+        .iter_mut()
+        .enumerate()
+        .take(max_lag + 2)
+        .skip(min_lag.saturating_sub(1))
+    {
+        let mut num = 0.0_f64;
+        let mut e0 = 1.0e-12_f64;
+        let mut e1 = 1.0e-12_f64;
+        for i in 0..n {
+            let a = f64::from(samples[i]);
+            let b = f64::from(samples[i + lag]);
+            num += a * b;
+            e0 += a * a;
+            e1 += b * b;
+        }
+        let c = num / (e0 * e1).sqrt();
+        *slot = c;
+        if (min_lag..=max_lag).contains(&lag) && c > best_corr {
+            best_corr = c;
+            best_lag = lag;
+        }
+    }
+
+    let c_prev = corrs[best_lag - 1];
+    let c_mid = corrs[best_lag];
+    let c_next = corrs[best_lag + 1];
+    let denom = c_prev - 2.0 * c_mid + c_next;
+    let delta = if denom.abs() > 1.0e-12 {
+        (0.5 * (c_prev - c_next) / denom).clamp(-0.5, 0.5)
+    } else {
+        0.0
+    };
+    let refined_lag = (best_lag as f64 + delta).max(1.0);
+    (f64::from(SAMPLE_RATE_HZ) / refined_lag) as f32
 }
 
 #[cfg(test)]
@@ -3815,5 +4455,150 @@ mod tests {
         assert!((-12.0..=-3.0).contains(&clip_occ.peak_dbfs));
         assert!(clip_occ.peak_dbfs < clip_f.peak_dbfs - 3.0);
         assert!(clip_occ.jaw_open_envelope_correlation >= 0.85);
+    }
+
+    #[test]
+    fn doorway_controls_follow_elapsed_time_at_24_and_60_hz() {
+        let mut audio = InteriorTransitionDspBus::new(VenueAcousticClass::CivicPlaza);
+        audio.begin_transition(VenueAcousticClass::TavernPub, 0.5);
+        audio.set_target_occlusion_db(8.0);
+        let start = audio.snapshot();
+        for invalid in [0.0, -1.0, f32::NAN, f32::INFINITY] {
+            audio.advance_controls(invalid);
+        }
+        assert_eq!(audio.snapshot(), start);
+        let mut game = audio.clone();
+        audio.render_frames_48k(12_000, false, &mut Vec::new(), &mut Vec::new());
+        let expected = audio.snapshot();
+        for hz in [24, 60] {
+            let mut live = game.clone();
+            for _ in 0..hz / 4 {
+                live.advance_controls(1.0 / hz as f32);
+            }
+            let mid = live.snapshot();
+            assert!((mid.hermite_blend_01 - 0.5).abs() < 0.0001);
+            assert!((mid.direct_lpf_hz - expected.direct_lpf_hz).abs() < 5.0);
+            assert!((mid.enclosure_factor - expected.enclosure_factor).abs() < 0.001);
+            assert!((mid.rt60_s - expected.rt60_s).abs() < 0.001);
+            assert!((mid.occlusion_db - expected.occlusion_db).abs() < 0.001);
+            live.advance_controls(0.25);
+            assert!((live.snapshot().hermite_blend_01 - 1.0).abs() < 1e-5);
+        }
+        game.advance_controls(f32::MAX);
+        assert_eq!(game.snapshot().hermite_blend_01, 1.0);
+    }
+
+    #[test]
+    fn v52_cocktail_party_voice_mixer_ducks_background_minus_85db_with_zero_clicks_and_zero_clip() {
+        use crate::inhabitants::Temperament;
+        use crate::resident_dna::{ResidentDNA, SynthesisOptions};
+
+        let scene = build_plaza_to_tavern_scene();
+        let listener =
+            ListenerPose::looking_along(Vec3::new(0.0, 1.65, -4.5), Vec3::new(0.0, 0.0, 1.0));
+
+        let speakers: Vec<CocktailSpeakerInput> = (0..4_u64)
+            .map(|i| {
+                let dna = ResidentDNA::from_resident_with_options(
+                    500 + i * 37,
+                    (1996 - i * 9) as u16,
+                    0,
+                    "Merchant",
+                    worldgen::furnishing::InteriorUse::Retail,
+                    Temperament::Steady,
+                    6,
+                    SynthesisOptions {
+                        sex_override: Some(i.is_multiple_of(2)),
+                        ..SynthesisOptions::default()
+                    },
+                );
+                let is_focus = i == 0;
+                CocktailSpeakerInput {
+                    dna,
+                    utterance: if is_focus {
+                        "Council neighbors, our granary cooperative dividend is ready today!".into()
+                    } else {
+                        "Fresh loaves, cider apples, and hardware crates along the square.".into()
+                    },
+                    speaker_pos: Vec3::new(-2.4 + (i as f32) * 1.6, 1.55, -2.5),
+                    is_focus_speaker: is_focus,
+                    start_offset_s: if is_focus { 0.18 } else { 0.0 },
+                }
+            })
+            .collect();
+
+        let mixer = CocktailPartyVoiceMixer::new();
+        let mix = mixer.mix_voices_48k(&speakers, &scene, listener);
+
+        assert_eq!(mix.sample_rate_hz, 48_000);
+        assert_eq!(mix.speaker_count, 4);
+        assert_eq!(mix.clipped_samples, 0);
+        assert_eq!(mix.nan_or_denormal_samples, 0);
+        assert!(
+            (-12.0..=-3.0).contains(&mix.peak_dbfs),
+            "expected peak_dbfs in [-12.0, -3.0], got {:.2} dBFS",
+            mix.peak_dbfs
+        );
+        assert!(
+            mix.max_gain_step <= COCKTAIL_MAX_GAIN_STEP_CEILING,
+            "max_gain_step {:.6} exceeded ceiling 0.005",
+            mix.max_gain_step
+        );
+        assert!(
+            (mix.achieved_ducking_db - COCKTAIL_PARTY_DUCKING_DB).abs() <= 0.15,
+            "expected -8.5 dB sidechain ducking, achieved {:.2} dB",
+            mix.achieved_ducking_db
+        );
+    }
+
+    #[test]
+    fn v52_doppler_vehicle_passby_48k_verifies_physical_radial_shift_pan_sweep_and_zero_clip() {
+        let scene = build_plaza_to_tavern_scene();
+        let listener =
+            ListenerPose::looking_along(Vec3::new(0.0, 1.65, -6.0), Vec3::new(0.0, 0.0, 1.0));
+
+        // Freight truck driving left (-26 m * listener.right) -> right (+26 m * listener.right) past listener at 18.0 m/s
+        let start_pos = listener
+            .position
+            .add(listener.forward.scale(3.5))
+            .sub(listener.right.scale(26.0));
+        let params = DopplerPassbyParams {
+            vehicle_kind: DopplerVehicleKind::RegionalFreightTruck,
+            start_pos,
+            velocity_mps: listener.right.scale(18.0),
+            duration_s: 2.9,
+            custom_fundamental_hz: None,
+            seed: 42,
+        };
+        let clip = synthesize_doppler_vehicle_passby_48k(params, &scene, listener);
+        let clip_repeat = synthesize_doppler_vehicle_passby_48k(params, &scene, listener);
+        assert_eq!(clip.samples_left, clip_repeat.samples_left);
+        assert_eq!(clip.samples_right, clip_repeat.samples_right);
+
+        assert_eq!(clip.sample_rate_hz, 48_000);
+        assert_eq!(clip.clipped_samples, 0);
+        assert_eq!(clip.nan_or_denormal_samples, 0);
+        assert!(
+            (-12.0..=-3.0).contains(&clip.peak_dbfs),
+            "Doppler pass-by peak {:.2} dBFS outside [-12.0, -3.0]",
+            clip.peak_dbfs
+        );
+        assert!(
+            clip.doppler_frequency_ratio >= DOPPLER_MIN_APPROACH_RECEDE_RATIO,
+            "expected f_approach/f_recede >= 1.06, got {:.4}",
+            clip.doppler_frequency_ratio
+        );
+        assert!(
+            clip.measured_waveform_ratio >= DOPPLER_MIN_APPROACH_RECEDE_RATIO,
+            "waveform autocorrelation Doppler ratio {:.4} < 1.06",
+            clip.measured_waveform_ratio
+        );
+        // Left-to-right pass-by must sweep stereo balance from left-dominant (< 0 dB R/L) to right-dominant (> 0 dB R/L)!
+        assert!(
+            clip.early_lr_balance_db < -1.0 && clip.late_lr_balance_db > 1.0,
+            "expected left->right binaural pan sweep: early={:.2} dB, late={:.2} dB",
+            clip.early_lr_balance_db,
+            clip.late_lr_balance_db
+        );
     }
 }

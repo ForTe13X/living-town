@@ -310,3 +310,72 @@ fn probe_slm_adapter_http_roundtrip_parses_fenced_qwen_response_and_updates_dire
     assert!((updated.facs_24[9] - 1.0).abs() < 1e-5);
     assert_eq!(updated.utterance_tag, 40);
 }
+
+#[test]
+fn probe_v52_rural_glbs_group_circle_micro_wrinkles_and_day_of_year_cli() {
+    use bevy_client::{
+        Options,
+        assembly_view::{effective_crop_day_of_year, set_crop_day_of_year_override},
+    };
+    use sandbox_world::{
+        ai::social_acting::evaluate_facs_micro_wrinkle_zones_4,
+        site_cast_sim::{GroupActorInput, GroupCircleKind, GroupSocialCircle},
+    };
+
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for rural_glb in [
+        "assets/kits/models/rural_hay_bale_rack_weathered.glb",
+        "assets/kits/models/rural_galvanized_water_trough.glb",
+        "assets/kits/models/rural_timber_hayloft_ladder.glb",
+        "assets/kits/models/rural_milk_churn_and_crate.glb",
+        "assets/kits/models/rural_grain_auger_hopper.glb",
+        "assets/kits/models/rural_crop_row_planter_bed.glb",
+    ] {
+        assert!(
+            repo_root.join(rural_glb).is_file(),
+            "missing bespoke weathered rural GLB: {rural_glb}"
+        );
+    }
+
+    // Verify --day-of-year CLI parsing and thread-safe seasonal crop day override.
+    let opts = Options::parse_args(
+        ["--visit", "rural-barn", "--day-of-year", "235"]
+            .into_iter()
+            .map(str::to_string),
+    )
+    .expect("parse --visit rural-barn --day-of-year 235");
+    assert_eq!(opts.start_day_of_year, Some(235));
+    let world = Sandbox::new(42);
+    set_crop_day_of_year_override(Some(235));
+    assert_eq!(effective_crop_day_of_year(&world), 235);
+    set_crop_day_of_year_override(None);
+
+    // Verify 5-actor GroupSocialCircle clearance (>= 0.45 m), VOR listener gaze (>= 0.98), and 4-zone micro-wrinkles.
+    let members: Vec<GroupActorInput> = (0..5_u64)
+        .map(|i| GroupActorInput {
+            actor_id: 20_101 + i,
+            age_years: 28.0 + (i as f32) * 9.0,
+            utterance: "The Farmers Granary Co-Op dividend ballot closes at sundown.".to_string(),
+        })
+        .collect();
+    let circle = GroupSocialCircle::new(
+        GroupCircleKind::PlazaCouncilHuddle,
+        [0.0, 0.247, 0.0],
+        0.18,
+        members,
+    )
+    .expect("5-actor PlazaCouncilHuddle");
+    let frame = circle.evaluate_at_time(1.35);
+    assert_eq!(frame.actors.len(), 5);
+    assert!(frame.min_pairwise_torso_clearance_m >= 0.45);
+    assert!(frame.min_listener_gaze_convergence_cos >= 0.98);
+    for pose in &frame.actors {
+        assert!((pose.world_pos[1] - 0.247).abs() < 1e-5);
+        let zones = evaluate_facs_micro_wrinkle_zones_4(&pose.facs_24, 48.0);
+        assert!(
+            zones
+                .iter()
+                .all(|z| z.is_finite() && (0.0..=1.0).contains(z))
+        );
+    }
+}
