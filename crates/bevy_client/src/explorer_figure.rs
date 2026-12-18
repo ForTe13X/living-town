@@ -7,6 +7,9 @@ use worldgen::regional::GROUNDED_NATURE_REGION_GENERATOR_VERSION;
 #[path = "explorer_skin.rs"]
 mod skin;
 pub(super) use skin::sync as sync_skin;
+pub use skin::{
+    ROUTINE_PROP_EASE_DURATION_S, ROUTINE_PROP_MIN_SCALE, routine_prop_cubic_smoothstep_scale,
+};
 #[path = "explorer_walk.rs"]
 mod walk;
 
@@ -457,6 +460,13 @@ pub(super) enum RoutinePropKind {
 #[derive(Component, Clone, Copy)]
 pub(crate) struct RoutineProp(pub(super) RoutinePropKind);
 
+/// Deterministic `0.22 s` cubic smoothstep scale-in/out state (`0.001 -> 1.0`, `0` pop-in) for `Q-018`.
+#[derive(Component, Clone, Copy, Debug, Default)]
+pub struct RoutinePropEase {
+    pub progress_01: f32,
+    pub active: bool,
+}
+
 #[derive(Component, Clone, Copy)]
 pub(super) struct PropAnchor {
     /// `-1.0` for left elbow, `1.0` for right elbow.
@@ -797,6 +807,7 @@ fn spawn_routine_props(
             commands
                 .spawn((
                     RoutineProp(kind),
+                    RoutinePropEase::default(),
                     PropAnchor {
                         side,
                         level_world_up,
@@ -804,7 +815,9 @@ fn spawn_routine_props(
                         palm,
                         kind,
                     },
-                    Transform::from_translation(palm).with_rotation(extra),
+                    Transform::from_translation(palm)
+                        .with_rotation(extra)
+                        .with_scale(Vec3::splat(ROUTINE_PROP_MIN_SCALE)),
                     Visibility::Hidden,
                     ChildOf(parent_elbow),
                 ))
@@ -1798,7 +1811,8 @@ fn spawn_routine_props(
     commands
         .spawn((
             RoutineProp(RoutinePropKind::Headphones),
-            Transform::from_xyz(0.0, 0.148, 0.0),
+            RoutinePropEase::default(),
+            Transform::from_xyz(0.0, 0.148, 0.0).with_scale(Vec3::splat(ROUTINE_PROP_MIN_SCALE)),
             Visibility::Hidden,
             ChildOf(head),
         ))
@@ -1838,7 +1852,8 @@ fn spawn_routine_props(
     commands
         .spawn((
             RoutineProp(RoutinePropKind::ShowerMist),
-            Transform::from_xyz(0.0, 1.05, 0.0),
+            RoutinePropEase::default(),
+            Transform::from_xyz(0.0, 1.05, 0.0).with_scale(Vec3::splat(ROUTINE_PROP_MIN_SCALE)),
             Visibility::Hidden,
             ChildOf(trunk),
         ))

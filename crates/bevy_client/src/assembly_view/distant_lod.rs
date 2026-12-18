@@ -104,6 +104,10 @@ pub struct BuiltDistantCell {
 #[derive(Resource, Default)]
 pub struct DistantLodState {
     request_epoch: u64,
+    last_restore_epoch: u64,
+    fast_travel_resets: u64,
+    active_town_index: Option<u8>,
+    active_ring3_draw_calls: usize,
     last_player_cell: Option<Point>,
     last_render_origin: Option<Point>,
     last_resident_sig: u64,
@@ -148,6 +152,18 @@ impl DistantLodState {
 
     pub fn total_committed_cells(&self) -> u64 {
         self.total_committed_cells
+    }
+
+    pub fn fast_travel_resets(&self) -> u64 {
+        self.fast_travel_resets
+    }
+
+    pub fn active_town_index(&self) -> Option<u8> {
+        self.active_town_index
+    }
+
+    pub fn active_ring3_draw_calls(&self) -> usize {
+        self.active_ring3_draw_calls
     }
 
     pub fn spawned_keys(&self) -> impl Iterator<Item = DistantCellKey> + '_ {
@@ -1414,6 +1430,55 @@ fn emit_ring2_buildings(
                     );
                 }
             }
+            if region.features().pcg_v2 {
+                for rplan in region.outer_rural_interiors_in_chunk(cc) {
+                    if rplan.owner_chunk() != cc {
+                        continue;
+                    }
+                    let bx = rplan.frame.obb.center[0] as f32;
+                    let bz = rplan.frame.obb.center[1] as f32;
+                    if bx < ox || bx >= cell_end.x as f32 || bz < oz || bz >= cell_end.y as f32 {
+                        continue;
+                    }
+                    let cx_local = bx - ox;
+                    let cz_local = bz - oz;
+                    let base_y = rplan.elevation_m - 0.12;
+                    let hw = rplan.frame.obb.half_extents[0] as f32;
+                    let hd = rplan.frame.obb.half_extents[1] as f32;
+                    let h = f32::from(rplan.storeys.max(1)) * 2.95;
+                    let rot = Quat::from_rotation_y(-(rplan.frame.obb.angle_rad as f32));
+                    let (wall_c, roof_c) = match rplan.archetype {
+                        worldgen::OuterRuralArchetype::FarmlandHomestead => (
+                            color([0.78, 0.74, 0.64], 1.0),
+                            color([0.30, 0.27, 0.25], 1.0),
+                        ),
+                        worldgen::OuterRuralArchetype::TimberBarn => (
+                            color([0.56, 0.20, 0.17], 1.0),
+                            color([0.24, 0.22, 0.21], 1.0),
+                        ),
+                        worldgen::OuterRuralArchetype::GrainSiloGranary => (
+                            color([0.64, 0.59, 0.50], 1.0),
+                            color([0.38, 0.41, 0.44], 1.0),
+                        ),
+                        worldgen::OuterRuralArchetype::RuralGeneralStore => (
+                            color([0.74, 0.64, 0.46], 1.0),
+                            color([0.28, 0.31, 0.27], 1.0),
+                        ),
+                    };
+                    batch.oriented_box(
+                        Vec3::new(cx_local, base_y + h * 0.5, cz_local),
+                        Vec3::new(hw * 2.0, h, hd * 2.0),
+                        rot,
+                        wall_c,
+                    );
+                    batch.oriented_box(
+                        Vec3::new(cx_local, base_y + h + 0.55, cz_local),
+                        Vec3::new(hw * 2.0 + 0.5, 1.1, hd * 2.0 + 0.5),
+                        rot,
+                        roof_c,
+                    );
+                }
+            }
         }
     }
 }
@@ -1538,8 +1603,13 @@ pub(crate) fn sync_distant_lod(
     streaming: Option<Res<StreamingState>>,
 ) {
     let started = Instant::now();
-    if lod_state.request_epoch != expedition.view_restore_epoch {
-        lod_state.advance_epoch(&mut commands, expedition.view_restore_epoch);
+    if lod_state.last_restore_epoch != expedition.view_restore_epoch {
+        lod_state.last_restore_epoch = expedition.view_restore_epoch;
+        let next_epoch = lod_state
+            .request_epoch
+            .wrapping_add(1)
+            .max(expedition.view_restore_epoch);
+        lod_state.advance_epoch(&mut commands, next_epoch);
     }
 
     if expedition.world.atlas().is_none() {
@@ -1579,6 +1649,31 @@ pub(crate) fn sync_distant_lod(
         player.x.div_euclid(RING2_CELL_M),
         player.y.div_euclid(RING2_CELL_M),
     );
+    // Clean fast-travel reset: a teleport across towns (> 6 Ring-2 cells = > 576 m) advances
+    // DistantLodState's request_epoch so stale macro-cells and inflight worker tasks are purged immediately.
+    let fast_traveled = lod_state.last_player_cell.is_some_and(|prev| {
+        (prev.x - player_cell.x).abs() > 6 || (prev.y - player_cell.y).abs() > 6
+    });
+    if fast_traveled {
+        lod_state.fast_travel_resets = lod_state.fast_travel_resets.saturating_add(1);
+        let next_epoch = lod_state.request_epoch.wrapping_add(1);
+        lod_state.advance_epoch(&mut commands, next_epoch);
+        lod_state.last_render_origin = Some(expedition.render_origin);
+    }
+    if let WorldSource::Region(region) = expedition.world.worldgen()
+        && region.features().pcg_v2
+        && (lod_state.active_town_index.is_none() || fast_traveled)
+    {
+        let batches = region.town_streaming_batch_descriptors_24();
+        if let Some(nearest) = batches.iter().min_by_key(|b| {
+            let dx = i64::from(b.center.x - player.x);
+            let dy = i64::from(b.center.y - player.y);
+            dx * dx + dy * dy
+        }) {
+            lod_state.active_town_index = Some(nearest.town_index);
+            lod_state.active_ring3_draw_calls = nearest.merged_ring3_draw_calls.min(24);
+        }
+    }
     let mut resident_changed = false;
     if lod_state.last_player_cell != Some(player_cell) || lod_state.last_resident_sig != res_sig {
         resident_changed = lod_state.last_resident_sig != res_sig;

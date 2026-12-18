@@ -3214,3 +3214,703 @@ fn emit_genre_roof_and_motifs(
         }
     }
 }
+
+/// True when `pt` falls inside a `Q-011` outer rural compound OBB, porch OBB, or rural lane ribbon,
+/// keeping kit canopy trees clear of multi-room rural cutaways and country lanes.
+pub(super) fn point_inside_q011_rural_footprint(
+    pt: Point,
+    batch_view: &worldgen::ChunkStreamingBatchView<'_>,
+) -> bool {
+    if batch_view.rural_interiors.is_empty() && batch_view.rural_lanes.is_empty() {
+        return false;
+    }
+    let wx = f64::from(pt.x) + 0.5;
+    let wz = f64::from(pt.y) + 0.5;
+    for plan in &batch_view.rural_interiors {
+        let loc = plan.frame.world_to_local([wx, wz]);
+        if loc[0].abs() <= plan.frame.obb.half_extents[0] + 2.6
+            && loc[1].abs() <= plan.frame.obb.half_extents[1] + 2.6
+        {
+            return true;
+        }
+        if let Some(p_obb) = plan.porch_obb {
+            let ploc = worldgen::RigidInteriorFrame::new(p_obb).world_to_local([wx, wz]);
+            if ploc[0].abs() <= p_obb.half_extents[0] + 2.2
+                && ploc[1].abs() <= p_obb.half_extents[1] + 2.2
+            {
+                return true;
+            }
+        }
+    }
+    for lane in &batch_view.rural_lanes {
+        let clear_r2 = f64::from(lane.curb.half_width_m + 1.35).powi(2);
+        for s in &lane.samples {
+            let dx = wx - s.pos[0];
+            let dz = wz - s.pos[2];
+            if dx * dx + dz * dz <= clear_r2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Render `Q-011` outer rural spline lanes, urban rotated patio aprons, and all `96` multi-room
+/// outer rural compounds (`FarmlandHomestead`, `TimberBarn`, `GrainSiloGranary`,
+/// `RuralGeneralStore`) with close-range 3-room + corridor architectural cutaway, open
+/// `can_round_corner` doorways, `RotatedFixtureAnchor` furniture, covered verandas, and `0.000 mm`
+/// `AgriculturalCustodySocket` loading docks.
+pub(super) fn emit_q011_spline_and_rural_interiors(
+    geom: &mut ChunkGeometry,
+    world: &Sandbox,
+    region: &RegionalWorld,
+    coord: ChunkCoord,
+    lod: Lod,
+) {
+    let batch_view = region.chunk_streaming_batch_view(coord);
+    if batch_view.is_empty() {
+        return;
+    }
+    let origin = coord.origin();
+    let ox = f64::from(origin.x);
+    let oz = f64::from(origin.y);
+    let relief_skirt = if geom.relief.is_some() { 0.85_f32 } else { 0.0 };
+    let sample_terrain_y = |wx: f64, wz: f64| -> f32 {
+        let lx = (wx - ox) as f32;
+        let lz = (wz - oz) as f32;
+        if (-0.5..=24.5).contains(&lx)
+            && (-0.5..=24.5).contains(&lz)
+            && let Some(r) = geom.relief.as_deref()
+        {
+            terrain_surface_y(r, lx.clamp(0.0, 24.0), lz.clamp(0.0, 24.0))
+        } else {
+            region.height_cm(Point::new(wx.round() as i32, wz.round() as i32)) as f32 * 0.01
+        }
+    };
+
+    // 1. Graded country gravel & crushed-limestone spline lanes (`<= 8.0%` slope).
+    let gravel_tint = color([0.70, 0.66, 0.58], 1.0);
+    let verge_tint = color([0.56, 0.52, 0.45], 1.0);
+    for lane in &batch_view.rural_lanes {
+        let lane_w = (lane.curb.half_width_m * 2.0).max(3.2);
+        for pair in lane.samples.windows(2) {
+            let s0 = pair[0];
+            let s1 = pair[1];
+            let mx = 0.5 * (s0.pos[0] + s1.pos[0]);
+            let mz = 0.5 * (s0.pos[2] + s1.pos[2]);
+            if Point::new(mx.floor() as i32, mz.floor() as i32).chunk() != coord {
+                continue;
+            }
+            let dx = (s1.pos[0] - s0.pos[0]) as f32;
+            let dz = (s1.pos[2] - s0.pos[2]) as f32;
+            let seg_len = dx.hypot(dz).max(0.25);
+            let seg_rot = Quat::from_rotation_y(-dz.atan2(dx));
+            let base_y = sample_terrain_y(mx, mz);
+            let lx = (mx - ox) as f32;
+            let lz = (mz - oz) as f32;
+            if lod != Lod::Far {
+                draw_box_projected(
+                    &mut geom.foundation,
+                    Vec3::new(lx, base_y + 0.028, lz),
+                    seg_rot,
+                    Vec3::new(seg_len + 0.42, 0.075, lane_w + 0.64),
+                    verge_tint,
+                    Surface::TowerDressedStone,
+                );
+            }
+            draw_box_projected(
+                &mut geom.foundation,
+                Vec3::new(lx, base_y + 0.052, lz),
+                seg_rot,
+                Vec3::new(seg_len + 0.36, 0.085, lane_w),
+                gravel_tint,
+                Surface::Concrete,
+            );
+        }
+    }
+
+    // 2. Flush stone patio aprons on urban `Q-010` rotated interiors when owned by `coord`.
+    for urb in &batch_view.rotated_interiors {
+        let owner = Point::new(
+            urb.frame.obb.center[0].floor() as i32,
+            urb.frame.obb.center[1].floor() as i32,
+        )
+        .chunk();
+        if owner != coord {
+            continue;
+        }
+        if let Some(p_obb) = urb.patio_obb {
+            let px = (p_obb.center[0] - ox) as f32;
+            let pz = (p_obb.center[1] - oz) as f32;
+            let py = sample_terrain_y(p_obb.center[0], p_obb.center[1]);
+            let prot = Quat::from_rotation_y(-(p_obb.angle_rad as f32));
+            draw_box_projected(
+                &mut geom.foundation,
+                Vec3::new(px, py + 0.09, pz),
+                prot,
+                Vec3::new(
+                    p_obb.half_extents[0] as f32 * 2.0,
+                    0.18,
+                    p_obb.half_extents[1] as f32 * 2.0,
+                ),
+                color([0.78, 0.74, 0.67], 1.0),
+                Surface::ResidentialLimestone,
+            );
+        }
+    }
+
+    // 3. `Q-011` multi-room outer rural compounds (`96` total across `24` towns).
+    let player = world.player();
+    for plan in &batch_view.rural_interiors {
+        if plan.owner_chunk() != coord {
+            continue;
+        }
+        let cx = (plan.frame.obb.center[0] - ox) as f32;
+        let cz = (plan.frame.obb.center[1] - oz) as f32;
+        let mut min_ty = f32::INFINITY;
+        let mut max_ty = f32::NEG_INFINITY;
+        let [ohx, ohz] = plan.frame.obb.half_extents;
+        for gz in 0..=4 {
+            let fz = -ohz + (gz as f64 / 4.0) * (2.0 * ohz);
+            for gx in 0..=4 {
+                let fx = -ohx + (gx as f64 / 4.0) * (2.0 * ohx);
+                let wpt = plan.frame.local_to_world([fx, fz]);
+                let ty = sample_terrain_y(wpt[0], wpt[1]);
+                min_ty = min_ty.min(ty);
+                max_ty = max_ty.max(ty);
+            }
+        }
+        if let Some(p_obb) = plan.porch_obb {
+            for c in worldgen::RigidInteriorFrame::new(p_obb).corners_world() {
+                let ty = sample_terrain_y(c[0], c[1]);
+                min_ty = min_ty.min(ty);
+                max_ty = max_ty.max(ty);
+            }
+        }
+        if !min_ty.is_finite() || !max_ty.is_finite() {
+            let cy = sample_terrain_y(plan.frame.obb.center[0], plan.frame.obb.center[1]);
+            min_ty = cy;
+            max_ty = cy;
+        }
+        let base_y = max_ty + 0.08;
+        let slope_drop = (max_ty - min_ty).max(0.0);
+        let center = Vec3::new(cx, 0.0, cz);
+        let rot = Quat::from_rotation_y(-(plan.frame.obb.angle_rad as f32));
+        let hw = plan.frame.obb.half_extents[0] as f32;
+        let hd = plan.frame.obb.half_extents[1] as f32;
+
+        let viewer_dist = ((f64::from(player.x) - plan.frame.obb.center[0])
+            .hypot(f64::from(player.y) - plan.frame.obb.center[1]))
+            as f32;
+        let cutaway = lod == Lod::Near && viewer_dist <= 36.0;
+
+        let (wall_tint, wall_surf, trim_tint, roof_tint, roof_surf) = match plan.archetype {
+            worldgen::OuterRuralArchetype::FarmlandHomestead => (
+                color([0.85, 0.82, 0.73], 1.0),
+                Surface::Siding,
+                color([0.30, 0.43, 0.36], 1.0),
+                color([0.31, 0.29, 0.28], 1.0),
+                Surface::Slate,
+            ),
+            worldgen::OuterRuralArchetype::TimberBarn => (
+                color([0.65, 0.24, 0.19], 1.0),
+                Surface::Siding,
+                color([0.88, 0.85, 0.79], 1.0),
+                color([0.41, 0.44, 0.47], 1.0),
+                Surface::Sheet,
+            ),
+            worldgen::OuterRuralArchetype::GrainSiloGranary => (
+                color([0.75, 0.69, 0.59], 1.0),
+                Surface::TowerDressedStone,
+                color([0.38, 0.35, 0.31], 1.0),
+                color([0.35, 0.38, 0.42], 1.0),
+                Surface::Sheet,
+            ),
+            worldgen::OuterRuralArchetype::RuralGeneralStore => (
+                color([0.77, 0.71, 0.56], 1.0),
+                Surface::Siding,
+                color([0.52, 0.23, 0.20], 1.0),
+                color([0.32, 0.35, 0.34], 1.0),
+                Surface::Sheet,
+            ),
+        };
+
+        // Dressed fieldstone foundation plinth spanning full hillside relief `(min_ty..floor_y)`.
+        let floor_y = base_y + 0.24;
+        let plinth_h = 0.28 + slope_drop + relief_skirt;
+        draw_box_projected(
+            &mut geom.foundation,
+            center + Vec3::Y * (floor_y - plinth_h * 0.5),
+            rot,
+            Vec3::new(hw * 2.0 + 0.26, plinth_h, hd * 2.0 + 0.26),
+            color([0.58, 0.56, 0.52], 1.0),
+            Surface::TowerDressedStone,
+        );
+
+        // Covered porch / threshing apron / raised granary dock / boardwalk OBB.
+        if let Some(p_obb) = plan.porch_obb {
+            let px = (p_obb.center[0] - ox) as f32;
+            let pz = (p_obb.center[1] - oz) as f32;
+            let prot = Quat::from_rotation_y(-(p_obb.angle_rad as f32));
+            let phw = p_obb.half_extents[0] as f32;
+            let phd = p_obb.half_extents[1] as f32;
+            let deck_h = plan.porch_raise_m.clamp(0.12, 0.28);
+            let porch_skirt = slope_drop + relief_skirt * 0.7;
+            let p_center = Vec3::new(px, 0.0, pz);
+            draw_box_projected(
+                &mut geom.foundation,
+                p_center + Vec3::Y * (base_y + deck_h - (deck_h + porch_skirt) * 0.5),
+                prot,
+                Vec3::new(phw * 2.0, deck_h + porch_skirt, phd * 2.0),
+                color([0.62, 0.48, 0.34], 1.0),
+                Surface::Siding,
+            );
+            // Front threshold step aligned to `portal.world_socket` (`0.000 mm` socket tolerance).
+            let sx = (plan.portal.sidewalk_socket[0] - ox) as f32;
+            let sz = (plan.portal.sidewalk_socket[1] - oz) as f32;
+            draw_box_projected(
+                &mut geom.foundation,
+                Vec3::new(sx, base_y + deck_h * 0.28, sz),
+                prot,
+                Vec3::new(1.85, deck_h * 0.56 + 0.06, 0.68),
+                color([0.68, 0.65, 0.60], 1.0),
+                Surface::TowerDressedStone,
+            );
+            if lod != Lod::Far {
+                let post_h = if cutaway { 0.96 } else { 2.48 };
+                for post_x in [-phw + 0.16, phw - 0.16] {
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        p_center
+                            + prot * Vec3::new(post_x, base_y + deck_h + post_h * 0.5, -phd + 0.16),
+                        prot,
+                        Vec3::new(0.16, post_h, 0.16),
+                        trim_tint,
+                        Surface::Siding,
+                    );
+                }
+                if !cutaway {
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        p_center + Vec3::Y * (base_y + deck_h + post_h + 0.10),
+                        prot,
+                        Vec3::new(phw * 2.0 + 0.24, 0.18, phd * 2.0 + 0.24),
+                        roof_tint,
+                        roof_surf,
+                    );
+                }
+            }
+        }
+
+        // Conserved `AgriculturalCustodySocket` loading dock & stage-specific cargo props.
+        if lod != Lod::Far {
+            let dock_x = (plan.ag_socket.world_dock_socket[0] - ox) as f32;
+            let dock_z = (plan.ag_socket.world_dock_socket[1] - oz) as f32;
+            let dock_c = Vec3::new(dock_x, base_y, dock_z);
+            draw_box_projected(
+                &mut geom.foundation,
+                dock_c + Vec3::Y * 0.10,
+                rot,
+                Vec3::new(1.56, 0.20, 1.16),
+                color([0.56, 0.43, 0.29], 1.0),
+                Surface::Siding,
+            );
+            let cargo_tint = match plan.ag_socket.role {
+                worldgen::AgriculturalSocketRole::HomesteadHarvestIntake => {
+                    color([0.76, 0.78, 0.81], 1.0)
+                }
+                worldgen::AgriculturalSocketRole::BarnFodderAndLivestockBay => {
+                    color([0.82, 0.69, 0.34], 1.0)
+                }
+                worldgen::AgriculturalSocketRole::GranarySiloCustodyBuffer => {
+                    color([0.78, 0.68, 0.49], 1.0)
+                }
+                worldgen::AgriculturalSocketRole::GeneralStoreMercantileShelf => {
+                    color([0.67, 0.47, 0.30], 1.0)
+                }
+            };
+            for (ox_p, oz_p, h_p) in [(-0.36_f32, -0.16_f32, 0.52_f32), (0.34, 0.14, 0.42)] {
+                draw_box_projected(
+                    &mut geom.foundation,
+                    dock_c + rot * Vec3::new(ox_p, 0.20 + h_p * 0.5, oz_p),
+                    rot,
+                    Vec3::new(0.52, h_p, 0.46),
+                    cargo_tint,
+                    Surface::Concrete,
+                );
+            }
+        }
+
+        // Fluted cylindrical grain silo tower on `GrainSiloGranary` (positioned outside room grid
+        // so both exterior and cutaway views showcase rural granary architecture).
+        if plan.archetype == worldgen::OuterRuralArchetype::GrainSiloGranary {
+            let silo_c = center + rot * Vec3::new(hw + 1.55, 0.0, hd - 1.55);
+            let silo_h = if cutaway { 5.4 } else { 8.6 };
+            let silo_steel = color([0.72, 0.74, 0.77], 1.0);
+            let silo_rib = color([0.55, 0.58, 0.61], 1.0);
+            for deg in [0.0_f32, 45.0] {
+                let srot = rot * Quat::from_rotation_y(deg.to_radians());
+                draw_box_projected(
+                    &mut geom.foundation,
+                    silo_c + Vec3::Y * (base_y + silo_h * 0.5),
+                    srot,
+                    Vec3::new(2.55, silo_h, 2.55),
+                    silo_steel,
+                    Surface::Sheet,
+                );
+            }
+            for ring in 1..=3 {
+                let ry = base_y + (silo_h * ring as f32 * 0.26);
+                draw_box_projected(
+                    &mut geom.foundation,
+                    silo_c + Vec3::Y * ry,
+                    rot,
+                    Vec3::new(2.72, 0.11, 2.72),
+                    silo_rib,
+                    Surface::Sheet,
+                );
+            }
+            let dome_b = [
+                silo_c + rot * Vec3::new(-1.42, base_y + silo_h, 1.42),
+                silo_c + rot * Vec3::new(1.42, base_y + silo_h, 1.42),
+                silo_c + rot * Vec3::new(1.42, base_y + silo_h, -1.42),
+                silo_c + rot * Vec3::new(-1.42, base_y + silo_h, -1.42),
+            ];
+            let dome_t = [
+                silo_c + rot * Vec3::new(-0.22, base_y + silo_h + 1.25, 0.22),
+                silo_c + rot * Vec3::new(0.22, base_y + silo_h + 1.25, 0.22),
+                silo_c + rot * Vec3::new(0.22, base_y + silo_h + 1.25, -0.22),
+                silo_c + rot * Vec3::new(-0.22, base_y + silo_h + 1.25, -0.22),
+            ];
+            draw_projected_prism(
+                &mut geom.foundation,
+                dome_b,
+                dome_t,
+                roof_tint,
+                Surface::Sheet,
+            );
+        }
+
+        if cutaway {
+            // Architectural dollhouse cutaway exposing all 3 program rooms + central `Circulation`
+            // corridor, open `can_round_corner` doorways, and rotated interior fixtures.
+            let cols = plan.grid_cols.max(1);
+            let rows = plan.grid_rows.max(1);
+            let cell_w = (hw * 2.0) / cols as f32;
+            let cell_d = (hd * 2.0) / rows as f32;
+            let coping_tint = color([0.89, 0.86, 0.78], 1.0);
+            let part_tint = color([0.78, 0.73, 0.64], 1.0);
+
+            for cell in &plan.cells {
+                let ccx = (cell.world_center[0] - ox) as f32;
+                let ccz = (cell.world_center[1] - oz) as f32;
+                let cell_c = Vec3::new(ccx, 0.0, ccz);
+                let (fl_tint, fl_surf) = match cell.room {
+                    worldgen::RoomKind::Circulation => (
+                        color([0.75, 0.67, 0.55], 1.0),
+                        Surface::ResidentialLimestone,
+                    ),
+                    worldgen::RoomKind::Living | worldgen::RoomKind::Retail => {
+                        (color([0.69, 0.52, 0.35], 1.0), Surface::Siding)
+                    }
+                    worldgen::RoomKind::Kitchen | worldgen::RoomKind::Service => {
+                        (color([0.65, 0.45, 0.37], 1.0), Surface::StripBrick)
+                    }
+                    worldgen::RoomKind::Rest | worldgen::RoomKind::Staff => {
+                        (color([0.78, 0.68, 0.53], 1.0), Surface::Siding)
+                    }
+                    worldgen::RoomKind::Storage => {
+                        (color([0.63, 0.55, 0.41], 1.0), Surface::Concrete)
+                    }
+                    worldgen::RoomKind::Workshop => {
+                        (color([0.55, 0.56, 0.58], 1.0), Surface::Concrete)
+                    }
+                    _ => (color([0.70, 0.64, 0.54], 1.0), Surface::Concrete),
+                };
+                draw_box_projected(
+                    &mut geom.foundation,
+                    cell_c + Vec3::Y * (floor_y + 0.025),
+                    rot,
+                    Vec3::new(cell_w * 0.985, 0.05, cell_d * 0.985),
+                    fl_tint,
+                    fl_surf,
+                );
+
+                if !cell.passable {
+                    let is_outer = cell.local_x == 0
+                        || cell.local_x == cols - 1
+                        || cell.local_z == 0
+                        || cell.local_z == rows - 1;
+                    let wh = if is_outer { 1.34 } else { 1.16 };
+                    let wt = if is_outer { wall_tint } else { part_tint };
+                    let ws = if is_outer {
+                        wall_surf
+                    } else {
+                        Surface::AuditoriumPlaster
+                    };
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        cell_c + Vec3::Y * (floor_y + 0.05 + wh * 0.5),
+                        rot,
+                        Vec3::new(cell_w * 0.96, wh, cell_d * 0.96),
+                        wt,
+                        ws,
+                    );
+                    draw_box_projected(
+                        &mut geom.foundation,
+                        cell_c + Vec3::Y * (floor_y + 0.05 + wh + 0.035),
+                        rot,
+                        Vec3::new(cell_w * 1.01, 0.07, cell_d * 1.01),
+                        coping_tint,
+                        Surface::ResidentialLimestone,
+                    );
+                }
+            }
+
+            // Domain-authentic procedural 3D interior & porch fixtures (`RotatedFixtureAnchor`).
+            let fy = floor_y + 0.05;
+            for fix in &plan.fixtures {
+                let fx = (fix.world_pos[0] - ox) as f32;
+                let fz = (fix.world_pos[1] - oz) as f32;
+                let frot = Quat::from_rotation_y(-(fix.world_yaw_rad as f32));
+                let fc = Vec3::new(fx, fy, fz);
+                emit_q011_rural_fixture(&mut geom.foundation, fc, frot, fix.role);
+            }
+        } else {
+            // Full multi-storey rural vernacular exterior + pitched gable roof.
+            let storeys = u32::from(plan.storeys.max(1));
+            let storey_h = 2.78_f32;
+            let wall_h = storeys as f32 * storey_h;
+            let eave_y = floor_y + wall_h;
+            draw_wall_box_projected(
+                &mut geom.foundation,
+                center,
+                rot,
+                hw,
+                hd,
+                floor_y,
+                eave_y,
+                wall_tint,
+                wall_surf,
+            );
+            // Corner trim boards & front doorway surround.
+            if lod != Lod::Far {
+                for sx in [-hw + 0.10, hw - 0.10] {
+                    for sz in [-hd + 0.10, hd - 0.10] {
+                        draw_box_projected(
+                            &mut geom.foundation,
+                            center + rot * Vec3::new(sx, floor_y + wall_h * 0.5, sz),
+                            rot,
+                            Vec3::new(0.24, wall_h + 0.04, 0.24),
+                            trim_tint,
+                            Surface::Siding,
+                        );
+                    }
+                }
+                draw_box_projected(
+                    &mut geom.foundation,
+                    center + rot * Vec3::new(0.0, floor_y + 1.18, -hd - 0.05),
+                    rot,
+                    Vec3::new(1.52, 2.36, 0.16),
+                    trim_tint,
+                    Surface::Siding,
+                );
+                // Framed rural casement windows across storeys.
+                let glass_tint = color([0.22, 0.30, 0.38], 1.0);
+                for st_idx in 0..storeys {
+                    let wy = floor_y + st_idx as f32 * storey_h + 1.48;
+                    for wx_off in [-hw * 0.56, hw * 0.56] {
+                        for wz_side in [-hd - 0.04, hd + 0.04] {
+                            draw_box_projected(
+                                &mut geom.foundation,
+                                center + rot * Vec3::new(wx_off, wy, wz_side),
+                                rot,
+                                Vec3::new(1.18, 1.16, 0.12),
+                                trim_tint,
+                                Surface::Siding,
+                            );
+                            draw_box_projected(
+                                &mut geom.foundation,
+                                center + rot * Vec3::new(wx_off, wy, wz_side * 1.01),
+                                rot,
+                                Vec3::new(0.92, 0.92, 0.13),
+                                glass_tint,
+                                Surface::Concrete,
+                            );
+                        }
+                    }
+                }
+            }
+            // Pitched vernacular gable roof prism.
+            let ridge_h = (hd * 0.52).clamp(1.65, 2.95);
+            let roof_oh = 0.38_f32;
+            let low = [
+                center + rot * Vec3::new(-hw - roof_oh, eave_y, hd + roof_oh),
+                center + rot * Vec3::new(hw + roof_oh, eave_y, hd + roof_oh),
+                center + rot * Vec3::new(hw + roof_oh, eave_y, -hd - roof_oh),
+                center + rot * Vec3::new(-hw - roof_oh, eave_y, -hd - roof_oh),
+            ];
+            let high = [
+                center + rot * Vec3::new(-hw - roof_oh * 0.5, eave_y + ridge_h, 0.08),
+                center + rot * Vec3::new(hw + roof_oh * 0.5, eave_y + ridge_h, 0.08),
+                center + rot * Vec3::new(hw + roof_oh * 0.5, eave_y + ridge_h, -0.08),
+                center + rot * Vec3::new(-hw - roof_oh * 0.5, eave_y + ridge_h, -0.08),
+            ];
+            draw_projected_prism(&mut geom.foundation, low, high, roof_tint, roof_surf);
+        }
+    }
+}
+
+fn emit_q011_rural_fixture(batch: &mut Batch, base: Vec3, rot: Quat, role: &str) {
+    let oak = color([0.55, 0.39, 0.24], 1.0);
+    let pine = color([0.74, 0.60, 0.41], 1.0);
+    let iron = color([0.23, 0.24, 0.27], 1.0);
+    let brass = color([0.79, 0.66, 0.33], 1.0);
+    let linen = color([0.89, 0.87, 0.81], 1.0);
+    let quilt = color([0.28, 0.45, 0.56], 1.0);
+    let grain = color([0.84, 0.71, 0.38], 1.0);
+
+    match role {
+        "hearth_cookstove" => {
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 0.44,
+                rot,
+                Vec3::new(1.42, 0.88, 0.86),
+                iron,
+                Surface::Concrete,
+            );
+            draw_box_projected(
+                batch,
+                base + rot * Vec3::new(0.0, 0.90, 0.0),
+                rot,
+                Vec3::new(1.48, 0.06, 0.90),
+                brass,
+                Surface::Sheet,
+            );
+            draw_box_projected(
+                batch,
+                base + rot * Vec3::new(0.38, 1.36, 0.24),
+                rot,
+                Vec3::new(0.22, 0.92, 0.22),
+                iron,
+                Surface::Sheet,
+            );
+        }
+        "farmhouse_trestle_table" | "moisture_scale_desk" | "dry_goods_counter" => {
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 0.42,
+                rot,
+                Vec3::new(1.86, 0.84, 0.92),
+                oak,
+                Surface::Siding,
+            );
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 0.86,
+                rot,
+                Vec3::new(1.96, 0.08, 1.00),
+                pine,
+                Surface::Siding,
+            );
+            draw_box_projected(
+                batch,
+                base + rot * Vec3::new(0.42, 1.02, 0.0),
+                rot,
+                Vec3::new(0.42, 0.26, 0.34),
+                brass,
+                Surface::Sheet,
+            );
+        }
+        "homestead_bedstead" => {
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 0.24,
+                rot,
+                Vec3::new(1.54, 0.48, 2.04),
+                oak,
+                Surface::Siding,
+            );
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 0.54,
+                rot,
+                Vec3::new(1.42, 0.18, 1.88),
+                quilt,
+                Surface::Felt,
+            );
+            draw_box_projected(
+                batch,
+                base + rot * Vec3::new(0.0, 0.66, -0.68),
+                rot,
+                Vec3::new(1.18, 0.14, 0.42),
+                linen,
+                Surface::Felt,
+            );
+            draw_box_projected(
+                batch,
+                base + rot * Vec3::new(0.0, 0.56, -0.98),
+                rot,
+                Vec3::new(1.56, 0.92, 0.10),
+                oak,
+                Surface::Siding,
+            );
+        }
+        "livestock_stanchion_bay" | "fodder_feed_trough" | "grain_bin_partition" => {
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 0.38,
+                rot,
+                Vec3::new(1.92, 0.76, 1.08),
+                oak,
+                Surface::Siding,
+            );
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 0.78,
+                rot,
+                Vec3::new(1.74, 0.16, 0.90),
+                grain,
+                Surface::CutTurf,
+            );
+        }
+        "auger_hopper_chute" | "bagging_spout_station" => {
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 0.62,
+                rot,
+                Vec3::new(1.18, 1.24, 1.18),
+                color([0.66, 0.69, 0.73], 1.0),
+                Surface::Sheet,
+            );
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 1.26,
+                rot,
+                Vec3::new(1.02, 0.12, 1.02),
+                grain,
+                Surface::Concrete,
+            );
+        }
+        _ => {
+            // Shelving racks, larders, seed bins, cellar hatches, milk-churn benches & dock crates.
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 0.48,
+                rot,
+                Vec3::new(1.46, 0.96, 0.64),
+                oak,
+                Surface::Siding,
+            );
+            draw_box_projected(
+                batch,
+                base + Vec3::Y * 1.02,
+                rot,
+                Vec3::new(1.24, 0.22, 0.48),
+                grain,
+                Surface::Concrete,
+            );
+        }
+    }
+}

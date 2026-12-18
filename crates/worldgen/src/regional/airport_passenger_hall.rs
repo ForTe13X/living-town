@@ -57,15 +57,18 @@ pub(super) struct AirportPassengerHallAtlas {
 
 impl AirportPassengerHallAtlas {
     pub(super) fn fit(world: &RegionalWorld) -> Self {
+        use rayon::prelude::*;
         let mut atlas = Self::default();
-        for terminal in world.airports() {
-            let Some(hall) = fit_hall(world, terminal) else {
-                continue;
-            };
+        let halls: Vec<AirportPassengerHall> = world
+            .airports()
+            .par_iter()
+            .filter_map(|terminal| fit_hall(world, terminal))
+            .collect();
+        for hall in halls {
             for fixture in &hall.fixtures {
                 atlas.blocked.extend(&fixture.footprint);
             }
-            atlas.halls.insert(terminal.id, hall);
+            atlas.halls.insert(hall.terminal, hall);
         }
         atlas
     }

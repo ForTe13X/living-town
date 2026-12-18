@@ -660,8 +660,11 @@ fn try_fast_travel_to(expedition: &mut Expedition, target: Point, label: &str) -
             break;
         }
     }
-    if best.is_some() {
+    if let Some(dest) = best {
         expedition.path.clear();
+        expedition.visited.clear();
+        expedition.visited.insert(dest.chunk());
+        expedition.camera_snap = true;
         expedition.status = format!("Fast-traveled via [M] Worldview Atlas to {label}");
     } else {
         expedition.status = format!("No clear landing near {label}.");

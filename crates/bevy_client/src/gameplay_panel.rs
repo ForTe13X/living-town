@@ -28,9 +28,11 @@ use sandbox_world::{
     ai::social_acting::{
         DialogueProvenance, DialogueWorldContext, MultiTurnDialogueSession, WorldFactKind,
     },
+    compose_civic_crisis_or_freight_utterance,
     gameplay_loop::{
-        CareerTier, HousingStanding, HousingTenure, HousingTier, QUEST_TEMPLATE_CATALOG,
-        QuestDomain, QuestObjectiveKind, QuestStatus,
+        CareerTier, CivicCrisisKind, CivicCrisisStage, FreightCustodyStage, HousingStanding,
+        HousingTenure, HousingTier, QUEST_TEMPLATE_CATALOG, QuestDomain, QuestObjectiveKind,
+        QuestStatus,
     },
     stock::ItemKind,
 };
@@ -86,9 +88,9 @@ impl GameplaySection {
     pub const fn title(self) -> &'static str {
         match self {
             Self::Housing => "Q-004 HOUSING & MORTGAGE LEDGER",
-            Self::Career => "Q-004 4-TIER CIVIC CAREER LADDER",
-            Self::Quests => "Q-004 50+ QUEST BOARD (6 DOMAINS)",
-            Self::Dialogue => "Q-004 PROVENANCED 3-5 TURN NPC DIALOGUE",
+            Self::Career => "Q-004 CAREER & CIVIC-CRISIS RESPONSE",
+            Self::Quests => "Q-004 64-QUEST & REGIONAL FREIGHT",
+            Self::Dialogue => "Q-004 FACS VOICE & 3-5 TURN DIALOGUE",
         }
     }
 
@@ -105,17 +107,20 @@ impl GameplaySection {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GameplayPanelAction {
     SelectSection(GameplaySection),
+    CycleNextSection,
     ClosePanel,
     LeaseHousingNext,
     TakeMortgageNext,
     PayMortgageOrArrears,
     SettleWeek,
     EvaluatePromotion,
+    ContributeCivicCrisis,
     AdvanceShelteredDay,
     CycleQuestDomain,
     NextQuest,
     AcceptSelectedQuest,
     CompleteSelectedQuest,
+    AdvanceRegionalFreight,
     StartNextDialogue,
     DialogueReply(usize),
 }
@@ -164,6 +169,20 @@ pub struct GameplayPanelSnapshot {
     pub selected_quest_objective: String,
     pub active_hazard: &'static str,
     pub mutual_aid_tier: u8,
+    // v51 Civic-Crisis & 4-Stage Regional Freight
+    pub active_crisis_id: Option<u32>,
+    pub active_crisis_kind: &'static str,
+    pub active_crisis_stage: &'static str,
+    pub active_crisis_progress: String,
+    pub crises_resolved: u32,
+    pub active_freight_id: Option<u32>,
+    pub active_freight_commodity: &'static str,
+    pub active_freight_units: u16,
+    pub active_freight_stage: &'static str,
+    pub active_freight_custody: String,
+    pub freight_delivered: u32,
+    pub freight_conserved: bool,
+    pub crisis_freight_brief: Option<String>,
     // Multi-turn provenanced dialogue
     pub dialogue_npc: String,
     pub dialogue_npc_stable_id: u64,
@@ -214,6 +233,19 @@ impl Default for GameplayPanelSnapshot {
             selected_quest_objective: "Populate 54-quest board to accept".to_string(),
             active_hazard: "Clear",
             mutual_aid_tier: 0,
+            active_crisis_id: None,
+            active_crisis_kind: CivicCrisisKind::WinterGridBrownout.label(),
+            active_crisis_stage: "Standby",
+            active_crisis_progress: "0/2 Timber, 0h vol".to_string(),
+            crises_resolved: 0,
+            active_freight_id: None,
+            active_freight_commodity: ItemKind::Beans.label(),
+            active_freight_units: 0,
+            active_freight_stage: "Standby",
+            active_freight_custody: "Farm->Granary->Depot->Retail".to_string(),
+            freight_delivered: 0,
+            freight_conserved: true,
+            crisis_freight_brief: None,
             dialogue_npc: "Neighborhood Resident".to_string(),
             dialogue_npc_stable_id: 10_042,
             dialogue_stage: "Ready",
@@ -394,6 +426,64 @@ fn quest_status_label(s: QuestStatus) -> &'static str {
     }
 }
 
+fn crisis_stage_label(s: CivicCrisisStage) -> &'static str {
+    match s {
+        CivicCrisisStage::AlertMobilization => "1/3 Alert",
+        CivicCrisisStage::FieldMitigation => "2/3 Mitigation",
+        CivicCrisisStage::StabilizationAudit => "3/3 Audit",
+        CivicCrisisStage::Resolved => "Resolved",
+        CivicCrisisStage::FailedEscalated => "Escalated",
+    }
+}
+
+fn freight_stage_label(s: FreightCustodyStage) -> &'static str {
+    match s {
+        FreightCustodyStage::AtOriginFarm => "1/4 Farm",
+        FreightCustodyStage::AtGranaryWarehouse => "2/4 Granary",
+        FreightCustodyStage::AtRegionalDepot => "3/4 Depot",
+        FreightCustodyStage::DeliveredToRetailMerchant => "4/4 Retail",
+    }
+}
+
+/// Canonical logical-pixel hit-test fallback for headless `MinimalPlugins` tests where `UiPlugin`
+/// layout has not populated `ComputedNode` sizes (`left=368, width=568, bottom=124`).
+pub fn canonical_panel_hit_test(
+    cursor_logical: Vec2,
+    win_size: Vec2,
+    section: GameplaySection,
+    snap: &GameplayPanelSnapshot,
+) -> Option<GameplayPanelAction> {
+    let left = 368.0_f32;
+    let right = 936.0_f32;
+    if cursor_logical.x < left || cursor_logical.x > right {
+        return None;
+    }
+    let panel_bottom = (win_size.y - 124.0).max(220.0);
+    let panel_top = (panel_bottom - 224.0).max(0.0);
+    if cursor_logical.y < panel_top || cursor_logical.y > panel_bottom {
+        return None;
+    }
+    // Header row (Close chip on right)
+    if cursor_logical.y <= panel_top + 28.0 && cursor_logical.x >= right - 96.0 {
+        return Some(GameplayPanelAction::ClosePanel);
+    }
+    // 4 clickable section tabs row
+    if cursor_logical.y > panel_top + 28.0 && cursor_logical.y <= panel_top + 62.0 {
+        let rel_x = ((cursor_logical.x - (left + 14.0)) / 540.0).clamp(0.0, 0.999);
+        let tab_idx = (rel_x * 4.0) as usize;
+        return Some(GameplayPanelAction::SelectSection(
+            GameplaySection::from_index(tab_idx),
+        ));
+    }
+    // 4 interactive action buttons row near bottom of card
+    if cursor_logical.y >= panel_bottom - 56.0 && cursor_logical.y <= panel_bottom - 22.0 {
+        let rel_x = ((cursor_logical.x - (left + 14.0)) / 540.0).clamp(0.0, 0.999);
+        let slot = (rel_x * 4.0) as usize;
+        return Some(button_action_for_slot(section, slot, snap).0);
+    }
+    None
+}
+
 fn next_housing_tier(tier: HousingTier) -> HousingTier {
     match tier {
         HousingTier::SharedRoom => HousingTier::StudioFlat,
@@ -564,8 +654,16 @@ pub fn seed_gameplay_panel_session(
 ) {
     let shop = world.ensure_playable_town_loop_seeded();
     world.seed_expanded_market_stock(shop);
-    if world.gameplay_loop().quests.is_empty() {
-        let _ = world.populate_quest_board(54);
+    if world.gameplay_loop().quests.len() < 64 {
+        let need = 68_usize.saturating_sub(world.gameplay_loop().quests.len());
+        let _ = world.populate_quest_board(need.max(64));
+    }
+    if world.gameplay_loop().civic_crises.is_empty() {
+        let _ = world.start_civic_crisis_arc(CivicCrisisKind::WinterGridBrownout, shop);
+    }
+    if world.gameplay_loop().freight_contracts.is_empty() {
+        let corridor = world.seed_v300_regional_freight_corridor();
+        let _ = world.dispatch_regional_freight_contract(ItemKind::Beans, 8, corridor);
     }
     if state.active_dialogue.is_none() {
         let dlg = start_grounded_dialogue(world, state.dialogue_npc_cursor);
@@ -601,14 +699,18 @@ pub fn execute_gameplay_panel_action(
 ) -> String {
     let shop = world.ensure_playable_town_loop_seeded();
     world.seed_expanded_market_stock(shop);
-    if world.gameplay_loop().quests.is_empty() {
-        let _ = world.populate_quest_board(54);
+    if world.gameplay_loop().quests.len() < 64 {
+        let _ = world.populate_quest_board(68);
     }
 
     let msg = match action {
         GameplayPanelAction::SelectSection(sec) => {
             state.section = sec;
             format!("Switched Q-004 console to {}.", sec.short_label())
+        }
+        GameplayPanelAction::CycleNextSection => {
+            state.section = GameplaySection::from_index(state.section.index() + 1);
+            format!("Cycled Q-004 console to {}.", state.section.short_label())
         }
         GameplayPanelAction::ClosePanel => {
             state.visible = false;
@@ -661,6 +763,7 @@ pub fn execute_gameplay_panel_action(
             }
         }
         GameplayPanelAction::SettleWeek => {
+            world.step_active_civic_crises_daily();
             let out = world.process_weekly_housing_and_career();
             if let Some(promo) = out.promoted_to {
                 format!(
@@ -702,8 +805,54 @@ pub fn execute_gameplay_panel_action(
                 "Civic Steward (max 4/4 tier) already attained.".to_string()
             }
         }
+        GameplayPanelAction::ContributeCivicCrisis => {
+            let active_crisis = world
+                .gameplay_loop()
+                .civic_crises
+                .iter()
+                .rev()
+                .find(|c| !c.stage.is_terminal())
+                .map(|c| (c.crisis_id, c.kind));
+            let (cid, kind) = if let Some(pair) = active_crisis {
+                pair
+            } else {
+                let next_idx =
+                    world.gameplay_loop().civic_crises.len() % CivicCrisisKind::ALL.len();
+                let next_kind = CivicCrisisKind::ALL[next_idx];
+                let arc = world.start_civic_crisis_arc(next_kind, shop);
+                (arc.crisis_id, arc.kind)
+            };
+            let item = kind.primary_supply_item();
+            let req = kind.stage_units_required();
+            let p_site = world.player();
+            let have = world.economy().spoilage.site_qty(p_site, item);
+            if have < req {
+                let need = req - have;
+                let _ = world.player_buy_item(shop, item, need);
+            }
+            let have_now = world.economy().spoilage.site_qty(p_site, item);
+            let res = if have_now >= req {
+                world.contribute_to_civic_crisis_arc(cid, Some((item, req)), 4)
+            } else {
+                world.contribute_to_civic_crisis_arc(cid, None, 8)
+            };
+            match res {
+                Ok(out) => format!(
+                    "Crisis #{} {}: {} -> {} (+${:.2}, +{} rep, +{} protected).",
+                    out.crisis_id,
+                    out.kind.label(),
+                    crisis_stage_label(out.stage_before),
+                    crisis_stage_label(out.stage_after),
+                    out.grant_paid_cents as f64 / 100.0,
+                    out.reputation_delta,
+                    out.citizens_protected_delta
+                ),
+                Err(e) => format!("Crisis #{cid} mobilization unavailable: {e:?}."),
+            }
+        }
         GameplayPanelAction::AdvanceShelteredDay => {
             let sum = world.advance_gameplay_day(24);
+            world.step_active_civic_crises_daily();
             if let Some(wk) = sum.weekly_settlement {
                 format!(
                     "Day {} settled Week {} (stipend +${:.2}, housing -${:.2}).",
@@ -824,6 +973,47 @@ pub fn execute_gameplay_panel_action(
                 }
             } else {
                 "Accept a quest first before completing.".to_string()
+            }
+        }
+        GameplayPanelAction::AdvanceRegionalFreight => {
+            let active_id = world
+                .gameplay_loop()
+                .freight_contracts
+                .iter()
+                .rev()
+                .find(|c| !c.stage.is_delivered())
+                .map(|c| c.contract_id);
+            let cid = if let Some(id) = active_id {
+                id
+            } else {
+                let corridor = world.seed_v300_regional_freight_corridor();
+                let commodities = [
+                    ItemKind::Beans,
+                    ItemKind::Bread,
+                    ItemKind::Apple,
+                    ItemKind::Preserves,
+                ];
+                let pick =
+                    commodities[world.gameplay_loop().freight_contracts.len() % commodities.len()];
+                match world.dispatch_regional_freight_contract(pick, 6, corridor) {
+                    Ok(c) => c.contract_id,
+                    Err(e) => {
+                        return format!("Freight charter declined: {e:?}.");
+                    }
+                }
+            };
+            match world.advance_regional_freight_leg(cid) {
+                Ok(out) => format!(
+                    "Freight #{} {}x {}: {} -> {} (+${:.2}, +{} rep).",
+                    out.contract_id,
+                    out.units_moved,
+                    out.commodity.label(),
+                    freight_stage_label(out.stage_before),
+                    freight_stage_label(out.stage_after),
+                    out.tariff_paid_cents as f64 / 100.0,
+                    out.reputation_gained
+                ),
+                Err(e) => format!("Freight #{cid} leg advance failed: {e:?}."),
             }
         }
         GameplayPanelAction::StartNextDialogue => {
@@ -1002,6 +1192,75 @@ pub fn snapshot_gameplay_panel(
         )
     };
 
+    let active_crisis = gl
+        .civic_crises
+        .iter()
+        .rev()
+        .find(|cr| !cr.stage.is_terminal())
+        .or_else(|| gl.civic_crises.last());
+    let (crisis_id, crisis_kind, crisis_stage, crisis_prog) = if let Some(cr) = active_crisis {
+        (
+            Some(cr.crisis_id),
+            cr.kind.label(),
+            crisis_stage_label(cr.stage),
+            format!(
+                "{}/{} {}, {}h vol, {} safe",
+                cr.stage_units_contributed,
+                cr.stage_units_target,
+                cr.kind.primary_supply_item().label(),
+                cr.volunteer_hours_logged,
+                cr.citizens_protected
+            ),
+        )
+    } else {
+        (
+            None,
+            CivicCrisisKind::WinterGridBrownout.label(),
+            "Standby",
+            "0/2 Timber, 0h vol".to_string(),
+        )
+    };
+
+    let active_freight = gl
+        .freight_contracts
+        .iter()
+        .rev()
+        .find(|fc| !fc.stage.is_delivered())
+        .or_else(|| gl.freight_contracts.last());
+    let (
+        freight_id,
+        freight_comm,
+        freight_units,
+        freight_stage,
+        freight_custody,
+        freight_conserved,
+    ) = if let Some(fc) = active_freight {
+        (
+            Some(fc.contract_id),
+            fc.commodity.label(),
+            fc.total_units,
+            freight_stage_label(fc.stage),
+            format!(
+                "F:{} -> G:{} -> D:{} -> R:{}",
+                fc.units_at_farm, fc.units_at_granary, fc.units_at_depot, fc.units_at_merchant
+            ),
+            fc.conservation_holds(),
+        )
+    } else {
+        (
+            None,
+            ItemKind::Beans.label(),
+            0,
+            "Standby",
+            "F:0 -> G:0 -> D:0 -> R:0".to_string(),
+            true,
+        )
+    };
+
+    let crisis_freight_brief =
+        compose_civic_crisis_or_freight_utterance(active_crisis, active_freight)
+            .map(|s| ascii_clean(&s, 84));
+
     state.snap = GameplayPanelSnapshot {
         cash_usd: world.player_cents() as f64 / 100.0,
         reputation: world.player_reputation_at(None),
@@ -1043,6 +1302,19 @@ pub fn snapshot_gameplay_panel(
         selected_quest_objective: q_obj,
         active_hazard: gl.hazard.active_hazard.label(),
         mutual_aid_tier: gl.hazard.mutual_aid_tier,
+        active_crisis_id: crisis_id,
+        active_crisis_kind: crisis_kind,
+        active_crisis_stage: crisis_stage,
+        active_crisis_progress: crisis_prog,
+        crises_resolved: gl.crises_resolved,
+        active_freight_id: freight_id,
+        active_freight_commodity: freight_comm,
+        active_freight_units: freight_units,
+        active_freight_stage: freight_stage,
+        active_freight_custody: freight_custody,
+        freight_delivered: gl.freight_contracts_delivered,
+        freight_conserved,
+        crisis_freight_brief,
         dialogue_npc: dlg_npc,
         dialogue_npc_stable_id: dlg_id,
         dialogue_stage: dlg_stage,
@@ -1096,27 +1368,35 @@ fn button_action_for_slot(
                 "Check Promotion".to_string(),
             ),
             2 => (
+                GameplayPanelAction::ContributeCivicCrisis,
+                if snap.active_crisis_stage == "Resolved" || snap.active_crisis_id.is_none() {
+                    "Next Crisis Arc".to_string()
+                } else {
+                    "Mobilize Crisis".to_string()
+                },
+            ),
+            _ => (
                 GameplayPanelAction::AdvanceShelteredDay,
                 "Advance Day 24h".to_string(),
             ),
-            _ => (
-                GameplayPanelAction::SelectSection(GameplaySection::Quests),
-                "Quest Board ->".to_string(),
-            ),
         },
         GameplaySection::Quests => match slot {
-            0 => (
-                GameplayPanelAction::CycleQuestDomain,
-                "Filter Domain".to_string(),
-            ),
-            1 => (GameplayPanelAction::NextQuest, "Next Quest".to_string()),
-            2 => (
+            0 => (GameplayPanelAction::NextQuest, "Next Quest".to_string()),
+            1 => (
                 GameplayPanelAction::AcceptSelectedQuest,
                 "Accept Quest".to_string(),
             ),
-            _ => (
+            2 => (
                 GameplayPanelAction::CompleteSelectedQuest,
                 "Complete Quest".to_string(),
+            ),
+            _ => (
+                GameplayPanelAction::AdvanceRegionalFreight,
+                if snap.active_freight_stage == "4/4 Retail" || snap.active_freight_id.is_none() {
+                    "Charter Freight".to_string()
+                } else {
+                    "Haul Freight Leg".to_string()
+                },
             ),
         },
         GameplaySection::Dialogue => match slot {
@@ -1188,29 +1468,65 @@ fn handle_gameplay_panel_input(
     let sc = crate::shortcut(&keys);
     let ctrl_held = keys.any_pressed([KeyCode::ControlLeft, KeyCode::ControlRight]);
     let shift_held = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
-    if interactive && !ctrl_held && !shift_held && sc == Some(crate::Shortcut::GameplayPanel) {
-        state.visible = !state.visible;
-        if state.visible && !state.seeded_once {
-            seed_gameplay_panel_session(&mut expedition.world, &mut state, life_hud.as_deref_mut());
+    let mut toggled_this_frame = false;
+    if interactive && !ctrl_held && sc == Some(crate::Shortcut::GameplayPanel) {
+        if shift_held {
+            if !state.visible {
+                state.visible = true;
+                if !state.seeded_once {
+                    seed_gameplay_panel_session(
+                        &mut expedition.world,
+                        &mut state,
+                        life_hud.as_deref_mut(),
+                    );
+                }
+            } else {
+                state.section = GameplaySection::from_index(state.section.index() + 1);
+            }
+            state.last_feedback = format!(
+                "Cycled Q-004 console via [Shift+F12] to {}.",
+                state.section.short_label()
+            );
+            state.dirty = true;
+            toggled_this_frame = true;
+        } else {
+            state.visible = !state.visible;
+            if state.visible && !state.seeded_once {
+                seed_gameplay_panel_session(
+                    &mut expedition.world,
+                    &mut state,
+                    life_hud.as_deref_mut(),
+                );
+            }
+            state.dirty = true;
+            toggled_this_frame = true;
         }
-        state.dirty = true;
     }
 
-    if state.visible && interactive {
+    if state.visible && interactive && !toggled_this_frame {
         let mut pending_action: Option<GameplayPanelAction> = None;
 
         // Mouse clicks on section tabs, close chip, and 4 interactive action buttons.
-        let click_phys = mouse
+        let click_info = mouse
             .just_pressed(MouseButton::Left)
             .then(|| {
-                windows
-                    .single()
-                    .ok()
-                    .and_then(|w| w.cursor_position().map(|p| p * w.scale_factor()))
+                windows.single().ok().and_then(|w| {
+                    w.cursor_position().map(|logical| {
+                        (
+                            logical * w.scale_factor(),
+                            logical,
+                            Vec2::new(w.width().max(1.0), w.height().max(1.0)),
+                        )
+                    })
+                })
             })
             .flatten();
-        if let Some(pt) = click_phys {
+        if let Some((pt, pt_logical, win_size)) = click_info {
+            let mut has_computed_ui = false;
             for (node, tf) in &close_q {
+                if node.size().length_squared() > 1.0 {
+                    has_computed_ui = true;
+                }
                 if node.contains_point(*tf, pt) {
                     pending_action = Some(GameplayPanelAction::ClosePanel);
                     break;
@@ -1218,6 +1534,9 @@ fn handle_gameplay_panel_input(
             }
             if pending_action.is_none() {
                 for (node, tf, chip) in &tab_q {
+                    if node.size().length_squared() > 1.0 {
+                        has_computed_ui = true;
+                    }
                     if node.contains_point(*tf, pt) {
                         pending_action = Some(GameplayPanelAction::SelectSection(chip.0));
                         break;
@@ -1226,12 +1545,19 @@ fn handle_gameplay_panel_input(
             }
             if pending_action.is_none() {
                 for (node, tf, btn) in &btn_q {
+                    if node.size().length_squared() > 1.0 {
+                        has_computed_ui = true;
+                    }
                     if node.contains_point(*tf, pt) {
                         let (act, _) = button_action_for_slot(state.section, btn.0, &state.snap);
                         pending_action = Some(act);
                         break;
                     }
                 }
+            }
+            if pending_action.is_none() && !has_computed_ui {
+                pending_action =
+                    canonical_panel_hit_test(pt_logical, win_size, state.section, &state.snap);
             }
         }
 
@@ -1252,6 +1578,16 @@ fn handle_gameplay_panel_input(
                 pending_action = Some(GameplayPanelAction::SelectSection(
                     GameplaySection::Dialogue,
                 ));
+            } else if alt_held && keys.just_pressed(KeyCode::Digit5) {
+                pending_action = Some(button_action_for_slot(state.section, 0, &state.snap).0);
+            } else if alt_held && keys.just_pressed(KeyCode::Digit6) {
+                pending_action = Some(button_action_for_slot(state.section, 1, &state.snap).0);
+            } else if alt_held && keys.just_pressed(KeyCode::Digit7) {
+                pending_action = Some(button_action_for_slot(state.section, 2, &state.snap).0);
+            } else if alt_held && keys.just_pressed(KeyCode::Digit8) {
+                pending_action = Some(button_action_for_slot(state.section, 3, &state.snap).0);
+            } else if alt_held && keys.just_pressed(KeyCode::KeyD) {
+                pending_action = Some(GameplayPanelAction::CycleQuestDomain);
             }
         }
 
@@ -1609,28 +1945,35 @@ fn refresh_gameplay_panel(
                 },
             );
             let fill = ((f32::from(s.career_tier.rank()) + 1.0) / 4.0).clamp(0.25, 1.0);
+            let cr_id = s
+                .active_crisis_id
+                .map_or_else(|| "#--".to_string(), |id| format!("#{id}"));
             (
                 format!(
-                    "Career: {} (Tier {}/4)  |  Stipend: ${:.0}/wk  |  Comm Bonus: +{}%  |  Mort Rate: {:.2}%/wk",
+                    "Career: {} (Tier {}/4, ${:.0}/wk, +{}% Comm)  |  {}",
                     s.career_tier.label(),
                     s.career_tier.rank() + 1,
                     s.career_tier.weekly_stipend_cents() as f64 / 100.0,
                     s.career_tier.commission_bonus_bps() / 100,
-                    f32::from(s.career_tier.mortgage_rate_bps_per_week()) / 100.0
+                    next_req
                 ),
                 format!(
-                    "Perks: {}  |  6 Domains: Cul {} Log {} Med {} Cft {} Sal {} Rur {}",
-                    ascii_clean(s.career_tier.perk_summary(), 46),
+                    "Civic Crisis {cr_id}: {} [{}]  |  {}  |  Resolved: {}",
+                    s.active_crisis_kind,
+                    s.active_crisis_stage,
+                    s.active_crisis_progress,
+                    s.crises_resolved
+                ),
+                format!(
+                    "Ladder: {} Wks, {} Promos  |  6 Dom: Cul {} Log {} Med {} Cft {} Sal {} Rur {}",
+                    s.career_weeks_served,
+                    s.career_promotions,
                     s.domain_counts[0],
                     s.domain_counts[1],
                     s.domain_counts[2],
                     s.domain_counts[3],
                     s.domain_counts[4],
                     s.domain_counts[5],
-                ),
-                format!(
-                    "Ladder Progress: {} Weeks Served, {} Promotions  |  {}",
-                    s.career_weeks_served, s.career_promotions, next_req
                 ),
                 fill,
             )
@@ -1642,8 +1985,13 @@ fn refresh_gameplay_panel(
             let q_id_str = s
                 .selected_quest_id
                 .map_or_else(|| "#--".to_string(), |id| format!("#{id}"));
+            let fc_id = s
+                .active_freight_id
+                .map_or_else(|| "#--".to_string(), |id| format!("#{id}"));
             let fill = if s.quests_total > 0 {
-                ((s.quests_completed as f32 + s.quests_active as f32 * 0.5)
+                ((s.quests_completed as f32
+                    + s.quests_active as f32 * 0.5
+                    + s.freight_delivered as f32)
                     / (s.quests_total as f32).max(1.0)
                     * 4.0
                     + 0.16)
@@ -1653,34 +2001,42 @@ fn refresh_gameplay_panel(
             };
             (
                 format!(
-                    "Board: {} Total ({} Active, {} Done)  |  Filter: {} ({} shown)  |  Hazard: {} (Aid T{})",
+                    "Quests: {} ({} Act, {} Done, {})  |  {q_id_str} {} [{} | {}] +${:.0}",
                     s.quests_total,
                     s.quests_active,
                     s.quests_completed,
                     filter_lbl,
-                    s.filtered_quest_count,
-                    s.active_hazard,
-                    s.mutual_aid_tier
-                ),
-                format!(
-                    "{q_id_str} {} [{} | {}]  ->  {} (+${:.2}, +{} rep, Min {})",
-                    s.selected_quest_title,
+                    ascii_clean(&s.selected_quest_title, 22),
                     s.selected_quest_domain,
                     s.selected_quest_status,
-                    s.selected_quest_objective,
                     s.selected_quest_reward_usd,
-                    s.selected_quest_rep,
-                    s.selected_quest_min_tier
                 ),
                 format!(
-                    "Quest Fulfillment Progress: {} Completed / {} Active (6 Civic Domains, 0 Double-Apply)",
-                    s.quests_completed, s.quests_active
+                    "Freight {fc_id}: {}x {} [{}]  |  {}  |  Deliv: {}",
+                    s.active_freight_units,
+                    s.active_freight_commodity,
+                    s.active_freight_stage,
+                    s.active_freight_custody,
+                    s.freight_delivered,
+                ),
+                format!(
+                    "Objective: {}  |  Conserved: {}  |  Hazard: {} (Aid T{})",
+                    ascii_clean(&s.selected_quest_objective, 38),
+                    if s.freight_conserved { "EXACT" } else { "ERR" },
+                    s.active_hazard,
+                    s.mutual_aid_tier
                 ),
                 fill,
             )
         }
         GameplaySection::Dialogue => {
             let fill = (f32::from(s.dialogue_turn) / 5.0).clamp(0.16, 1.0);
+            let brief_suffix = s
+                .crisis_freight_brief
+                .as_deref()
+                .map_or(String::new(), |b| {
+                    format!("  |  Live Arc: {}", ascii_clean(b, 38))
+                });
             (
                 format!(
                     "NPC: {} [{} | Turn {}/5]  |  Trust {:+} / Aff {:+} / Disc {} bps",
@@ -1693,8 +2049,9 @@ fn refresh_gameplay_panel(
                 ),
                 format!("\"{}\"", s.dialogue_utterance),
                 format!(
-                    "Provenance: {}  |  Saved Memories: {}",
-                    s.dialogue_provenance_summary, s.dialogue_memories_count
+                    "Provenance: {}  |  Memories: {}{brief_suffix}",
+                    ascii_clean(&s.dialogue_provenance_summary, 40),
+                    s.dialogue_memories_count
                 ),
                 fill,
             )
@@ -1785,7 +2142,7 @@ mod tests {
             GameplayPanelAction::EvaluatePromotion,
         );
 
-        // 3. Accept & complete a quest across 6-domain board
+        // 3. Accept & complete a quest across 6-domain board + advance Civic-Crisis & 4-stage Regional Freight
         let _ = execute_gameplay_panel_action(
             &mut world,
             &mut panel,
@@ -1800,6 +2157,25 @@ mod tests {
         );
         assert!(q_msg.contains("Completed #"), "{q_msg}");
 
+        for _ in 0..3 {
+            let cr_msg = execute_gameplay_panel_action(
+                &mut world,
+                &mut panel,
+                Some(&mut life),
+                GameplayPanelAction::ContributeCivicCrisis,
+            );
+            assert!(cr_msg.contains("Crisis #"), "{cr_msg}");
+        }
+        for _ in 0..3 {
+            let fr_msg = execute_gameplay_panel_action(
+                &mut world,
+                &mut panel,
+                Some(&mut life),
+                GameplayPanelAction::AdvanceRegionalFreight,
+            );
+            assert!(fr_msg.contains("Freight #"), "{fr_msg}");
+        }
+
         // 4. Multi-turn provenanced dialogue replies (full 5-turn negotiation arc) -> commits SocialLedger memory
         for choice_idx in [0usize, 0, 1, 0] {
             let _ = execute_gameplay_panel_action(
@@ -1813,7 +2189,11 @@ mod tests {
 
         assert_eq!(panel.snap.housing_tier, HousingTier::StudioFlat);
         assert_eq!(panel.snap.housing_tenure, HousingTenure::Mortgaged);
+        assert!(panel.snap.quests_total >= 64);
         assert!(panel.snap.quests_completed >= 1);
+        assert_eq!(panel.snap.crises_resolved, 1);
+        assert_eq!(panel.snap.freight_delivered, 1);
+        assert!(panel.snap.freight_conserved);
         assert!(panel.snap.dialogue_turn >= 3);
         assert!(
             panel.active_lipsync_utterance().is_some(),

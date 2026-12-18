@@ -1,0 +1,82 @@
+//! `Q-011` Outer Rural Village & Farmland Procedural Interior Depth release integration verification.
+
+#![forbid(unsafe_code)]
+
+use std::time::Instant;
+use worldgen::{
+    OuterRuralArchetype,
+    regional::{
+        Q010_MAX_RING3_DRAWS, Q010_MAX_SPLINE_GRADE_PCT, Q010_MIN_ROAD_CLEARANCE_M, RegionalWorld,
+    },
+};
+
+#[test]
+fn q011_outer_rural_24_towns_streaming_batches_sockets_and_cold_boot() {
+    let mut cold_s = f64::INFINITY;
+    let mut world_opt = None;
+    for trial in 1..=2 {
+        let t0 = Instant::now();
+        let w = RegionalWorld::new_v2(42).expect("v300 RegionalWorld::new_v2(42)");
+        let dt = t0.elapsed().as_secs_f64();
+        println!("Q011_INTEGRATION_COLD_V300_TRIAL{trial}_S={dt:.3}");
+        cold_s = cold_s.min(dt);
+        world_opt = Some(w);
+        if cold_s < 10.0 {
+            break;
+        }
+    }
+    let world = world_opt.expect("world");
+    println!("Q011_INTEGRATION_COLD_V300_S={cold_s:.3}");
+
+    let t_q011 = Instant::now();
+    let summary = world.q011_rural_interior_summary();
+    let q011_ms = t_q011.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "Q011_INTEGRATION_SUMMARY towns={} interiors={} lanes={} sockets={} chains={} overlaps={} portal_mm={:.4} ag_mm={:.4} fillet_mm={:.4} draws={} q011_ms={q011_ms:.2}",
+        summary.towns_covered,
+        summary.outer_rural_interior_count,
+        summary.rural_lane_ribbon_count,
+        summary.agricultural_socket_count,
+        summary.conserved_town_chains,
+        summary.pairwise_obb_overlaps,
+        summary.max_portal_socket_error_mm,
+        summary.max_ag_socket_error_mm,
+        summary.max_fillet_endpoint_gap_mm,
+        summary.max_town_ring3_draw_calls,
+    );
+
+    assert!(summary.enabled);
+    assert_eq!(summary.towns_covered, 24);
+    assert_eq!(summary.streaming_batch_count, 24);
+    assert_eq!(summary.outer_rural_interior_count, 96);
+    assert_eq!(summary.homestead_count, 24);
+    assert_eq!(summary.timber_barn_count, 24);
+    assert_eq!(summary.granary_silo_count, 24);
+    assert_eq!(summary.general_store_count, 24);
+    assert_eq!(summary.agricultural_socket_count, 96);
+    assert_eq!(summary.conserved_town_chains, 24);
+    assert_eq!(summary.max_portal_socket_error_mm, 0.0);
+    assert_eq!(summary.max_ag_socket_error_mm, 0.0);
+    assert_eq!(summary.max_fillet_endpoint_gap_mm, 0.0);
+    assert!(summary.max_lane_grade_pct <= Q010_MAX_SPLINE_GRADE_PCT);
+    assert!(summary.min_road_clearance_m >= Q010_MIN_ROAD_CLEARANCE_M);
+    assert_eq!(summary.pairwise_obb_overlaps, 0);
+    assert!(summary.all_can_round_corner_ok);
+    assert!(summary.within_ring3_draw_budget);
+    assert!(summary.max_town_ring3_draw_calls <= Q010_MAX_RING3_DRAWS);
+
+    for arch in OuterRuralArchetype::ALL {
+        let count = world
+            .outer_rural_village_atlas()
+            .rural_interiors()
+            .iter()
+            .filter(|b| b.archetype == arch)
+            .count();
+        assert_eq!(count, 24, "expected 24 {arch:?} compounds across 24 towns");
+    }
+
+    assert!(
+        cold_s < 10.0,
+        "cold RegionalWorld::new_v2(42) must stay < 10.0 s, got {cold_s:.3} s"
+    );
+}

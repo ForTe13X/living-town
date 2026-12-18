@@ -26,6 +26,12 @@ use crate::city_block_slice::KonbiniLiveShelfState;
 use crate::inhabitants::{Activity, Temperament};
 use crate::physics_kinetics::sample_switchback_kcc_pose;
 use crate::resident_dna::{DNA_REFERENCE_YEAR, ResidentDNA};
+pub use worldgen::regional::plaza_elevation::{
+    CAFE_PATIO_SLAB_RAISE_M, CIVIC_PLAZA_MASONRY_SLAB_Y, CIVIC_PLAZA_OCTAGON_APRON_Y,
+    CIVIC_PLAZA_OUTER_STEP_Y, CIVIC_PLAZA_PLANTER_RIM_Y, CIVIC_PLAZA_TERRACE_STEP_Y,
+    FOOD_TRUCK_PLAZA_SLAB_Y, PlazaSurfaceKind, PlazaSurfaceSample, TAVERN_TERRACE_SLAB_RAISE_M,
+    sample_civic_plaza_local_surface,
+};
 
 /// Which flagship showcase site is active.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize)]
@@ -2239,6 +2245,129 @@ impl TwoActorHandoffState {
     }
 }
 
+/// Fast O(1) deterministic plaza masonry-slab, terrace, step, and planter-apron sample (`v51` Option 1).
+#[inline]
+pub fn sample_plaza_or_terrace_surface(
+    world: &crate::Sandbox,
+    world_xz: [f32; 2],
+) -> PlazaSurfaceSample {
+    world.sample_plaza_or_terrace_surface(world_xz)
+}
+
+/// Fast O(1) deterministic top-of-slab `Y` (`m`) query for raised Civic Plaza masonry slabs,
+/// steps, bistro/tavern terraces, and planter aprons (`0.0` on surrounding flat `y = 0` ground).
+#[inline]
+pub fn sample_plaza_or_terrace_surface_y(world: &crate::Sandbox, world_xz: [f32; 2]) -> f32 {
+    world.sample_plaza_or_terrace_surface_y(world_xz)
+}
+
+/// Combine tile pavement height (`0.0` grass, `0.027` road, `0.065` pavement) and DEM `terrain_y`
+/// with the O(1) elevated plaza/terrace slab oracle so citizens standing on raised masonry slabs
+/// or brick planter aprons never sink `-15 cm` below the rendered stone deck.
+///
+/// Returns `(exact_shoe_sole_y, walkable)`.
+#[inline]
+pub fn resolve_grounded_citizen_surface_y(
+    world: &crate::Sandbox,
+    world_xz: [f32; 2],
+    tile_pavement_y: f32,
+    terrain_y: f32,
+) -> (f32, bool) {
+    let base_y = tile_pavement_y + terrain_y;
+    let plaza = world.sample_plaza_or_terrace_surface(world_xz);
+    if plaza.kind == PlazaSurfaceKind::FlatTerrain {
+        (base_y, true)
+    } else {
+        (base_y.max(plaza.surface_y), plaza.walkable)
+    }
+}
+
+/// Direct-mapped 64-slot chunk DEM + O(1) plaza-slab grounding cache eliminating per-agent
+/// `Mutex` locks when grounding `4,000` outdoor crowd instances per frame (`v51` Crowd-4000).
+pub struct CrowdGroundingScratch {
+    slots: [Option<(
+        worldgen::ChunkCoord,
+        Option<std::sync::Arc<worldgen::regional::TerrainSurface>>,
+    )>; 64],
+}
+
+impl Default for CrowdGroundingScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CrowdGroundingScratch {
+    pub fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| None),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        for slot in &mut self.slots {
+            *slot = None;
+        }
+    }
+
+    /// Resolve exact `(surface_y, walkable)` at world `[wx, wz]` combining tile pavement, cached
+    /// chunk DEM `TerrainSurface`, and O(1) raised plaza/terrace masonry slabs.
+    #[inline]
+    pub fn resolve_world_surface_y(
+        &mut self,
+        world: &crate::Sandbox,
+        world_xz: [f32; 2],
+    ) -> (f32, bool) {
+        let wx = world_xz[0];
+        let wz = world_xz[1];
+        let pt = worldgen::Point::new(wx.round() as i32, wz.round() as i32);
+        let tile_y = match world.tile(pt).terrain {
+            worldgen::Terrain::Floor => 0.045,
+            worldgen::Terrain::Pavement => 0.065,
+            worldgen::Terrain::Road => 0.027,
+            worldgen::Terrain::Bridge => 0.080,
+            _ => 0.0,
+        };
+        let terrain_y = self.sample_cached_terrain_y(world, wx, wz);
+        resolve_grounded_citizen_surface_y(world, world_xz, tile_y, terrain_y)
+    }
+
+    #[inline]
+    pub fn sample_cached_terrain_y(&mut self, world: &crate::Sandbox, wx: f32, wz: f32) -> f32 {
+        let crate::WorldSource::Region(region) = world.worldgen() else {
+            return 0.0;
+        };
+        let dx = (wx + 0.5).floor() as i32;
+        let dz = (wz + 0.5).floor() as i32;
+        let coord = worldgen::Point::new(dx, dz).chunk();
+        let slot_idx = (((coord.x as u32).wrapping_mul(73_856_093)
+            ^ (coord.y as u32).wrapping_mul(19_349_663))
+            & 63) as usize;
+        let surface_opt = match &self.slots[slot_idx] {
+            Some((cached_coord, surf)) if *cached_coord == coord => surf.as_ref(),
+            _ => {
+                let fetched = region.terrain_surface(coord);
+                self.slots[slot_idx] = Some((coord, fetched));
+                self.slots[slot_idx]
+                    .as_ref()
+                    .and_then(|(_, surf)| surf.as_ref())
+            }
+        };
+        let Some(surface) = surface_opt else {
+            return 0.0;
+        };
+        let base = coord.origin();
+        let lx = wx - base.x as f32;
+        let lz = wz - base.y as f32;
+        let base_cm = surface.base_cm();
+        if base_cm == 0 {
+            surface.height(lx, lz)
+        } else {
+            ((f64::from(base_cm) + f64::from(surface.height(lx, lz)) * 100.0) * 0.01) as f32
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2501,5 +2630,58 @@ mod tests {
         assert_eq!(handoff.receiver_units, 3);
         assert_eq!(giver_stock, 2);
         assert_eq!(receiver_stock, 4);
+    }
+
+    #[test]
+    fn v51_plaza_slab_grounding_oracle_elevates_citizens_and_preserves_flat_ground() {
+        let mut features = worldgen::regional::WorldFeatures::for_version(
+            worldgen::PCG_V2_REGION_GENERATOR_VERSION,
+        );
+        features.pcg_v2 = false;
+        features.urban_planning_v1 = true;
+        features.modular_variants_v1 = true;
+        let region =
+            worldgen::regional::RegionalWorld::with_features(42, 215, features).expect("region");
+        let plaza = region
+            .first_third_place(worldgen::regional::ThirdPlaceKind::CivicPlaza)
+            .expect("civic plaza")
+            .clone();
+        let world =
+            crate::Sandbox::from_region_near_outdoor(region, plaza.spawn_point, 16).expect("world");
+
+        let ox = plaza.min.x as f32 - 0.5;
+        let oz = plaza.min.y as f32 - 0.5;
+
+        // Raised 2K flagstone / herringbone brick slab resolves +0.247 m (never sinking -15 cm to 0.0 / 0.065!).
+        let slab_xz = [ox + 5.5, oz + 3.5];
+        let slab_y = sample_plaza_or_terrace_surface_y(&world, slab_xz);
+        assert!((slab_y - CIVIC_PLAZA_MASONRY_SLAB_Y).abs() < 1e-5);
+        let (foot_y, walkable) = resolve_grounded_citizen_surface_y(&world, slab_xz, 0.065, 0.0);
+        assert!((foot_y - CIVIC_PLAZA_MASONRY_SLAB_Y).abs() < 1e-5);
+        assert!(walkable);
+
+        // Surrounding flat street/grass outside the plaza resolves exact 0.0 slab raise.
+        let flat_xz = [ox - 40.0, oz - 40.0];
+        assert_eq!(sample_plaza_or_terrace_surface_y(&world, flat_xz), 0.0);
+        let (flat_foot_y, flat_walkable) =
+            resolve_grounded_citizen_surface_y(&world, flat_xz, 0.0, 0.0);
+        assert_eq!(flat_foot_y, 0.0);
+        assert!(flat_walkable);
+
+        // Raised corner brick/stone planter box flags walkable == false while reporting exact 0.725 m rim height.
+        let planter_xz = [ox + 2.75, oz + 2.75];
+        let (planter_y, planter_walkable) =
+            resolve_grounded_citizen_surface_y(&world, planter_xz, 0.065, 0.0);
+        assert!((planter_y - CIVIC_PLAZA_PLANTER_RIM_Y).abs() < 1e-5);
+        assert!(!planter_walkable);
+
+        // 4,000-agent batch grounding scratch resolves all 4,000 positions with zero heap churn.
+        let mut scratch = CrowdGroundingScratch::new();
+        for i in 0..4_000_usize {
+            let x = ox + ((i % 64) as f32) * 0.5 - 8.0;
+            let z = oz + ((i / 64) as f32) * 0.5 - 8.0;
+            let (y, _) = scratch.resolve_world_surface_y(&world, [x, z]);
+            assert!(y.is_finite() && y >= 0.0);
+        }
     }
 }

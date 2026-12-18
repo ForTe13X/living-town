@@ -100,29 +100,40 @@ pub(super) struct GrainAtlas {
 
 impl GrainAtlas {
     pub(super) fn fit(world: &RegionalWorld) -> Self {
+        use rayon::prelude::*;
+
         let seed = world.seed();
         let mut farms = world.farmsteads().to_vec();
         farms
             .sort_unstable_by_key(|farm| (sample(seed, SITE_ORDER, farm.id.x, farm.id.y), farm.id));
         let half_width = RoadClass::Local.half_width_metres();
         let mut atlas = Self::default();
-        for farm in farms {
-            let fits = |leg| site::fit(world, &atlas, farm, leg);
-            if let Some((plan, cells)) = world
-                .atlas()
-                .county_segments_in_road_bin(road_bin(farm.access))
-                .map(|segment| Leg {
-                    from: segment.from,
-                    to: segment.to,
-                    half_width,
-                })
-                .filter(|leg| leg.covers(farm.access))
-                .find_map(fits)
-            {
+        let mut idx = 0_usize;
+        const BATCH_SIZE: usize = 16;
+        while idx < farms.len() && atlas.sites.len() < TARGET_SITES {
+            let end = (idx + BATCH_SIZE).min(farms.len());
+            let batch = &farms[idx..end];
+            let found = batch
+                .par_iter()
+                .enumerate()
+                .find_map_first(|(rel_i, &farm)| {
+                    world
+                        .atlas()
+                        .county_segments_in_road_bin(road_bin(farm.access))
+                        .map(|segment| Leg {
+                            from: segment.from,
+                            to: segment.to,
+                            half_width,
+                        })
+                        .filter(|leg| leg.covers(farm.access))
+                        .find_map(|leg| site::fit(world, &atlas, farm, leg))
+                        .map(|res| (rel_i, res))
+                });
+            if let Some((rel_i, (plan, cells))) = found {
+                idx += rel_i + 1;
                 atlas.insert(plan, cells);
-                if atlas.sites.len() == TARGET_SITES {
-                    break;
-                }
+            } else {
+                idx = end;
             }
         }
         atlas

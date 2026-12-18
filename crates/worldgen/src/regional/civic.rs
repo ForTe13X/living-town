@@ -59,6 +59,10 @@ impl CivicAtlas {
         self.grounds.get(&coord).map_or(&[], Vec::as_slice)
     }
 
+    pub(super) fn all_sites(&self) -> &[CivicSite] {
+        &self.sites
+    }
+
     fn plant_at(&self, point: Point) -> Option<&ParkPlant> {
         let plants = self.plants(point.chunk());
         let index = plants.binary_search_by_key(&point, |plant| plant.at).ok()?;

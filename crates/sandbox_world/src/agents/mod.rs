@@ -590,6 +590,11 @@ impl AgentStore {
         self.spatial.rebuild_active_tiers(&self.kinematics);
     }
 
+    pub fn rebuild_spatial_for_slots(&mut self, active_slots: &[usize]) {
+        self.spatial
+            .rebuild_active_slots(&self.kinematics, active_slots);
+    }
+
     pub fn query_neighbors(
         &self,
         x: i32,

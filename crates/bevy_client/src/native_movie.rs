@@ -225,6 +225,17 @@ struct SpatialCue {
     spatial: SpatialSound,
 }
 
+#[derive(Clone, Debug)]
+struct StereoPcmClip {
+    onset: u64,
+    samples_l: Arc<[i16]>,
+    samples_r: Arc<[i16]>,
+    world_pos: [f32; 3],
+    pan_hint: f32,
+    enclosure_01: f32,
+    fundamental_f0_hz: f32,
+}
+
 impl MovieCapture {
     #[allow(dead_code)]
     pub(crate) fn sound(&self, now: Duration, cue: Sound) {
@@ -255,6 +266,53 @@ impl MovieCapture {
             enc.cues.push(SpatialCue {
                 onset: offset,
                 spatial,
+            });
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sound_stereo_pcm_48k(
+        &self,
+        now: Duration,
+        samples_left: &[f32],
+        samples_right: &[f32],
+        world_pos: [f32; 3],
+        pan_hint: f32,
+        enclosure_01: f32,
+        fundamental_f0_hz: f32,
+    ) {
+        let len = samples_left.len().min(samples_right.len());
+        if len == 0 {
+            return;
+        }
+        let offset = if self.fixed.is_some() {
+            Some(self.last_slot.map_or(0, |s| s + 1) * self.rate.samples())
+        } else {
+            self.epoch.map(|epoch| {
+                (now.saturating_sub(epoch).as_nanos() * u128::from(RATE) / 1_000_000_000) as u64
+            })
+        };
+        if let Some(offset) = offset
+            && let Ok(mut enc) = self.encoder.lock()
+        {
+            let sl: Arc<[i16]> = samples_left[..len]
+                .iter()
+                .map(|&v| (v.clamp(-0.999, 0.999) * 32766.0).round() as i16)
+                .collect::<Vec<_>>()
+                .into();
+            let sr: Arc<[i16]> = samples_right[..len]
+                .iter()
+                .map(|&v| (v.clamp(-0.999, 0.999) * 32766.0).round() as i16)
+                .collect::<Vec<_>>()
+                .into();
+            enc.stereo_clips.push(StereoPcmClip {
+                onset: offset,
+                samples_l: sl,
+                samples_r: sr,
+                world_pos,
+                pan_hint,
+                enclosure_01,
+                fundamental_f0_hz,
             });
         }
     }
@@ -671,6 +729,7 @@ struct Encoder {
     frames: u64,
     frame_slots: Vec<u64>,
     cues: Vec<SpatialCue>,
+    stereo_clips: Vec<StereoPcmClip>,
 }
 
 impl Encoder {
@@ -735,6 +794,7 @@ impl Encoder {
             frames: 0,
             frame_slots: Vec::new(),
             cues: Vec::new(),
+            stereo_clips: Vec::new(),
         })
     }
 
@@ -757,10 +817,25 @@ impl Encoder {
         synthesized_cues: &[SpatialCue],
     ) -> Result<(), String> {
         let duration_s = self.frames as f64 / f64::from(self.rate as u32);
-        let events: Vec<SoundEventRecord> = synthesized_cues
+        let mut events: Vec<SoundEventRecord> = synthesized_cues
             .iter()
             .map(cue_to_sound_event_record)
             .collect();
+        for clip in &self.stereo_clips {
+            events.push(SoundEventRecord {
+                time_s: ((clip.onset as f64 / f64::from(RATE) * 10_000.0).round() / 10_000.0)
+                    as f32,
+                kind: SoundEventKind::PropImpact,
+                world_pos: clip.world_pos,
+                pan_hint: clip.pan_hint.clamp(-1.0, 1.0),
+                footwear_class: FootwearGaitClass::FlatDress,
+                surface: AcousticSurfaceKind::OakParquet,
+                enclosure_01: clip.enclosure_01.clamp(0.0, 1.0),
+                intensity: 0.85,
+                resonant_hz: clip.fundamental_f0_hz.clamp(75.0, 1_200.0),
+                decay_rate: 4.5,
+            });
+        }
         let sound_events_doc = serde_json::json!({
             "sample_rate_hz": RATE,
             "channels": 2,
@@ -893,7 +968,13 @@ impl Encoder {
             .stdin(Stdio::piped());
         let mut guard = ProcessGuard::spawn("the audio mux", &mut command)?;
         let mut pipe = guard.take_stdin().ok_or("Audio mux has no input pipe")?;
-        let result = mix_slots_stereo(self.rate, &self.frame_slots, &effective, &mut pipe);
+        let result = mix_slots_stereo_with_clips(
+            self.rate,
+            &self.frame_slots,
+            &effective,
+            &self.stereo_clips,
+            &mut pipe,
+        );
         drop(pipe);
         let status = guard
             .wait_timeout(self.rate.finalization_timeout(self.frames))
@@ -1142,6 +1223,7 @@ fn mix_slot_into(
     slot: u64,
     frame_samples: u64,
     cues: &[SpatialCue],
+    stereo_clips: &[StereoPcmClip],
     oldest: &mut usize,
     left: &mut [f32],
     right: &mut [f32],
@@ -1178,15 +1260,45 @@ fn mix_slot_into(
             *out_r += v * gr;
         }
     }
+    for clip in stereo_clips {
+        let clip_len = clip.samples_l.len().min(clip.samples_r.len()) as u64;
+        if clip.onset + clip_len <= start || clip.onset >= start + frame_samples {
+            continue;
+        }
+        let skip_in = start.saturating_sub(clip.onset) as usize;
+        let skip_out = clip.onset.saturating_sub(start) as usize;
+        let src_l = clip.samples_l.iter().skip(skip_in);
+        let src_r = clip.samples_r.iter().skip(skip_in);
+        for (((out_l, out_r), &in_l), &in_r) in left[skip_out..]
+            .iter_mut()
+            .zip(right[skip_out..].iter_mut())
+            .zip(src_l)
+            .zip(src_r)
+        {
+            *out_l += f32::from(in_l) / 32768.0;
+            *out_r += f32::from(in_r) / 32768.0;
+        }
+    }
 }
 
-// Read the same source-clock interval as each video frame. Uses a two-pass broadcast gain-staging
-// stage (ambient beds normalized to -9.0 dBFS peak, action/foley tracks to -6.0 dBFS peak) feeding
-// a soft-clip tanh limiter (ceiling -1.5 dBFS, strictly <= -0.5 dBFS with 0 clipped samples).
+#[cfg(test)]
 fn mix_slots_stereo(
     rate: FrameRate,
     slots: &[u64],
     cues: &[SpatialCue],
+    target: &mut impl Write,
+) -> io::Result<(u64, AudioAudit)> {
+    mix_slots_stereo_with_clips(rate, slots, cues, &[], target)
+}
+
+// Read the same source-clock interval as each video frame. Uses a two-pass broadcast gain-staging
+// stage (ambient beds normalized to -9.0 dBFS peak, action/foley/voice tracks to -6.0 dBFS peak)
+// feeding a soft-clip tanh limiter (ceiling -1.5 dBFS, strictly <= -0.5 dBFS with 0 clipped samples).
+fn mix_slots_stereo_with_clips(
+    rate: FrameRate,
+    slots: &[u64],
+    cues: &[SpatialCue],
+    stereo_clips: &[StereoPcmClip],
     target: &mut impl Write,
 ) -> io::Result<(u64, AudioAudit)> {
     const CEILING_DBFS: f32 = -1.5;
@@ -1210,6 +1322,7 @@ fn mix_slots_stereo(
             slot,
             frame_samples,
             cues,
+            stereo_clips,
             &mut oldest,
             &mut left,
             &mut right,
@@ -1219,8 +1332,9 @@ fn mix_slots_stereo(
         }
     }
 
-    let ambient_only =
-        !cues.is_empty() && cues.iter().all(|c| is_ambient_bed_cue(c.spatial.sound.cue));
+    let ambient_only = stereo_clips.is_empty()
+        && !cues.is_empty()
+        && cues.iter().all(|c| is_ambient_bed_cue(c.spatial.sound.cue));
     let target_dbfs = if ambient_only {
         TARGET_AMBIENT_PEAK_DBFS
     } else {
@@ -1251,6 +1365,7 @@ fn mix_slots_stereo(
             slot,
             frame_samples,
             cues,
+            stereo_clips,
             &mut oldest,
             &mut left,
             &mut right,
@@ -1301,7 +1416,7 @@ fn mix_slots_stereo(
     };
     let audit = AudioAudit {
         duration_s: total_samples as f64 / f64::from(RATE),
-        events_synthesized: cues.len(),
+        events_synthesized: cues.len() + stereo_clips.len(),
         peak_linear: max_abs_linear,
         peak_dbfs,
         rms_left_dbfs,

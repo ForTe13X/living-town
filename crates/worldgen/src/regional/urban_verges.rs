@@ -62,9 +62,16 @@ impl UrbanVergeAtlas {
     }
 
     pub(super) fn fit(world: &RegionalWorld) -> Self {
+        use rayon::prelude::*;
+
         let mut atlas = Self::default();
-        for district in world.urban_districts() {
-            for plant in district_plants(world, district).into_values() {
+        let per_district: Vec<_> = world
+            .urban_districts()
+            .par_iter()
+            .map(|district| district_plants(world, district))
+            .collect();
+        for plants in per_district {
+            for plant in plants.into_values() {
                 atlas
                     .chunks
                     .entry(plant.at.chunk())

@@ -305,6 +305,12 @@ pub(crate) fn build_chunk_cpu(
         )),
         _ => None,
     };
+    let q011_batch_early = match world.worldgen() {
+        WorldSource::Region(region) if region.features().pcg_v2 => {
+            Some(region.chunk_streaming_batch_view(coord))
+        }
+        _ => None,
+    };
     if geom.habitat_trees && !uses_native_canopy {
         let tree_style = kit.style(Role::Tree);
         for stem in world.canopy_in_chunk(coord) {
@@ -315,6 +321,11 @@ pub(crate) fn build_chunk_cpu(
             );
             if let Some((ref ng_roads, ref ng_parcels)) = non_grid_mask_early
                 && tile_inside_non_grid_footprint(stem_pt, ng_roads, ng_parcels)
+            {
+                continue;
+            }
+            if let Some(ref q011_view) = q011_batch_early
+                && super::non_grid::point_inside_q011_rural_footprint(stem_pt, q011_view)
             {
                 continue;
             }
@@ -750,10 +761,20 @@ pub(crate) fn build_chunk_cpu(
                     let soil = road.backing_terrain(point)?;
                     road.draw_tile(&mut geom, point, lod).then_some(soil)
                 });
+            let suppress_q011_foliage = q011_batch_early
+                .as_ref()
+                .is_some_and(|v| super::non_grid::point_inside_q011_rural_footprint(point, v));
             if let Some(terrain) = road_soil {
                 geom.tile(world, point, Tile { terrain, ..tile }, land, None, kit);
             } else {
-                geom.tile(world, point, tile, land, Some(lod), kit);
+                geom.tile(
+                    world,
+                    point,
+                    tile,
+                    land,
+                    (!suppress_q011_foliage).then_some(lod),
+                    kit,
+                );
             }
         }
     }
@@ -1031,6 +1052,11 @@ pub(crate) fn build_chunk_cpu(
         super::non_grid::emit_non_grid_buildings(&mut geom, region, coord, lod, ng_pinned, kit);
     }
     if let WorldSource::Region(region) = world.worldgen()
+        && region.features().pcg_v2
+    {
+        super::non_grid::emit_q011_spline_and_rural_interiors(&mut geom, world, region, coord, lod);
+    }
+    if let WorldSource::Region(region) = world.worldgen()
         && region.features().megaprojects
     {
         super::megaprojects::emit_chunk_megaprojects(
@@ -1042,21 +1068,23 @@ pub(crate) fn build_chunk_cpu(
         );
     }
     if let WorldSource::Region(region) = world.worldgen()
-        && region.features().urban_planning_v1
-    {
-        super::third_places::emit_chunk_open_plazas(&mut geom.foundation, world, region, coord);
-    }
-    if let WorldSource::Region(region) = world.worldgen()
-        && region.features().modular_variants_v1
-    {
-        super::modular_venues::emit_chunk_open_variants(&mut geom.foundation, world, region, coord);
-    }
-    if let WorldSource::Region(region) = world.worldgen()
         && (region.features().urban_planning_v1
             || region.features().modular_variants_v1
             || region.features().nts_micro)
     {
         let pre_site_foundation = geom.foundation.positions.len();
+        let pre_site_signs = geom.foundation.diegetic_signs.len();
+        if region.features().urban_planning_v1 {
+            super::third_places::emit_chunk_open_plazas(&mut geom.foundation, world, region, coord);
+        }
+        if region.features().modular_variants_v1 {
+            super::modular_venues::emit_chunk_open_variants(
+                &mut geom.foundation,
+                world,
+                region,
+                coord,
+            );
+        }
         super::site_frontage::emit_chunk_site_frontage_connectors(
             &mut geom.foundation,
             world,
@@ -1064,7 +1092,33 @@ pub(crate) fn build_chunk_cpu(
             coord,
         );
         if let Some(relief) = &geom.relief {
-            geom.foundation.grade(relief, pre_site_foundation);
+            let chunk_span = CHUNK_SIZE as f32;
+            let sample_cross_chunk_y = |lx: f32, lz: f32| -> f32 {
+                if (0.0..=chunk_span).contains(&lx) && (0.0..=chunk_span).contains(&lz) {
+                    super::terrain_surface_y(relief, lx, lz)
+                } else {
+                    super::terrain_y(world, origin, lx, lz)
+                }
+            };
+            for (position, normal) in geom.foundation.positions[pre_site_foundation..]
+                .iter_mut()
+                .zip(&mut geom.foundation.normals[pre_site_foundation..])
+            {
+                let [x, y, z] = *position;
+                let height = sample_cross_chunk_y(x, z);
+                let along_x = sample_cross_chunk_y(x + 0.5, z) - sample_cross_chunk_y(x - 0.5, z);
+                let along_z = sample_cross_chunk_y(x, z + 0.5) - sample_cross_chunk_y(x, z - 0.5);
+                *position = [x, y + height, z];
+                if along_x != 0.0 || along_z != 0.0 {
+                    let [nx, ny, nz] = *normal;
+                    *normal = Vec3::new(nx - along_x * ny, ny, nz - along_z * ny)
+                        .normalize_or_zero()
+                        .to_array();
+                }
+            }
+            for sign in &mut geom.foundation.diegetic_signs[pre_site_signs..] {
+                sign.position.y += sample_cross_chunk_y(sign.position.x, sign.position.z);
+            }
         }
     }
     if geom.pcg_v2
@@ -2066,7 +2120,8 @@ pub(super) fn non_grid_mask_bitset_padded(
         return None;
     };
     let f = region.features();
-    if !f.non_grid_towns
+    if !f.pcg_v2
+        && !f.non_grid_towns
         && !f.megaprojects
         && !f.nts_micro
         && !f.urban_planning_v1
@@ -2084,11 +2139,15 @@ pub(super) fn non_grid_mask_bitset_padded(
     } else {
         Vec::new()
     };
+    let q011_view = f.pcg_v2.then(|| region.chunk_streaming_batch_view(coord));
+    let has_q011 = q011_view
+        .as_ref()
+        .is_some_and(|v| !v.rural_interiors.is_empty() || !v.rural_lanes.is_empty());
     let has_mega = f.megaprojects && !region.megaprojects_in_chunk(coord).is_empty();
     let has_nts = (f.nts_micro && !region.nts_micro_units().is_empty())
         || (f.urban_planning_v1 && !region.third_places().is_empty())
         || (f.modular_variants_v1 && !region.modular_variants().is_empty());
-    if roads.is_empty() && parcels.is_empty() && !has_mega && !has_nts {
+    if roads.is_empty() && parcels.is_empty() && !has_mega && !has_nts && !has_q011 {
         return Some([0u64; 9]);
     }
     let origin = coord.origin();
@@ -2104,6 +2163,10 @@ pub(super) fn non_grid_mask_bitset_padded(
                     extra_road_m,
                     extra_parcel_m,
                 ))
+                || (has_q011
+                    && q011_view
+                        .as_ref()
+                        .is_some_and(|v| super::non_grid::point_inside_q011_rural_footprint(p, v)))
                 || ((has_mega || has_nts)
                     && point_inside_megaproject_or_nts_region(
                         region,

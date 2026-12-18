@@ -376,6 +376,9 @@ fn meadow_carpet_mesh(
             r.non_grid_parcels_in_chunk(coord),
         )
     });
+    let q011_view = region_ref
+        .filter(|r| r.features().pcg_v2)
+        .map(|r| r.chunk_streaming_batch_view(coord));
     for gz in 0..SIDE {
         let wz = origin.y + gz as i32 - PAD;
         for gx in 0..SIDE {
@@ -386,6 +389,9 @@ fn meadow_carpet_mesh(
             let blocked_overlay = ng_mask
                 .as_ref()
                 .is_some_and(|(r, p)| super::chunk::tile_inside_non_grid_footprint(pt, r, p))
+                || q011_view
+                    .as_ref()
+                    .is_some_and(|v| super::non_grid::point_inside_q011_rural_footprint(pt, v))
                 || region_ref.is_some_and(|r| {
                     tile_is_paved_hardscape(r, pt)
                         || super::chunk::point_inside_rv_pad_region(r, pt)

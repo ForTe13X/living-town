@@ -3508,6 +3508,52 @@ pub fn blend_lipsync_into_directive(
     base
 }
 
+/// Compose a strictly fact-grounded NPC spoken line summarizing an active [`crate::gameplay_loop::CivicCrisisArc`]
+/// and/or [`crate::gameplay_loop::RegionalFreightContract`] for live dialogue, 24-channel FACS lip-sync,
+/// and 48 kHz procedural voice synthesis (`0` fabricated world facts).
+pub fn compose_civic_crisis_or_freight_utterance(
+    crisis: Option<&crate::gameplay_loop::CivicCrisisArc>,
+    freight: Option<&crate::gameplay_loop::RegionalFreightContract>,
+) -> Option<String> {
+    use crate::gameplay_loop::{CivicCrisisKind, CivicCrisisStage, FreightCustodyStage};
+
+    if let Some(arc) = crisis
+        && !arc.stage.is_terminal()
+    {
+        let stage_word = match arc.stage {
+            CivicCrisisStage::AlertMobilization => "mobilizing volunteers",
+            CivicCrisisStage::FieldMitigation => "reinforcing the front line",
+            CivicCrisisStage::StabilizationAudit => "running the final safety audit",
+            CivicCrisisStage::Resolved | CivicCrisisStage::FailedEscalated => "stabilized",
+        };
+        let topic = match arc.kind {
+            CivicCrisisKind::WinterGridBrownout => "winter grid brownout",
+            CivicCrisisKind::RiverLeveeReinforcement => "river levee crest",
+            CivicCrisisKind::ClinicSupplyTriage => "clinic supply triage",
+        };
+        return Some(format!(
+            "Neighbors are {stage_word} for the {topic}; {} of {} supply units are on site.",
+            arc.stage_units_contributed, arc.stage_units_target
+        ));
+    }
+
+    if let Some(fc) = freight
+        && !fc.stage.is_delivered()
+    {
+        let leg_desc = match fc.stage {
+            FreightCustodyStage::AtOriginFarm => "loaded at the origin farm",
+            FreightCustodyStage::AtGranaryWarehouse => "staged inside the granary warehouse",
+            FreightCustodyStage::AtRegionalDepot => "clearing the regional transit depot",
+            FreightCustodyStage::DeliveredToRetailMerchant => "stocked on the grocer shelves",
+        };
+        return Some(format!(
+            "Our {} unit {:?} shipment is {leg_desc} bound for the town merchant.",
+            fc.total_units, fc.commodity
+        ));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

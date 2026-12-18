@@ -57,18 +57,33 @@ struct ChunkSite {
 
 impl IndustryAtlas {
     pub(super) fn plan(world: &RegionalWorld) -> Self {
+        use rayon::prelude::*;
+
         let mut atlas = Self::default();
         let Some(roads) = &world.stitched else {
             return atlas;
         };
-        for anchor in world.atlas.settlements().iter().copied() {
-            let roll = sample(world.seed, SITE, anchor.center.x, anchor.center.y);
-            let (links_per_anchor, sites_per_link) = match anchor.kind {
-                SettlementKind::Metro => (3, 3),
-                SettlementKind::Regional => (2, 2),
-                SettlementKind::Town if roll % 100 < 62 => (1, 1),
-                _ => continue,
-            };
+        let anchors: Vec<(Settlement, usize, usize)> = world
+            .atlas
+            .settlements()
+            .iter()
+            .copied()
+            .filter_map(|anchor| {
+                let roll = sample(world.seed, SITE, anchor.center.x, anchor.center.y);
+                let (links_per_anchor, sites_per_link) = match anchor.kind {
+                    SettlementKind::Metro => (3, 3),
+                    SettlementKind::Regional => (2, 2),
+                    SettlementKind::Town if roll % 100 < 62 => (1, 1),
+                    _ => return None,
+                };
+                Some((anchor, links_per_anchor, sites_per_link))
+            })
+            .collect();
+
+        let plan_for_anchor = |base: &mut IndustryAtlas,
+                               anchor: Settlement,
+                               links_per_anchor: usize,
+                               sites_per_link: usize| {
             let mut links: Vec<_> = world
                 .atlas
                 .roads()
@@ -82,12 +97,41 @@ impl IndustryAtlas {
                 .collect();
             links.sort_unstable_by_key(|&(rank, _)| rank);
             for (_, other) in links.into_iter().take(links_per_anchor) {
-                // A straight diagonal needs up to twice the radial distance in
-                // cardinal tiles. Materialize only the settlement approach.
                 let prefix = 2 * (anchor.radius + GATEWAY_MARGIN) as usize + GATEWAY_REACH + 20;
                 if let Some(path) = roads.route(anchor.id, other, prefix) {
-                    atlas.plan_gateway(world, anchor, &path, sites_per_link);
+                    base.plan_gateway(world, anchor, &path, sites_per_link);
                 }
+            }
+        };
+
+        let local_atlases: Vec<((Settlement, usize, usize), IndustryAtlas)> = anchors
+            .par_iter()
+            .copied()
+            .map(|(anchor, links_per_anchor, sites_per_link)| {
+                let mut local = IndustryAtlas::default();
+                plan_for_anchor(&mut local, anchor, links_per_anchor, sites_per_link);
+                ((anchor, links_per_anchor, sites_per_link), local)
+            })
+            .collect();
+
+        for ((anchor, links_per_anchor, sites_per_link), local) in local_atlases {
+            let cross_overlap = local
+                .sites
+                .iter()
+                .any(|ls| atlas.sites.iter().any(|es| bounds_overlap(*ls, *es)));
+            if cross_overlap {
+                plan_for_anchor(&mut atlas, anchor, links_per_anchor, sites_per_link);
+            } else {
+                for site in local.sites {
+                    atlas.insert(site);
+                }
+                for (aid, pts) in local.approaches {
+                    atlas.approaches.entry(aid).or_default().extend(pts);
+                }
+                atlas.freight_approaches.extend(local.freight_approaches);
+                atlas.machining.extend(local.machining);
+                atlas.corrugated.extend(local.corrugated);
+                atlas.carton_customers.extend(local.carton_customers);
             }
         }
         atlas.clear_field_edges(world);
@@ -304,34 +348,50 @@ impl IndustryAtlas {
     }
 
     fn clear_field_edges(&mut self, world: &RegionalWorld) {
+        use rayon::prelude::*;
+
         let reach = FIELD_VERGE_METRES;
-        for &site in &self.sites {
-            for y in site.min.y - reach..site.max.y + reach {
-                for x in site.min.x - reach..site.max.x + reach {
-                    let point = Point::new(x, y);
-                    if self.at(point).is_some() {
-                        continue;
-                    }
-                    let adjoining = (-reach..=reach).any(|dy| {
-                        let width = reach - dy.abs();
-                        (-width..=width).any(|dx| site.tile(Point::new(x + dx, y + dy)).is_some())
-                    });
-                    if adjoining
-                        && world.atlas.sample(point).is_some_and(|sample| {
-                            world.compose(point, sample, None).terrain == Terrain::Field
-                        })
-                        && !world
-                            .farmsteads
-                            .as_ref()
-                            .is_some_and(|farms| farms.tile(point).is_some())
-                    {
-                        self.chunks
-                            .entry(point.chunk())
-                            .or_default()
-                            .field_verges
-                            .insert(point);
+        let snapshot: &IndustryAtlas = self;
+        let verge_batches: Vec<Vec<Point>> = snapshot
+            .sites
+            .par_iter()
+            .map(|&site| {
+                let mut pts = Vec::new();
+                for y in site.min.y - reach..site.max.y + reach {
+                    for x in site.min.x - reach..site.max.x + reach {
+                        let point = Point::new(x, y);
+                        if snapshot.at(point).is_some() {
+                            continue;
+                        }
+                        let adjoining = (-reach..=reach).any(|dy| {
+                            let width = reach - dy.abs();
+                            (-width..=width)
+                                .any(|dx| site.tile(Point::new(x + dx, y + dy)).is_some())
+                        });
+                        if adjoining
+                            && world.atlas.sample(point).is_some_and(|sample| {
+                                world.compose(point, sample, None).terrain == Terrain::Field
+                            })
+                            && !world
+                                .farmsteads
+                                .as_ref()
+                                .is_some_and(|farms| farms.tile(point).is_some())
+                        {
+                            pts.push(point);
+                        }
                     }
                 }
+                pts
+            })
+            .collect();
+
+        for pts in verge_batches {
+            for point in pts {
+                self.chunks
+                    .entry(point.chunk())
+                    .or_default()
+                    .field_verges
+                    .insert(point);
             }
         }
     }

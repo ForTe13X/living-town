@@ -162,18 +162,20 @@ impl TractAtlas {
             .filter(|p| p.kind == TractParcelKind::Service)
     }
     pub(super) fn fit_compounds(&mut self, seed: u64, version: u32) {
-        for tract in &mut self.tracts {
+        use rayon::prelude::*;
+        self.tracts.par_iter_mut().for_each(|tract| {
             compound::fit_sites(seed, version, tract);
-        }
+        });
     }
 
     pub(super) fn fit_parks(&mut self, seed: u64, version: u32) {
-        for site in &mut self.tracts {
+        use rayon::prelude::*;
+        self.tracts.par_iter_mut().for_each(|site| {
             site.park =
                 super::NeighborhoodPark::fit(seed, version, site.tier, &site.parcels, |p| {
                     site.tile(p)
                 });
-        }
+        });
     }
 
     pub(super) fn plan(world: &RegionalWorld) -> Self {

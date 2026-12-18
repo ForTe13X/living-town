@@ -71,7 +71,8 @@ impl PreservesMarketAtlas {
             .chain(world.tract_compounds())
             .map(|site| site.produce.entrance)
             .collect();
-        let candidates: Vec<_> = world
+        use rayon::prelude::*;
+        let eligible_plans: Vec<_> = world
             .freight_customers()
             .filter(|plan| grocers.contains(&plan.id))
             .filter(|plan| {
@@ -79,7 +80,10 @@ impl PreservesMarketAtlas {
                     .iter()
                     .any(|plant| distance(plant.factory, plan.id) <= road::MAX_METRES)
             })
-            .filter_map(|plan| Some((plan.id, fit::grocery(world, plan)?)))
+            .collect();
+        let candidates: Vec<_> = eligible_plans
+            .par_iter()
+            .filter_map(|&plan| Some((plan.id, fit::grocery(world, plan)?)))
             .collect();
         let industry: BTreeMap<_, _> = world
             .industrial_sites()

@@ -128,6 +128,8 @@ pub(super) struct FeedAtlas {
 
 impl FeedAtlas {
     pub(super) fn fit(world: &RegionalWorld) -> Self {
+        use rayon::prelude::*;
+
         let mut sources: Vec<_> = world.grain_elevators().iter().collect();
         sources.sort_unstable_by_key(|source| {
             (
@@ -137,27 +139,37 @@ impl FeedAtlas {
         });
         let half_width = RoadClass::Local.half_width_metres();
         let mut atlas = Self::default();
-        for source in sources {
-            if let Some((plan, cells)) = world
-                .atlas()
-                .county_segments_in_road_bin(road_bin(source.farm.access))
-                .map(|segment| Leg {
-                    from: segment.from,
-                    to: segment.to,
-                    half_width,
-                })
-                .find_map(|road| {
-                    (road.covers(source.farm.access)
-                        && road.covers(source.entrance)
-                        && road.covers(source.exit))
-                    .then(|| site::fit(world, &atlas, source, road))
-                    .flatten()
-                })
-            {
+        let mut idx = 0_usize;
+        const BATCH_SIZE: usize = 4;
+        while idx < sources.len() && atlas.sites.len() < TARGET_MILLS {
+            let end = (idx + BATCH_SIZE).min(sources.len());
+            let batch = &sources[idx..end];
+            let found = batch
+                .par_iter()
+                .enumerate()
+                .find_map_first(|(rel_i, &source)| {
+                    world
+                        .atlas()
+                        .county_segments_in_road_bin(road_bin(source.farm.access))
+                        .map(|segment| Leg {
+                            from: segment.from,
+                            to: segment.to,
+                            half_width,
+                        })
+                        .find_map(|road| {
+                            (road.covers(source.farm.access)
+                                && road.covers(source.entrance)
+                                && road.covers(source.exit))
+                            .then(|| site::fit(world, &atlas, source, road))
+                            .flatten()
+                        })
+                        .map(|res| (rel_i, res))
+                });
+            if let Some((rel_i, (plan, cells))) = found {
+                idx += rel_i + 1;
                 atlas.insert(plan, cells);
-                if atlas.sites.len() == TARGET_MILLS {
-                    break;
-                }
+            } else {
+                idx = end;
             }
         }
         atlas

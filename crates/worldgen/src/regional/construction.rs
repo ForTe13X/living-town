@@ -161,6 +161,8 @@ pub(super) struct ConstructionAtlas {
 
 impl ConstructionAtlas {
     pub(super) fn fit(world: &RegionalWorld) -> Self {
+        use rayon::prelude::*;
+
         let mut anchors: Vec<_> = world
             .atlas()
             .settlements()
@@ -169,19 +171,20 @@ impl ConstructionAtlas {
             .collect();
         anchors.sort_unstable_by_key(|town| (distance_sq(town.center, Point::new(0, 0)), town.id));
 
-        let roads: Vec<_> = world
-            .atlas()
-            .county_segments()
-            .map(|segment| {
-                let leg = Leg {
-                    from: segment.from,
-                    to: segment.to,
-                    half_width: RoadClass::Local.half_width_metres(),
-                };
-                let mid = Point::new((leg.from.x + leg.to.x) / 2, (leg.from.y + leg.to.y) / 2);
-                (leg, mid)
-            })
-            .collect();
+        const BIN_M: i32 = 4_096;
+        let mut road_bins: FxHashMap<(i32, i32), Vec<(Leg, Point)>> = FxHashMap::default();
+        for segment in world.atlas().county_segments() {
+            let leg = Leg {
+                from: segment.from,
+                to: segment.to,
+                half_width: RoadClass::Local.half_width_metres(),
+            };
+            let mid = Point::new((leg.from.x + leg.to.x) / 2, (leg.from.y + leg.to.y) / 2);
+            road_bins
+                .entry((mid.x.div_euclid(BIN_M), mid.y.div_euclid(BIN_M)))
+                .or_default()
+                .push((leg, mid));
+        }
 
         let mut atlas = Self::default();
         let mut served = Vec::new();
@@ -197,27 +200,41 @@ impl ConstructionAtlas {
             } else {
                 ConstructionTier::Standard
             };
+            let outer_r = town.radius + 3_000;
             let min = i64::from(town.radius + 350).pow(2);
-            let max = i64::from(town.radius + 3_000).pow(2);
-            let mut candidates: Vec<_> = roads
-                .iter()
-                .copied()
-                .filter_map(|(leg, mid)| {
-                    let distance = distance_sq(town.center, mid);
-                    (min..=max).contains(&distance).then_some((
-                        distance,
-                        sample(world.seed(), ORDER, mid.x, mid.y),
-                        (leg, mid),
-                    ))
-                })
-                .collect();
+            let max = i64::from(outer_r).pow(2);
+            let bx_lo = (town.center.x - outer_r).div_euclid(BIN_M);
+            let bx_hi = (town.center.x + outer_r).div_euclid(BIN_M);
+            let by_lo = (town.center.y - outer_r).div_euclid(BIN_M);
+            let by_hi = (town.center.y + outer_r).div_euclid(BIN_M);
+            let mut candidates = Vec::new();
+            for by in by_lo..=by_hi {
+                for bx in bx_lo..=bx_hi {
+                    if let Some(bucket) = road_bins.get(&(bx, by)) {
+                        for &(leg, mid) in bucket {
+                            let distance = distance_sq(town.center, mid);
+                            if (min..=max).contains(&distance) {
+                                candidates.push((
+                                    distance,
+                                    sample(world.seed(), ORDER, mid.x, mid.y),
+                                    (leg, mid),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
             candidates.sort_unstable_by_key(|&(distance, order, (leg, _))| {
                 (distance, order, leg.from, leg.to)
             });
-            if let Some(fit) = candidates
-                .into_iter()
-                .take(12)
-                .find_map(|(_, _, (leg, mid))| site::fit_pair(world, &atlas, leg, mid, preferred))
+            candidates.truncate(12);
+            if let Some(fit) =
+                candidates
+                    .par_iter()
+                    .copied()
+                    .find_map_first(|(_, _, (leg, mid))| {
+                        site::fit_pair(world, &atlas, leg, mid, preferred)
+                    })
             {
                 atlas.insert(fit);
                 served.push(town.center);

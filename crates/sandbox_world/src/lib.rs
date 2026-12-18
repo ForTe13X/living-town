@@ -7,7 +7,8 @@ pub mod agents;
 pub mod ai;
 pub use ai::social_acting::{
     MicroActingDirective, SlmMicroActAdapter, SocialActingInput, blend_lipsync_into_directive,
-    evaluate_dialogue_lipsync_facs_24, evaluate_social_micro_acting,
+    compose_civic_crisis_or_freight_utterance, evaluate_dialogue_lipsync_facs_24,
+    evaluate_social_micro_acting,
 };
 mod airport;
 mod airport_coach_service;
@@ -60,6 +61,13 @@ pub mod cinema;
 pub mod city_block_slice;
 pub mod construction;
 pub mod corrugated;
+pub mod county_shards;
+pub use county_shards::{
+    CompactShardResidentProfile, CountyAgentShard, CountyParallelTickStats, CountyShardId,
+    CountyShardedAgentStore, CountyStepAndSaveMetrics, DEFAULT_COUNTY_SHARD_COUNT,
+    DEFAULT_SOAK_RESIDENTS, MAX_COHORT_BYTES_PER_RESIDENT, SHARDED_MANIFEST_MAGIC,
+    ShardManifestEntry, ShardedSlsave01Bundle, ShardedSlsave01Manifest,
+};
 pub mod coupled_life_cohort;
 pub mod crowd_evac_3d;
 pub mod desiring_machine;
@@ -103,6 +111,7 @@ pub mod subway_transfer;
 pub mod supply_network;
 pub mod television;
 pub mod tiers;
+pub use tiers::Crowd4000FastPath;
 pub mod trajectory_observatory;
 mod transit;
 pub use transit::{BusAction, BusCommuter, BusCommuterActivity, BusPose, BusRide};
@@ -771,6 +780,75 @@ impl Sandbox {
         match self.worldgen() {
             WorldSource::Expedition(_) => Vec::new(),
             WorldSource::Region(world) => world.courts_in_chunk(coord),
+        }
+    }
+
+    /// Lock-free O(1) elevated plaza masonry-slab, terrace, step, and planter-apron grounding query
+    /// (`v51` Option 1). Returns `PlazaSurfaceSample::flat_terrain(0.0)` on raw flat `y = 0` ground.
+    #[inline]
+    pub fn sample_plaza_or_terrace_surface(
+        &self,
+        world_xz: [f32; 2],
+    ) -> worldgen::PlazaSurfaceSample {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => worldgen::PlazaSurfaceSample::flat_terrain(0.0),
+            WorldSource::Region(region) => region.sample_plaza_or_terrace_surface(world_xz),
+        }
+    }
+
+    /// Fast O(1) top-of-slab world `Y` (`m`) query for citizens standing or walking on raised
+    /// Civic Plaza masonry slabs, steps, terraces, or planter aprons (`0.0` on flat `y = 0` ground).
+    #[inline]
+    pub fn sample_plaza_or_terrace_surface_y(&self, world_xz: [f32; 2]) -> f32 {
+        self.sample_plaza_or_terrace_surface(world_xz).surface_y
+    }
+
+    /// Returns `true` when `world_xz` lies on a non-walkable raised plaza obstacle (fountain basin,
+    /// granite parapet, or raised brick/stone tree planter bed).
+    #[inline]
+    pub fn is_raised_plaza_obstacle(&self, world_xz: [f32; 2]) -> bool {
+        !self.sample_plaza_or_terrace_surface(world_xz).walkable
+    }
+
+    /// `Q-011` (`v51` Option 3a): aggregate verification summary of outer rural village & farmland
+    /// multi-room interiors across all `24` default `v300` towns (empty on `Expedition` / frozen `v215`).
+    pub fn q011_rural_interior_summary(&self) -> worldgen::Q011RuralTownSummary {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => worldgen::Q011RuralTownSummary::default(),
+            WorldSource::Region(region) => region.q011_rural_interior_summary(),
+        }
+    }
+
+    /// `Q-011` (`v51` Option 3a): clean `24`-town streaming batch descriptors uniting spline road
+    /// ribbons, junction fillets, rotated urban interiors, and outer rural homestead/barn/granary/store
+    /// multi-room compounds for `bevy_client`.
+    pub fn town_streaming_batch_descriptors_24(&self) -> &[worldgen::TownStreamingBatchDescriptor] {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => &[],
+            WorldSource::Region(region) => region.town_streaming_batch_descriptors_24(),
+        }
+    }
+
+    /// `Q-011` (`v51` Option 3a): outer rural multi-room interiors intersecting `coord`.
+    pub fn outer_rural_interiors_in_chunk(
+        &self,
+        coord: ChunkCoord,
+    ) -> Vec<&worldgen::OuterRuralInteriorPlan> {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => Vec::new(),
+            WorldSource::Region(region) => region.outer_rural_interiors_in_chunk(coord),
+        }
+    }
+
+    /// `Q-011` (`v51` Option 3a): unified per-chunk streaming batch view combining urban & outer-rural
+    /// spline ribbons and multi-room interiors for `bevy_client`.
+    pub fn chunk_streaming_batch_view(
+        &self,
+        coord: ChunkCoord,
+    ) -> Option<worldgen::ChunkStreamingBatchView<'_>> {
+        match self.worldgen() {
+            WorldSource::Expedition(_) => None,
+            WorldSource::Region(region) => Some(region.chunk_streaming_batch_view(coord)),
         }
     }
 

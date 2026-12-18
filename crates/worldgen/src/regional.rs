@@ -137,6 +137,16 @@ pub use non_grid_town::{
 };
 pub mod transit_hooks;
 pub use transit_hooks::{FerryRouteCandidate, RvSite, RvSiteKind};
+pub mod plaza_elevation;
+pub use plaza_elevation::{
+    CAFE_PATIO_SLAB_RAISE_M, CAFE_STONE_PLINTH_RAISE_M, CIVIC_PATH_SURFACE_M,
+    CIVIC_PLANTING_COPING_M, CIVIC_PLAZA_FOUNTAIN_COPING_Y, CIVIC_PLAZA_MASONRY_SLAB_Y,
+    CIVIC_PLAZA_OCTAGON_APRON_Y, CIVIC_PLAZA_OUTER_STEP_Y, CIVIC_PLAZA_PARAPET_Y,
+    CIVIC_PLAZA_PLANTER_RIM_Y, CIVIC_PLAZA_TERRACE_STEP_Y, COURT_PAVER_SURFACE_M,
+    FOOD_TRUCK_CURB_Y, FOOD_TRUCK_PLAZA_SLAB_Y, PAVEMENT_SURFACE_M, PLAZA_FLOOR_BASE_M,
+    PlazaSurfaceKind, PlazaSurfaceSample, TAVERN_STONE_PLINTH_RAISE_M, TAVERN_TERRACE_SLAB_RAISE_M,
+    sample_civic_plaza_local_surface,
+};
 mod urban_link;
 pub mod urban_v3_ribbons;
 pub use urban_v3_ribbons::{
@@ -145,6 +155,12 @@ pub use urban_v3_ribbons::{
     RigidInteriorFrame, RoadRibbonCurbSpec, RotatedFixtureAnchor, RotatedInteriorArchetype,
     RotatedInteriorPlan, RotatedInteriorPortal, RotatedRoomCell, SplineRoadRibbon,
     SplineRoadSample, UrbanRibbonAtlas, obb_overlaps_sat,
+};
+pub mod rural_village_v3;
+pub use rural_village_v3::{
+    AgriculturalCustodySocket, AgriculturalSocketRole, ChunkStreamingBatchView,
+    OuterRuralArchetype, OuterRuralInteriorPlan, OuterRuralVillageAtlas, Q011RuralTownSummary,
+    TownStreamingBatchDescriptor,
 };
 pub mod utilities;
 pub use utilities::{StreetUtility, UtilitiesPass, UtilityKind};
@@ -1016,6 +1032,8 @@ pub struct RegionalWorld {
     utilities: UtilitiesPass,
     transit_hooks: OnceLock<transit_hooks::TransitHooksCache>,
     default_urban_ribbons: OnceLock<UrbanRibbonAtlas>,
+    default_outer_rural_villages: OnceLock<OuterRuralVillageAtlas>,
+    plaza_elevation_index: OnceLock<plaza_elevation::PlazaElevationIndex>,
     block_v2_ground: block_cache::BlockCache<crate::district::BlockV2GroundInfo>,
     lots_cache: block_cache::BlockCache<Arc<Vec<BuildingLot>>>,
     live_lots_cache: block_cache::BlockCache<Arc<Vec<BuildingLot>>>,
@@ -1330,6 +1348,8 @@ impl RegionalWorld {
             utilities: UtilitiesPass::default(),
             transit_hooks: OnceLock::new(),
             default_urban_ribbons: OnceLock::new(),
+            default_outer_rural_villages: OnceLock::new(),
+            plaza_elevation_index: OnceLock::new(),
             block_v2_ground: Default::default(),
             lots_cache: Default::default(),
             live_lots_cache: Default::default(),
@@ -1342,11 +1362,23 @@ impl RegionalWorld {
             world.live_lots_cache.clear();
             world.retained_lots_cache.clear();
         }
-        if since_epoch(version, PUBLIC_COURT_REGION_GENERATOR_VERSION) {
-            world.public_courts = CourtAtlas::plan(&world);
-        }
-        if since_epoch(version, INDUSTRY_REGION_GENERATOR_VERSION) {
-            world.industry = IndustryAtlas::plan(&world);
+        match (
+            since_epoch(version, PUBLIC_COURT_REGION_GENERATOR_VERSION),
+            since_epoch(version, INDUSTRY_REGION_GENERATOR_VERSION),
+        ) {
+            (true, true) => {
+                let (courts, ind) =
+                    rayon::join(|| CourtAtlas::plan(&world), || IndustryAtlas::plan(&world));
+                world.public_courts = courts;
+                world.industry = ind;
+            }
+            (true, false) => {
+                world.public_courts = CourtAtlas::plan(&world);
+            }
+            (false, true) => {
+                world.industry = IndustryAtlas::plan(&world);
+            }
+            (false, false) => {}
         }
         if since_epoch(version, CIVIC_REGION_GENERATOR_VERSION) {
             world.civic = CivicAtlas::plan(&world);
@@ -1586,11 +1618,25 @@ impl RegionalWorld {
         if since_epoch(version, BUS_REGION_GENERATOR_VERSION) {
             world.bus = bus::BusAtlas::fit(&world);
         }
-        if since_epoch(version, SUBWAY_REGION_GENERATOR_VERSION) {
-            world.subway = subway::SubwayAtlas::fit(&world);
-        }
-        if since_epoch(version, AIRPORT_REGION_GENERATOR_VERSION) {
-            world.airports = airport::AirportAtlas::fit(&world);
+        match (
+            since_epoch(version, SUBWAY_REGION_GENERATOR_VERSION),
+            since_epoch(version, AIRPORT_REGION_GENERATOR_VERSION),
+        ) {
+            (true, true) => {
+                let (sub, air) = rayon::join(
+                    || subway::SubwayAtlas::fit(&world),
+                    || airport::AirportAtlas::fit(&world),
+                );
+                world.subway = sub;
+                world.airports = air;
+            }
+            (true, false) => {
+                world.subway = subway::SubwayAtlas::fit(&world);
+            }
+            (false, true) => {
+                world.airports = airport::AirportAtlas::fit(&world);
+            }
+            (false, false) => {}
         }
         if since_epoch(version, AIRPORT_LINK_REGION_GENERATOR_VERSION) {
             world.airport_links = airport_link::AirportLinkAtlas::fit(&world);
@@ -3925,6 +3971,35 @@ impl RegionalWorld {
         self.urban_ribbon_atlas().interiors_in_chunk(coord)
     }
 
+    pub(crate) fn civic_sites_all(&self) -> &[CivicSite] {
+        self.civic.all_sites()
+    }
+
+    /// Lock-free O(1) deterministic elevated plaza masonry-slab, terrace, step, and planter-apron
+    /// surface query (`v51` Option 1). Resolves exact top-of-slab `Y` (`m`) on raised Civic Plazas,
+    /// bistro/tavern terraces, food-truck courts, rotated patios, and courtyard walks, or `0.0 m`
+    /// (`PlazaSurfaceKind::FlatTerrain`) on surrounding flat ground.
+    #[inline]
+    pub fn sample_plaza_or_terrace_surface(&self, world_xz: [f32; 2]) -> PlazaSurfaceSample {
+        self.plaza_elevation_index
+            .get_or_init(|| plaza_elevation::PlazaElevationIndex::build(self))
+            .sample(self, world_xz)
+    }
+
+    /// Fast O(1) top-of-slab world `Y` (`m`) query for citizens standing or walking on raised
+    /// Civic Plaza masonry slabs, steps, terraces, or planter aprons (`0.0` on flat `y = 0` ground).
+    #[inline]
+    pub fn sample_plaza_or_terrace_surface_y(&self, world_xz: [f32; 2]) -> f32 {
+        self.sample_plaza_or_terrace_surface(world_xz).surface_y
+    }
+
+    /// Returns `true` when `world_xz` lies inside a raised non-walkable plaza obstacle (fountain
+    /// basin, granite border parapet, or raised brick/stone tree planter bed).
+    #[inline]
+    pub fn is_raised_plaza_obstacle(&self, world_xz: [f32; 2]) -> bool {
+        !self.sample_plaza_or_terrace_surface(world_xz).walkable
+    }
+
     pub fn spline_road_ribbons_for_settlement(&self, settlement_id: u32) -> Vec<&SplineRoadRibbon> {
         self.urban_ribbon_atlas()
             .ribbons_for_settlement(settlement_id)
@@ -3937,6 +4012,71 @@ impl RegionalWorld {
     pub fn junction_fillets_for_settlement(&self, settlement_id: u32) -> Vec<&JunctionFillet> {
         self.urban_ribbon_atlas()
             .fillets_for_settlement(settlement_id)
+    }
+
+    /// Lazy-evaluated `Q-011` outer rural village & farmland multi-room interior atlas across all
+    /// `24` default `v300` towns (empty on frozen `v215`, `0.000 ms` added to cold `new_v2` boot).
+    pub fn outer_rural_village_atlas(&self) -> &OuterRuralVillageAtlas {
+        self.default_outer_rural_villages
+            .get_or_init(|| OuterRuralVillageAtlas::build_default_towns(self))
+    }
+
+    /// Aggregate `Q-011` outer rural village & farmland multi-room interior verification summary.
+    pub fn q011_rural_interior_summary(&self) -> Q011RuralTownSummary {
+        self.outer_rural_village_atlas().summary()
+    }
+
+    /// Clean `24`-town streaming batch descriptors uniting spline road ribbons, junction fillets,
+    /// rotated urban interiors, and outer rural homestead/barn/granary/store interiors for `bevy_client`.
+    pub fn town_streaming_batch_descriptors_24(&self) -> &[TownStreamingBatchDescriptor] {
+        self.outer_rural_village_atlas().town_streaming_batches()
+    }
+
+    /// Look up a single default town's streaming batch descriptor by `settlement_id`.
+    pub fn town_streaming_batch_for_settlement(
+        &self,
+        settlement_id: u32,
+    ) -> Option<&TownStreamingBatchDescriptor> {
+        self.outer_rural_village_atlas()
+            .town_streaming_batch(settlement_id)
+    }
+
+    /// Outer rural multi-room interiors (`FarmlandHomestead`, `TimberBarn`, `GrainSiloGranary`,
+    /// `RuralGeneralStore`) intersecting `coord`.
+    pub fn outer_rural_interiors_in_chunk(
+        &self,
+        coord: ChunkCoord,
+    ) -> Vec<&OuterRuralInteriorPlan> {
+        self.outer_rural_village_atlas()
+            .rural_interiors_in_chunk(coord)
+    }
+
+    /// Outer rural multi-room interiors belonging to `settlement_id`.
+    pub fn outer_rural_interiors_for_settlement(
+        &self,
+        settlement_id: u32,
+    ) -> Vec<&OuterRuralInteriorPlan> {
+        self.outer_rural_village_atlas()
+            .rural_interiors_for_settlement(settlement_id)
+    }
+
+    /// Outer rural lane spline ribbons intersecting `coord`.
+    pub fn outer_rural_lanes_in_chunk(&self, coord: ChunkCoord) -> Vec<&SplineRoadRibbon> {
+        self.outer_rural_village_atlas().rural_lanes_in_chunk(coord)
+    }
+
+    /// Unified per-chunk streaming batch view combining urban & rural spline ribbons and interiors
+    /// for `bevy_client` Ring-1/2/3 chunk streaming.
+    pub fn chunk_streaming_batch_view(&self, coord: ChunkCoord) -> ChunkStreamingBatchView<'_> {
+        ChunkStreamingBatchView {
+            chunk: coord,
+            urban_ribbons: self.urban_ribbon_atlas().ribbons_in_chunk(coord),
+            rural_lanes: self.outer_rural_village_atlas().rural_lanes_in_chunk(coord),
+            rotated_interiors: self.urban_ribbon_atlas().interiors_in_chunk(coord),
+            rural_interiors: self
+                .outer_rural_village_atlas()
+                .rural_interiors_in_chunk(coord),
+        }
     }
 
     pub fn rv_sites(&self) -> &[RvSite] {

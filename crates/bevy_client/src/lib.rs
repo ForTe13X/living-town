@@ -1703,6 +1703,7 @@ pub enum StartSite {
     PeakCastleSpa,
     PeakCastleSuite,
     ProcInterior(assembly_view::proc_interior::ProcInteriorPreset),
+    OuterRuralCompound(worldgen::OuterRuralArchetype),
 }
 
 impl StartSite {
@@ -1793,6 +1794,26 @@ impl StartSite {
             "peak-castle-hall" => return Some(Self::PeakCastleHall),
             "peak-castle-spa" => return Some(Self::PeakCastleSpa),
             "peak-castle-suite" => return Some(Self::PeakCastleSuite),
+            "rural-homestead" => {
+                return Some(Self::OuterRuralCompound(
+                    worldgen::OuterRuralArchetype::FarmlandHomestead,
+                ));
+            }
+            "rural-barn" => {
+                return Some(Self::OuterRuralCompound(
+                    worldgen::OuterRuralArchetype::TimberBarn,
+                ));
+            }
+            "rural-granary" => {
+                return Some(Self::OuterRuralCompound(
+                    worldgen::OuterRuralArchetype::GrainSiloGranary,
+                ));
+            }
+            "rural-store" => {
+                return Some(Self::OuterRuralCompound(
+                    worldgen::OuterRuralArchetype::RuralGeneralStore,
+                ));
+            }
             other
                 if assembly_view::proc_interior::ProcInteriorPreset::from_visit_name(other)
                     .is_some() =>
@@ -2664,6 +2685,79 @@ impl StartSite {
                     })
                     .map(|site| site.entrance)
             }),
+            Self::OuterRuralCompound(archetype) => {
+                let region = build_region_world(seed, true, venues_v2, non_grid_towns)?;
+                let start = region.spawn();
+                let target = region
+                    .outer_rural_village_atlas()
+                    .rural_interiors()
+                    .iter()
+                    .filter(|p| p.archetype == archetype)
+                    .min_by_key(|p| {
+                        let cx_i = p.frame.obb.center[0].round() as i32;
+                        let cz_i = p.frame.obb.center[1].round() as i32;
+                        let pc = Point::new(cx_i, cz_i).chunk();
+                        let mut nearby_urban = 0_usize;
+                        for dz in -1..=1 {
+                            for dx in -1..=1 {
+                                nearby_urban += region
+                                    .non_grid_buildings_in_chunk(ChunkCoord::new(
+                                        pc.x + dx,
+                                        pc.y + dz,
+                                    ))
+                                    .len();
+                            }
+                        }
+                        let mut nearby_trunk_road = 0_usize;
+                        for sz in (-24..=24).step_by(2) {
+                            for sx in (-24..=24).step_by(2) {
+                                let sp = Point::new(cx_i + sx, cz_i + sz);
+                                if region.building_id_at(sp).is_some() {
+                                    nearby_urban += 1;
+                                }
+                                let t = region.tile(sp).terrain;
+                                if matches!(t, worldgen::Terrain::Road | worldgen::Terrain::Bridge)
+                                {
+                                    nearby_trunk_road += 1;
+                                }
+                            }
+                        }
+                        let mut min_h_cm = i32::MAX;
+                        let mut max_h_cm = i32::MIN;
+                        for c in p.frame.corners_world() {
+                            let h = region
+                                .height_cm(Point::new(c[0].round() as i32, c[1].round() as i32));
+                            min_h_cm = min_h_cm.min(h);
+                            max_h_cm = max_h_cm.max(h);
+                        }
+                        if let Some(p_obb) = p.porch_obb {
+                            for c in worldgen::RigidInteriorFrame::new(p_obb).corners_world() {
+                                let h = region.height_cm(Point::new(
+                                    c[0].round() as i32,
+                                    c[1].round() as i32,
+                                ));
+                                min_h_cm = min_h_cm.min(h);
+                                max_h_cm = max_h_cm.max(h);
+                            }
+                        }
+                        let slope_bucket = ((max_h_cm - min_h_cm).max(0) / 80) as usize;
+                        (
+                            nearby_urban,
+                            slope_bucket,
+                            nearby_trunk_road,
+                            p.portal.approach_tile.x.abs_diff(start.x)
+                                + p.portal.approach_tile.y.abs_diff(start.y),
+                            p.id,
+                        )
+                    })
+                    .map(|p| {
+                        Point::new(
+                            p.frame.obb.center[0].round() as i32,
+                            p.frame.obb.center[1].round() as i32,
+                        )
+                    })?;
+                Sandbox::from_region_near_outdoor(region, target, 14)
+            }
         }
     }
 }
@@ -4061,7 +4155,14 @@ fn build_region_world_full(
         features.geology_v3 = true;
         features.pcg_v2 = true;
     }
-    RegionalWorld::load_or_build_cached_with_features(seed, version, features, "local/cache")
+    let cache_dir = if std::path::Path::new("../../Cargo.toml").is_file()
+        && std::path::Path::new("../../local").is_dir()
+    {
+        "../../local/cache"
+    } else {
+        "local/cache"
+    };
+    RegionalWorld::load_or_build_cached_with_features(seed, version, features, cache_dir)
 }
 
 fn start_region_with_options(
@@ -4349,11 +4450,18 @@ pub fn run_sandbox(options: Options) -> AppExit {
                     resolution: WindowResolution::new(CAPTURE_WIDTH, CAPTURE_HEIGHT)
                         .with_scale_factor_override(1.0),
                     present_mode: options.effective_present_mode(),
+                    focused: true,
                     ..default()
                 }),
                 ..default()
             }),
         );
+        if options.profile_route {
+            app.insert_resource(bevy::winit::WinitSettings {
+                focused_mode: bevy::winit::UpdateMode::Continuous,
+                unfocused_mode: bevy::winit::UpdateMode::Continuous,
+            });
+        }
     }
 
     app.add_plugins(AdapterCheckPlugin {
@@ -6048,6 +6156,23 @@ pub fn explorer_position(world: &Sandbox) -> Vec3 {
         }
     } else if world.player_level() == 0 {
         at.y += terrain_y(world, world.player(), 0., 0.);
+        if world.active_building_plan().is_none()
+            && assembly_view::subway::elevation(world).is_none()
+        {
+            let (grounded_y, walkable) =
+                sandbox_world::site_cast_sim::resolve_grounded_citizen_surface_y(
+                    world,
+                    [at.x, at.z],
+                    at.y,
+                    0.0,
+                );
+            if walkable {
+                at.y = grounded_y;
+            } else {
+                at.y =
+                    at.y.max(sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y);
+            }
+        }
     }
     if let Some(work) = world.player_home_activity() {
         use worldgen::furnishing::activity::ActivityKind;
@@ -6780,8 +6905,19 @@ pub fn follow_explorer(
             && subway::elevation(&expedition.world).is_none()
         {
             let at = transform.translation;
-            transform.translation.y =
-                terrain_y(&expedition.world, expedition.render_origin, at.x, at.z);
+            let ty = terrain_y(&expedition.world, expedition.render_origin, at.x, at.z);
+            let (grounded_y, walkable) =
+                sandbox_world::site_cast_sim::resolve_grounded_citizen_surface_y(
+                    &expedition.world,
+                    [offset.x + at.x, offset.z + at.z],
+                    0.0,
+                    ty,
+                );
+            transform.translation.y = if walkable {
+                grounded_y
+            } else {
+                ty.max(sandbox_world::site_cast_sim::CIVIC_PLAZA_MASONRY_SLAB_Y)
+            };
         }
         if let Some(rot) = visuals.tour_rotation {
             transform.rotation = transform.rotation.slerp(rot, amount);

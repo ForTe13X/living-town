@@ -158,12 +158,13 @@ impl UrbanAtlas {
         site.infill_paths.extend(paving);
     }
     pub(super) fn fit_parks(&mut self, seed: u64, version: u32) {
-        for site in &mut self.sites {
+        use rayon::prelude::*;
+        self.sites.par_iter_mut().for_each(|site| {
             site.park =
                 super::NeighborhoodPark::fit(seed, version, site.tier, &site.parcels, |p| {
                     site.tile(p)
                 });
-        }
+        });
     }
 
     pub(super) fn plan(world: &RegionalWorld) -> Self {

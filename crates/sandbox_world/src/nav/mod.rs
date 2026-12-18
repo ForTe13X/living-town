@@ -11,8 +11,9 @@ pub mod hpa;
 pub mod lru;
 
 pub use crowd_steer::{
-    CrowdStepStats, DoorwayQueueManager, ParkedVehicle, ParkingBay, ParkingLedger, VehicleKind,
-    step_crowd_movements, vehicle_should_yield_to_pedestrians,
+    CrowdSteerScratch, CrowdStepStats, DoorwayQueueManager, ParkedVehicle, ParkingBay,
+    ParkingLedger, VehicleKind, step_crowd_movements, step_crowd_movements_with_scratch,
+    vehicle_should_yield_to_pedestrians,
 };
 pub use flow_field::{FLOW_FIELD_CACHE_CAP, FlowField, FlowFieldCache};
 pub use grid::{

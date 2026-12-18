@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <a href="#whats-new-in-v50">v50 Highlights</a> ·
+  <a href="#whats-new-in-v51">v51 Highlights</a> ·
   <a href="#showcase">Showcase</a> ·
   <a href="#telemetry">Telemetry</a> ·
   <a href="#honest-completion-metrics">Completion Audit</a> ·
@@ -19,7 +19,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/charts/kpi-strip-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/charts/kpi-strip-light.svg">
-    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town KPI overview strip: Master Critic verification, 144,000 km2 single-seed region, 1,100+ SKUs in 1 GPU draw call, under 60 ms cohort throughput (updated to 132/132 PASS in v50)" width="100%" />
+    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town KPI overview strip: Master Critic verification, 144,000 km2 single-seed region, 1,100+ SKUs in 1 GPU draw call, under 60 ms cohort throughput (updated to 136/136 PASS in v51)" width="100%" />
   </picture>
 </p>
 
@@ -31,29 +31,28 @@
 
 ---
 
-## What's New in `v50`
+## What's New in `v51`
 
-`v50` unifies production safety & tactile shop-encounter gameplay, graduates our **Blender-sculpted anatomical CC0 `v3.1`** character kit with live 24-channel ARKit FACS lip-sync and two-actor handoffs, wires **`Q-010`** rotated interiors & spline road ribbons into `< 10 s` cold `v300` towns, and ships a dedicated **`[F12]` interactive `Q-004` panel** with `8`-venue adaptive music DSP — advancing the Unified 7-Pillar Master Critic from `128/128` (`v49`) to **`132 / 132 PASS`** (**Harmonic Balance `96.20 / 100`**, live gates `S57–S60`) and lifting **Report 70 Honest Completion** from `82.5%` to **`85.3% Net`** (`95.6%` raw − `10.4%` candid open gaps):
+`v51` ships **Sculpted Anatomical CC0 `v3.2`** with `O(1)` elevated `CivicPlaza` masonry-slab grounding and a **`+29.5%` RTX 4090 `--crowd 4000` FPS boost** (`43.1 -> 55.8 FPS`), expands `[F12]` gameplay with multi-stage **Civic-Crisis** arcs, 4-stage conserved **Regional Freight**, and a scripted keyboard/mouse E2E harness, adds click-free **8-Venue Doorway Transition DSP** + spatialized **`48 kHz` FACS formant dialogue voice** + automated **Dual-GPU Visual/Audio CI**, and closes **`Q-011`** (`96` multi-room rural interiors across `24` `v300` towns in `9.29 s`), **`Q-014`** (`102,400`-resident `16`-shard `SLSAVE01` soak in `4.21 ms`), and **`Q-018`** (`RoutineProp` smoothstep scale-in & chronological report indexing) — advancing the Unified 7-Pillar Master Critic from `132/132` (`v50`) to **`136 / 136 PASS`** (**Harmonic Balance `96.20 / 100`**, live gates `S61–S64`) and lifting **Report 70 Honest Completion** from `85.3%` to **`87.5% Net`** (`97.6%` raw − `10.2%` candid open gaps):
 
-- **Unified `v48-safety` + `shop-encounter` Gameplay & Custody Hardening (Gate `S57`):** Reconciled `94` crate/tool files bringing binary save quarantine & header/checksum tamper isolation (`save_slot.rs`, `64 MiB` max save, `save_guard`), `0.00 mm` fixed shelf layouts (`shelf_layout.rs`), eye-pivot gaze correction (`character_gaze.rs`), strict non-forging single-owner hotkeys (`session_keys.rs`), conservation-exact `town_actions.rs`, and full tactile `shop_encounter` / `bag` / `pickup` / `menu` / `portrait` / `coat` interaction (`499/499` `bevy_client` lib tests, `0` schedule ambiguities).
-- **Sculpted Anatomical CC0 `v3.1` Cast, Live 24-ch ARKit FACS Lip-Sync & Two-Actor Handoffs (Gate `S59`):** Graduated our Blender-sculpted CC0 `v3.1` `72`-joint / `42`-morph anatomical base (`cc0_human_v3_sculpt_lod0/1.glb`, `45°` A-pose) and `100`-mesh modular wardrobe (`modular_wardrobe_v3_sculpt.glb`, `9.73 MiB < 10 MiB`, `54.56 MiB <= 58 MiB` char VRAM, `0/10,000` male skirt/heel invariants, `100%` CC0/procedural with zero paid external assets), wired live 24-channel ARKit FACS viseme lip-sync (`1.00 µs`) and 5-phase zero-clip two-actor prop handoffs (`0.041 m` wrist / `0.400 m` torso clearance, conservation-exact custody), and preserved `0`-skin-pixel MakeHuman `HM08` closed-boot tucking via `portrait::boot::covered_skin`.
-- **`Q-010` P6.5 Rotated Interiors, P6.6 Spline Road Ribbons & `< 10 s` Cold `v300` Atlas (Gate `S58`):** Wired non-axis-aligned interiors (`356` interiors across `24` default `v300` towns including `72` Oak & Brass Tavern front patios, `0.000 mm` socket error, `0` SAT overlaps, `can_round_corner`) and `120` Catmull-Rom spline road ribbons (`0.000 mm` fillet gap, `10/24` Ring-3 `6.14 km` draw budget), while accelerating cold uncached `v300` county generation from `21.99 s` down to **`9.11 s`** (`5.82×` vs `53.06 s`, 100% bit-exact, frozen `G6 v215 sha16 = 3717faedb8f96c1d`).
-- **Interactive `[F12]` `Q-004` Panel, `8`-Venue Live Acoustics & `5`-Stem Adaptive Music DSP (Gate `S60`):** Dedicated `[F12]` (`--gameplay-panel 0..3`, zero HUD overlap) panel exposing interactive Housing/Mortgage, 4-Tier Career, `54`-Quest 6-Domain Board, and 3–5 Turn provenanced NPC dialogue (`8060S` SLM director + `8/8` firewall, `0` stalls), alongside all `8` `VenueAcousticClass` OBVH mixer presets (`RT60 0.42..2.45 s`), `48 kHz` `5`-stem `AdaptiveMusicStemMix` (`0` clipping), and 1:1 **AMD Radeon 8060S DX12 ↔ NVIDIA RTX 4090 Vulkan** audio/visual parity (`-9.0 dBFS`, `0` clip on both).
-- **Live RTX 4090 `--quality high --crowd 4000` Profile & `100%` Full-PBR Hygiene:** Verified live `4,000`-citizen high-quality Vulkan route profiling on RTX 4090 (**`p50 = 23.227 ms` / `43.1 FPS`**, `p95 = 44.941 ms`, `p99 = 59.030 ms`, **`stream_view p95 = 0.326 ms < 0.8 ms`**, VRAM peak `6,769.0 MiB` / `+2,230.5 MiB` process delta), holding `597/597 (100.0%)` full-PBR GLBs, `0` orphan LODs, `0` files `>= 10 MiB`, and `0` Clippy warnings (`-D warnings`).
+- **Sculpted Anatomical CC0 `v3.2`, Elevated `0.247 m` Plaza Grounding & `55.8 FPS` RTX 4090 Crowd-4000 (Gate `S61`, `Q-012` DONE):** Refined `cc0_human_v3_sculpt_lod0/1.glb` (`8.569`/`0.883 MiB`, `72j/42m`, `38j/6m`) & `modular_wardrobe_v3_sculpt.glb` (`9.740 MiB < 10 MiB`, `100` meshes, `54.03 MiB <= 58 MiB` char VRAM, `100%` CC0 with zero paid external assets) eliminating side-hair grazing sheen, adding barber-tapered `56×14` `ScalpCap` + feathered `AlphaMode::Mask` temple contours, and verifying `0.0 mm` walk-stride blazer/collar/chest clearance + `0` HM08 closed-boot skin pixels. Wired `O(1)` `0.247 m` `CivicPlaza` masonry-slab & `0.255 m` octagon-apron grounding (`0` buried ankles, `0.725 m` planter rims blocked), `Crowd4000FastPath` (`0.063–0.116 ms/frame`, `0 B` churn), `CrowdVatMaterial` prepass bypass (`0` sky-blue depth-prepass artifacts), and `160`-citizen (`<= 32 m`) CC0 `v3.2` skeletal promotion — boosting live RTX 4090 `--quality high --crowd 4000` from `43.1 FPS` (`23.23 ms`) to **`55.8 FPS` (`p50 = 17.927 ms`, `-22.8%` frame time; `p95 = 29.148 ms`, `-35.1%`; `stream_view p95 = 0.360 ms < 0.80 ms`)**.
+- **Civic-Crisis Arcs, 4-Stage Conserved Regional Freight & Keyboard/Mouse E2E Harness (Gate `S62`, `Q-004` DONE):** Added `3/3` multi-stage `CivicCrisisArc`s (`WinterGridBrownout`, `RiverLeveeReinforcement`, `ClinicSupplyTriage`), conserved 4-stage `Farm -> GranaryWarehouse -> Depot -> RetailMerchant` `RegionalFreightContract`s across `v300` venues, and `36` structured quest templates (`64+` deterministic multi-day quests, `28`-day full-arc verification, `100%` `SLSAVE01` round-trip, `0` double-apply) wired into zero-overlap `[F12]` (`1/4..4/4`) & Tab `5/5`, verified by `3/3` `interactive_gameplay_e2e` real `KeyCode` + `MouseButton` tests (`[V]`, `[M]/[G]/[H]`, `[F12]/[Shift+F12]`, `[U]` `ShareBread` isolation, `[F5]/[F9]`).
+- **Continuous 8-Venue Doorway Transition DSP, `48 kHz` Spatial FACS Voice & Dual-GPU Parity CI (Gate `S63`, `Q-015` & `Q-019` DONE):** Added `#![forbid(unsafe_code)]` `InteriorTransitionDspBus` smoothly cross-fading LPF cutoff, early reflections, Sabine/Eyring RT60, occlusion, and `5`-stem `AdaptiveMusicStemMix` across all `8` `VenueAcousticClass`es (`max_step = 0.00830`, `0` clicks/NaNs/denormals), coupled deterministic `48 kHz` stereo formant voice synthesis (`synthesize_spatial_dialogue_voice_48k`) directly to `ResidentDNA` + `24`-ch ARKit FACS `jawOpen` (`r = 0.950 >= 0.85`, `-5.20 dBFS`, `0` clip), and shipped `tools/ci_dual_gpu_visual_diff.py --strict` enforcing **AMD Radeon 8060S DX12 ↔ NVIDIA RTX 4090 Vulkan** visual & stereo audio parity (`SSIM = 0.9201`, `2× SSIM = 0.9283`, `p10_luma = 42.80 / 29.67 > 8.0`, `0` corrupt tiles, `48 kHz` WAV `-9.00 / -9.00 dBFS`, `0` clip).
+- **`Q-011` `24`-Town Multi-Room Outer Rural Interiors (`9.29 s` `v300`), `Q-014` `102,400`-Resident `16`-Shard `SLSAVE01` Soak & `Q-018` Scale-In Ease (Gate `S64`, `Q-011`/`Q-014`/`Q-018` DONE):** Streamed `96` multi-room outer rural compounds (`FarmlandHomestead`, `TimberBarn`, `GrainSiloGranary`, `RuralGeneralStore` with `5×5` OBB stone retaining plinths, `0` hillside grass intrusion, `96` conserved agricultural sockets at `0.000 mm` error, `0` SAT overlaps, `14 <= 24` Ring-3 draws) across all `24` default `v300` towns in **`9.29 s`** cold build (frozen `G6 v215 sha16 = 3717faedb8f96c1d`), verified **`102,400`** active residents across `16` county `SLSAVE01` shards (**`117.68 B/resident <= 304 B`**, parallel tick + dirty-shard save **`4.21 ms` avg / `5.03 ms` max `< 30.0 ms`**, `max_shard = 808 KiB << 64 MiB`, bit-exact BLAKE3 round-trip + `7/7` tamper rejection), and smoothed `RoutineProp` switches with a `0.22 s` cubic smoothstep scale-in curve.
 
 ---
 
 ## Showcase
 
-Direct Vulkan and DX12 captures from the playable Rust/Bevy client (`0 / 512` stutter, `0` blank frames, `14/14` cross-vendor `u32` PCG shaders, `597/597` full-PBR GLBs, `48 kHz` stereo `acoustics_3d` + `5`-stem adaptive music with `0` clipping, **`132 / 132 PASS`** Master Critic). Archived `1440×900` 4-act HD featurettes live on [**Release `showcase-2026-12-14-v46`**](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-14-v46).
+Direct Vulkan and DX12 captures from the playable Rust/Bevy client (`0 / 512` stutter, `0` blank frames, `14/14` cross-vendor `u32` PCG shaders, `597/597` full-PBR GLBs, `48 kHz` stereo `acoustics_3d` + `8`-venue doorway transition DSP + `48 kHz` FACS dialogue voice with `0` clipping, **`136 / 136 PASS`** Master Critic). Archived `1440×900` 4-act HD featurettes live on [**Release `showcase-2026-12-14-v46`**](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-14-v46).
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/media/showcase-v46-patios-biomech-hud.gif" alt="v46-v50 embodied kinematics, 16 physical footwear PBR kits, sculpted CC0 v3.1 cast, 3 third-place 2K patios, Glacial Tarn dock, Guild Atelier, and F8 Steadicam follow-cam" width="100%" />
+      <img src="docs/media/showcase-v46-patios-biomech-hud.gif" alt="v46-v51 embodied kinematics, 16 physical footwear PBR kits, sculpted CC0 v3.2 cast, 3 third-place 2K patios, Glacial Tarn dock, Guild Atelier, and F8 Steadicam follow-cam" width="100%" />
       <br />
-      <strong><code>v46–v50</code> Kinematics, Sculpted CC0 <code>v3.1</code> &amp; <code>2K</code> Patios</strong><br />
-      <code>v13</code> Bollo-2018 inertial kinematics, <code>v14</code> ZeroClip <code>4×</code> CCD + OGC cloth, <code>+2.00 mm</code> sole guard, Sculpted CC0 <code>v3.1</code> + 24-ch FACS lip-sync &amp; handoffs, <code>ResidentDNA v2.1</code>, <code>16</code> bone-socketed footwear kits, all-3 third-place <code>2K</code> stone patios, and sticky <code>F8</code> follow-cam.
+      <strong><code>v46–v51</code> Kinematics, Sculpted CC0 <code>v3.2</code> &amp; <code>2K</code> Patios</strong><br />
+      <code>v13</code> Bollo-2018 inertial kinematics, <code>v14</code> ZeroClip <code>4×</code> CCD + OGC cloth, <code>+2.00 mm</code> sole guard, Sculpted CC0 <code>v3.2</code> + <code>0.247 m</code> Plaza grounding + 24-ch FACS lip-sync/voice &amp; handoffs, <code>ResidentDNA v2.1</code>, <code>16</code> bone-socketed footwear kits, all-3 third-place <code>2K</code> stone patios, and sticky <code>F8</code> follow-cam.
     </td>
     <td width="50%" valign="top">
       <img src="docs/media/showcase-v44-castle-anatomy-sanctuaries.gif" alt="v43-v44 GlacierCellar cleaver, BasaltHearth geothermal forge, Burger Frontier craft grill, Viceroy Vault brass lantern, and Peak Castle candlelit hall" width="100%" />
@@ -86,42 +85,42 @@ Direct Vulkan and DX12 captures from the playable Rust/Bevy client (`0 / 512` st
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/charts/critic-telemetry-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/charts/critic-telemetry-light.svg">
-    <img src="docs/charts/critic-telemetry-light.svg" alt="Living Town Unified 7-Pillar Master Critic scorecard baseline (expanded to 132/132 PASS in v50)" width="100%" />
+    <img src="docs/charts/critic-telemetry-light.svg" alt="Living Town Unified 7-Pillar Master Critic scorecard baseline (expanded to 136/136 PASS in v51)" width="100%" />
   </picture>
 </p>
 
-### `v50` Unified 7-Pillar Master Critic (`132 / 132 PASS` · Harmonic Balance `96.20 / 100`)
+### `v51` Unified 7-Pillar Master Critic (`136 / 136 PASS` · Harmonic Balance `96.20 / 100`)
 
-| Pillar | Gate Range | `v50` Mean | Highlights |
+| Pillar | Gate Range | `v51` Mean | Highlights |
 | :--- | :---: | :---: | :--- |
-| **Visual Craft (`V`)** | `V1–V8` (`8/8`) | **`94.70`** | `597/597 (100%)` full-PBR GLBs, `0` orphan LODs, `0` blank frames, `0.00%` stutter, `8.6 ms` frame budget |
+| **Visual Craft (`V`)** | `V1–V8` (`8/8`) | **`94.70`** | `597/597 (100%)` full-PBR GLBs, `0` orphan LODs, Dual-GPU CI `SSIM = 0.9201`, `0.00%` stutter, `8.6 ms` frame budget |
 | **Domain & Axioms (`D`)** | `D1–D10` (`10/10`) | **`95.04`** | NERC N-1, SEMI S2, ICAO 1:50, NFPA 130/SGSA, `0 / 4,380` BFO/DOLCE/UN `A01–A08` violations |
 | **Anthropology (`AEH`)** | `AEH1–AEH8` (`8/8`) | **`92.66`** | `1,200 × 365d` ATUS/ICATUS chronobiology, `65.9%` third-place sociality, `0%` apperception lock |
 | **City Planner (`CP`)** | `CP1–CP9` (`9/9`) | **`95.23`** | `420` settlements, Alonso bid-rent, `100%` frontage & 400 m park access, Zipf `P1/P2 = 1.81` |
 | **Physics Oracle (`P`)** | `P1–P5` (`5/5`) | **`97.00`** | OBVHS `0` overlaps, 6-DoF settling (`0.00 mm` clip), 8-pontoon boat + AVBD mooring, Gothic DSM (`FoS = 17.5`) |
-| **Animation & ZeroClip (`A`)** | `A1–A32` (`32/32`) | **`97.48`** | Bollo-2018 inertialization, `+2.00 mm` sole guard, `100%` ZMP balance, `4×` CCD (`0` tunnels), OGC cloth, `SlmMicroActAdapter` (`0.03 µs`) |
-| **Seamless World & Loop (`S`)** | `S1–S60` (`60/60`) | **`98.14`** | `v48-safety`+`shop-encounter` (`S57`), `Q-010` P6.5/P6.6 + `9.11 s` `v300` (`G6 = 3717faedb8f96c1d`, `S58`), CC0 `v3.1` + FACS/handoffs (`S59`), `8`-venue music DSP + `[F12]` `Q-004` (`S60`), `acoustics_3d` + `8060S` SLM |
+| **Animation & ZeroClip (`A`)** | `A1–A32` (`32/32`) | **`97.48`** | Bollo-2018 inertialization, `+2.00 mm` sole guard, `100%` ZMP balance, `4×` CCD (`0` tunnels), `RoutineProp` `0.22 s` ease, `SlmMicroActAdapter` (`0.03 µs`) |
+| **Seamless World & Loop (`S`)** | `S1–S64` (`64/64`) | **`98.21`** | Crowd-4000 `55.8 FPS` + CC0 `v3.2` + Plaza slab (`S61`), `3/3` Civic-Crisis + 4-stage Freight + E2E (`S62`), 8-venue transition DSP + `48 kHz` FACS voice (`S63`), `Q-011` `96` rural interiors + `Q-014` `102.4k` `16`-shard `SLSAVE01` (`S64`) |
 
-- **Streaming, Worldgen & High-Crowd Benchmarks (`v50`):** Cold uncached `v300` county build **`9.11 s`** (`5.82×` vs `53.06 s`, bit-exact) · RTX 4090 `--quality high --crowd 4000` live route **`p50 = 23.227 ms` (`43.1 FPS`)**, `p95 = 44.941 ms`, `p99 = 59.030 ms`, **`stream_view p95 = 0.326 ms`** (`< 0.8 ms`), VRAM peak **`6,769.0 MiB`** (`+2,230.5 MiB` delta) · Sculpted CC0 `v3.1` character VRAM **`54.56 MiB <= 58.0 MiB`** · `acoustics_3d` `32` moving sources `0.050 ms` + `8` venue presets & `5`-stem adaptive music (`-9.0 dBFS`, `0` clip on 8060S DX12 & 4090 Vulkan) · `SLSAVE01` `10,000`-agent snapshot `6.80 ms` write / `3.16 ms` load (`918 KiB`, tamper-quarantined) · `2,000 × 365d` cohort `< 60 ms` (`304 B/resident`).
+- **Streaming, Worldgen, Sharded Soak & High-Crowd Benchmarks (`v51`):** Cold uncached `v300` county build **`9.29 s`** (`< 10.0 s`, bit-exact `G6 = 3717faedb8f96c1d`, `24` towns, `356` urban rotated interiors + `96` multi-room rural compounds) · RTX 4090 `--quality high --crowd 4000` live route **`p50 = 17.927 ms` (`55.8 FPS`, `+29.5%` vs `v50`)**, **`p95 = 29.148 ms` (`-35.1%`)**, `p99 = 47.369 ms`, **`stream_view p95 = 0.360 ms`** (`< 0.80 ms`), VRAM peak **`6,669.0 MiB`** · `Q-014` **`102,400`-resident `16`-shard `SLSAVE01` soak `4.21 ms` avg / `5.03 ms` max** (`117.68 B/resident <= 304 B`, `max_shard = 808 KiB << 64 MiB`, bit-exact BLAKE3 round-trip) · Sculpted CC0 `v3.2` character VRAM **`54.03 MiB <= 58.0 MiB`** · `InteriorTransitionDspBus` `8` venues (`max_step = 0.00830`, `0` clicks) + `48 kHz` FACS voice (`jawOpen r = 0.950`, `-5.20 dBFS`, `0` clip) · Dual-GPU CI (`8060S` DX12 vs `4090` Vulkan) `SSIM = 0.9201`, WAV `-9.00 / -9.00 dBFS` (`0` clip).
 
 ---
 
 ## Honest Completion Metrics
 
-To prevent metric inflation, `v50` tracks an explicit **Report 70 Honest Completion Ledger** (`crates/sandbox_world/src/completion_metrics.rs`) that deducts verified open engineering gaps from raw implementation progress across 8 weighted tracks:
+To prevent metric inflation, `v51` tracks an explicit **Report 70 Honest Completion Ledger** (`crates/sandbox_world/src/completion_metrics.rs`) that deducts verified open engineering gaps from raw implementation progress across 8 weighted tracks:
 
-> **`v50` Headline:** **`95.6%` raw implemented** − **`10.4%` candid gap deduction** = **`85.3%` net completion** (**`+2.8 pp`** vs `v49` `82.5%`; **`14.7%` remaining to `100%`**).
+> **`v51` Headline:** **`97.6%` raw implemented** − **`10.2%` candid gap deduction** = **`87.5%` net completion** (**`+2.2 pp`** vs `v50` `85.3%`; **`12.5%` remaining to `100%`**).
 
 | ID | Track | Weight | Raw | Gap Deduction | **Net** | Status | Open Gaps Tracked Candidly |
 | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| `T1` | Worldgen, Regional Atlas & `[M]` Map | `15%` | `99.0%` | `-6.0%` | **`93.0%`** | `NEAR_COMPLETE` | Outer rural village interior procedural depth partial; full curved spline-mesh & rotated-interior client streaming breadth across all `24` default towns |
-| `T2` | Isometric (PZ) Core Gameplay & Agency | `20%` | `94.0%` | `-13.0%` | **`81.0%`** | `STRONG` | Deeper emergency/civic-crisis & regional freight gameplay arcs; full multi-week live playtest breadth across all `30` quest templates & merchant chains |
-| `T3` | Characters, Biomechanics & Zero-Clip | `15%` | `96.0%` | `-10.0%` | **`86.0%`** | `STRONG` | Live facial micro-wrinkle normal maps; multi-actor group choreography (`>2` actors); continuous OGC cloth-to-held-prop collision response |
-| `T4` | Visual Craft, Dual-GPU & Asset Catalog | `15%` | `95.0%` | `-11.0%` | **`84.0%`** | `STRONG` | Residual AMD `8060S` DX12 glTF prop texture darkening verification on live captures; dual-GPU perceptual parity sweep; architectural interior prop variety |
-| `T5` | Spatial Audio & Acoustic Soundscape | `10%` | `96.0%` | `-9.0%` | **`87.0%`** | `STRONG` | Live continuous Bevy audio-mixer DSP bus streaming across all interior transitions & spatialized procedural dialogue voice playback |
-| `T6` | Streaming, Performance & `SLSAVE01` | `10%` | `96.0%` | `-10.0%` | **`86.0%`** | `STRONG` | Cold GPU PSO warmup latency; long-haul multi-hour save-file soak testing (`100k+` shard soak; RTX 4090 `--crowd 4000` live baseline verified in `v50`) |
-| `T7` | ArchViz Dev Tooling & Automated Critics | `8%` | `98.0%` | `-6.0%` | **`92.0%`** | `NEAR_COMPLETE` | Automated dual-GPU perceptual visual-diff CI baseline & scripted interactive keyboard/mouse gameplay E2E harness |
-| `T8` | Governance, R&D Hygiene & Shipping | `7%` | `90.0%` | `-19.0%` | **`71.0%`** | `ACTIVE_DEBT` | `20` immutable legacy report prefixes (`Q-018` index); periodic R&D archive maintenance; synced `v50` public release push (`v49` published) |
+| `T1` | Worldgen, Regional Atlas & `[M]` Map | `15%` | `99.5%` | `-5.5%` | **`94.0%`** | `NEAR_COMPLETE` | Multi-season crop-growth visual stages & upper hayloft ladder/mezzanine vertical interior traversal across rural barns |
+| `T2` | Isometric (PZ) Core Gameplay & Agency | `20%` | `96.5%` | `-12.5%` | **`84.0%`** | `STRONG` | Multi-hour human playtest pacing & difficulty curve tuning; emergent multi-household co-op guild governance & municipal election depth |
+| `T3` | Characters, Biomechanics & Zero-Clip | `15%` | `97.5%` | `-10.5%` | **`87.0%`** | `STRONG` | Multi-actor group choreography (`>2` actors); live dynamic facial micro-wrinkle normal maps; continuous OGC cloth-to-held-prop collision response |
+| `T4` | Visual Craft, Dual-GPU & Asset Catalog | `15%` | `97.0%` | `-13.0%` | **`84.0%`** | `STRONG` | Legacy Tier-2 `--strict-p2` imported GLB geometry debt (`102` high-vertex / `225` aspect-outlier props); bespoke weathered rural agricultural prop meshes |
+| `T5` | Spatial Audio & Acoustic Soundscape | `10%` | `98.0%` | `-8.0%` | **`90.0%`** | `NEAR_COMPLETE` | Multi-speaker cocktail-party dynamic voice ducking & physical Doppler vehicle pass-by synthesis |
+| `T6` | Streaming, Performance & `SLSAVE01` | `10%` | `98.0%` | `-9.0%` | **`89.0%`** | `NEAR_COMPLETE` | Multi-hour continuous interactive desktop session soak & cross-driver DX12/Vulkan PSO disk-cache warm persistence |
+| `T7` | ArchViz Dev Tooling & Automated Critics | `8%` | `99.0%` | `-6.0%` | **`93.0%`** | `NEAR_COMPLETE` | Windowed OS hardware-cursor DPI scaling visual regression fuzzing across ultrawide/HiDPI aspect ratios |
+| `T8` | Governance, R&D Hygiene & Shipping | `7%` | `96.0%` | `-16.0%` | **`80.0%`** | `STRONG` | `20` immutable legacy report prefixes (disambiguated in `Q-018` `INDEX.md`); periodic R&D archive maintenance; synced `v51` public release push (`v50` `90d8b3a` published) |
 
 ---
 
@@ -139,26 +138,26 @@ To prevent metric inflation, `v50` tracks an explicit **Report 70 Honest Complet
 
 ## Comparison
 
-| Dimension | **Living Town (`v50`)** | Commercial Life Sims | City Builders | Colony Sims | LLM-Agent Demos |
+| Dimension | **Living Town (`v51`)** | Commercial Life Sims | City Builders | Colony Sims | LLM-Agent Demos |
 | --- | --- | --- | --- | --- | --- |
-| **World Scale** | **`144,000 km²`** single-seed `9.11 s` `v300` (`Z1–Z4` + `Q-010` rotated blocks & spline roads) | Compact lots / districts | Regional zoning shells | Single colony tile | Tiny scripted map |
-| **Camera & Play** | **Two-Mode `[V]`**: `ISO (PZ)` cutaway default + ArchViz Dev/Showcase + `[F12]` `Q-004` panel | Fixed top-down / lot cam | God-view only | Top-down grid | Debug viewer |
-| **Interiors & Audio** | **Cutaways + `1`-draw `1,100+`-SKU** (`0 mm` shelves) + `8`-venue 3D OBVHS acoustics & `5`-stem music | Rich small-lot interiors | Exterior shells only | Player-built tiles | Static props |
-| **Characters & Transit** | **Sculpted CC0 `v3.1`** (`72j/42m`, FACS lip-sync, handoffs) + **live cutaway** bus/metro/rail/ferry/airliner | Closed commercial | Statistical commuters | Rare abstraction | Teleport / walk |
-| **Economy & Axioms** | **Conserved `67M`-SKU chain** + `BFO/UN`, `v9c`, tactile `shop_encounter`, housing/career & hardened `SLSAVE01` | Infinite household buy | Aggregate freight flows | Local stockpiles | Unconstrained text |
-| **Autonomy & Runtime** | **`4,000`-crowd RTX 4090 `43.1 FPS`**, `ResidentDNA v2.1` (`64 B`), async `8060S` SLM `8/8` firewall, `$0` API | Closed commercial | Closed commercial | Closed commercial | Slow cloud LLM |
+| **World Scale** | **`144,000 km²`** single-seed `9.29 s` `v300` (`Z1–Z4` + `Q-010` urban + `Q-011` `96` multi-room rural compounds) | Compact lots / districts | Regional zoning shells | Single colony tile | Tiny scripted map |
+| **Camera & Play** | **Two-Mode `[V]`**: `ISO (PZ)` cutaway default + ArchViz Dev/Showcase + `[F12]` Crisis/Freight/Quests/Dialogue | Fixed top-down / lot cam | God-view only | Top-down grid | Debug viewer |
+| **Interiors & Audio** | **Cutaways + `1`-draw `1,100+`-SKU** (`0 mm` shelves) + `8`-venue click-free doorway DSP & `48 kHz` FACS voice | Rich small-lot interiors | Exterior shells only | Player-built tiles | Static props |
+| **Characters & Transit** | **Sculpted CC0 `v3.2`** (`72j/42m`, `0.247 m` Plaza grounding, FACS, handoffs) + **live cutaway** transit | Closed commercial | Statistical commuters | Rare abstraction | Teleport / walk |
+| **Economy & Axioms** | **Conserved `67M`-SKU + 4-stage Regional Freight**, `3/3` Civic Crises, `BFO/UN`, `16`-shard `102.4k` `SLSAVE01` | Infinite household buy | Aggregate freight flows | Local stockpiles | Unconstrained text |
+| **Autonomy & Runtime** | **`4,000`-crowd RTX 4090 `55.8 FPS`**, `102,400`-res `4.21 ms` soak, async `8060S` SLM `8/8` firewall, `$0` API | Closed commercial | Closed commercial | Closed commercial | Slow cloud LLM |
 
 ---
 
 ## Quick Start
 
-Requires [Rust `1.97.1`](https://rustup.rs/) (`rust-toolchain.toml`), Windows SDK / VS Build Tools, and a Vulkan or DirectX 12 GPU (verified on **NVIDIA RTX 4090 Vulkan** and **AMD Radeon 8060S DX12**).
+Requires [Rust `1.97.1`](https://rustup.rs/) (`rust-toolchain.toml`), Windows SDK / VS Build Tools, and a Vulkan or DirectX 12 GPU (verified via automated `ci_dual_gpu_visual_diff.py --strict` across **NVIDIA RTX 4090 Vulkan** and **AMD Radeon 8060S DX12**).
 
 ```powershell
-# Launch v50 in default ISO (PZ) tactical gameplay mode (press [V] anytime for ArchViz Dev/Showcase)
+# Launch v51 in default ISO (PZ) tactical gameplay mode (press [V] anytime for ArchViz Dev/Showcase)
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey
 
-# Launch with the interactive [F12] Q-004 Housing/Career/Quests/Dialogue panel open (tabs 0..3)
+# Launch with the interactive [F12] Housing/Career/Crisis-Freight/Quests/Dialogue console open (tabs 0..3)
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --gameplay-panel 0
 
 # Launch directly in ArchViz Dev/Showcase mode on CivicPlaza, Glacial Tarn, or 14 Rue de Seine
@@ -168,13 +167,13 @@ cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 
 # Force DirectX 12 backend (auto-preferred on AMD Radeon 8060S with OnceLock DXC cache)
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --dx12
 
-# Verify formatting, zero-warning Clippy, and 132-gate workspace tests
+# Verify formatting, zero-warning Clippy, scripted E2E harness, and 136-gate workspace tests
 ./tools/dev.ps1 -Action Verify
 ```
 
 **Controls:**
 - **Camera & Modes:** `[V]` toggle **`ISO (PZ)`** default ↔ **`ARCHVIZ (DEV/SHOWCASE)`** · `WASD` / `RMB` move · `[Q]` rotate/orbit · `[F4]` `2.39:1` CinemaScope · `[F8]` Steadicam follow-cam
-- **Gameplay Loop (`EPIC-Z6-GAMEPLAY`):** `E`/`I` inspect · `LMB` ray-pick citizen · `[F7]` 5-Tab Resident/Gameplay/Acoustics HUD (`N`/`P` cycle) · `[F12]` interactive `Q-004` Housing/Career/Quests/Dialogue panel (`Shift+F12` cycle, `Ctrl+F12` screenshot) · `[U]` share bread · `[F9]` cook & share meal / load · `[F10]` maritime supply-shock relief · `[F11]` buy/sell market trade · `[F5]` save (`SLSAVE01`)
+- **Gameplay Loop (`EPIC-Z6-GAMEPLAY`):** `E`/`I` inspect · `LMB` ray-pick citizen · `[F7]` 5-Tab Resident/Gameplay/Acoustics HUD (`N`/`P` cycle) · `[F12]` interactive Housing/Career/Crisis-Freight/Quests/Dialogue console (`Shift+F12` cycle, `Ctrl+F12` screenshot) · `[U]` share bread · `[F9]` cook & share meal / load · `[F10]` maritime supply-shock relief · `[F11]` buy/sell market trade · `[F5]` save (`SLSAVE01`)
 - **Worldview Atlas & Overlays:** `[M]` Worldview Atlas (`[G]` coverage, `[H]` live ATUS activity heatmap, wheel zoom, `Enter`/`Shift+Click` fast-travel) · `[F6]` Alpine HUD
 
 ---
@@ -206,7 +205,7 @@ cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 
 <br />
 
 - **Crates:** `crates/worldgen` · `crates/sandbox_world` · `crates/bevy_client` · `crates/art_baker` · `assets/kits` · `assets/shaders`
-- **Multi-GPU & Audits:** `./tools/dev.ps1 -Action Sandbox -Seed 7021 -Kit survey -Visit apartment -Release -Adapter 'NVIDIA GeForce RTX 4090'` · `python tools/audit_extension_packs.py` · `python tools/audit_fixture_sockets.py`
+- **Multi-GPU & Audits:** `./tools/dev.ps1 -Action Sandbox -Seed 7021 -Kit survey -Visit apartment -Release -Adapter 'NVIDIA GeForce RTX 4090'` · `python tools/ci_dual_gpu_visual_diff.py --help` · `python tools/audit_extension_packs.py` · `python tools/audit_fixture_sockets.py`
 - **Docs:** [Execution plan](docs/EXEC_PLAN.md) · [Changelog](docs/CHANGELOG.md) · [Building generation](docs/building-generation.md) · [Building plan](docs/building-implementation-plan.md) · [Terrain & climate](docs/terrain-climate-plan.md) · [Inhabited worlds](docs/evidence/inhabited-worlds.md) · [Working neighborhoods](docs/evidence/working-neighborhoods.md)
 
 </details>

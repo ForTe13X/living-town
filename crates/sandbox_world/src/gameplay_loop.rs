@@ -648,9 +648,9 @@ pub struct QuestTemplate {
     pub hazard_affinity: Option<HazardKind>,
 }
 
-/// 30 distinct structured NPC quest templates across all 6 civic domains (5 per domain,
-/// each domain carrying a 3-stage prerequisite chain plus hazard-sensitive contracts).
-pub const QUEST_TEMPLATE_CATALOG: [QuestTemplate; 30] = [
+/// 36 distinct structured NPC quest templates across all 6 civic domains (6 per domain,
+/// each domain carrying a 3-stage prerequisite chain plus civic-crisis & regional-freight contracts).
+pub const QUEST_TEMPLATE_CATALOG: [QuestTemplate; 36] = [
     // --- Domain 1: Culinary & Gastronomy (5) ---
     QuestTemplate {
         template_id: "cul_01_morning_hearth_bread",
@@ -1267,6 +1267,131 @@ pub const QUEST_TEMPLATE_CATALOG: [QuestTemplate; 30] = [
         fatigue_cost: 17,
         hazard_affinity: None,
     },
+    // --- v51 Civic-Crisis & Regional-Freight Deep Arc Extensions (6, 1 per domain) ---
+    QuestTemplate {
+        template_id: "cul_06_brownout_emergency_canteen",
+        domain: QuestDomain::CulinaryGastronomy,
+        title: "Winter Grid Brownout Emergency Canteen",
+        brief: "Keep hearth cauldrons simmering during substation brownout mobilization.",
+        patron_role: "Emergency Relief Steward",
+        min_career_tier: CareerTier::Apprentice,
+        prerequisite_template: None,
+        chain_id: Some("crisis_brownout"),
+        chain_stage: 1,
+        objective: QuestObjectiveKind::CookAndShareMeals {
+            ingredient: ItemKind::Beans,
+            meals_required: 2,
+            min_citizens_fed: 6,
+        },
+        base_reward_cents: 2_350,
+        base_reputation: 15,
+        duration_days: 3,
+        fatigue_cost: 11,
+        hazard_affinity: Some(HazardKind::WinterColdSnap),
+    },
+    QuestTemplate {
+        template_id: "sup_06_granary_to_grocer_freight",
+        domain: QuestDomain::SupplyShockLogistics,
+        title: "Granary-to-Depot Wholesale Restock Charter",
+        brief: "Escort conserved grain-and-pantry cargo through the regional depot into town.",
+        patron_role: "County Freight Master",
+        min_career_tier: CareerTier::Journeyman,
+        prerequisite_template: None,
+        chain_id: Some("regional_freight"),
+        chain_stage: 1,
+        objective: QuestObjectiveKind::DeliverItem {
+            item: ItemKind::Beans,
+            qty: 4,
+        },
+        base_reward_cents: 2_950,
+        base_reputation: 17,
+        duration_days: 4,
+        fatigue_cost: 13,
+        hazard_affinity: Some(HazardKind::SupplyShortage),
+    },
+    QuestTemplate {
+        template_id: "med_06_clinic_surge_triage_pack",
+        domain: QuestDomain::MedicalCareEscort,
+        title: "Clinic Surge Triage Sterile Pack Relay",
+        brief: "Deliver emergency antiseptic and bandage reserves for multi-day ward triage.",
+        patron_role: "Emergency Triage Matron",
+        min_career_tier: CareerTier::Journeyman,
+        prerequisite_template: None,
+        chain_id: Some("crisis_triage"),
+        chain_stage: 1,
+        objective: QuestObjectiveKind::MedicalCareAid {
+            patients_required: 4,
+            requires_bandage: true,
+        },
+        base_reward_cents: 3_150,
+        base_reputation: 19,
+        duration_days: 3,
+        fatigue_cost: 13,
+        hazard_affinity: None,
+    },
+    QuestTemplate {
+        template_id: "crf_06_river_levee_cribbing_brace",
+        domain: QuestDomain::CraftRepair,
+        title: "River Levee Timber Cribbing & Floodgate Brace",
+        brief: "Mill reinforced boards to shore up the river levee crest before crest stage.",
+        patron_role: "Levee Civil Engineer",
+        min_career_tier: CareerTier::Journeyman,
+        prerequisite_template: None,
+        chain_id: Some("crisis_levee"),
+        chain_stage: 1,
+        objective: QuestObjectiveKind::CraftAndDeliver {
+            input_item: ItemKind::RoughBoard,
+            output_item: ItemKind::Board,
+            qty: 3,
+        },
+        base_reward_cents: 3_200,
+        base_reputation: 18,
+        duration_days: 4,
+        fatigue_cost: 14,
+        hazard_affinity: None,
+    },
+    QuestTemplate {
+        template_id: "sal_06_civic_relief_benefit_hall",
+        domain: QuestDomain::CulturalSalonPerformance,
+        title: "Civic Mutual-Aid Benefit Concert & Tea Hall",
+        brief: "Host an evening relief gathering to rally neighborhood morale and volunteers.",
+        patron_role: "Civic Bandleader",
+        min_career_tier: CareerTier::Apprentice,
+        prerequisite_template: None,
+        chain_id: Some("crisis_relief_hall"),
+        chain_stage: 1,
+        objective: QuestObjectiveKind::HostCulturalSalon {
+            refreshment: ItemKind::Tea,
+            qty: 3,
+            min_attendees: 6,
+        },
+        base_reward_cents: 2_250,
+        base_reputation: 15,
+        duration_days: 4,
+        fatigue_cost: 9,
+        hazard_affinity: None,
+    },
+    QuestTemplate {
+        template_id: "rur_06_outer_homestead_grain_charter",
+        domain: QuestDomain::RuralVillageTrade,
+        title: "Outer Homestead Silo & General-Store Exchange",
+        brief: "Trade workshop tools to outer village granaries for conserved orchard stock.",
+        patron_role: "Homestead Granary Keeper",
+        min_career_tier: CareerTier::Journeyman,
+        prerequisite_template: None,
+        chain_id: Some("outer_rural_freight"),
+        chain_stage: 1,
+        objective: QuestObjectiveKind::RuralCaravanTrade {
+            export_item: ItemKind::Soap,
+            import_item: ItemKind::Apple,
+            qty: 4,
+        },
+        base_reward_cents: 3_100,
+        base_reputation: 18,
+        duration_days: 5,
+        fatigue_cost: 13,
+        hazard_affinity: None,
+    },
 ];
 
 const DISTRICT_VENUES: [(&str, i32, i32); 8] = [
@@ -1636,6 +1761,259 @@ pub struct GameplayLoopState {
     pub current_week: u32,
     #[serde(default)]
     pub npc_dialogue_memories: BTreeMap<u64, NpcRelationshipMemory>,
+    #[serde(default)]
+    pub civic_crises: Vec<CivicCrisisArc>,
+    #[serde(default)]
+    pub next_crisis_id: u32,
+    #[serde(default)]
+    pub crises_resolved: u32,
+    #[serde(default)]
+    pub freight_contracts: Vec<RegionalFreightContract>,
+    #[serde(default)]
+    pub next_freight_contract_id: u32,
+    #[serde(default)]
+    pub freight_contracts_delivered: u32,
+}
+
+/// Multi-stage community emergency response categories (`v51` Option 2).
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum CivicCrisisKind {
+    #[default]
+    WinterGridBrownout,
+    RiverLeveeReinforcement,
+    ClinicSupplyTriage,
+}
+
+impl CivicCrisisKind {
+    pub const ALL: [Self; 3] = [
+        Self::WinterGridBrownout,
+        Self::RiverLeveeReinforcement,
+        Self::ClinicSupplyTriage,
+    ];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::WinterGridBrownout => "Winter Grid Brownout",
+            Self::RiverLeveeReinforcement => "River Levee Reinforcement",
+            Self::ClinicSupplyTriage => "Clinic Supply Triage",
+        }
+    }
+
+    pub const fn primary_supply_item(self) -> ItemKind {
+        match self {
+            Self::WinterGridBrownout => ItemKind::Timber,
+            Self::RiverLeveeReinforcement => ItemKind::RoughBoard,
+            Self::ClinicSupplyTriage => ItemKind::Bandage,
+        }
+    }
+
+    pub const fn secondary_supply_item(self) -> ItemKind {
+        match self {
+            Self::WinterGridBrownout => ItemKind::Igniter,
+            Self::RiverLeveeReinforcement => ItemKind::Nails,
+            Self::ClinicSupplyTriage => ItemKind::Antiseptic,
+        }
+    }
+
+    pub const fn stage_units_required(self) -> u16 {
+        match self {
+            Self::WinterGridBrownout => 2,
+            Self::RiverLeveeReinforcement => 3,
+            Self::ClinicSupplyTriage => 2,
+        }
+    }
+
+    pub const fn stage_grant_cents(self) -> i64 {
+        match self {
+            Self::WinterGridBrownout => 1_850,
+            Self::RiverLeveeReinforcement => 2_200,
+            Self::ClinicSupplyTriage => 2_050,
+        }
+    }
+
+    pub const fn resolution_bonus_cents(self) -> i64 {
+        match self {
+            Self::WinterGridBrownout => 3_600,
+            Self::RiverLeveeReinforcement => 4_200,
+            Self::ClinicSupplyTriage => 3_900,
+        }
+    }
+
+    pub const fn hazard_coupling(self) -> HazardKind {
+        match self {
+            Self::WinterGridBrownout => HazardKind::WinterColdSnap,
+            Self::RiverLeveeReinforcement | Self::ClinicSupplyTriage => HazardKind::SupplyShortage,
+        }
+    }
+}
+
+/// Lifecycle stage of a multi-day [`CivicCrisisArc`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CivicCrisisStage {
+    #[default]
+    AlertMobilization,
+    FieldMitigation,
+    StabilizationAudit,
+    Resolved,
+    FailedEscalated,
+}
+
+impl CivicCrisisStage {
+    pub const fn next_active(self) -> Self {
+        match self {
+            Self::AlertMobilization => Self::FieldMitigation,
+            Self::FieldMitigation => Self::StabilizationAudit,
+            Self::StabilizationAudit | Self::Resolved => Self::Resolved,
+            Self::FailedEscalated => Self::FailedEscalated,
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Resolved | Self::FailedEscalated)
+    }
+}
+
+/// Persisted multi-day community mobilization & emergency response state (`SLSAVE01` `#[serde(default)]`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CivicCrisisArc {
+    #[serde(default)]
+    pub crisis_id: u32,
+    #[serde(default)]
+    pub kind: CivicCrisisKind,
+    #[serde(default)]
+    pub stage: CivicCrisisStage,
+    #[serde(default = "default_zero_point")]
+    pub anchor_site: Point,
+    #[serde(default)]
+    pub started_tick: u64,
+    #[serde(default)]
+    pub deadline_tick: u64,
+    #[serde(default)]
+    pub stage_units_contributed: u16,
+    #[serde(default)]
+    pub stage_units_target: u16,
+    #[serde(default)]
+    pub total_units_contributed: u32,
+    #[serde(default)]
+    pub volunteer_hours_logged: u16,
+    #[serde(default)]
+    pub community_morale_stake: i16,
+    #[serde(default)]
+    pub reputation_stake: i16,
+    #[serde(default)]
+    pub disbursed_cents: i64,
+    #[serde(default)]
+    pub citizens_protected: u32,
+    /// Zero-double-apply guard on final crisis resolution bonus.
+    #[serde(default)]
+    pub resolution_settled: bool,
+}
+
+const fn default_zero_point() -> Point {
+    Point::new(0, 0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CivicCrisisStepOutcome {
+    pub crisis_id: u32,
+    pub kind: CivicCrisisKind,
+    pub stage_before: CivicCrisisStage,
+    pub stage_after: CivicCrisisStage,
+    pub grant_paid_cents: i64,
+    pub reputation_delta: i16,
+    pub citizens_protected_delta: u32,
+}
+
+/// Multi-town supply-chain custody stage (`Farm -> Granary/Warehouse -> Depot -> RetailMerchant`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FreightCustodyStage {
+    #[default]
+    AtOriginFarm,
+    AtGranaryWarehouse,
+    AtRegionalDepot,
+    DeliveredToRetailMerchant,
+}
+
+impl FreightCustodyStage {
+    pub const fn is_delivered(self) -> bool {
+        matches!(self, Self::DeliveredToRetailMerchant)
+    }
+}
+
+/// Conserved multi-town regional freight contract tracking exact unit custody across `v300` venues.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegionalFreightContract {
+    #[serde(default)]
+    pub contract_id: u32,
+    #[serde(default = "default_freight_item")]
+    pub commodity: ItemKind,
+    #[serde(default)]
+    pub total_units: u16,
+    #[serde(default = "default_zero_point")]
+    pub farm_site: Point,
+    #[serde(default = "default_zero_point")]
+    pub granary_site: Point,
+    #[serde(default = "default_zero_point")]
+    pub depot_site: Point,
+    #[serde(default = "default_zero_point")]
+    pub merchant_site: Point,
+    #[serde(default)]
+    pub stage: FreightCustodyStage,
+    #[serde(default)]
+    pub units_at_farm: u16,
+    #[serde(default)]
+    pub units_at_granary: u16,
+    #[serde(default)]
+    pub units_at_depot: u16,
+    #[serde(default)]
+    pub units_at_merchant: u16,
+    #[serde(default)]
+    pub tariff_per_leg_cents: i64,
+    #[serde(default)]
+    pub completion_bonus_cents: i64,
+    #[serde(default)]
+    pub paid_cents: i64,
+    #[serde(default)]
+    pub issued_tick: u64,
+    #[serde(default)]
+    pub completed_tick: Option<u64>,
+    /// Zero-double-apply guard on final freight delivery settlement.
+    #[serde(default)]
+    pub final_bonus_claimed: bool,
+}
+
+const fn default_freight_item() -> ItemKind {
+    ItemKind::Beans
+}
+
+impl RegionalFreightContract {
+    /// Hard unit-conservation invariant across all 4 custody nodes (`Farm + Granary + Depot + Retail == total_units`).
+    #[inline]
+    pub const fn conservation_holds(&self) -> bool {
+        (self.units_at_farm as u32)
+            + (self.units_at_granary as u32)
+            + (self.units_at_depot as u32)
+            + (self.units_at_merchant as u32)
+            == (self.total_units as u32)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreightLegOutcome {
+    pub contract_id: u32,
+    pub commodity: ItemKind,
+    pub units_moved: u16,
+    pub stage_before: FreightCustodyStage,
+    pub stage_after: FreightCustodyStage,
+    pub from_site: Point,
+    pub to_site: Point,
+    pub tariff_paid_cents: i64,
+    pub reputation_gained: i16,
 }
 
 impl GameplayLoopState {
@@ -1657,6 +2035,12 @@ impl GameplayLoopState {
             && self.days_elapsed == 0
             && self.current_week == 0
             && self.npc_dialogue_memories.is_empty()
+            && self.civic_crises.is_empty()
+            && self.next_crisis_id == 0
+            && self.crises_resolved == 0
+            && self.freight_contracts.is_empty()
+            && self.next_freight_contract_id == 0
+            && self.freight_contracts_delivered == 0
     }
 
     pub fn push_ledger(&mut self, entry: DailyLedgerEntry) {
@@ -3724,6 +4108,7 @@ impl Sandbox {
                 q.status = QuestStatus::Expired;
             }
         }
+        self.step_active_civic_crises_daily();
 
         self.gameplay_loop.days_elapsed = self.gameplay_loop.days_elapsed.saturating_add(1);
         let weekly_settlement = if self
@@ -3807,6 +4192,626 @@ impl Sandbox {
         self.gameplay_loop
             .npc_dialogue_memories
             .insert(outcome.npc_stable_id, outcome.updated_memory.clone());
+    }
+
+    // ========================================================================
+    // v51 Option 2: Civic-Crisis Emergency Arcs & Conserved Regional Freight
+    // ========================================================================
+
+    /// Launch a multi-stage Civic-Crisis emergency mobilization arc (`WinterGridBrownout`,
+    /// `RiverLeveeReinforcement`, or `ClinicSupplyTriage`) coupled to weather/hazard pressure.
+    pub fn start_civic_crisis_arc(
+        &mut self,
+        kind: CivicCrisisKind,
+        anchor: Point,
+    ) -> CivicCrisisArc {
+        self.ensure_player_agent();
+        let _ = self.ensure_playable_town_loop_seeded();
+        let now = self.inhabitant_tick();
+        self.gameplay_loop.next_crisis_id = self.gameplay_loop.next_crisis_id.saturating_add(1);
+        let cid = self.gameplay_loop.next_crisis_id;
+        let duration_days: u64 = match kind {
+            CivicCrisisKind::WinterGridBrownout => 5,
+            CivicCrisisKind::RiverLeveeReinforcement => 6,
+            CivicCrisisKind::ClinicSupplyTriage => 4,
+        };
+        let _ = self.trigger_weather_hazard(
+            kind.hazard_coupling(),
+            HazardSeverity::Advisory,
+            (duration_days as u16) * 24,
+        );
+        let arc = CivicCrisisArc {
+            crisis_id: cid,
+            kind,
+            stage: CivicCrisisStage::AlertMobilization,
+            anchor_site: anchor,
+            started_tick: now,
+            deadline_tick: now.saturating_add(duration_days * TICKS_PER_GAMEPLAY_DAY),
+            stage_units_contributed: 0,
+            stage_units_target: kind.stage_units_required(),
+            total_units_contributed: 0,
+            volunteer_hours_logged: 0,
+            community_morale_stake: 14,
+            reputation_stake: 22,
+            disbursed_cents: 0,
+            citizens_protected: 0,
+            resolution_settled: false,
+        };
+        self.gameplay_loop.civic_crises.push(arc.clone());
+        self.gameplay_loop.push_ledger(DailyLedgerEntry {
+            day: u32::from(self.world_clock().day_of_year),
+            tick: now,
+            action: format!("Civic crisis declared: {} (#{cid})", kind.label()),
+            cents_delta: 0,
+            reputation_delta: 0,
+            hunger_delta: 0,
+            morale_delta: -4,
+            shock_active: self.gameplay_loop.supply_shock_active,
+        });
+        arc
+    }
+
+    /// Contribute conserved physical supplies and/or volunteer mobilization hours toward an active
+    /// [`CivicCrisisArc`], advancing stages (`AlertMobilization -> FieldMitigation -> StabilizationAudit -> Resolved`)
+    /// with strict zero-double-apply `AccountLedger` & `SpoilageLedger` conservation.
+    pub fn contribute_to_civic_crisis_arc(
+        &mut self,
+        crisis_id: u32,
+        material: Option<(ItemKind, u16)>,
+        volunteer_hours: u8,
+    ) -> Result<CivicCrisisStepOutcome, QuestError> {
+        self.ensure_player_agent();
+        let now = self.inhabitant_tick();
+        let player_site = self.player();
+        let idx = self
+            .gameplay_loop
+            .civic_crises
+            .iter()
+            .position(|c| c.crisis_id == crisis_id)
+            .ok_or(QuestError::NotFound)?;
+
+        let snap = self.gameplay_loop.civic_crises[idx].clone();
+        if snap.stage == CivicCrisisStage::Resolved || snap.resolution_settled {
+            return Err(QuestError::AlreadyCompleted);
+        }
+        if snap.stage == CivicCrisisStage::FailedEscalated || now > snap.deadline_tick {
+            self.gameplay_loop.civic_crises[idx].stage = CivicCrisisStage::FailedEscalated;
+            return Err(QuestError::Expired);
+        }
+
+        let mut contributed_units = 0u16;
+        if let Some((item, qty)) = material {
+            if qty == 0
+                || (item != snap.kind.primary_supply_item()
+                    && item != snap.kind.secondary_supply_item())
+            {
+                return Err(QuestError::MissingRequiredItems);
+            }
+            if self.economy.spoilage.site_qty(player_site, item) < qty {
+                return Err(QuestError::MissingRequiredItems);
+            }
+            let consumed = self
+                .economy
+                .spoilage
+                .consume_from_site(player_site, item, qty);
+            if consumed != qty {
+                return Err(QuestError::MissingRequiredItems);
+            }
+            contributed_units = qty;
+        } else if volunteer_hours < 4 {
+            return Err(QuestError::MissingRequiredItems);
+        }
+
+        let equiv_units = contributed_units.saturating_add(u16::from(volunteer_hours / 4));
+        let stage_before = snap.stage;
+        let mut stage_after = snap.stage;
+        let mut new_stage_units = snap.stage_units_contributed.saturating_add(equiv_units);
+        let mut grant_paid = 0i64;
+        let mut rep_delta = 3i16;
+        let mut protected_delta = 0u32;
+
+        while new_stage_units >= snap.stage_units_target && !stage_after.is_terminal() {
+            new_stage_units -= snap.stage_units_target;
+            stage_after = stage_after.next_active();
+            let stage_grant = snap.kind.stage_grant_cents();
+            if self
+                .economy
+                .accounts
+                .transfer(AccountId::Municipality, AccountId::Player, stage_grant)
+                .is_ok()
+            {
+                grant_paid += stage_grant;
+            }
+            rep_delta = rep_delta.saturating_add(7);
+            protected_delta = protected_delta.saturating_add(6);
+        }
+
+        let mut resolved_now = false;
+        if stage_after == CivicCrisisStage::Resolved
+            && !self.gameplay_loop.civic_crises[idx].resolution_settled
+        {
+            self.gameplay_loop.civic_crises[idx].resolution_settled = true;
+            resolved_now = true;
+            let bonus = snap.kind.resolution_bonus_cents();
+            if self
+                .economy
+                .accounts
+                .transfer(AccountId::Municipality, AccountId::Player, bonus)
+                .is_ok()
+            {
+                grant_paid += bonus;
+            }
+            rep_delta = rep_delta.saturating_add(snap.reputation_stake);
+            protected_delta = protected_delta.saturating_add(12);
+            self.gameplay_loop.crises_resolved =
+                self.gameplay_loop.crises_resolved.saturating_add(1);
+            self.gameplay_loop.completed_commissions =
+                self.gameplay_loop.completed_commissions.saturating_add(1);
+            // Crisis stabilization relieves active weather/shortage pressure cleanly.
+            if self.gameplay_loop.hazard.active_hazard == snap.kind.hazard_coupling() {
+                let _ = self.trigger_weather_hazard(HazardKind::Clear, HazardSeverity::Watch, 1);
+            }
+            if snap.kind == CivicCrisisKind::WinterGridBrownout {
+                self.gameplay_loop.supply_shock_active = false;
+            }
+        }
+
+        {
+            let arc = &mut self.gameplay_loop.civic_crises[idx];
+            arc.stage = stage_after;
+            arc.stage_units_contributed = if stage_after.is_terminal() {
+                arc.stage_units_target
+            } else {
+                new_stage_units
+            };
+            arc.total_units_contributed = arc
+                .total_units_contributed
+                .saturating_add(u32::from(contributed_units));
+            arc.volunteer_hours_logged = arc
+                .volunteer_hours_logged
+                .saturating_add(u16::from(volunteer_hours));
+            arc.disbursed_cents = arc.disbursed_cents.saturating_add(grant_paid);
+            arc.citizens_protected = arc.citizens_protected.saturating_add(protected_delta);
+        }
+
+        // Lift morale & health/warmth of protected citizens + apply realistic player volunteer fatigue.
+        let mut helped = 0u32;
+        for slot in 1..self.agents.len() {
+            if helped >= protected_delta.max(4) {
+                break;
+            }
+            if (self.agents.kinematics()[slot].flags & FLAG_ALIVE) != 0 {
+                let aid_id = AgentId(slot as u32);
+                let mut n = self.agents.needs_of(aid_id);
+                n.morale = n.morale.saturating_add(10).min(100);
+                n.stress = n.stress.saturating_sub(10);
+                if snap.kind == CivicCrisisKind::WinterGridBrownout && n.warmth < 52 {
+                    n.warmth = n.warmth.saturating_add(14).min(56);
+                }
+                if snap.kind == CivicCrisisKind::ClinicSupplyTriage {
+                    n.health = n.health.saturating_add(12).min(100);
+                }
+                self.agents.set_needs(aid_id, n);
+                helped += 1;
+            }
+        }
+
+        let mut pn = self.agents.needs_of(AgentId(0));
+        pn.fatigue = pn
+            .fatigue
+            .saturating_add((volunteer_hours.saturating_mul(2)).max(3))
+            .min(100);
+        pn.morale = pn
+            .morale
+            .saturating_add(if resolved_now { 14 } else { 6 })
+            .min(100);
+        self.agents.set_needs(AgentId(0), pn);
+
+        self.social.player_reputation.global_score = self
+            .social
+            .player_reputation
+            .global_score
+            .saturating_add(rep_delta)
+            .clamp(-1000, 1000);
+        let _ = self.evaluate_career_promotion();
+
+        self.gameplay_loop.push_ledger(DailyLedgerEntry {
+            day: u32::from(self.world_clock().day_of_year),
+            tick: now,
+            action: format!(
+                "Crisis {} {:?}->{:?} (+${:.2}, +{} rep)",
+                snap.kind.label(),
+                stage_before,
+                stage_after,
+                grant_paid as f64 / 100.0,
+                rep_delta
+            ),
+            cents_delta: grant_paid,
+            reputation_delta: rep_delta,
+            hunger_delta: 0,
+            morale_delta: if resolved_now { 14 } else { 6 },
+            shock_active: self.gameplay_loop.supply_shock_active,
+        });
+
+        Ok(CivicCrisisStepOutcome {
+            crisis_id,
+            kind: snap.kind,
+            stage_before,
+            stage_after,
+            grant_paid_cents: grant_paid,
+            reputation_delta: rep_delta,
+            citizens_protected_delta: protected_delta,
+        })
+    }
+
+    /// Daily check for expiring unresolved civic crises: applies reputation & morale stakes once
+    /// if a crisis passes `deadline_tick` unmitigated (`0` double-penalty).
+    pub fn step_active_civic_crises_daily(&mut self) {
+        let now = self.inhabitant_tick();
+        let mut escalated = Vec::new();
+        for arc in &mut self.gameplay_loop.civic_crises {
+            if !arc.stage.is_terminal() && now > arc.deadline_tick && !arc.resolution_settled {
+                arc.stage = CivicCrisisStage::FailedEscalated;
+                arc.resolution_settled = true;
+                escalated.push((
+                    arc.crisis_id,
+                    arc.kind,
+                    arc.reputation_stake,
+                    arc.community_morale_stake,
+                ));
+            }
+        }
+        for (cid, kind, rep_loss, morale_loss) in escalated {
+            self.social.player_reputation.global_score = self
+                .social
+                .player_reputation
+                .global_score
+                .saturating_sub(rep_loss / 2)
+                .clamp(-1000, 1000);
+            let mut pn = self.agents.needs_of(AgentId(0));
+            pn.morale = pn.morale.saturating_sub(morale_loss.unsigned_abs() as u8);
+            self.agents.set_needs(AgentId(0), pn);
+            self.gameplay_loop.push_ledger(DailyLedgerEntry {
+                day: u32::from(self.world_clock().day_of_year),
+                tick: now,
+                action: format!(
+                    "Civic crisis escalated unmitigated: {} (#{cid})",
+                    kind.label()
+                ),
+                cents_delta: 0,
+                reputation_delta: -(rep_loss / 2),
+                hunger_delta: 0,
+                morale_delta: -morale_loss,
+                shock_active: self.gameplay_loop.supply_shock_active,
+            });
+        }
+    }
+
+    /// Discover or seed a 4-node multi-town regional freight corridor
+    /// (`[farm_site, granary_site, depot_site, merchant_site]`) across `v300` regional settlements/venues
+    /// (or deterministic distinct nodes in expedition worlds) with funded business accounts and
+    /// conserved farm harvest stock.
+    pub fn seed_v300_regional_freight_corridor(&mut self) -> [Point; 4] {
+        let shop = self.ensure_playable_town_loop_seeded();
+        let p = self.player();
+        let (farm_site, granary_site, depot_site) = match self.worldgen() {
+            crate::WorldSource::Region(region) => {
+                let settlements = region.atlas().settlements();
+                let s_farm = settlements
+                    .iter()
+                    .rev()
+                    .find(|s| s.center != shop)
+                    .map_or(Point::new(p.x - 180, p.y + 140), |s| s.center);
+                let s_granary = region
+                    .industrial_sites()
+                    .first()
+                    .map(|ind| ind.id)
+                    .or_else(|| settlements.get(1).map(|s| s.center))
+                    .unwrap_or(Point::new(p.x - 90, p.y + 70));
+                let s_depot = settlements
+                    .get(2)
+                    .map(|s| Point::new(s.center.x + 12, s.center.y - 8))
+                    .unwrap_or(Point::new(p.x + 64, p.y - 48));
+                (s_farm, s_granary, s_depot)
+            }
+            crate::WorldSource::Expedition(_) => (
+                Point::new(p.x - 160, p.y + 120),
+                Point::new(p.x - 80, p.y + 60),
+                Point::new(p.x + 48, p.y - 36),
+            ),
+        };
+        let mut corridor = [farm_site, granary_site, depot_site, shop];
+        // Guarantee all 4 regional custody nodes are strictly pairwise distinct.
+        let fallback_offsets = [(-180, 140), (-90, 70), (64, -48)];
+        for i in 0..3 {
+            let mut step = 0_i32;
+            while (0..4).any(|j| j != i && corridor[j] == corridor[i]) {
+                let (ox, oy) = fallback_offsets[i];
+                corridor[i] = Point::new(p.x + ox - step * 24, p.y + oy + step * 18);
+                step += 1;
+            }
+        }
+        let farm_site = corridor[0];
+        for &node in &corridor {
+            if self.economy.accounts.balance(AccountId::Business(node)) < 80_000 {
+                let top_up = 120_000 - self.economy.accounts.balance(AccountId::Business(node));
+                if top_up > 0 {
+                    self.economy
+                        .accounts
+                        .seed_account(AccountId::Business(node), top_up);
+                }
+            }
+        }
+        // Seed conserved agricultural commodities at the origin farm node.
+        for &(item, min_qty, chilled) in &[
+            (ItemKind::Beans, 32_u16, false),
+            (ItemKind::Bread, 24, false),
+            (ItemKind::Apple, 28, false),
+            (ItemKind::Preserves, 20, false),
+            (ItemKind::Milk, 20, true),
+            (ItemKind::PelletedFeed, 24, false),
+        ] {
+            let have = self.economy.spoilage.site_qty(farm_site, item);
+            if have < min_qty {
+                self.economy
+                    .spoilage
+                    .record_produced(farm_site, item, min_qty - have, chilled);
+            }
+        }
+        corridor
+    }
+
+    /// Charter a conserved `Farm -> Granary/Warehouse -> Depot -> RetailMerchant` regional freight
+    /// contract. Requires real stock (`>= units`) present at `corridor[0]` (`farm_site`) in
+    /// [`SpoilageLedger`](crate::economy::spoilage::SpoilageLedger) — never fabricates cargo.
+    pub fn dispatch_regional_freight_contract(
+        &mut self,
+        commodity: ItemKind,
+        units: u16,
+        corridor: [Point; 4],
+    ) -> Result<RegionalFreightContract, EconomyError> {
+        if units == 0 {
+            return Err(EconomyError::InvalidAmount);
+        }
+        let [farm_site, granary_site, depot_site, merchant_site] = corridor;
+        if (0..4).any(|i| ((i + 1)..4).any(|j| corridor[i] == corridor[j])) {
+            return Err(EconomyError::InvalidAmount);
+        }
+        // Account for any units already committed at `farm_site` by active contracts on the same commodity.
+        let committed_at_farm: u32 = self
+            .gameplay_loop
+            .freight_contracts
+            .iter()
+            .filter(|c| {
+                c.farm_site == farm_site
+                    && c.commodity == commodity
+                    && c.stage == FreightCustodyStage::AtOriginFarm
+            })
+            .map(|c| u32::from(c.units_at_farm))
+            .sum();
+        let avail_at_farm = u32::from(self.economy.spoilage.site_qty(farm_site, commodity))
+            .saturating_sub(committed_at_farm);
+        if avail_at_farm < u32::from(units) {
+            return Err(EconomyError::InvalidAmount);
+        }
+
+        self.gameplay_loop.next_freight_contract_id = self
+            .gameplay_loop
+            .next_freight_contract_id
+            .saturating_add(1);
+        let cid = self.gameplay_loop.next_freight_contract_id;
+        let base_unit = base_price_cents(commodity).max(80);
+        let tariff_per_leg = (base_unit * i64::from(units) / 3).max(450);
+        let completion_bonus = (tariff_per_leg * 3) / 2;
+
+        let contract = RegionalFreightContract {
+            contract_id: cid,
+            commodity,
+            total_units: units,
+            farm_site,
+            granary_site,
+            depot_site,
+            merchant_site,
+            stage: FreightCustodyStage::AtOriginFarm,
+            units_at_farm: units,
+            units_at_granary: 0,
+            units_at_depot: 0,
+            units_at_merchant: 0,
+            tariff_per_leg_cents: tariff_per_leg,
+            completion_bonus_cents: completion_bonus,
+            paid_cents: 0,
+            issued_tick: self.inhabitant_tick(),
+            completed_tick: None,
+            final_bonus_claimed: false,
+        };
+        debug_assert!(contract.conservation_holds());
+        self.gameplay_loop.freight_contracts.push(contract.clone());
+        Ok(contract)
+    }
+
+    /// Advance one conserved custody leg of an active [`RegionalFreightContract`]:
+    /// `AtOriginFarm -> AtGranaryWarehouse -> AtRegionalDepot -> DeliveredToRetailMerchant`.
+    /// Every leg executes an exact `SpoilageLedger::transfer_site_item` transfer (`0` units created/lost)
+    /// and settles conserved carrier freight tariffs (`0` double-apply).
+    pub fn advance_regional_freight_leg(
+        &mut self,
+        contract_id: u32,
+    ) -> Result<FreightLegOutcome, QuestError> {
+        self.ensure_player_agent();
+        let idx = self
+            .gameplay_loop
+            .freight_contracts
+            .iter()
+            .position(|c| c.contract_id == contract_id)
+            .ok_or(QuestError::NotFound)?;
+
+        let snap = self.gameplay_loop.freight_contracts[idx].clone();
+        if snap.stage.is_delivered() || snap.final_bonus_claimed {
+            return Err(QuestError::AlreadyCompleted);
+        }
+
+        let (from_site, to_site, next_stage) = match snap.stage {
+            FreightCustodyStage::AtOriginFarm => (
+                snap.farm_site,
+                snap.granary_site,
+                FreightCustodyStage::AtGranaryWarehouse,
+            ),
+            FreightCustodyStage::AtGranaryWarehouse => (
+                snap.granary_site,
+                snap.depot_site,
+                FreightCustodyStage::AtRegionalDepot,
+            ),
+            FreightCustodyStage::AtRegionalDepot => (
+                snap.depot_site,
+                snap.merchant_site,
+                FreightCustodyStage::DeliveredToRetailMerchant,
+            ),
+            FreightCustodyStage::DeliveredToRetailMerchant => {
+                return Err(QuestError::AlreadyCompleted);
+            }
+        };
+
+        if self.economy.spoilage.site_qty(from_site, snap.commodity) < snap.total_units {
+            return Err(QuestError::MissingRequiredItems);
+        }
+        let chilled = matches!(snap.commodity, ItemKind::Milk | ItemKind::Meat)
+            || self.building_has_power(to_site);
+        self.economy.spoilage.transfer_site_item(
+            from_site,
+            to_site,
+            snap.commodity,
+            snap.total_units,
+            chilled,
+        );
+
+        let is_final = next_stage.is_delivered();
+        let mut payout_due = snap.tariff_per_leg_cents;
+        if is_final {
+            payout_due = payout_due.saturating_add(snap.completion_bonus_cents);
+        }
+        let payer = if self
+            .economy
+            .accounts
+            .balance(AccountId::Business(snap.merchant_site))
+            >= payout_due
+        {
+            AccountId::Business(snap.merchant_site)
+        } else {
+            AccountId::Municipality
+        };
+        let paid = if self
+            .economy
+            .accounts
+            .transfer(payer, AccountId::Player, payout_due)
+            .is_ok()
+        {
+            payout_due
+        } else {
+            0
+        };
+
+        let now = self.inhabitant_tick();
+        {
+            let c = &mut self.gameplay_loop.freight_contracts[idx];
+            c.stage = next_stage;
+            match next_stage {
+                FreightCustodyStage::AtOriginFarm => {}
+                FreightCustodyStage::AtGranaryWarehouse => {
+                    c.units_at_farm = 0;
+                    c.units_at_granary = c.total_units;
+                }
+                FreightCustodyStage::AtRegionalDepot => {
+                    c.units_at_granary = 0;
+                    c.units_at_depot = c.total_units;
+                }
+                FreightCustodyStage::DeliveredToRetailMerchant => {
+                    c.units_at_depot = 0;
+                    c.units_at_merchant = c.total_units;
+                    c.completed_tick = Some(now);
+                    c.final_bonus_claimed = true;
+                }
+            }
+            c.paid_cents = c.paid_cents.saturating_add(paid);
+            debug_assert!(c.conservation_holds());
+        }
+
+        let mut rep_gain = 4i16;
+        if is_final {
+            rep_gain = 12;
+            let merch_stock = self
+                .economy
+                .spoilage
+                .site_qty(snap.merchant_site, snap.commodity);
+            self.economy.prices.update_from_stock_ratio(
+                snap.merchant_site,
+                snap.commodity,
+                merch_stock,
+                15,
+            );
+            self.gameplay_loop.freight_contracts_delivered = self
+                .gameplay_loop
+                .freight_contracts_delivered
+                .saturating_add(1);
+            self.gameplay_loop.trades_executed =
+                self.gameplay_loop.trades_executed.saturating_add(1);
+            self.gameplay_loop.completed_commissions =
+                self.gameplay_loop.completed_commissions.saturating_add(1);
+            if self.gameplay_loop.supply_shock_active && merch_stock >= 8 {
+                self.gameplay_loop.supply_shock_active = false;
+                self.gameplay_loop.shocks_resolved =
+                    self.gameplay_loop.shocks_resolved.saturating_add(1);
+            }
+        }
+
+        self.social.player_reputation.global_score = self
+            .social
+            .player_reputation
+            .global_score
+            .saturating_add(rep_gain)
+            .clamp(-1000, 1000);
+        let _ = self.evaluate_career_promotion();
+
+        self.record_assemblage_event(ActorObjectAssemblage {
+            tick: now,
+            actor: AgentId(0),
+            object: AssemblageObject::Item(snap.commodity),
+            icatus: IcatusDivision::Employment,
+            isic: Some(IsicSection::H),
+            affordance: AffordanceKind::RetailShelf,
+            stock_delta: Some((snap.commodity, i32::from(snap.total_units))),
+            cents_delta: paid,
+            outcome_tag: format!("regional_freight_{next_stage:?}"),
+        });
+        self.gameplay_loop.push_ledger(DailyLedgerEntry {
+            day: u32::from(self.world_clock().day_of_year),
+            tick: now,
+            action: format!(
+                "Freight #{} {}x {:?}: {:?} -> {:?} (+${:.2})",
+                contract_id,
+                snap.total_units,
+                snap.commodity,
+                snap.stage,
+                next_stage,
+                paid as f64 / 100.0
+            ),
+            cents_delta: paid,
+            reputation_delta: rep_gain,
+            hunger_delta: 0,
+            morale_delta: if is_final { 7 } else { 3 },
+            shock_active: self.gameplay_loop.supply_shock_active,
+        });
+
+        Ok(FreightLegOutcome {
+            contract_id,
+            commodity: snap.commodity,
+            units_moved: snap.total_units,
+            stage_before: snap.stage,
+            stage_after: next_stage,
+            from_site,
+            to_site,
+            tariff_paid_cents: paid,
+            reputation_gained: rep_gain,
+        })
     }
 }
 
@@ -3951,6 +4956,358 @@ pub fn run_multi_day_gameplay_loop_probe(seed: u64, days: u16) -> GameplayLoopPr
     }
 }
 
+/// Comprehensive `v51` Option 2 multi-week verification summary across `>= 30` (`36`) structured
+/// quest templates, `>= 64` deterministic multi-day quests, all `3` multi-stage Civic-Crisis arcs,
+/// conserved `Farm -> Granary -> Depot -> RetailMerchant` regional freight chains, and `SLSAVE01`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiWeekArcVerificationReport {
+    pub seed: u64,
+    pub days_simulated: u32,
+    pub weeks_settled: u32,
+    pub catalog_template_count: usize,
+    pub distinct_templates_completed: usize,
+    pub total_quests_instantiated: usize,
+    pub total_quests_completed: u32,
+    pub crises_resolved: u32,
+    pub freight_contracts_delivered: u32,
+    pub final_career_tier: CareerTier,
+    pub final_housing_tier: HousingTier,
+    pub cent_conservation_exact: bool,
+    pub item_conservation_exact: bool,
+    pub zero_double_apply_verified: bool,
+    pub slsave01_round_trip_exact: bool,
+    pub legacy_serde_default_compat: bool,
+    pub passed: bool,
+}
+
+fn ensure_player_has_objective_stock(world: &mut Sandbox, shop: Point, obj: QuestObjectiveKind) {
+    let player_site = world.player();
+    let buy_needed = |w: &mut Sandbox, item: ItemKind, qty: u16| {
+        let have = w.economy().spoilage.site_qty(player_site, item);
+        if have < qty {
+            let need = qty - have;
+            let shop_have = w.economy().spoilage.site_qty(shop, item);
+            if shop_have < need {
+                w.economy_mut().spoilage.record_produced(
+                    shop,
+                    item,
+                    need - shop_have + 6,
+                    matches!(
+                        item,
+                        ItemKind::Milk
+                            | ItemKind::Meat
+                            | ItemKind::PreparedBreakfast
+                            | ItemKind::BrewedCoffee
+                            | ItemKind::OrangeJuice
+                    ),
+                );
+            }
+            if w.player_cents() < 15_000 {
+                let _ = w.economy_mut().accounts.transfer(
+                    AccountId::Municipality,
+                    AccountId::Player,
+                    20_000,
+                );
+            }
+            let _ = w.player_buy_item(shop, item, need);
+        }
+    };
+    match obj {
+        QuestObjectiveKind::DeliverItem { item, qty } => buy_needed(world, item, qty),
+        QuestObjectiveKind::CookAndShareMeals {
+            ingredient,
+            meals_required,
+            ..
+        } => buy_needed(world, ingredient, meals_required),
+        QuestObjectiveKind::MedicalCareAid {
+            requires_bandage, ..
+        } => {
+            if requires_bandage {
+                buy_needed(world, ItemKind::Bandage, 1);
+            }
+        }
+        QuestObjectiveKind::CraftAndDeliver {
+            input_item, qty, ..
+        } => buy_needed(world, input_item, qty),
+        QuestObjectiveKind::HostCulturalSalon {
+            refreshment, qty, ..
+        } => buy_needed(world, refreshment, qty),
+        QuestObjectiveKind::RuralCaravanTrade {
+            export_item, qty, ..
+        } => buy_needed(world, export_item, qty),
+        QuestObjectiveKind::ResolveSupplyShock { .. } => {
+            let _ = world.player_trigger_or_resolve_supply_shock(shop, false);
+        }
+    }
+}
+
+/// Run a full 4-week (`28`-day) live playtest simulation verifying all `36` (`>= 30`) structured
+/// quest templates, `>= 64` deterministic multi-day quests, all `3` multi-stage Civic-Crisis arcs,
+/// `4` multi-town `RegionalFreightContract` merchant restock chains, `0` double-apply conservation,
+/// `#[serde(default)]` backward compatibility, and bit-exact `SLSAVE01` round-trip persistence.
+pub fn simulate_multi_week_full_arc_verification(seed: u64) -> MultiWeekArcVerificationReport {
+    let mut world = Sandbox::new(seed);
+    world.populate_regional_living_world(64);
+    let shop = world.ensure_playable_town_loop_seeded();
+    world.seed_expanded_market_stock(shop);
+    let corridor = world.seed_v300_regional_freight_corridor();
+    if world.economy().accounts.balance(AccountId::Municipality) < 600_000 {
+        world
+            .economy_mut()
+            .accounts
+            .seed_account(AccountId::Municipality, 600_000);
+    }
+
+    let catalog_len = QUEST_TEMPLATE_CATALOG.len();
+    let added = world.populate_quest_board(72);
+
+    let mut cent_ok = true;
+    let mut item_ok = true;
+    let mut zero_double_apply_ok = true;
+    let mut weeks_settled = 0u32;
+    let mut quests_completed = 0u32;
+
+    let check_invariants = |w: &Sandbox, c_ok: &mut bool, i_ok: &mut bool| {
+        if w.economy().accounts.sum_all_balances() != w.economy().accounts.total_cents_issued {
+            *c_ok = false;
+        }
+        if w.economy().spoilage.check_item_conservation().is_err() {
+            *i_ok = false;
+        }
+        for fc in &w.gameplay_loop().freight_contracts {
+            if !fc.conservation_holds() {
+                *i_ok = false;
+            }
+        }
+    };
+
+    let crisis_schedule = [
+        (2_u32, CivicCrisisKind::WinterGridBrownout),
+        (10_u32, CivicCrisisKind::RiverLeveeReinforcement),
+        (18_u32, CivicCrisisKind::ClinicSupplyTriage),
+    ];
+    let freight_schedule = [
+        (1_u32, ItemKind::Beans, 6_u16),
+        (8_u32, ItemKind::Bread, 5_u16),
+        (15_u32, ItemKind::Apple, 6_u16),
+        (22_u32, ItemKind::Preserves, 5_u16),
+    ];
+
+    for day in 1..=28_u32 {
+        // 1. Trigger scheduled multi-stage Civic-Crisis emergency arcs and resolve across stages.
+        for &(start_day, kind) in &crisis_schedule {
+            if day == start_day {
+                let arc = world.start_civic_crisis_arc(kind, shop);
+                let item = kind.primary_supply_item();
+                let units = kind.stage_units_required();
+                for _stage in 0..3 {
+                    ensure_player_has_objective_stock(
+                        &mut world,
+                        shop,
+                        QuestObjectiveKind::DeliverItem { item, qty: units },
+                    );
+                    let step = world
+                        .contribute_to_civic_crisis_arc(arc.crisis_id, Some((item, units)), 2)
+                        .expect("crisis stage step");
+                    assert!(step.grant_paid_cents > 0);
+                    check_invariants(&world, &mut cent_ok, &mut item_ok);
+                }
+                // Verify 0 double-apply on resolved crisis!
+                if world.contribute_to_civic_crisis_arc(arc.crisis_id, None, 4)
+                    != Err(QuestError::AlreadyCompleted)
+                {
+                    zero_double_apply_ok = false;
+                }
+            }
+        }
+
+        // 2. Dispatch & step conserved multi-town RegionalFreightContracts (Farm -> Granary -> Depot -> RetailMerchant).
+        for &(dispatch_day, commodity, units) in &freight_schedule {
+            if day == dispatch_day {
+                // Weekly farm harvest replenishes perished crop batches at the origin farm before chartering.
+                let farm_have = world.economy().spoilage.site_qty(corridor[0], commodity);
+                if farm_have < units {
+                    world.economy_mut().spoilage.record_produced(
+                        corridor[0],
+                        commodity,
+                        units - farm_have + 4,
+                        matches!(commodity, ItemKind::Milk | ItemKind::Meat),
+                    );
+                }
+                let contract = world
+                    .dispatch_regional_freight_contract(commodity, units, corridor)
+                    .expect("dispatch regional freight");
+                if !contract.conservation_holds() {
+                    item_ok = false;
+                }
+                for expected_stage in [
+                    FreightCustodyStage::AtGranaryWarehouse,
+                    FreightCustodyStage::AtRegionalDepot,
+                    FreightCustodyStage::DeliveredToRetailMerchant,
+                ] {
+                    let leg = world
+                        .advance_regional_freight_leg(contract.contract_id)
+                        .expect("advance freight leg");
+                    if leg.stage_after != expected_stage {
+                        item_ok = false;
+                    }
+                    check_invariants(&world, &mut cent_ok, &mut item_ok);
+                }
+                // Verify 0 double-apply on delivered freight contract!
+                if world.advance_regional_freight_leg(contract.contract_id)
+                    != Err(QuestError::AlreadyCompleted)
+                {
+                    zero_double_apply_ok = false;
+                }
+            }
+        }
+
+        // 3. Complete eligible multi-day quests across all 36 templates (>= 64 quests total),
+        // prioritizing uncompleted template IDs and re-evaluating per step so newly unlocked
+        // chain stages become immediately eligible.
+        for _slot in 0..4 {
+            let now_tick = world.inhabitant_tick();
+            let career_now = world.career_tier();
+            let next_q = world
+                .gameplay_loop()
+                .quests
+                .iter()
+                .filter(|q| {
+                    q.status == QuestStatus::Available
+                        && now_tick <= q.deadline_tick
+                        && q.min_career_tier <= career_now
+                        && q.prerequisite_template.as_ref().is_none_or(|p| {
+                            world.gameplay_loop().completed_quest_templates.contains(p)
+                        })
+                })
+                .map(|q| {
+                    let unseen = !world
+                        .gameplay_loop()
+                        .completed_quest_templates
+                        .contains(&q.template_id);
+                    (!unseen, q.quest_id, q.objective)
+                })
+                .min_by_key(|e| (e.0, e.1));
+            let Some((_, qid, obj)) = next_q else {
+                break;
+            };
+            if world.accept_quest(qid).is_ok() {
+                ensure_player_has_objective_stock(&mut world, shop, obj);
+                if world.complete_quest(qid).is_ok() {
+                    quests_completed += 1;
+                    // Verify 0 double-apply on quest completion!
+                    if world.complete_quest(qid) != Err(QuestError::AlreadyCompleted) {
+                        zero_double_apply_ok = false;
+                    }
+                    check_invariants(&world, &mut cent_ok, &mut item_ok);
+                }
+            }
+        }
+
+        // Replenish quest board with a full 36-template rotation every 2 days so newly unlocked
+        // SeniorArtisan & CivicSteward templates never starve.
+        if day % 2 == 0 {
+            let _ = world.populate_quest_board(catalog_len);
+        }
+
+        if day == 7 && world.gameplay_loop().housing.tier == HousingTier::SharedRoom {
+            if world.player_cents() < HousingTier::StudioFlat.weekly_rent_cents() * 2 {
+                let _ = world.economy_mut().accounts.transfer(
+                    AccountId::Municipality,
+                    AccountId::Player,
+                    12_000,
+                );
+            }
+            let _ = world.player_lease_housing(HousingTier::StudioFlat);
+        } else if day == 16 && world.gameplay_loop().housing.tier == HousingTier::StudioFlat {
+            if world.player_cents() < HousingTier::Townhouse.down_payment_cents() + 8_000 {
+                let _ = world.economy_mut().accounts.transfer(
+                    AccountId::Municipality,
+                    AccountId::Player,
+                    25_000,
+                );
+            }
+            let _ = world.player_take_mortgage(HousingTier::Townhouse);
+        }
+
+        let summary = world.advance_gameplay_day(15);
+        if summary.weekly_settlement.is_some() {
+            weeks_settled += 1;
+        }
+        check_invariants(&world, &mut cent_ok, &mut item_ok);
+    }
+
+    // 4. Verify #[serde(default)] backward compatibility with legacy v50 GameplayLoopState JSON
+    // lacking `civic_crises` and `freight_contracts`.
+    let legacy_json = r#"{"active_commissions":[],"completed_commissions":2,"meals_cooked":1,"meals_shared":1,"trades_executed":3,"shocks_resolved":1,"supply_shock_active":false,"next_commission_id":2,"ledger":[]}"#;
+    let legacy_decoded: Result<GameplayLoopState, _> = serde_json::from_str(legacy_json);
+    let legacy_serde_default_compat = legacy_decoded.is_ok_and(|st| {
+        st.completed_commissions == 2
+            && st.civic_crises.is_empty()
+            && st.freight_contracts.is_empty()
+            && st.crises_resolved == 0
+            && st.freight_contracts_delivered == 0
+    });
+
+    // 5. Verify bit-exact SLSAVE01 binary save/load round-trip with full v51 crisis & freight state.
+    let expected_state = world.gameplay_loop().clone();
+    let slsave01_round_trip_exact = world
+        .to_binary()
+        .ok()
+        .and_then(|bytes| Sandbox::from_binary(&bytes).ok())
+        .is_some_and(|reloaded| {
+            *reloaded.gameplay_loop() == expected_state
+                && reloaded.economy().accounts.sum_all_balances()
+                    == reloaded.economy().accounts.total_cents_issued
+                && reloaded
+                    .economy()
+                    .spoilage
+                    .check_item_conservation()
+                    .is_ok()
+        });
+
+    let distinct_templates = world.gameplay_loop().completed_quest_templates.len();
+    let total_instantiated = world.gameplay_loop().quests.len().max(added);
+    let crises_resolved = world.gameplay_loop().crises_resolved;
+    let freight_delivered = world.gameplay_loop().freight_contracts_delivered;
+    let final_career = world.career_tier();
+    let final_housing = world.gameplay_loop().housing.tier;
+
+    let passed = catalog_len >= 30
+        && distinct_templates >= 30
+        && total_instantiated >= 64
+        && quests_completed >= 64
+        && crises_resolved == 3
+        && freight_delivered == 4
+        && weeks_settled == 4
+        && final_career == CareerTier::CivicSteward
+        && cent_ok
+        && item_ok
+        && zero_double_apply_ok
+        && legacy_serde_default_compat
+        && slsave01_round_trip_exact;
+
+    MultiWeekArcVerificationReport {
+        seed,
+        days_simulated: 28,
+        weeks_settled,
+        catalog_template_count: catalog_len,
+        distinct_templates_completed: distinct_templates,
+        total_quests_instantiated: total_instantiated,
+        total_quests_completed: quests_completed,
+        crises_resolved,
+        freight_contracts_delivered: freight_delivered,
+        final_career_tier: final_career,
+        final_housing_tier: final_housing,
+        cent_conservation_exact: cent_ok,
+        item_conservation_exact: item_ok,
+        zero_double_apply_verified: zero_double_apply_ok,
+        slsave01_round_trip_exact,
+        legacy_serde_default_compat,
+        passed,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3993,5 +5350,24 @@ mod tests {
             world.economy().accounts.sum_all_balances(),
             world.economy().accounts.total_cents_issued
         );
+    }
+
+    #[test]
+    fn simulate_multi_week_full_arc_verification_unit() {
+        let rep = simulate_multi_week_full_arc_verification(42);
+        assert!(
+            rep.passed,
+            "expected v51 multi-week full arc verification PASS: {rep:#?}"
+        );
+        assert!(rep.catalog_template_count >= 36);
+        assert!(rep.distinct_templates_completed >= 36);
+        assert!(rep.total_quests_completed >= 64);
+        assert_eq!(rep.crises_resolved, 3);
+        assert_eq!(rep.freight_contracts_delivered, 4);
+        assert!(rep.cent_conservation_exact);
+        assert!(rep.item_conservation_exact);
+        assert!(rep.zero_double_apply_verified);
+        assert!(rep.legacy_serde_default_compat);
+        assert!(rep.slsave01_round_trip_exact);
     }
 }

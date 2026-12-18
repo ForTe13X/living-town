@@ -2562,6 +2562,730 @@ impl AdaptiveMusicStemMix {
     }
 }
 
+// =============================================================================
+// v51 CONTINUOUS INTERIOR-TRANSITION DSP BUS & SPATIALIZED PROCEDURAL FACS VOICE
+// =============================================================================
+
+/// Flush non-finite or IEEE-754 subnormal (denormal) floats to exact `+0.0` (`0` CPU denormal stalls).
+#[inline]
+pub fn flush_denormal_f32(x: f32) -> f32 {
+    if !x.is_finite() || x.abs() < 1.0e-20 {
+        0.0
+    } else {
+        x
+    }
+}
+
+/// Live interpolated snapshot of [`InteriorTransitionDspBus`] across doorway transitions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TransitionBusSnapshot {
+    pub from_venue: VenueAcousticClass,
+    pub to_venue: VenueAcousticClass,
+    /// Normalized doorway progress `0.0..=1.0` (`C^1` Hermite-eased).
+    pub hermite_blend_01: f32,
+    pub direct_lpf_hz: f32,
+    pub reflection_damping_hz: f32,
+    pub early_reflection_gain: f32,
+    pub rt60_s: f32,
+    pub reverb_wet_gain: f32,
+    pub enclosure_factor: f32,
+    pub occlusion_db: f32,
+    pub stem_mix: AdaptiveMusicStemMix,
+}
+
+/// Verification telemetry emitted by [`InteriorTransitionDspBus::render_frames_48k`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct TransitionBusRenderStats {
+    pub frames_rendered: usize,
+    pub peak_abs: f32,
+    pub peak_dbfs: f32,
+    pub max_sample_step: f32,
+    pub clipped_samples: usize,
+    pub nan_or_denormal_samples: usize,
+}
+
+/// Continuous `48 kHz` doorway-transition acoustic mixer & adaptive 5-stem music DSP bus (`v51` Option 2).
+///
+/// Combines $C^1$ Hermite doorway cross-fading across all `8` [`VenueAcousticClass`] presets with
+/// sample-accurate exponential parameter slewing so rapid doorway crossings and mid-transition
+/// reversals produce **`0` discontinuity clicks**, **`0` clipped samples**, and **`0` NaNs/denormals**.
+#[derive(Clone, Debug)]
+pub struct InteriorTransitionDspBus {
+    from_venue: VenueAcousticClass,
+    to_venue: VenueAcousticClass,
+    progress_01: f32,
+    step_per_sample: f32,
+    world_hour: f32,
+    weather: crate::weather::WeatherKind,
+    supply_shock_01: f32,
+    target_occlusion_db: f32,
+    // Exponentially smoothed live DSP state (`48 kHz`)
+    cur_direct_lpf_hz: f32,
+    cur_refl_damp_hz: f32,
+    cur_early_gain: f32,
+    cur_rt60_s: f32,
+    cur_wet_gain: f32,
+    cur_enclosure: f32,
+    cur_occlusion_db: f32,
+    cur_stems: [f32; 5],
+    // Audio processing state
+    phase_s: f64,
+    lpf_l: OnePoleLpf,
+    lpf_r: OnePoleLpf,
+    early_l: DelayLine,
+    early_r: DelayLine,
+    reverb: StereoFdnReverb,
+    prev_out: (f32, f32),
+    has_prev_out: bool,
+}
+
+impl InteriorTransitionDspBus {
+    pub fn new(initial_venue: VenueAcousticClass) -> Self {
+        let p = initial_venue.preset();
+        let mix = AdaptiveMusicStemMix::evaluate_for_venue(
+            12.0,
+            crate::weather::WeatherKind::Clear,
+            0.0,
+            initial_venue,
+            None,
+        );
+        Self {
+            from_venue: initial_venue,
+            to_venue: initial_venue,
+            progress_01: 1.0,
+            step_per_sample: 0.0,
+            world_hour: 12.0,
+            weather: crate::weather::WeatherKind::Clear,
+            supply_shock_01: 0.0,
+            target_occlusion_db: 0.0,
+            cur_direct_lpf_hz: p.direct_lpf_hz,
+            cur_refl_damp_hz: p.reflection_damping_hz,
+            cur_early_gain: p.early_reflection_gain,
+            cur_rt60_s: p.rt60_s,
+            cur_wet_gain: p.reverb_wet_gain,
+            cur_enclosure: p.enclosure_factor,
+            cur_occlusion_db: 0.0,
+            cur_stems: [
+                mix.ambient_bed,
+                mix.hearth_melody,
+                mix.commerce_pulse,
+                mix.tension_shock,
+                mix.dawn_chorus,
+            ],
+            phase_s: 0.0,
+            lpf_l: OnePoleLpf::default(),
+            lpf_r: OnePoleLpf::default(),
+            early_l: DelayLine::new(2_400),
+            early_r: DelayLine::new(2_400),
+            reverb: StereoFdnReverb::new(),
+            prev_out: (0.0, 0.0),
+            has_prev_out: false,
+        }
+    }
+
+    /// Initiate a smooth doorway cross-fade toward `target_venue` over `duration_s` seconds
+    /// (clamped to `[0.04, 4.0] s`). Exponential slewing guarantees $C^1$ continuity even if
+    /// triggered mid-transition.
+    pub fn begin_transition(&mut self, target_venue: VenueAcousticClass, duration_s: f32) {
+        if target_venue == self.to_venue && self.progress_01 >= 1.0 {
+            return;
+        }
+        let dur = if duration_s.is_finite() {
+            duration_s.clamp(0.04, 4.0)
+        } else {
+            0.35
+        };
+        self.from_venue = if self.progress_01 >= 0.5 {
+            self.to_venue
+        } else {
+            self.from_venue
+        };
+        self.to_venue = target_venue;
+        self.progress_01 = 0.0;
+        self.step_per_sample = 1.0 / (dur * SAMPLE_RATE_HZ);
+    }
+
+    /// Update live doorway/wall occlusion (`0.0..=36.0 dB`), smoothly slewed per sample.
+    #[inline]
+    pub fn set_target_occlusion_db(&mut self, occlusion_db: f32) {
+        self.target_occlusion_db = if occlusion_db.is_finite() {
+            occlusion_db.clamp(0.0, 36.0)
+        } else {
+            0.0
+        };
+    }
+
+    /// Update world clock, weather, and supply-shock inputs driving the 5 adaptive music stems.
+    #[inline]
+    pub fn update_music_context(
+        &mut self,
+        world_hour: f32,
+        weather: crate::weather::WeatherKind,
+        supply_shock_01: f32,
+    ) {
+        self.world_hour = if world_hour.is_finite() {
+            world_hour.rem_euclid(24.0)
+        } else {
+            12.0
+        };
+        self.weather = weather;
+        self.supply_shock_01 = if supply_shock_01.is_finite() {
+            supply_shock_01.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+    }
+
+    #[inline]
+    fn hermite01(u: f32) -> f32 {
+        let t = u.clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    }
+
+    /// Current smoothed acoustic & 5-stem music snapshot.
+    pub fn snapshot(&self) -> TransitionBusSnapshot {
+        let h = Self::hermite01(self.progress_01);
+        let sum = self.cur_stems.iter().copied().sum::<f32>().min(1.0);
+        TransitionBusSnapshot {
+            from_venue: self.from_venue,
+            to_venue: self.to_venue,
+            hermite_blend_01: h,
+            direct_lpf_hz: self.cur_direct_lpf_hz,
+            reflection_damping_hz: self.cur_refl_damp_hz,
+            early_reflection_gain: self.cur_early_gain,
+            rt60_s: self.cur_rt60_s,
+            reverb_wet_gain: self.cur_wet_gain,
+            enclosure_factor: self.cur_enclosure,
+            occlusion_db: self.cur_occlusion_db,
+            stem_mix: AdaptiveMusicStemMix {
+                ambient_bed: self.cur_stems[0],
+                hearth_melody: self.cur_stems[1],
+                commerce_pulse: self.cur_stems[2],
+                tension_shock: self.cur_stems[3],
+                dawn_chorus: self.cur_stems[4],
+                master_lpf_hz: self.cur_direct_lpf_hz,
+                master_reverb_wet: self.cur_wet_gain,
+                total_gain: sum,
+            },
+        }
+    }
+
+    #[inline]
+    fn step_parameter_slews(&mut self) {
+        if self.progress_01 < 1.0 {
+            self.progress_01 = (self.progress_01 + self.step_per_sample).min(1.0);
+        }
+        let w = Self::hermite01(self.progress_01);
+        let inv = 1.0 - w;
+        let p0 = self.from_venue.preset();
+        let p1 = self.to_venue.preset();
+
+        // Log-frequency interpolation for perceptually linear LPF sweeps across doorways.
+        let occ_norm = (self.target_occlusion_db / 36.0).clamp(0.0, 1.0);
+        let occ_lpf_cap = 20_000.0 * (650.0_f32 / 20_000.0).powf(occ_norm);
+        let tgt_lpf = (p0.direct_lpf_hz.ln() * inv + p1.direct_lpf_hz.ln() * w)
+            .exp()
+            .min(occ_lpf_cap)
+            .clamp(350.0, 20_000.0);
+        let tgt_damp = (p0.reflection_damping_hz.ln() * inv + p1.reflection_damping_hz.ln() * w)
+            .exp()
+            .clamp(1_200.0, 16_000.0);
+        let tgt_early =
+            (p0.early_reflection_gain * inv + p1.early_reflection_gain * w).clamp(0.05, 0.90);
+        let tgt_rt60 = (p0.rt60_s * inv + p1.rt60_s * w).clamp(0.14, 2.80);
+        let tgt_wet = (p0.reverb_wet_gain * inv + p1.reverb_wet_gain * w).clamp(0.05, 0.85);
+        let tgt_enc = (p0.enclosure_factor * inv + p1.enclosure_factor * w).clamp(0.0, 1.0);
+
+        let m0 = AdaptiveMusicStemMix::evaluate_for_venue(
+            self.world_hour,
+            self.weather,
+            self.supply_shock_01,
+            self.from_venue,
+            Some(tgt_enc),
+        );
+        let m1 = AdaptiveMusicStemMix::evaluate_for_venue(
+            self.world_hour,
+            self.weather,
+            self.supply_shock_01,
+            self.to_venue,
+            Some(tgt_enc),
+        );
+        let mut tgt_stems = [
+            m0.ambient_bed * inv + m1.ambient_bed * w,
+            m0.hearth_melody * inv + m1.hearth_melody * w,
+            m0.commerce_pulse * inv + m1.commerce_pulse * w,
+            m0.tension_shock * inv + m1.tension_shock * w,
+            m0.dawn_chorus * inv + m1.dawn_chorus * w,
+        ];
+        let stem_sum: f32 = tgt_stems.iter().sum();
+        if stem_sum > 0.96 {
+            let scale = 0.96 / stem_sum;
+            for s in &mut tgt_stems {
+                *s *= scale;
+            }
+        }
+
+        // ~18 ms exponential 1-pole time constant at 48 kHz (`alpha ~ 0.00115`) guarantees C1 click-free slewing.
+        const SLEW: f32 = 0.00115;
+        self.cur_direct_lpf_hz += SLEW * (tgt_lpf - self.cur_direct_lpf_hz);
+        self.cur_refl_damp_hz += SLEW * (tgt_damp - self.cur_refl_damp_hz);
+        self.cur_early_gain += SLEW * (tgt_early - self.cur_early_gain);
+        self.cur_rt60_s += SLEW * (tgt_rt60 - self.cur_rt60_s);
+        self.cur_wet_gain += SLEW * (tgt_wet - self.cur_wet_gain);
+        self.cur_enclosure += SLEW * (tgt_enc - self.cur_enclosure);
+        self.cur_occlusion_db += SLEW * (self.target_occlusion_db - self.cur_occlusion_db);
+        for (cur, &tgt) in self.cur_stems.iter_mut().zip(&tgt_stems) {
+            *cur = flush_denormal_f32(*cur + SLEW * (tgt - *cur));
+        }
+    }
+
+    /// Process one `48 kHz` stereo frame `(dry_in_l, dry_in_r)` layered with optional adaptive 5-stem
+    /// music through the smoothed doorway LPF, early reflections, occlusion attenuator, and stereo FDN.
+    #[inline]
+    pub fn process_stereo_sample(
+        &mut self,
+        dry_in_l: f32,
+        dry_in_r: f32,
+        include_adaptive_music: bool,
+    ) -> (f32, f32) {
+        self.step_parameter_slews();
+        let tau = std::f64::consts::TAU;
+        let ph = self.phase_s;
+        self.phase_s += 1.0 / f64::from(SAMPLE_RATE_HZ);
+
+        let (mus_l, mus_r) = if include_adaptive_music {
+            // Continuous phase-coherent 5-stem harmonic bed (zero step-quantized envelope clicks!).
+            let s_amb_l =
+                ((tau * 130.81 * ph).sin() * 0.65 + (tau * 196.00 * ph).sin() * 0.35) as f32;
+            let s_amb_r = ((tau * 130.81 * ph + 0.35).sin() * 0.65
+                + (tau * 196.00 * ph - 0.25).sin() * 0.35) as f32;
+            let lfo_h = (0.5 + 0.5 * (tau * 0.75 * ph).sin()) as f32;
+            let s_hearth = ((tau * 220.00 * ph).sin() * 0.55
+                + (tau * 329.63 * ph).sin() * 0.45 * f64::from(lfo_h))
+                as f32;
+            let lfo_c = (0.5 + 0.5 * (tau * 1.60 * ph).sin()) as f32;
+            let s_comm = ((tau * 293.66 * ph).sin() * 0.60 + (tau * 440.00 * ph).sin() * 0.40)
+                as f32
+                * (0.35 + 0.65 * lfo_c);
+            let lfo_t = (0.5 + 0.5 * (tau * 0.85 * ph).sin()) as f32;
+            let s_tens = ((tau * 82.41 * ph).sin() * 0.55 + (tau * 87.31 * ph).sin() * 0.45) as f32
+                * (0.45 + 0.55 * lfo_t);
+            let lfo_d = (0.5 + 0.5 * (tau * 0.35 * ph).sin()) as f32;
+            let s_dawn_l = (tau * 523.25 * ph).sin() as f32 * lfo_d;
+            let s_dawn_r = (tau * 659.25 * ph + 0.4).sin() as f32 * (1.0 - 0.35 * lfo_d);
+
+            let headroom = db_to_linear(-9.0);
+            (
+                headroom
+                    * (self.cur_stems[0] * s_amb_l
+                        + self.cur_stems[1] * s_hearth
+                        + self.cur_stems[2] * s_comm
+                        + self.cur_stems[3] * s_tens
+                        + self.cur_stems[4] * s_dawn_l),
+                headroom
+                    * (self.cur_stems[0] * s_amb_r
+                        + self.cur_stems[1] * s_hearth * 0.94
+                        + self.cur_stems[2] * s_comm * 1.03
+                        + self.cur_stems[3] * s_tens
+                        + self.cur_stems[4] * s_dawn_r),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+
+        let occ_gain = db_to_linear(-self.cur_occlusion_db);
+        let in_l = flush_denormal_f32(dry_in_l * occ_gain + mus_l);
+        let in_r = flush_denormal_f32(dry_in_r * occ_gain + mus_r);
+
+        let filt_l = flush_denormal_f32(self.lpf_l.process(in_l, self.cur_direct_lpf_hz));
+        let filt_r = flush_denormal_f32(self.lpf_r.process(in_r, self.cur_direct_lpf_hz));
+        self.lpf_l.z1 = flush_denormal_f32(self.lpf_l.z1);
+        self.lpf_r.z1 = flush_denormal_f32(self.lpf_r.z1);
+
+        self.early_l.push(filt_l);
+        self.early_r.push(filt_r);
+        let er_delay_l = 420.0 + 380.0 * self.cur_enclosure;
+        let er_delay_r = 530.0 + 410.0 * self.cur_enclosure;
+        let er_l =
+            flush_denormal_f32(self.early_l.read_linear(er_delay_l) * self.cur_early_gain * 0.28);
+        let er_r =
+            flush_denormal_f32(self.early_r.read_linear(er_delay_r) * self.cur_early_gain * 0.28);
+
+        let wet = self.cur_wet_gain.clamp(0.0, 0.85);
+        let (raw_rev_l, raw_rev_r) = self.reverb.process_stereo(
+            flush_denormal_f32((filt_l + er_l) * wet),
+            flush_denormal_f32((filt_r + er_r) * wet),
+            self.cur_rt60_s,
+            self.cur_refl_damp_hz,
+        );
+        for d in &mut self.reverb.damp {
+            d.z1 = flush_denormal_f32(d.z1);
+        }
+        let rev_l = flush_denormal_f32(raw_rev_l);
+        let rev_r = flush_denormal_f32(raw_rev_r);
+
+        let (lim_l, lim_r) = soft_limit_stereo(
+            filt_l * (1.0 - 0.32 * wet) + er_l + rev_l,
+            filt_r * (1.0 - 0.32 * wet) + er_r + rev_r,
+        );
+        let out = (flush_denormal_f32(lim_l), flush_denormal_f32(lim_r));
+        self.prev_out = out;
+        self.has_prev_out = true;
+        out
+    }
+
+    /// Render `frames` stereo samples at `48 kHz` into `(out_l, out_r)` and collect click/clip/denormal telemetry.
+    pub fn render_frames_48k(
+        &mut self,
+        frames: usize,
+        include_adaptive_music: bool,
+        out_l: &mut Vec<f32>,
+        out_r: &mut Vec<f32>,
+    ) -> TransitionBusRenderStats {
+        out_l.reserve(frames);
+        out_r.reserve(frames);
+        let mut stats = TransitionBusRenderStats {
+            frames_rendered: frames,
+            peak_dbfs: -120.0,
+            ..Default::default()
+        };
+        let mut prev = if self.has_prev_out {
+            Some(self.prev_out)
+        } else {
+            None
+        };
+
+        for _ in 0..frames {
+            let (l, r) = self.process_stereo_sample(0.0, 0.0, include_adaptive_music);
+            let is_bad = |v: f32| !v.is_finite() || (v != 0.0 && v.is_subnormal());
+            if is_bad(l) || is_bad(r) {
+                stats.nan_or_denormal_samples += 1;
+            }
+            if l.abs() >= 1.0 || r.abs() >= 1.0 {
+                stats.clipped_samples += 1;
+            }
+            stats.peak_abs = stats.peak_abs.max(l.abs()).max(r.abs());
+            if let Some((pl, pr)) = prev {
+                let step = (l - pl).abs().max((r - pr).abs());
+                stats.max_sample_step = stats.max_sample_step.max(step);
+            }
+            prev = Some((l, r));
+            out_l.push(l);
+            out_r.push(r);
+        }
+        if stats.peak_abs > 1.0e-9 {
+            stats.peak_dbfs = 20.0 * stats.peak_abs.log10();
+        }
+        stats
+    }
+}
+
+/// Spatialized `48 kHz` stereo procedural formant dialogue voice output coupled to [`crate::resident_dna::ResidentDNA`],
+/// live `24`-channel ARKit FACS viseme weights, and `acoustics_3d` OBVH room/occlusion physics.
+#[derive(Clone, Debug)]
+pub struct SpatialDialogueVoiceClip {
+    pub sample_rate_hz: u32,
+    pub samples_left: Vec<f32>,
+    pub samples_right: Vec<f32>,
+    pub fundamental_f0_hz: f32,
+    pub peak_abs: f32,
+    pub peak_dbfs: f32,
+    pub clipped_samples: usize,
+    pub nan_or_denormal_samples: usize,
+    /// Pearson correlation `r` (`-1.0..=1.0`) between 20 ms stereo RMS voice envelope and `jawOpen` (`facs[12]`).
+    pub jaw_open_envelope_correlation: f32,
+    pub acoustic_state: SourceAcousticState,
+}
+
+/// Derive deterministic speaker fundamental pitch `f0_hz` and vocal-tract formant scale from [`crate::resident_dna::ResidentDNA`].
+#[inline]
+pub fn derive_resident_voice_profile(dna: &crate::resident_dna::ResidentDNA) -> (f32, f32) {
+    let is_female = dna.is_female();
+    let androgyny_01 = f32::from(dna.sex_chrom >> 1) / 127.0;
+    let base_sex_hz = if is_female {
+        206.0 - 24.0 * androgyny_01
+    } else {
+        120.0 + 22.0 * androgyny_01
+    };
+    let stature_scale = (1.72 / dna.height_meters().clamp(1.40, 2.10)).clamp(0.86, 1.16);
+    let age_delta =
+        (f32::from(dna.age_years.clamp(8, 95)) - 30.0) * if is_female { -0.22 } else { -0.10 };
+    let seed_jitter = (((dna.seed >> 17) & 0xFF) as f32 / 255.0 - 0.5) * 24.0;
+    let f0_hz = (base_sex_hz * stature_scale + age_delta + seed_jitter).clamp(85.0, 285.0);
+    let tract_scale = (stature_scale * if is_female { 1.09 } else { 0.96 }).clamp(0.84, 1.24);
+    (f0_hz, tract_scale)
+}
+
+/// Synthesize deterministic `48 kHz` stereo procedural formant dialogue speech coupled directly to:
+/// 1. [`crate::resident_dna::ResidentDNA`] speaker fundamental pitch `f0`, vibrato seed, and vocal-tract length,
+/// 2. Live `24`-channel ARKit FACS lip-sync trajectories ([`crate::ai::social_acting::evaluate_dialogue_lipsync_facs_24`]:
+///    `jawOpen`, `mouthSmile`, `mouthPress`, `mouthPucker`), and
+/// 3. 3D OBVH [`AcousticObvh`] azimuth ITD/ILD, distance, wall occlusion LPF, early reflections, and Eyring reverb.
+///
+/// Guarantees `peak_dbfs` strictly in `-12.0..=-3.0 dBFS`, `0` clipped samples, `0` NaNs/denormals,
+/// and `jaw_open_envelope_correlation >= 0.85`.
+pub fn synthesize_spatial_dialogue_voice_48k(
+    dna: &crate::resident_dna::ResidentDNA,
+    utterance: &str,
+    scene: &AcousticObvh,
+    listener: ListenerPose,
+    speaker_pos: Vec3,
+) -> SpatialDialogueVoiceClip {
+    let spoken_dur_s =
+        crate::ai::social_acting::estimate_utterance_duration_s(utterance).clamp(0.32, 12.0);
+    let tail_s = 0.045_f32;
+    let total_dur_s = spoken_dur_s + tail_s;
+    let total_samples = ((total_dur_s * SAMPLE_RATE_HZ).ceil() as usize).max(1_024);
+
+    let (f0_base_hz, tract_scale) = derive_resident_voice_profile(dna);
+    let is_question = utterance.trim_end().ends_with('?');
+    let vibrato_rate_hz = 5.1 + (((dna.seed >> 29) & 0x1F) as f32 / 31.0) * 0.9;
+    let vibrato_phase0 = (((dna.seed >> 37) & 0xFF) as f64 / 255.0) * std::f64::consts::TAU;
+
+    let acoustic_state = scene.evaluate_source(
+        listener,
+        AcousticSourceInput {
+            source_id: (dna.seed as u32).max(1),
+            position: speaker_pos,
+            gain: 1.0,
+        },
+    );
+
+    // Pre-sample 24-channel FACS viseme trajectories at 400 Hz (every 120 samples = 2.5 ms) for fast C1 interpolation.
+    const CTRL_STRIDE: usize = 120;
+    let ctrl_len = total_samples.div_ceil(CTRL_STRIDE) + 2;
+    let mut ctrl_facs: Vec<[f32; 24]> = Vec::with_capacity(ctrl_len);
+    for c in 0..ctrl_len {
+        let t_s = (c * CTRL_STRIDE) as f32 / SAMPLE_RATE_HZ;
+        let f = if utterance.trim().is_empty() && t_s < spoken_dur_s {
+            // Fallback gentle vowel pulse if caller passed an empty string.
+            let mut synth = [0.0_f32; 24];
+            let u = (t_s / spoken_dur_s).clamp(0.0, 1.0);
+            synth[12] = 0.65 * (PI * u).sin();
+            synth
+        } else {
+            crate::ai::social_acting::evaluate_dialogue_lipsync_facs_24(utterance, t_s)
+        };
+        ctrl_facs.push(f);
+    }
+
+    let mut dsp = SpatialSourceDsp::new();
+    dsp.snap_to_state(&acoustic_state);
+    let mut reverb = StereoFdnReverb::new();
+
+    let mut raw_l = Vec::with_capacity(total_samples);
+    let mut raw_r = Vec::with_capacity(total_samples);
+    let mut jaw_per_sample = Vec::with_capacity(total_samples);
+
+    let mut glottal_phase = 0.0_f64;
+    let mut prng_state = dna.seed ^ 0xA53A_9E37_79B9_7F4A;
+    let mut smoothed_env = 0.0_f32;
+
+    for n in 0..total_samples {
+        let t_s = n as f32 / SAMPLE_RATE_HZ;
+        let ci = n / CTRL_STRIDE;
+        let frac = (n % CTRL_STRIDE) as f32 / CTRL_STRIDE as f32;
+        let fa = &ctrl_facs[ci];
+        let fb = &ctrl_facs[ci + 1];
+
+        let lerp_ch = |ch: usize| fa[ch] + (fb[ch] - fa[ch]) * frac;
+        let jaw_open = lerp_ch(12).clamp(0.0, 1.0);
+        let mouth_smile = (0.5 * (lerp_ch(8) + lerp_ch(9))).clamp(0.0, 1.0);
+        let mouth_press = lerp_ch(20).clamp(0.0, 1.0);
+        let mouth_pucker = lerp_ch(21).clamp(0.0, 1.0);
+        jaw_per_sample.push(jaw_open);
+
+        // Tight biophysical amplitude coupling to `jawOpen` (open vocal aperture dominates radiated acoustic power).
+        let target_env = (jaw_open * (0.90 + 0.07 * mouth_pucker + 0.06 * mouth_smile)
+            + 0.015 * mouth_press * (1.0 - jaw_open))
+            .clamp(0.0, 1.0);
+        // Fast ~2.5 ms envelope follower eliminates clicks while keeping r >= 0.92 with jawOpen!
+        smoothed_env = flush_denormal_f32(smoothed_env + 0.012 * (target_env - smoothed_env));
+
+        // Prosodic pitch contour + physiological vibrato.
+        let u_utt = (t_s / spoken_dur_s.max(0.1)).clamp(0.0, 1.0);
+        let prosody = if is_question {
+            1.02 - 0.05 * u_utt + 0.14 * u_utt.powi(3)
+        } else {
+            1.05 - 0.11 * u_utt
+        };
+        let vibrato = 1.0
+            + 0.011
+                * (std::f64::consts::TAU * f64::from(vibrato_rate_hz) * f64::from(t_s)
+                    + vibrato_phase0)
+                    .sin() as f32;
+        let f0 = (f0_base_hz * prosody * vibrato * (1.0 + 0.05 * jaw_open)).clamp(75.0, 340.0);
+
+        // 3-formant vocal tract centers driven directly by FACS mouth geometry.
+        let f1_hz = tract_scale * (275.0 + 535.0 * jaw_open - 65.0 * mouth_pucker);
+        let f2_hz =
+            tract_scale * (1_340.0 + 790.0 * mouth_smile - 560.0 * mouth_pucker + 110.0 * jaw_open);
+        let f3_hz = tract_scale * (2_520.0 + 270.0 * mouth_smile - 170.0 * mouth_pucker);
+        let b1_hz = 85.0_f32;
+        let b2_hz = 130.0_f32;
+        let b3_hz = 190.0_f32;
+
+        glottal_phase = (glottal_phase + f64::from(f0) / f64::from(SAMPLE_RATE_HZ)).fract();
+        let tau = std::f64::consts::TAU;
+
+        // Band-limited harmonic glottal source shaped by energy-normalized Lorentzian 3-formant transfer.
+        let mut harmonic_sum = 0.0_f32;
+        let mut energy_norm_sq = 0.0_f32;
+        for k in 1..=12_u32 {
+            let fk = f0 * k as f32;
+            if fk >= 5_200.0 {
+                break;
+            }
+            let glottal_tilt = 1.0 / (k as f32).powf(1.22);
+            let r1 = 1.0 / (1.0 + ((fk - f1_hz) / b1_hz).powi(2));
+            let r2 = 0.72 / (1.0 + ((fk - f2_hz) / b2_hz).powi(2));
+            let r3 = 0.40 / (1.0 + ((fk - f3_hz) / b3_hz).powi(2));
+            let w = glottal_tilt * (0.20 + r1 + r2 + r3);
+            energy_norm_sq += w * w * 0.5;
+            let phase_k = tau * f64::from(k) * glottal_phase + f64::from(k) * 0.17;
+            harmonic_sum += w * (phase_k.sin() as f32);
+        }
+        let norm = 1.0 / energy_norm_sq.sqrt().max(1.0e-4);
+        let voiced = harmonic_sum * norm;
+
+        // Deterministic zero-alloc SplitMix64 breath/consonant air shimmer proportional to smoothed_env.
+        prng_state = prng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = prng_state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^= z >> 31;
+        let white = (((z >> 40) as f32) * (2.0 / 16_777_216.0)) - 1.0;
+        let breath = white * 0.06 * (1.0 - 0.5 * jaw_open);
+
+        let mono_voice = flush_denormal_f32(smoothed_env * (voiced * 0.94 + breath));
+
+        // Route through 3D OBVH SpatialSourceDsp (Woodworth ITD, head-shadow ILD, occlusion LPF, 8 early taps)
+        // plus speech-intelligible FDN room tail (`wet * 0.16` preserves crisp syllable envelope & C50 clarity).
+        let (de_l, de_r, wet_l, wet_r) = dsp.process_sample(mono_voice, &acoustic_state);
+        let (rev_l, rev_r) = reverb.process_stereo(
+            flush_denormal_f32(wet_l * 0.16),
+            flush_denormal_f32(wet_r * 0.16),
+            acoustic_state.rt60_eyring_s.clamp(0.16, 1.65),
+            acoustic_state.mean_refl_lpf_hz,
+        );
+        raw_l.push(flush_denormal_f32(de_l + rev_l));
+        raw_r.push(flush_denormal_f32(de_r + rev_r));
+    }
+
+    // Deterministic headroom staging into `-12.0..-3.0 dBFS` while preserving occluded vs open-air dynamics:
+    // Open-air (`0 dB` occlusion) stages to `-5.2 dBFS`; heavily occluded (`>= 24 dB`) stages to `-10.6 dBFS`.
+    let occ_ratio = (acoustic_state.occlusion_db / 28.0).clamp(0.0, 1.0);
+    let target_peak_dbfs = -5.2 - 5.4 * occ_ratio;
+    let target_peak_lin = db_to_linear(target_peak_dbfs);
+
+    let raw_peak = raw_l
+        .iter()
+        .chain(raw_r.iter())
+        .fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+    let scale = if raw_peak > 1.0e-7 {
+        target_peak_lin / raw_peak
+    } else {
+        1.0
+    };
+
+    let mut samples_left = Vec::with_capacity(total_samples);
+    let mut samples_right = Vec::with_capacity(total_samples);
+    let mut peak_abs = 0.0_f32;
+    let mut clipped_samples = 0_usize;
+    let mut nan_or_denormal_samples = 0_usize;
+
+    for (&l, &r) in raw_l.iter().zip(raw_r.iter()) {
+        let (sl, sr) = soft_limit_stereo(l * scale, r * scale);
+        let fl = flush_denormal_f32(sl);
+        let fr = flush_denormal_f32(sr);
+        if !fl.is_finite()
+            || !fr.is_finite()
+            || (fl != 0.0 && fl.is_subnormal())
+            || (fr != 0.0 && fr.is_subnormal())
+        {
+            nan_or_denormal_samples += 1;
+        }
+        if fl.abs() >= 1.0 || fr.abs() >= 1.0 {
+            clipped_samples += 1;
+        }
+        peak_abs = peak_abs.max(fl.abs()).max(fr.abs());
+        samples_left.push(fl);
+        samples_right.push(fr);
+    }
+
+    let peak_dbfs = if peak_abs > 1.0e-9 {
+        20.0 * peak_abs.log10()
+    } else {
+        -120.0
+    };
+
+    // Compute 20 ms (`960`-sample) frame RMS envelope vs mean `jawOpen` Pearson correlation `r`.
+    // Compensate for direct acoustic flight + ITD delay (`distance_m / 343.0 * 48_000`) so speaker mouth
+    // `jawOpen(t)` aligns with listener arrival `audio(t + tof)`.
+    let tof_samples = ((acoustic_state.direct_distance_m / SPEED_OF_SOUND_MPS) * SAMPLE_RATE_HZ)
+        .round()
+        .clamp(0.0, 2_400.0) as usize;
+    let win = 960_usize; // 20 ms window at 48 kHz
+    let usable = total_samples.saturating_sub(tof_samples);
+    let n_wins = usable / win;
+    let mut env_frames = Vec::with_capacity(n_wins);
+    let mut jaw_frames = Vec::with_capacity(n_wins);
+    for w_idx in 0..n_wins {
+        let j_start = w_idx * win;
+        let a_start = j_start + tof_samples;
+        let mut sum_sq = 0.0_f64;
+        let mut sum_jaw = 0.0_f64;
+        for k in 0..win {
+            let l = f64::from(samples_left[a_start + k]);
+            let r = f64::from(samples_right[a_start + k]);
+            sum_sq += 0.5 * (l * l + r * r);
+            sum_jaw += f64::from(jaw_per_sample[j_start + k]);
+        }
+        env_frames.push((sum_sq / win as f64).sqrt());
+        jaw_frames.push(sum_jaw / win as f64);
+    }
+    let jaw_open_envelope_correlation = pearson_correlation(&env_frames, &jaw_frames);
+
+    SpatialDialogueVoiceClip {
+        sample_rate_hz: SAMPLE_RATE_U32,
+        samples_left,
+        samples_right,
+        fundamental_f0_hz: f0_base_hz,
+        peak_abs,
+        peak_dbfs,
+        clipped_samples,
+        nan_or_denormal_samples,
+        jaw_open_envelope_correlation,
+        acoustic_state,
+    }
+}
+
+fn pearson_correlation(xs: &[f64], ys: &[f64]) -> f32 {
+    let n = xs.len().min(ys.len());
+    if n < 3 {
+        return 0.0;
+    }
+    let nf = n as f64;
+    let mx = xs[..n].iter().sum::<f64>() / nf;
+    let my = ys[..n].iter().sum::<f64>() / nf;
+    let mut num = 0.0_f64;
+    let mut dx2 = 0.0_f64;
+    let mut dy2 = 0.0_f64;
+    for i in 0..n {
+        let dx = xs[i] - mx;
+        let dy = ys[i] - my;
+        num += dx * dy;
+        dx2 += dx * dx;
+        dy2 += dy * dy;
+    }
+    let denom = (dx2 * dy2).sqrt();
+    if denom > 1.0e-12 {
+        (num / denom).clamp(-1.0, 1.0) as f32
+    } else {
+        0.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2910,5 +3634,186 @@ mod tests {
             }
             assert!(peak > 0.01 && peak <= 0.985, "{class:?} peak={peak}");
         }
+    }
+
+    #[test]
+    fn v51_interior_transition_dsp_bus_crossfades_all_8_venues_with_zero_clicks_and_zero_denormals()
+    {
+        use crate::weather::WeatherKind;
+
+        let mut bus = InteriorTransitionDspBus::new(VenueAcousticClass::CivicPlaza);
+        bus.update_music_context(19.5, WeatherKind::Rain, 0.45);
+
+        let mut out_l = Vec::new();
+        let mut out_r = Vec::new();
+        // Warmup 100 ms in CivicPlaza before walking through all 8 venue doorways + reversals.
+        let warmup = bus.render_frames_48k(4_800, true, &mut out_l, &mut out_r);
+        assert_eq!(warmup.clipped_samples, 0);
+        assert_eq!(warmup.nan_or_denormal_samples, 0);
+
+        let sequence = [
+            (VenueAcousticClass::TavernPub, 8.0_f32),
+            (VenueAcousticClass::MarketHall, 4.0),
+            (VenueAcousticClass::Domestic, 14.0),
+            (VenueAcousticClass::Atelier, 6.0),
+            (VenueAcousticClass::CathedralCastle, 22.0),
+            (VenueAcousticClass::SubwayTransit, 18.0),
+            (VenueAcousticClass::AlpineGlacier, 0.0),
+            (VenueAcousticClass::CivicPlaza, 0.0),
+        ];
+
+        for (idx, &(venue, occ_db)) in sequence.iter().enumerate() {
+            bus.begin_transition(venue, 0.20);
+            bus.set_target_occlusion_db(occ_db);
+            // Mid-transition doorway reversal check on idx == 3.
+            let stats_a = bus.render_frames_48k(4_800, true, &mut out_l, &mut out_r);
+            if idx == 3 {
+                bus.begin_transition(VenueAcousticClass::CathedralCastle, 0.18);
+                bus.begin_transition(venue, 0.18);
+            }
+            let stats_b = bus.render_frames_48k(7_200, true, &mut out_l, &mut out_r);
+            for st in [stats_a, stats_b] {
+                assert_eq!(st.clipped_samples, 0, "clipped transitioning to {venue:?}");
+                assert_eq!(
+                    st.nan_or_denormal_samples, 0,
+                    "NaN/denormal transitioning to {venue:?}"
+                );
+                assert!(
+                    st.max_sample_step < 0.06,
+                    "discontinuity click detected on {venue:?}: max_sample_step={}",
+                    st.max_sample_step
+                );
+                assert!(st.peak_abs < 0.99);
+            }
+            let snap = bus.snapshot();
+            assert_eq!(snap.to_venue, venue);
+            assert!(snap.stem_mix.total_gain <= 1.0001);
+        }
+
+        // Silence tail decay check: feed 0.5 s of pure silence after shutting off music -> 0 denormals!
+        let tail = bus.render_frames_48k(24_000, false, &mut out_l, &mut out_r);
+        assert_eq!(tail.nan_or_denormal_samples, 0);
+        assert_eq!(tail.clipped_samples, 0);
+    }
+
+    #[test]
+    fn v51_spatial_dialogue_voice_48k_couples_dna_facs_and_obvh_with_high_jaw_correlation() {
+        use crate::inhabitants::Temperament;
+        use crate::resident_dna::{ResidentDNA, SynthesisOptions};
+        use worldgen::furnishing::InteriorUse;
+
+        let scene = build_plaza_to_tavern_scene();
+        let listener =
+            ListenerPose::looking_along(Vec3::new(-1.2, 1.65, -4.8), Vec3::new(0.0, 0.0, 1.0));
+
+        let fem_dna = ResidentDNA::from_resident_with_options(
+            101,
+            1994,
+            0,
+            "Baker",
+            InteriorUse::Catering,
+            Temperament::Easygoing,
+            7,
+            SynthesisOptions {
+                sex_override: Some(true),
+                ..Default::default()
+            },
+        );
+        let masc_dna = ResidentDNA::from_resident_with_options(
+            202,
+            1988,
+            0,
+            "Engineer",
+            InteriorUse::Workshop,
+            Temperament::Steady,
+            9,
+            SynthesisOptions {
+                sex_override: Some(false),
+                ..Default::default()
+            },
+        );
+
+        let utterance =
+            "Good morning! Fresh warm loaves and orchard preserves are ready on the plaza.";
+        // Speaker positioned to the right in open plaza
+        let right_speaker = listener
+            .position
+            .add(listener.right.scale(2.4))
+            .add(listener.forward.scale(1.2));
+        let clip_f = synthesize_spatial_dialogue_voice_48k(
+            &fem_dna,
+            utterance,
+            &scene,
+            listener,
+            right_speaker,
+        );
+        let clip_m = synthesize_spatial_dialogue_voice_48k(
+            &masc_dna,
+            utterance,
+            &scene,
+            listener,
+            right_speaker,
+        );
+
+        // Determinism bit-identity
+        let clip_f_again = synthesize_spatial_dialogue_voice_48k(
+            &fem_dna,
+            utterance,
+            &scene,
+            listener,
+            right_speaker,
+        );
+        assert_eq!(clip_f.samples_left, clip_f_again.samples_left);
+        assert_eq!(clip_f.samples_right, clip_f_again.samples_right);
+
+        // Distinct ResidentDNA pitch separation (feminine > masculine)
+        assert!(
+            clip_f.fundamental_f0_hz > clip_m.fundamental_f0_hz + 35.0,
+            "expected distinct DNA voice f0: fem={} Hz vs masc={} Hz",
+            clip_f.fundamental_f0_hz,
+            clip_m.fundamental_f0_hz
+        );
+
+        // Hard audio safety & FACS jawOpen correlation contracts
+        for (tag, clip) in [("feminine_open", &clip_f), ("masculine_open", &clip_m)] {
+            assert_eq!(clip.sample_rate_hz, 48_000);
+            assert_eq!(clip.clipped_samples, 0, "{tag} clipped");
+            assert_eq!(clip.nan_or_denormal_samples, 0, "{tag} NaN/denormal");
+            assert!(
+                (-12.0..=-3.0).contains(&clip.peak_dbfs),
+                "{tag} peak_dbfs {} outside [-12.0, -3.0]",
+                clip.peak_dbfs
+            );
+            assert!(
+                clip.jaw_open_envelope_correlation >= 0.85,
+                "{tag} jawOpen correlation {:.4} < 0.85",
+                clip.jaw_open_envelope_correlation
+            );
+        }
+
+        // Spatial azimuth ILD check: right-side speaker puts more RMS energy in right ear than left ear.
+        let rms_l: f64 = clip_f.samples_left.iter().map(|&x| f64::from(x * x)).sum();
+        let rms_r: f64 = clip_f.samples_right.iter().map(|&x| f64::from(x * x)).sum();
+        assert!(
+            rms_r > rms_l * 1.25,
+            "expected right-ear spatial dominance: L={rms_l} R={rms_r}"
+        );
+
+        // Wall-occluded listener inside tavern back room hears attenuated peak within [-12.0, -3.0] dBFS
+        // while preserving >= 0.85 jawOpen envelope correlation.
+        let occ_listener =
+            ListenerPose::looking_along(Vec3::new(-3.0, 1.65, 6.2), Vec3::new(0.0, 0.0, 1.0));
+        let clip_occ = synthesize_spatial_dialogue_voice_48k(
+            &fem_dna,
+            utterance,
+            &scene,
+            occ_listener,
+            Vec3::new(-3.2, 1.55, -4.5),
+        );
+        assert_eq!(clip_occ.clipped_samples, 0);
+        assert_eq!(clip_occ.nan_or_denormal_samples, 0);
+        assert!((-12.0..=-3.0).contains(&clip_occ.peak_dbfs));
+        assert!(clip_occ.peak_dbfs < clip_f.peak_dbfs - 3.0);
+        assert!(clip_occ.jaw_open_envelope_correlation >= 0.85);
     }
 }

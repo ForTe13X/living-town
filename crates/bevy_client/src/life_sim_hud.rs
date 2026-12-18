@@ -44,8 +44,8 @@ use sandbox_world::{
     },
     empirical_calibration::{AtusDayBudget, EmpiricalSurveyPriors, EmploymentArchetype},
     gameplay_loop::{
-        HousingStanding, HousingTenure, HousingTier, QUEST_TEMPLATE_CATALOG, QuestDomain,
-        QuestObjectiveKind, QuestStatus,
+        CivicCrisisStage, FreightCustodyStage, HousingStanding, HousingTenure, HousingTier,
+        QUEST_TEMPLATE_CATALOG, QuestDomain, QuestObjectiveKind, QuestStatus,
     },
     gastronomy::{MorningReceivingReport, ReceivingGrade, simulate_morning_purveyor_delivery},
     resident_dna::ResidentDNA,
@@ -168,6 +168,10 @@ pub struct GameplayHudSnapshot {
     pub active_quest_label: String,
     pub active_hazard: &'static str,
     pub mutual_aid_tier: u8,
+    pub crises_resolved: u32,
+    pub freight_delivered: u32,
+    pub crisis_summary: String,
+    pub freight_summary: String,
     pub dialogue_npc: String,
     pub dialogue_stage: &'static str,
     pub dialogue_turn: u8,
@@ -227,6 +231,10 @@ impl Default for GameplayHudSnapshot {
             ),
             active_hazard: sandbox_world::gameplay_loop::HazardKind::Clear.label(),
             mutual_aid_tier: 0,
+            crises_resolved: 0,
+            freight_delivered: 0,
+            crisis_summary: "Crisis: Standby".to_string(),
+            freight_summary: "Freight: Standby".to_string(),
             dialogue_npc: "Neighborhood NPC".to_string(),
             dialogue_stage: "Ready",
             dialogue_turn: 0,
@@ -1148,6 +1156,50 @@ pub fn snapshot_q004_gameplay_hud(
     let career_promotions = gl.career.promotions_earned;
     let active_hazard = gl.hazard.active_hazard.label();
     let mutual_aid_tier = gl.hazard.mutual_aid_tier;
+    let crises_resolved = gl.crises_resolved;
+    let freight_delivered = gl.freight_contracts_delivered;
+    let crisis_summary = gl
+        .civic_crises
+        .iter()
+        .rev()
+        .find(|c| !c.stage.is_terminal())
+        .or_else(|| gl.civic_crises.last())
+        .map_or_else(
+            || format!("Crisis: {crises_resolved} Done"),
+            |cr| {
+                let st = match cr.stage {
+                    CivicCrisisStage::AlertMobilization => "Alert",
+                    CivicCrisisStage::FieldMitigation => "Mitig",
+                    CivicCrisisStage::StabilizationAudit => "Audit",
+                    CivicCrisisStage::Resolved => "Resolved",
+                    CivicCrisisStage::FailedEscalated => "Escal",
+                };
+                format!(
+                    "{} [{st} {}/{}]",
+                    truncate_hud_ascii(cr.kind.label(), 16),
+                    cr.stage_units_contributed,
+                    cr.stage_units_target
+                )
+            },
+        );
+    let freight_summary = gl
+        .freight_contracts
+        .iter()
+        .rev()
+        .find(|f| !f.stage.is_delivered())
+        .or_else(|| gl.freight_contracts.last())
+        .map_or_else(
+            || format!("Frt: {freight_delivered} Done"),
+            |fc| {
+                let st = match fc.stage {
+                    FreightCustodyStage::AtOriginFarm => "1/4 Farm",
+                    FreightCustodyStage::AtGranaryWarehouse => "2/4 Gran",
+                    FreightCustodyStage::AtRegionalDepot => "3/4 Depot",
+                    FreightCustodyStage::DeliveredToRetailMerchant => "4/4 Retail",
+                };
+                format!("{}x {} [{st}]", fc.total_units, fc.commodity.label())
+            },
+        );
     let dialogue_memories_count = gl.npc_dialogue_memories.len();
 
     let (dlg_npc, dlg_stage, dlg_turn, dlg_prov, dlg_snippet) = if let Some(dlg) = active_dialogue {
@@ -1238,6 +1290,10 @@ pub fn snapshot_q004_gameplay_hud(
         || snap.active_quest_label != active_quest_label
         || snap.active_hazard != active_hazard
         || snap.mutual_aid_tier != mutual_aid_tier
+        || snap.crises_resolved != crises_resolved
+        || snap.freight_delivered != freight_delivered
+        || snap.crisis_summary != crisis_summary
+        || snap.freight_summary != freight_summary
         || snap.dialogue_stage != dlg_stage
         || snap.dialogue_turn != dlg_turn
         || snap.dialogue_memories_count != dialogue_memories_count
@@ -1272,6 +1328,10 @@ pub fn snapshot_q004_gameplay_hud(
         snap.active_quest_label = active_quest_label;
         snap.active_hazard = active_hazard;
         snap.mutual_aid_tier = mutual_aid_tier;
+        snap.crises_resolved = crises_resolved;
+        snap.freight_delivered = freight_delivered;
+        snap.crisis_summary = crisis_summary;
+        snap.freight_summary = freight_summary;
         snap.dialogue_npc = dlg_npc;
         snap.dialogue_stage = dlg_stage;
         snap.dialogue_turn = dlg_turn;
@@ -1298,6 +1358,7 @@ fn sync_gameplay_snapshot(
     keys: Res<ButtonInput<KeyCode>>,
     mut expedition: ResMut<Expedition>,
     mut state: ResMut<LifeSimHudState>,
+    gameplay_panel: Option<Res<crate::gameplay_panel::GameplayPanelState>>,
     map: Option<Res<crate::region_map_ui::RegionMapState>>,
     visuals: Option<Res<crate::LaunchVisuals>>,
 ) {
@@ -1318,7 +1379,9 @@ fn sync_gameplay_snapshot(
     let shift_held = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let mut changed = trade || action == Some(Shortcut::Load);
     if interactive && shift_held && action == Some(Shortcut::GameplayPanel) {
-        cycle_q004_quest_career_dialogue(&mut expedition.world, &mut state);
+        if gameplay_panel.is_none() {
+            cycle_q004_quest_career_dialogue(&mut expedition.world, &mut state);
+        }
         state.visible = true;
         state.active_tab = 4;
         changed = true;
@@ -1949,8 +2012,10 @@ fn refresh_life_sim_hud(
                     Color::srgb(0.24, 0.86, 0.56)
                 },
                 format!(
-                    "Quest: {} | Hazard: {} (Aid T{})",
-                    gs.active_quest_label, gs.active_hazard, gs.mutual_aid_tier
+                    "Q: {} | {} | {}",
+                    truncate_hud_ascii(&gs.active_quest_label, 20),
+                    gs.crisis_summary,
+                    gs.freight_summary
                 ),
                 dlg_line,
                 format!(

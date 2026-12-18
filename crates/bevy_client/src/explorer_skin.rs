@@ -17,8 +17,21 @@ use worldgen::regional::{
     EXPLORER_OUTFIT_REGION_GENERATOR_VERSION, SKINNED_EXPLORER_REGION_GENERATOR_VERSION,
 };
 
-use super::{Expedition, Joint, RoutineProp, active_routine_props_with_variant};
+use super::{Expedition, Joint, RoutineProp, RoutinePropEase, active_routine_props_with_variant};
 use sandbox_world::{agents::AgentId, routines::atomic::ClothingState};
+
+/// Deterministic `0.22 s` cubic smoothstep scale-in duration (`Q-018` `0` pop-in).
+pub const ROUTINE_PROP_EASE_DURATION_S: f32 = 0.22;
+/// Minimum initial/terminal scale (`0.001`) eliminating 1-frame full-size routine-prop pop-in.
+pub const ROUTINE_PROP_MIN_SCALE: f32 = 0.001;
+
+/// Deterministic cubic smoothstep scale-in curve mapping `progress_01` (`[0.0, 1.0]`) onto `[0.001, 1.0]`.
+#[inline]
+pub fn routine_prop_cubic_smoothstep_scale(progress_01: f32) -> f32 {
+    let u = progress_01.clamp(0.0, 1.0);
+    let smooth = u * u * (3.0 - 2.0 * u);
+    ROUTINE_PROP_MIN_SCALE + (1.0 - ROUTINE_PROP_MIN_SCALE) * smooth
+}
 
 pub(super) const JOINT_COUNT: usize = 12;
 const BIND_PIVOTS: [[f32; 3]; JOINT_COUNT] = [
@@ -311,7 +324,9 @@ pub(super) fn spawn(
     ));
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn sync(
+    time: Res<Time>,
     expedition: Res<Expedition>,
     dx12_compat: Option<Res<crate::assembly_view::quality::Dx12ForwardCompat>>,
     server: Res<AssetServer>,
@@ -320,9 +335,18 @@ pub(crate) fn sync(
     mut materials: OutfitMaterials,
     mut skins: Query<SkinView>,
     mut rigid: Query<&mut Visibility, (With<Joint>, Without<ExplorerSkin>, Without<RoutineProp>)>,
-    mut props: Query<(&RoutineProp, &mut Visibility), (Without<Joint>, Without<ExplorerSkin>)>,
+    mut props: Query<
+        (
+            &RoutineProp,
+            &mut RoutinePropEase,
+            &mut Transform,
+            &mut Visibility,
+        ),
+        (Without<Joint>, Without<ExplorerSkin>),
+    >,
     mut last_breakfast: Local<Option<sandbox_world::routines::atomic::BreakfastVariant>>,
 ) {
+    let dt = time.delta_secs().clamp(0.0, 0.1);
     let clothing = expedition
         .world
         .agent_routine(AgentId(0))
@@ -342,15 +366,36 @@ pub(crate) fn sync(
         || expedition.door_transfer.is_some();
     let hide_indoor_exterior =
         expedition.force_exterior && expedition.world.active_building_plan().is_some();
-    for (prop, mut vis) in &mut props {
+    for (prop, mut ease, mut tf, mut vis) in &mut props {
         let hide_fx =
             hide_indoor_exterior || (moving && prop.0 == super::RoutinePropKind::ShowerMist);
-        let wanted = if !hide_fx && active_props.contains(&Some(prop.0)) {
-            Visibility::Visible
+        let should_show = !hide_fx && active_props.contains(&Some(prop.0));
+        if should_show {
+            if !ease.active {
+                ease.active = true;
+                ease.progress_01 = 0.0;
+                tf.scale = Vec3::splat(ROUTINE_PROP_MIN_SCALE);
+            } else {
+                ease.progress_01 =
+                    (ease.progress_01 + dt / ROUTINE_PROP_EASE_DURATION_S).clamp(0.0, 1.0);
+                tf.scale = Vec3::splat(routine_prop_cubic_smoothstep_scale(ease.progress_01));
+            }
+            vis.set_if_neq(Visibility::Visible);
+        } else if ease.progress_01 > 0.0 {
+            ease.progress_01 = (ease.progress_01 - dt / ROUTINE_PROP_EASE_DURATION_S).max(0.0);
+            if ease.progress_01 > 0.0 {
+                tf.scale = Vec3::splat(routine_prop_cubic_smoothstep_scale(ease.progress_01));
+                vis.set_if_neq(Visibility::Visible);
+            } else {
+                ease.active = false;
+                tf.scale = Vec3::splat(ROUTINE_PROP_MIN_SCALE);
+                vis.set_if_neq(Visibility::Hidden);
+            }
         } else {
-            Visibility::Hidden
-        };
-        vis.set_if_neq(wanted);
+            ease.active = false;
+            tf.scale = Vec3::splat(ROUTINE_PROP_MIN_SCALE);
+            vis.set_if_neq(Visibility::Hidden);
+        }
     }
     let version = expedition.world.generation_version();
     let wanted = version >= SKINNED_EXPLORER_REGION_GENERATOR_VERSION;
@@ -619,5 +664,20 @@ mod tests {
         );
         let outdoors = build_outfit_variant(&base, ClothingState::WorkUniform, true);
         assert_eq!(outdoors.indices().unwrap().len(), 9, "pack kept outdoors");
+    }
+
+    #[test]
+    fn q018_routine_prop_cubic_smoothstep_eases_0001_to_1_over_220ms_without_pop_in() {
+        assert!((ROUTINE_PROP_EASE_DURATION_S - 0.22).abs() < 1e-6);
+        assert!((routine_prop_cubic_smoothstep_scale(0.0) - 0.001).abs() < 1e-6);
+        assert!((routine_prop_cubic_smoothstep_scale(0.5) - 0.5005).abs() < 1e-5);
+        assert!((routine_prop_cubic_smoothstep_scale(1.0) - 1.0).abs() < 1e-6);
+        let mut prev = routine_prop_cubic_smoothstep_scale(0.0);
+        for step in 1..=22 {
+            let t_s = step as f32 * 0.01;
+            let s = routine_prop_cubic_smoothstep_scale(t_s / ROUTINE_PROP_EASE_DURATION_S);
+            assert!(s > prev && s <= 1.0, "non-monotonic scale {prev} -> {s}");
+            prev = s;
+        }
     }
 }

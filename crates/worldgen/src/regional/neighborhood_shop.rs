@@ -25,7 +25,10 @@ impl RegionalWorld {
                 .map(|s| (s.tier, &s.parcels))
                 .chain(self.urban_districts().iter().map(|s| (s.tier, &s.parcels)))
         };
-        let homes: Vec<_> = districts()
+        const HOME_BIN_M: i32 = 256;
+        let mut home_bins: rustc_hash::FxHashMap<(i32, i32), Vec<Point>> =
+            rustc_hash::FxHashMap::default();
+        for h in districts()
             .flat_map(|(_, ps)| ps.iter())
             .filter_map(TractParcel::plan_ref)
             .filter(|b| {
@@ -33,7 +36,12 @@ impl RegionalWorld {
                     || matches!(b.kind, BuildingKind::House | BuildingKind::Apartment)
             })
             .map(center)
-            .collect();
+        {
+            home_bins
+                .entry((h.x.div_euclid(HOME_BIN_M), h.y.div_euclid(HOME_BIN_M)))
+                .or_default()
+                .push(h);
+        }
         let mut bands = BTreeMap::new();
         for (tier, parcels) in districts() {
             for b in parcels
@@ -43,10 +51,19 @@ impl RegionalWorld {
                 .filter(|b| b.kind == BuildingKind::Civic)
             {
                 let p = center(b);
-                let neighbors = homes
-                    .iter()
-                    .filter(|&&h| distance_squared(p, h) <= 200 * 200)
-                    .count();
+                let bx = p.x.div_euclid(HOME_BIN_M);
+                let by = p.y.div_euclid(HOME_BIN_M);
+                let mut neighbors = 0_usize;
+                for dy in -1..=1 {
+                    for dx in -1..=1 {
+                        if let Some(bucket) = home_bins.get(&(bx + dx, by + dy)) {
+                            neighbors += bucket
+                                .iter()
+                                .filter(|&&h| distance_squared(p, h) <= 200 * 200)
+                                .count();
+                        }
+                    }
+                }
                 bands.entry(tier).or_insert_with(Vec::new).push((
                     std::cmp::Reverse(neighbors),
                     sample(self.seed, STREET_TRADE, b.id.x, b.id.y),

@@ -3,10 +3,13 @@ use super::{Expedition, native_movie::MovieCapture};
 use bevy::prelude::*;
 use sandbox_world::WeatherKind;
 use sandbox_world::acoustics_3d::{
-    self, AcousticMaterial, AcousticObvh, AcousticSourceInput, AdaptiveMusicStemMix, ListenerPose,
-    OnePoleLpf, SAMPLE_RATE_HZ, SourceAcousticState, StereoFdnReverb, Vec3 as AcVec3,
+    self, AcousticMaterial, AcousticObvh, AcousticSourceInput, AdaptiveMusicStemMix,
+    InteriorTransitionDspBus, ListenerPose, OnePoleLpf, SAMPLE_RATE_HZ, SourceAcousticState,
+    SpatialDialogueVoiceClip, StereoFdnReverb, TransitionBusRenderStats, Vec3 as AcVec3,
     VenueAcousticClass, VenueMixerPreset,
 };
+use sandbox_world::inhabitants::Temperament;
+use sandbox_world::resident_dna::ResidentDNA;
 use sandbox_world::television::TelevisionChannel;
 use sandbox_world::{
     Sandbox, WorldSource,
@@ -1248,6 +1251,44 @@ fn wave_stereo(samples: &[i16]) -> AudioSource {
     AudioSource { bytes: wav.into() }
 }
 
+/// Encode true stereo `48 kHz` linear `f32` channels (`[-1, 1]`) into a 16-bit PCM `AudioSource` (`0` clipping).
+pub fn wave_stereo_lr(left: &[f32], right: &[f32]) -> AudioSource {
+    let n = left.len().min(right.len());
+    let channels: u16 = 2;
+    let byte_rate = RATE * u32::from(channels) * 2;
+    let block_align = channels * 2;
+    let len = n as u32 * u32::from(channels) * 2;
+    let mut wav = Vec::with_capacity(44 + len as usize);
+    wav.extend(b"RIFF");
+    wav.extend((36 + len).to_le_bytes());
+    wav.extend(b"WAVEfmt ");
+    wav.extend(16_u32.to_le_bytes());
+    wav.extend(1_u16.to_le_bytes());
+    wav.extend(channels.to_le_bytes());
+    wav.extend(RATE.to_le_bytes());
+    wav.extend(byte_rate.to_le_bytes());
+    wav.extend(block_align.to_le_bytes());
+    wav.extend(16_u16.to_le_bytes());
+    wav.extend(b"data");
+    wav.extend(len.to_le_bytes());
+    for (&l, &r) in left[..n].iter().zip(&right[..n]) {
+        let sl = (l.clamp(-0.999, 0.999) * 32766.0).round() as i16;
+        let sr = (r.clamp(-0.999, 0.999) * 32766.0).round() as i16;
+        wav.extend(sl.to_le_bytes());
+        wav.extend(sr.to_le_bytes());
+    }
+    AudioSource { bytes: wav.into() }
+}
+
+fn fnv1a_utterance_sig(npc_stable_id: u64, utterance: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ npc_stable_id.rotate_left(17);
+    for b in utterance.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x1000_0000_01b3);
+    }
+    h.max(1)
+}
+
 #[derive(Resource, Default)]
 pub(crate) struct Sounds(BTreeMap<Sound, Handle<AudioSource>>);
 
@@ -1370,6 +1411,12 @@ pub struct LiveAcoustics3dState {
     pub active_music_mix: AdaptiveMusicStemMix,
     pub active_room_label: String,
     pub latest_state: SourceAcousticState,
+    pub transition_bus: InteriorTransitionDspBus,
+    pub last_transition_stats: TransitionBusRenderStats,
+    pub doorway_transitions_count: u32,
+    pub latest_voice_clip: Option<SpatialDialogueVoiceClip>,
+    pub last_voiced_utterance_sig: u64,
+    pub dialogue_voices_synthesized: u32,
 }
 
 impl Default for LiveAcoustics3dState {
@@ -1417,6 +1464,13 @@ impl Default for LiveAcoustics3dState {
             active_venue,
             Some(active_preset.enclosure_factor),
         );
+        let mut transition_bus = InteriorTransitionDspBus::new(active_venue);
+        transition_bus.set_target_occlusion_db(latest_state.occlusion_db);
+        transition_bus.update_music_context(12.0, WeatherKind::Clear, 0.0);
+        let mut init_l = Vec::new();
+        let mut init_r = Vec::new();
+        let last_transition_stats =
+            transition_bus.render_frames_48k(240, true, &mut init_l, &mut init_r);
         Self {
             indoor_wood_room,
             indoor_stone_hall,
@@ -1427,6 +1481,12 @@ impl Default for LiveAcoustics3dState {
             active_music_mix,
             active_room_label: "Outdoor Plaza".to_string(),
             latest_state,
+            transition_bus,
+            last_transition_stats,
+            doorway_transitions_count: 0,
+            latest_voice_clip: None,
+            last_voiced_utterance_sig: 0,
+            dialogue_voices_synthesized: 0,
         }
     }
 }
@@ -1523,14 +1583,26 @@ impl LiveAcoustics3dState {
                 gain: 1.0,
             },
         );
-        let preset = venue.preset().blend_with_live_state(&st, 0.50);
-        let mix = AdaptiveMusicStemMix::evaluate_for_venue(
-            world_hour,
-            weather,
-            supply_shock_01,
-            venue,
-            Some(preset.enclosure_factor),
-        );
+        let prev_venue = self.active_venue;
+        if venue != prev_venue {
+            self.transition_bus.begin_transition(venue, 0.38);
+            self.doorway_transitions_count = self.doorway_transitions_count.saturating_add(1);
+        }
+        self.transition_bus.set_target_occlusion_db(st.occlusion_db);
+        self.transition_bus
+            .update_music_context(world_hour, weather, supply_shock_01);
+        let mut step_l = Vec::with_capacity(240);
+        let mut step_r = Vec::with_capacity(240);
+        self.last_transition_stats =
+            self.transition_bus
+                .render_frames_48k(240, true, &mut step_l, &mut step_r);
+        let bus_snap = self.transition_bus.snapshot();
+        let mut preset = venue.preset().blend_with_live_state(&st, 0.50);
+        preset.direct_lpf_hz = bus_snap.direct_lpf_hz;
+        preset.rt60_s = bus_snap.rt60_s;
+        preset.reverb_wet_gain = bus_snap.reverb_wet_gain;
+        preset.enclosure_factor = bus_snap.enclosure_factor;
+        let mix = bus_snap.stem_mix;
         self.active_venue = venue;
         self.active_preset = preset;
         self.active_music_mix = mix;
@@ -1540,6 +1612,40 @@ impl LiveAcoustics3dState {
         }
         self.latest_state = st;
         (st, preset, mix)
+    }
+
+    /// Synthesize spatialized `48 kHz` stereo procedural formant dialogue speech coupled to
+    /// [`ResidentDNA`], live `24`-channel ARKit FACS jaw/lip weights, and 3D OBVH room acoustics.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_live_dialogue_voice(
+        &mut self,
+        dna: &ResidentDNA,
+        utterance: &str,
+        venue: VenueAcousticClass,
+        listener_pos: Vec3,
+        listener_fwd: Vec3,
+        speaker_pos: Vec3,
+    ) -> SpatialDialogueVoiceClip {
+        let v_idx = usize::from(venue_index(venue));
+        let obvh = &self.venue_obvhs[v_idx];
+        let base_listener = match venue {
+            VenueAcousticClass::CivicPlaza => AcVec3::new(-4.5, 1.55, 0.0),
+            VenueAcousticClass::AlpineGlacier => AcVec3::new(0.0, 1.60, 0.0),
+            _ => AcVec3::new(0.0, 1.55, 0.6),
+        };
+        let rel = speaker_pos - listener_pos;
+        let src_ac = AcVec3::new(
+            base_listener.x + rel.x.clamp(-6.5, 6.5),
+            (base_listener.y + rel.y.clamp(-1.2, 2.2)).max(0.2),
+            base_listener.z + rel.z.clamp(-6.5, 6.5),
+        );
+        let fwd_ac = AcVec3::new(listener_fwd.x, listener_fwd.y, listener_fwd.z);
+        let pose = ListenerPose::looking_along(base_listener, fwd_ac);
+        let clip =
+            acoustics_3d::synthesize_spatial_dialogue_voice_48k(dna, utterance, obvh, pose, src_ac);
+        self.dialogue_voices_synthesized = self.dialogue_voices_synthesized.saturating_add(1);
+        self.latest_voice_clip = Some(clip.clone());
+        clip
     }
 
     /// Concise telemetry badge for Tab `5/5` HUD showing dominant adaptive music stem and LPF.
@@ -1844,6 +1950,8 @@ pub(crate) fn dispatch(
     mut bank: Option<ResMut<Sounds>>,
     mut audio_assets: Option<ResMut<Assets<AudioSource>>>,
     mut acoustics: Option<ResMut<LiveAcoustics3dState>>,
+    gameplay_panel: Option<Res<crate::gameplay_panel::GameplayPanelState>>,
+    life_hud: Option<Res<crate::life_sim_hud::LifeSimHudState>>,
     camera_q: Query<&GlobalTransform, With<Camera3d>>,
     movie: Option<Res<MovieCapture>>,
     time: Res<Time<Real>>,
@@ -1890,6 +1998,74 @@ pub(crate) fn dispatch(
             weather,
             supply_shock_01,
         );
+
+        // Active multi-turn NPC dialogue emits spatialized 48 kHz formant speech synchronized with
+        // live 24-ch ARKit FACS jaw/lip trajectories (`-12..-3 dBFS`, `0` clip, `r >= 0.85`).
+        let active_utt = gameplay_panel
+            .as_deref()
+            .and_then(|p| p.active_lipsync_utterance().map(|(id, u, _)| (id, u)))
+            .or_else(|| {
+                life_hud
+                    .as_deref()
+                    .and_then(|lh| lh.active_dialogue.as_ref())
+                    .and_then(|dlg| {
+                        dlg.history
+                            .last()
+                            .map(|t| (dlg.context.npc_stable_id, t.npc_utterance.as_str()))
+                    })
+            });
+        if let Some((npc_id, utterance)) = active_utt
+            && !utterance.trim().is_empty()
+        {
+            let sig = fnv1a_utterance_sig(npc_id, utterance);
+            if sig != ac.last_voiced_utterance_sig {
+                ac.last_voiced_utterance_sig = sig;
+                let dna = ResidentDNA::from_stable_id(
+                    npc_id,
+                    24 + ((npc_id % 38) as u8),
+                    Temperament::Steady,
+                );
+                let speaker_pos = listener_pos
+                    + listener_fwd.normalize_or(Vec3::NEG_Z) * 1.85
+                    + listener_right.normalize_or(Vec3::X)
+                        * (if npc_id.is_multiple_of(2) {
+                            0.42
+                        } else {
+                            -0.42
+                        });
+                let clip = ac.synthesize_live_dialogue_voice(
+                    &dna,
+                    utterance,
+                    venue,
+                    listener_pos,
+                    listener_fwd,
+                    speaker_pos,
+                );
+                if let Some(assets) = audio_assets.as_deref_mut() {
+                    let handle =
+                        assets.add(wave_stereo_lr(&clip.samples_left, &clip.samples_right));
+                    commands.spawn((
+                        AudioPlayer(handle),
+                        PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(0.88)),
+                    ));
+                }
+                if let Some(movie) = &movie {
+                    let world_offset = crate::ground(expedition.render_origin);
+                    let world_abs = speaker_pos + world_offset;
+                    let (pan, _, _, _) =
+                        spatial_pan_gains(speaker_pos, listener_pos, listener_right);
+                    movie.sound_stereo_pcm_48k(
+                        time.elapsed(),
+                        &clip.samples_left,
+                        &clip.samples_right,
+                        [world_abs.x, world_abs.y, world_abs.z],
+                        pan,
+                        clip.acoustic_state.enclosure_factor,
+                        clip.fundamental_f0_hz,
+                    );
+                }
+            }
+        }
     }
     let tick = expedition.world.inhabitant_tick();
     let drained: Vec<Sound> = expedition.sounds.drain(..).collect();
@@ -2310,5 +2486,60 @@ mod tests {
             );
         }
         assert!(!live.music_hud_summary().is_empty());
+    }
+
+    #[test]
+    fn v51_continuous_transition_dsp_and_spatial_48k_facs_voice_have_zero_clicks_or_clipping() {
+        let mut live = LiveAcoustics3dState::default();
+        let mut out_l = Vec::new();
+        let mut out_r = Vec::new();
+        // Sweep across all 8 VenueAcousticClasses sequentially, verifying smooth C1 transition DSP.
+        for venue in VenueAcousticClass::ALL {
+            let _ = live.evaluate_live_venue_acoustics_and_music(
+                venue,
+                Vec3::new(0.0, 1.55, 0.0),
+                Vec3::NEG_Z,
+                Vec3::new(1.5, 1.4, -1.8),
+                18.2,
+                WeatherKind::Rain,
+                0.35,
+            );
+            let stats = live
+                .transition_bus
+                .render_frames_48k(2_400, true, &mut out_l, &mut out_r);
+            assert_eq!(stats.clipped_samples, 0, "{venue:?} transition clipped");
+            assert_eq!(stats.nan_or_denormal_samples, 0, "{venue:?} transition NaN");
+            assert!(
+                stats.max_sample_step < 0.08,
+                "{venue:?} click step too high: {}",
+                stats.max_sample_step
+            );
+        }
+        assert!(live.doorway_transitions_count >= 7);
+
+        let dna = ResidentDNA::from_stable_id(10_042, 31, Temperament::Steady);
+        let clip = live.synthesize_live_dialogue_voice(
+            &dna,
+            "The levee crew needs fresh timber before nightfall, and the granary wagon just cleared the depot.",
+            VenueAcousticClass::TavernPub,
+            Vec3::new(0.0, 1.55, 0.0),
+            Vec3::NEG_Z,
+            Vec3::new(0.45, 1.50, -1.80),
+        );
+        assert_eq!(clip.sample_rate_hz, 48_000);
+        assert_eq!(clip.clipped_samples, 0);
+        assert_eq!(clip.nan_or_denormal_samples, 0);
+        assert!(
+            (-12.0..=-3.0).contains(&clip.peak_dbfs),
+            "voice peak_dbfs={} out of [-12, -3]",
+            clip.peak_dbfs
+        );
+        assert!(
+            clip.jaw_open_envelope_correlation >= 0.85,
+            "voice jawOpen correlation r={} < 0.85",
+            clip.jaw_open_envelope_correlation
+        );
+        let wav = wave_stereo_lr(&clip.samples_left, &clip.samples_right);
+        assert!(wav.bytes.len() > 44 + clip.samples_left.len() * 2);
     }
 }

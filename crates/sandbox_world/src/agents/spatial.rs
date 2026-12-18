@@ -6,14 +6,17 @@ pub const CELL_SIZE_M: i32 = 2;
 const EMPTY_KEY: u64 = 0;
 const NONE_IDX: u32 = u32::MAX;
 const INITIAL_BUCKETS: usize = 4_096;
-const SPATIAL_KEY_MASK: u64 = (1u64 << 47) - 1;
 
 #[inline(always)]
-fn pack_spatial_key(cell_x: i32, cell_y: i32, level: i8) -> u64 {
-    let kx = ((i64::from(cell_x) + (1i64 << 19)) as u64) & 0xF_FFFF;
-    let ky = ((i64::from(cell_y) + (1i64 << 19)) as u64) & 0xF_FFFF;
-    let kl = ((i16::from(level).clamp(-64, 63) + 64) as u64) & 0x7F;
-    kx | (ky << 20) | (kl << 40)
+fn hash_cell_shift(cell_x: i32, cell_y: i32, level: i8, shift: u32) -> usize {
+    let key = ((cell_x as u32 as u64) | ((cell_y as u32 as u64) << 32))
+        ^ ((level as u8 as u64).wrapping_mul(0x517c_c1b7_2722_0a95));
+    (((key ^ (key >> 27)).wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> shift) as usize
+}
+
+#[inline(always)]
+const fn pack_cell_tag(cell_x: i32, cell_y: i32) -> u32 {
+    ((cell_x as u16 as u32) << 16) | (cell_y as u16 as u32)
 }
 
 #[inline(always)]
@@ -25,25 +28,36 @@ fn pack_cell_key(cell_x: i32, cell_y: i32, level: i8) -> u64 {
 }
 
 #[inline(always)]
-fn fib_slot(key: u64, shift: u32) -> usize {
-    (key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> shift) as usize
-}
-
-#[inline(always)]
 fn hash_key(key: u64) -> usize {
     // Fast single-multiply FxHash mix (avoids 3-stage SplitMix latency on hot queries).
     let h = key.wrapping_mul(0x517c_c1b7_2722_0a95);
     (h ^ (h >> 32)) as usize
 }
 
-/// Flat open-addressed spatial hash with 8-byte single-word `u64` buckets
-/// (fits 4,096 buckets in 32 KiB L1 cache) and intrusive agent chains.
-/// Cell size is 2 metres (`pos >> 1`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct SpatialNode {
+    next: u32,
+    tag: u32,
+}
+
+/// L1-cache-resident (`16–32 KiB`) adaptive 2 m spatial index (`pos >> 1`):
+/// - Automatically uses a zero-hash, zero-collision flat 2D window inside `heads` whenever alive
+///   agents fit on a single storey within `span_cx * span_cy <= heads.len()` (e.g. Tier-0 districts).
+/// - Seamlessly falls back to direct-chained Fibonacci hashing with 32-bit `cell_tag` pre-filtering
+///   on multi-storey or county-wide distributions without resizing `heads` (zero heap churn).
 #[derive(Clone, Debug)]
 pub struct SpatialHash2m {
-    buckets: Vec<u64>,
-    next: Vec<u32>,
-    occupied_buckets: usize,
+    heads: Vec<u32>,
+    nodes: Vec<SpatialNode>,
+    used_heads: usize,
+    has_any: bool,
+    dense_mode: bool,
+    origin_cx: i32,
+    origin_cy: i32,
+    span_cx: i32,
+    span_cy: i32,
+    dense_level: i8,
 }
 
 impl Default for SpatialHash2m {
@@ -54,155 +68,251 @@ impl Default for SpatialHash2m {
 
 impl SpatialHash2m {
     pub fn with_capacity(bucket_cap: usize) -> Self {
-        let cap = bucket_cap.max(64).next_power_of_two();
+        let cap = bucket_cap.clamp(INITIAL_BUCKETS, 8_192).next_power_of_two();
         Self {
-            buckets: vec![0; cap],
-            next: Vec::new(),
-            occupied_buckets: 0,
+            heads: vec![NONE_IDX; cap],
+            nodes: Vec::new(),
+            used_heads: 0,
+            has_any: false,
+            dense_mode: false,
+            origin_cx: 0,
+            origin_cy: 0,
+            span_cx: 0,
+            span_cy: 0,
+            dense_level: 0,
         }
     }
 
     pub fn clear(&mut self, slot_count: usize) {
-        self.buckets.fill(0);
-        self.occupied_buckets = 0;
-        if self.next.len() < slot_count {
-            self.next.resize(slot_count, NONE_IDX);
-        } else {
-            self.next[..slot_count].fill(NONE_IDX);
+        if self.has_any && self.used_heads > 0 {
+            let end = self.used_heads.min(self.heads.len());
+            self.heads[..end].fill(NONE_IDX);
+        }
+        self.used_heads = 0;
+        self.has_any = false;
+        self.dense_mode = false;
+        if self.nodes.len() < slot_count {
+            self.nodes.resize(
+                slot_count,
+                SpatialNode {
+                    next: NONE_IDX,
+                    tag: 0,
+                },
+            );
         }
     }
 
     fn ensure_bucket_capacity(&mut self, needed_slots: usize) {
-        let target = (needed_slots.saturating_mul(4))
-            .max(INITIAL_BUCKETS)
+        let target = (needed_slots.saturating_mul(2))
+            .clamp(INITIAL_BUCKETS, 8_192)
             .next_power_of_two();
-        if self.buckets.len() < target {
-            self.buckets.resize(target, 0);
-        }
-    }
-
-    fn rehash_to(&mut self, new_cap: usize, kinematics: &[AgentKinematic], skip_tier2: bool) {
-        let cap = new_cap.next_power_of_two();
-        self.buckets = vec![0; cap];
-        self.occupied_buckets = 0;
-        if self.next.len() < kinematics.len() {
-            self.next.resize(kinematics.len(), NONE_IDX);
-        } else {
-            self.next[..kinematics.len()].fill(NONE_IDX);
-        }
-        for (idx, k) in kinematics.iter().enumerate() {
-            if k.flags & FLAG_ALIVE != 0 && (!skip_tier2 || k.tier != 2) {
-                self.insert_unchecked(idx as u32, k.pos_x, k.pos_y, k.level);
+        if self.heads.len() < target {
+            if self.has_any && self.used_heads > 0 {
+                let end = self.used_heads.min(self.heads.len());
+                self.heads[..end].fill(NONE_IDX);
             }
-        }
-    }
-
-    #[inline(always)]
-    fn find_or_insert_bucket(&mut self, key: u64) -> Option<usize> {
-        let len = self.buckets.len();
-        let mask = len - 1;
-        let shift = 64 - len.trailing_zeros();
-        let mut slot = fib_slot(key, shift) & mask;
-        for _ in 0..len {
-            let entry = self.buckets[slot];
-            if entry == 0 {
-                self.occupied_buckets += 1;
-                return Some(slot);
-            }
-            if (entry & SPATIAL_KEY_MASK) == key {
-                return Some(slot);
-            }
-            slot = (slot + 1) & mask;
-        }
-        None
-    }
-
-    #[inline(always)]
-    fn find_bucket_head(&self, key: u64) -> u32 {
-        let len = self.buckets.len();
-        let mask = len - 1;
-        let shift = 64 - len.trailing_zeros();
-        let mut slot = fib_slot(key, shift) & mask;
-        loop {
-            let entry = self.buckets[slot];
-            if entry == 0 {
-                return NONE_IDX;
-            }
-            if (entry & SPATIAL_KEY_MASK) == key {
-                return ((entry >> 47) as u32) - 1;
-            }
-            slot = (slot + 1) & mask;
-        }
-    }
-
-    #[inline(always)]
-    fn insert_unchecked(&mut self, slot_idx: u32, pos_x: i32, pos_y: i32, level: i8) {
-        let key = pack_spatial_key(pos_x >> 1, pos_y >> 1, level);
-        if let Some(bucket) = self.find_or_insert_bucket(key) {
-            let idx = slot_idx as usize;
-            if idx >= self.next.len() {
-                self.next.resize(idx + 1, NONE_IDX);
-            }
-            let prev_entry = self.buckets[bucket];
-            let prev_head = if prev_entry == 0 {
-                NONE_IDX
-            } else {
-                ((prev_entry >> 47) as u32) - 1
-            };
-            self.next[idx] = prev_head;
-            self.buckets[bucket] = key | (u64::from(slot_idx + 1) << 47);
+            self.heads.resize(target, NONE_IDX);
+            self.used_heads = 0;
+            self.has_any = false;
         }
     }
 
     /// Rebuild the grid in-place from all alive `AgentKinematic` slots (zero alloc after warmup).
     pub fn rebuild(&mut self, kinematics: &[AgentKinematic]) {
-        self.rebuild_filtered(kinematics, false);
+        let n = kinematics.len();
+        self.ensure_bucket_capacity(n);
+        self.clear(n);
+        if n == 0 {
+            return;
+        }
+        let mut min_cx = i32::MAX;
+        let mut max_cx = i32::MIN;
+        let mut min_cy = i32::MAX;
+        let mut max_cy = i32::MIN;
+        let mut first_level = 0_i8;
+        let mut same_level = true;
+        let mut any = false;
+        for k in kinematics {
+            if (k.flags & FLAG_ALIVE) == 0 {
+                continue;
+            }
+            let cx = k.pos_x >> 1;
+            let cy = k.pos_y >> 1;
+            min_cx = min_cx.min(cx);
+            max_cx = max_cx.max(cx);
+            min_cy = min_cy.min(cy);
+            max_cy = max_cy.max(cy);
+            if !any {
+                first_level = k.level;
+                any = true;
+            } else if k.level != first_level {
+                same_level = false;
+            }
+        }
+        if !any {
+            return;
+        }
+        let sx = i64::from(max_cx) - i64::from(min_cx) + 1;
+        let sy = i64::from(max_cy) - i64::from(min_cy) + 1;
+        if same_level && sx <= 256 && sy <= 256 && (sx * sy) as usize <= self.heads.len() {
+            let stride = sx as usize;
+            let cells = (sx * sy) as usize;
+            self.dense_mode = true;
+            self.origin_cx = min_cx;
+            self.origin_cy = min_cy;
+            self.span_cx = sx as i32;
+            self.span_cy = sy as i32;
+            self.dense_level = first_level;
+            self.used_heads = cells;
+            for (idx, k) in kinematics.iter().enumerate() {
+                if (k.flags & FLAG_ALIVE) == 0 {
+                    continue;
+                }
+                let cx = k.pos_x >> 1;
+                let cy = k.pos_y >> 1;
+                let slot = ((cy - min_cy) as usize) * stride + ((cx - min_cx) as usize);
+                self.nodes[idx] = SpatialNode {
+                    next: self.heads[slot],
+                    tag: pack_cell_tag(cx, cy),
+                };
+                self.heads[slot] = idx as u32;
+            }
+        } else {
+            let buckets = self.heads.len();
+            let shift = 64 - buckets.trailing_zeros();
+            let mask = buckets - 1;
+            self.used_heads = buckets;
+            for (idx, k) in kinematics.iter().enumerate() {
+                if (k.flags & FLAG_ALIVE) == 0 {
+                    continue;
+                }
+                let cx = k.pos_x >> 1;
+                let cy = k.pos_y >> 1;
+                let slot = hash_cell_shift(cx, cy, k.level, shift) & mask;
+                self.nodes[idx] = SpatialNode {
+                    next: self.heads[slot],
+                    tag: pack_cell_tag(cx, cy),
+                };
+                self.heads[slot] = idx as u32;
+            }
+        }
+        self.has_any = true;
     }
 
     /// Rebuild the grid in-place for active Tier 0 / Tier 1 agents only (skipping Tier 2).
     pub fn rebuild_active_tiers(&mut self, kinematics: &[AgentKinematic]) {
-        self.rebuild_filtered(kinematics, true);
-    }
-
-    fn rebuild_filtered(&mut self, kinematics: &[AgentKinematic], skip_tier2: bool) {
-        let est = if skip_tier2 {
-            kinematics
-                .iter()
-                .filter(|k| k.flags & FLAG_ALIVE != 0 && k.tier != 2)
-                .count()
-        } else {
-            kinematics.len()
-        };
-        self.ensure_bucket_capacity(est);
-        self.clear(kinematics.len());
+        let n = kinematics.len();
+        self.clear(n);
+        if n == 0 {
+            return;
+        }
+        let buckets = self.heads.len();
+        let shift = 64 - buckets.trailing_zeros();
+        let mask = buckets - 1;
+        let mut any = false;
         for (idx, k) in kinematics.iter().enumerate() {
-            if k.flags & FLAG_ALIVE == 0 || (skip_tier2 && k.tier == 2) {
+            if (k.flags & FLAG_ALIVE) == 0 || k.tier == 2 {
                 continue;
             }
-            if (self.occupied_buckets + 1) * 3 > self.buckets.len() {
-                let new_cap = self.buckets.len() * 2;
-                self.rehash_to(new_cap, kinematics, skip_tier2);
-                return;
+            let cx = k.pos_x >> 1;
+            let cy = k.pos_y >> 1;
+            let slot = hash_cell_shift(cx, cy, k.level, shift) & mask;
+            self.nodes[idx] = SpatialNode {
+                next: self.heads[slot],
+                tag: pack_cell_tag(cx, cy),
+            };
+            self.heads[slot] = idx as u32;
+            any = true;
+        }
+        if any {
+            self.used_heads = buckets;
+            self.has_any = true;
+        }
+    }
+
+    /// Zero-allocation O(active) rebuild from pre-collected active slot indices (`Tier 0 / Tier 1`).
+    pub fn rebuild_active_slots(&mut self, kinematics: &[AgentKinematic], active_slots: &[usize]) {
+        self.ensure_bucket_capacity(active_slots.len());
+        self.clear(kinematics.len());
+        if active_slots.is_empty() {
+            return;
+        }
+        let buckets = self.heads.len();
+        let shift = 64 - buckets.trailing_zeros();
+        let mask = buckets - 1;
+        let mut any = false;
+        for &idx in active_slots {
+            if let Some(k) = kinematics.get(idx)
+                && (k.flags & FLAG_ALIVE) != 0
+            {
+                let cx = k.pos_x >> 1;
+                let cy = k.pos_y >> 1;
+                let slot = hash_cell_shift(cx, cy, k.level, shift) & mask;
+                self.nodes[idx] = SpatialNode {
+                    next: self.heads[slot],
+                    tag: pack_cell_tag(cx, cy),
+                };
+                self.heads[slot] = idx as u32;
+                any = true;
             }
-            self.insert_unchecked(idx as u32, k.pos_x, k.pos_y, k.level);
+        }
+        if any {
+            self.used_heads = buckets;
+            self.has_any = true;
         }
     }
 
     /// Check whether any alive agent occupies the exact tile `(x, y, level)`.
     #[inline]
     pub fn has_at(&self, kinematics: &[AgentKinematic], x: i32, y: i32, level: i8) -> bool {
-        let key = pack_spatial_key(x >> 1, y >> 1, level);
-        let mut cur = self.find_bucket_head(key);
-        while cur != NONE_IDX {
-            if let Some(k) = kinematics.get(cur as usize)
-                && k.flags & FLAG_ALIVE != 0
-                && k.pos_x == x
-                && k.pos_y == y
-                && k.level == level
+        if !self.has_any || self.heads.is_empty() {
+            return false;
+        }
+        let cx = x >> 1;
+        let cy = y >> 1;
+        let valid = kinematics.len().min(self.nodes.len());
+        if self.dense_mode {
+            if level != self.dense_level
+                || cx < self.origin_cx
+                || cx >= self.origin_cx + self.span_cx
+                || cy < self.origin_cy
+                || cy >= self.origin_cy + self.span_cy
             {
-                return true;
+                return false;
             }
-            cur = self.next.get(cur as usize).copied().unwrap_or(NONE_IDX);
+            let slot = ((cy - self.origin_cy) as usize) * (self.span_cx as usize)
+                + ((cx - self.origin_cx) as usize);
+            let mut cur = self.heads[slot];
+            while cur != NONE_IDX {
+                let idx = cur as usize;
+                if idx >= valid {
+                    break;
+                }
+                let k = &kinematics[idx];
+                if (k.flags & FLAG_ALIVE) != 0 && k.pos_x == x && k.pos_y == y && k.level == level {
+                    return true;
+                }
+                cur = self.nodes[idx].next;
+            }
+            return false;
+        }
+        let shift = 64 - self.heads.len().trailing_zeros();
+        let slot = hash_cell_shift(cx, cy, level, shift) & (self.heads.len() - 1);
+        let tag = pack_cell_tag(cx, cy);
+        let mut cur = self.heads[slot];
+        while cur != NONE_IDX {
+            let idx = cur as usize;
+            if idx >= valid {
+                break;
+            }
+            let node = self.nodes[idx];
+            if node.tag == tag {
+                let k = &kinematics[idx];
+                if (k.flags & FLAG_ALIVE) != 0 && k.pos_x == x && k.pos_y == y && k.level == level {
+                    return true;
+                }
+            }
+            cur = node.next;
         }
         false
     }
@@ -218,21 +328,82 @@ impl SpatialHash2m {
         radius_m: i32,
         mut f: impl FnMut(AgentId, &AgentKinematic),
     ) {
-        if radius_m < 0 || self.occupied_buckets == 0 {
+        if radius_m < 0 || !self.has_any || self.heads.is_empty() {
             return;
         }
+        let r2 = i64::from(radius_m) * i64::from(radius_m);
+        let heads = &self.heads;
+        let nodes = &self.nodes;
+        let valid = kinematics.len().min(nodes.len());
+
+        if self.dense_mode {
+            if level != self.dense_level {
+                return;
+            }
+            let min_cx = ((cx.saturating_sub(radius_m)) >> 1).max(self.origin_cx);
+            let max_cx =
+                ((cx.saturating_add(radius_m)) >> 1).min(self.origin_cx + self.span_cx - 1);
+            let min_cy = ((cy.saturating_sub(radius_m)) >> 1).max(self.origin_cy);
+            let max_cy =
+                ((cy.saturating_add(radius_m)) >> 1).min(self.origin_cy + self.span_cy - 1);
+            if min_cx > max_cx || min_cy > max_cy {
+                return;
+            }
+            let stride = self.span_cx as usize;
+            for cell_y in min_cy..=max_cy {
+                let cy0 = cell_y << 1;
+                let dy_min = if cy < cy0 {
+                    i64::from(cy0 - cy)
+                } else if cy > cy0 + 1 {
+                    i64::from(cy - (cy0 + 1))
+                } else {
+                    0
+                };
+                let rem_r2 = r2 - dy_min * dy_min;
+                if rem_r2 < 0 {
+                    continue;
+                }
+                let row_base = ((cell_y - self.origin_cy) as usize) * stride;
+                for cell_x in min_cx..=max_cx {
+                    let cx0 = cell_x << 1;
+                    let dx_min = if cx < cx0 {
+                        i64::from(cx0 - cx)
+                    } else if cx > cx0 + 1 {
+                        i64::from(cx - (cx0 + 1))
+                    } else {
+                        0
+                    };
+                    if dx_min * dx_min > rem_r2 {
+                        continue;
+                    }
+                    let mut cur = heads[row_base + ((cell_x - self.origin_cx) as usize)];
+                    while cur != NONE_IDX {
+                        let idx = cur as usize;
+                        if idx >= valid {
+                            break;
+                        }
+                        let nxt = nodes[idx].next;
+                        let k = &kinematics[idx];
+                        if (k.flags & FLAG_ALIVE) != 0 {
+                            let dx = i64::from(k.pos_x) - i64::from(cx);
+                            let dy = i64::from(k.pos_y) - i64::from(cy);
+                            if dx * dx + dy * dy <= r2 {
+                                f(AgentId(cur), k);
+                            }
+                        }
+                        cur = nxt;
+                    }
+                }
+            }
+            return;
+        }
+
         let min_cx = (cx.saturating_sub(radius_m)) >> 1;
         let max_cx = (cx.saturating_add(radius_m)) >> 1;
         let min_cy = (cy.saturating_sub(radius_m)) >> 1;
         let max_cy = (cy.saturating_add(radius_m)) >> 1;
-        let r2 = i64::from(radius_m) * i64::from(radius_m);
-        let len = self.buckets.len();
-        let mask = len - 1;
-        let shift = 64 - len.trailing_zeros();
-        let kl = ((i16::from(level).clamp(-64, 63) + 64) as u64) & 0x7F;
-        let level_bits = kl << 40;
-        let buckets = &self.buckets;
-        let next = &self.next;
+        let shift = 64 - heads.len().trailing_zeros();
+        let mask = heads.len() - 1;
 
         for cell_y in min_cy..=max_cy {
             let cy0 = cell_y << 1;
@@ -247,8 +418,6 @@ impl SpatialHash2m {
             if rem_r2 < 0 {
                 continue;
             }
-            let ky_bits =
-                ((((i64::from(cell_y) + (1i64 << 19)) as u64) & 0xF_FFFF) << 20) | level_bits;
 
             for cell_x in min_cx..=max_cx {
                 let cx0 = cell_x << 1;
@@ -262,33 +431,33 @@ impl SpatialHash2m {
                 if dx_min * dx_min > rem_r2 {
                     continue;
                 }
-                let kx_bits = ((i64::from(cell_x) + (1i64 << 19)) as u64) & 0xF_FFFF;
-                let key = kx_bits | ky_bits;
-                let mut slot = fib_slot(key, shift) & mask;
-                let mut cur = loop {
-                    let entry = buckets[slot];
-                    if entry == 0 {
-                        break NONE_IDX;
-                    }
-                    if (entry & SPATIAL_KEY_MASK) == key {
-                        break ((entry >> 47) as u32) - 1;
-                    }
-                    slot = (slot + 1) & mask;
-                };
+                let slot = hash_cell_shift(cell_x, cell_y, level, shift) & mask;
+                let mut cur = heads[slot];
+                if cur == NONE_IDX {
+                    continue;
+                }
+                let target_tag = pack_cell_tag(cell_x, cell_y);
                 while cur != NONE_IDX {
                     let idx = cur as usize;
-                    if let (Some(k), Some(&nxt)) = (kinematics.get(idx), next.get(idx)) {
-                        if k.flags & FLAG_ALIVE != 0 && k.level == level {
+                    if idx >= valid {
+                        break;
+                    }
+                    let node = nodes[idx];
+                    if node.tag == target_tag {
+                        let k = &kinematics[idx];
+                        if (k.flags & FLAG_ALIVE) != 0
+                            && k.level == level
+                            && (k.pos_x >> 1) == cell_x
+                            && (k.pos_y >> 1) == cell_y
+                        {
                             let dx = i64::from(k.pos_x) - i64::from(cx);
                             let dy = i64::from(k.pos_y) - i64::from(cy);
                             if dx * dx + dy * dy <= r2 {
                                 f(AgentId(cur), k);
                             }
                         }
-                        cur = nxt;
-                    } else {
-                        break;
                     }
+                    cur = node.next;
                 }
             }
         }
@@ -314,8 +483,8 @@ impl SpatialHash2m {
 
     /// Estimated heap memory footprint in bytes.
     pub fn memory_bytes(&self) -> usize {
-        self.buckets.capacity() * std::mem::size_of::<u64>()
-            + self.next.capacity() * std::mem::size_of::<u32>()
+        self.heads.capacity() * std::mem::size_of::<u32>()
+            + self.nodes.capacity() * std::mem::size_of::<SpatialNode>()
     }
 }
 

@@ -888,3 +888,83 @@ fn serde_v48_backwards_compatibility_and_slsave01_full_round_trip() {
     assert_eq!(reloaded.gameplay_loop().npc_dialogue_memories.len(), 1);
     assert_exact_conservation(&reloaded, "SLSAVE01 reloaded world");
 }
+
+#[test]
+fn simulate_multi_week_full_arc_verification() {
+    use sandbox_world::ai::social_acting::{
+        compose_civic_crisis_or_freight_utterance, evaluate_dialogue_lipsync_facs_24,
+    };
+    use sandbox_world::gameplay_loop::{
+        CivicCrisisKind, CivicCrisisStage, FreightCustodyStage,
+        simulate_multi_week_full_arc_verification as run_full_arc,
+    };
+
+    let rep = run_full_arc(42);
+    assert!(
+        rep.passed,
+        "simulate_multi_week_full_arc_verification failed: {rep:#?}"
+    );
+    assert!(
+        rep.catalog_template_count >= 36,
+        "expected >= 36 structured templates, got {}",
+        rep.catalog_template_count
+    );
+    assert!(
+        rep.distinct_templates_completed >= 36,
+        "expected all >= 36 templates completed across 4-week live playtest, got {}",
+        rep.distinct_templates_completed
+    );
+    assert!(
+        rep.total_quests_completed >= 64,
+        "expected >= 64 completed multi-day quests, got {}",
+        rep.total_quests_completed
+    );
+    assert_eq!(rep.crises_resolved, 3);
+    assert_eq!(rep.freight_contracts_delivered, 4);
+    assert_eq!(rep.final_career_tier, CareerTier::CivicSteward);
+    assert!(rep.cent_conservation_exact);
+    assert!(rep.item_conservation_exact);
+    assert!(rep.zero_double_apply_verified);
+    assert!(rep.legacy_serde_default_compat);
+    assert!(rep.slsave01_round_trip_exact);
+
+    // Also verify conserved Farm -> Granary -> Depot -> RetailMerchant custody & crisis dialogue
+    // on a real v300 regional world (`Sandbox::new_region_v2(42)`).
+    let mut reg_world = Sandbox::new_region_v2(42).expect("v300 regional world");
+    reg_world.populate_regional_living_world(32);
+    let corridor = reg_world.seed_v300_regional_freight_corridor();
+    let [farm, granary, depot, merchant] = corridor;
+    assert_ne!(farm, granary);
+    assert_ne!(granary, depot);
+    assert_ne!(depot, merchant);
+
+    let crisis =
+        reg_world.start_civic_crisis_arc(CivicCrisisKind::RiverLeveeReinforcement, merchant);
+    assert_eq!(crisis.stage, CivicCrisisStage::AlertMobilization);
+    let contract = reg_world
+        .dispatch_regional_freight_contract(ItemKind::Beans, 8, corridor)
+        .expect("v300 freight contract");
+    assert!(contract.conservation_holds());
+
+    let line = compose_civic_crisis_or_freight_utterance(Some(&crisis), Some(&contract))
+        .expect("fact-grounded crisis utterance");
+    assert!(line.contains("river levee"));
+    let facs = evaluate_dialogue_lipsync_facs_24(&line, 0.25);
+    assert!(facs.iter().any(|&w| w > 0.10));
+
+    for expected in [
+        FreightCustodyStage::AtGranaryWarehouse,
+        FreightCustodyStage::AtRegionalDepot,
+        FreightCustodyStage::DeliveredToRetailMerchant,
+    ] {
+        let leg = reg_world
+            .advance_regional_freight_leg(contract.contract_id)
+            .expect("v300 freight leg");
+        assert_eq!(leg.stage_after, expected);
+        assert!(
+            reg_world.gameplay_loop().freight_contracts[0].conservation_holds(),
+            "freight contract unit conservation violated at {expected:?}"
+        );
+        assert_exact_conservation(&reg_world, "v300 regional freight custody step");
+    }
+}

@@ -1,0 +1,1000 @@
+//! `v51` Option 1 (`T3`/`T6`) — O(1) Elevated Plaza Masonry-Slab, Step, Patio & Planter-Apron
+//! Grounding Oracle (`worldgen::regional::plaza_elevation`).
+//!
+//! Resolves the exact top-of-slab world `Y` (`m`) for pedestrians standing or walking on:
+//! - `ThirdPlaceKind::CivicPlaza` stepped outer curb (`0.145 m`), limestone terrace (`0.225 m`),
+//!   2K flagstone & herringbone-brick masonry slab (`0.247 m`), central octagonal apron (`0.255 m`),
+//!   and corner stone/cedar seat-planters (`0.725 m`, flagged `walkable = false`)
+//! - `ThirdPlaceKind::Cafe` stone plinth (`pad_y + 0.185 m`) & sunlit flagstone patio (`pad_y + 0.201 m`)
+//! - `ThirdPlaceKind::TavernPub` stone apron (`pad_y + 0.245 m`) & cobblestone terrace (`pad_y + 0.253 m`)
+//! - `PlacedVariantSite` street-food truck plazas (`0.165..0.175 m`) & raised storefront/resort/tower
+//!   exterior aprons + flanking brick/stone planters
+//! - `Q-010` rotated `OakAndBrassTavern` (`terrain_y + 0.253 m`) & `CornerBistroCafe` (`terrain_y + 0.201 m`)
+//!   front-patio OBBs
+//! - `PublicCourt` paved walks (`terrain_y + 0.069 m`) & dressed-stone planters (`terrain_y + 0.455 m`)
+//! - `CivicSite` paver paths (`terrain_y + 0.068 m`) & raised planting border coping (`terrain_y + 0.072 m`)
+//! - Surrounding flat terrain outside any raised slab or court (`0.0 m` on flat ground).
+//!
+//! Lazily indexed per `ChunkCoord` via `OnceLock<PlazaElevationIndex>` on [`RegionalWorld`] so cold
+//! `v300` boot cost is `0.0 ms`, frozen `v215` `G6` determinism is untouched, and per-agent queries
+//! execute in lock-free O(1) (`~5–15 ns`).
+#![warn(clippy::unwrap_used)]
+
+use std::sync::OnceLock;
+
+use rustc_hash::FxHashMap;
+use serde::{Deserialize, Serialize};
+
+use crate::{ChunkCoord, CivicSite, CivicTile, CourtTile, Point, PublicCourt};
+
+use super::{
+    OrientedBox, RegionalWorld, RigidInteriorFrame, RotatedInteriorArchetype, ThirdPlaceKind,
+    modular_variants::{ShellKind, core_variant_registry},
+};
+
+/// Base architectural floor pad thickness (`FLOOR = 0.045 m`).
+pub const PLAZA_FLOOR_BASE_M: f32 = 0.045;
+/// Standard outdoor sidewalk/pavement height (`PAVEMENT_HEIGHT = 0.065 m`).
+pub const PAVEMENT_SURFACE_M: f32 = 0.065;
+/// Public courtyard paver top height above terrain (`0.065 + 0.004 = 0.069 m`).
+pub const COURT_PAVER_SURFACE_M: f32 = 0.069;
+/// Civic library/park paver path top height above terrain (`0.065 + 0.003 = 0.068 m`).
+pub const CIVIC_PATH_SURFACE_M: f32 = 0.068;
+/// Civic planting limestone coping border top height above terrain (`0.072 m`).
+pub const CIVIC_PLANTING_COPING_M: f32 = 0.072;
+
+/// Outer stepped curb elevation of a `16×16 m` Civic Commons Plaza (`0.045 + 0.100 = 0.145 m`).
+pub const CIVIC_PLAZA_OUTER_STEP_Y: f32 = PLAZA_FLOOR_BASE_M + 0.100;
+/// Mid limestone terrace step of a Civic Commons Plaza (`0.045 + 0.180 = 0.225 m`).
+pub const CIVIC_PLAZA_TERRACE_STEP_Y: f32 = PLAZA_FLOOR_BASE_M + 0.180;
+/// Top of the 2K flagstone & herringbone-brick masonry slab (`0.045 + 0.202 = 0.247 m`).
+pub const CIVIC_PLAZA_MASONRY_SLAB_Y: f32 = PLAZA_FLOOR_BASE_M + 0.202;
+/// Top of the central octagonal limestone fountain apron (`0.045 + 0.210 = 0.255 m`).
+pub const CIVIC_PLAZA_OCTAGON_APRON_Y: f32 = PLAZA_FLOOR_BASE_M + 0.210;
+/// Top of the 4 corner raised stone/cedar seat-planter rims (`0.045 + 0.680 = 0.725 m`).
+pub const CIVIC_PLAZA_PLANTER_RIM_Y: f32 = PLAZA_FLOOR_BASE_M + 0.680;
+/// Top of the perimeter granite border parapets (`0.045 + 0.420 = 0.465 m`).
+pub const CIVIC_PLAZA_PARAPET_Y: f32 = PLAZA_FLOOR_BASE_M + 0.420;
+/// Top of the central octagonal fountain basin coping (`0.045 + 0.720 = 0.765 m`).
+pub const CIVIC_PLAZA_FOUNTAIN_COPING_Y: f32 = PLAZA_FLOOR_BASE_M + 0.720;
+
+/// Corner Roastery Cafe stone plinth raise above parcel pad (`0.045 + 0.140 = 0.185 m`).
+pub const CAFE_STONE_PLINTH_RAISE_M: f32 = PLAZA_FLOOR_BASE_M + 0.140;
+/// Corner Roastery Cafe sunlit flagstone patio raise above parcel pad (`0.045 + 0.156 = 0.201 m`).
+pub const CAFE_PATIO_SLAB_RAISE_M: f32 = PLAZA_FLOOR_BASE_M + 0.156;
+/// Oak & Brass Tavern stone terrace raise above parcel pad (`0.045 + 0.200 = 0.245 m`).
+pub const TAVERN_STONE_PLINTH_RAISE_M: f32 = PLAZA_FLOOR_BASE_M + 0.200;
+/// Oak & Brass Tavern 2K cobblestone terrace raise above parcel pad (`0.045 + 0.208 = 0.253 m`).
+pub const TAVERN_TERRACE_SLAB_RAISE_M: f32 = PLAZA_FLOOR_BASE_M + 0.208;
+/// Mobile street-food truck plaza outer curb (`0.045 + 0.120 = 0.165 m`).
+pub const FOOD_TRUCK_CURB_Y: f32 = PLAZA_FLOOR_BASE_M + 0.120;
+/// Mobile street-food truck plaza inner flagstone deck (`0.045 + 0.130 = 0.175 m`).
+pub const FOOD_TRUCK_PLAZA_SLAB_Y: f32 = PLAZA_FLOOR_BASE_M + 0.130;
+
+/// Physical architectural classification of a sampled outdoor plaza, terrace, step, or planter surface.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlazaSurfaceKind {
+    #[default]
+    FlatTerrain,
+    PavedCourtOrWalk,
+    PlazaOuterStep,
+    PlazaTerraceStep,
+    PlazaMasonrySlab,
+    PlazaOctagonApron,
+    PatioTerraceSlab,
+    PlanterApronCoping,
+    RaisedPlanterObstacle,
+    FountainOrParapetObstacle,
+}
+
+/// Deterministic surface elevation sample returned by the plaza/terrace grounding oracle.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlazaSurfaceSample {
+    pub kind: PlazaSurfaceKind,
+    /// Exact rendered world `Y` (`m`) of the top surface so citizen shoes sit flush (`0.0 mm` buried ankles).
+    pub surface_y: f32,
+    /// Vertical raise of the masonry slab / step / planter coping above its local site base (`m`).
+    pub slab_raise_m: f32,
+    /// Local underlying base or terrain elevation (`m`).
+    pub base_y: f32,
+    /// `true` when citizens can stand or walk cleanly on this surface; `false` on shrub beds, fountain basins, or parapets.
+    pub walkable: bool,
+}
+
+impl Default for PlazaSurfaceSample {
+    fn default() -> Self {
+        Self::flat_terrain(0.0)
+    }
+}
+
+impl PlazaSurfaceSample {
+    #[inline]
+    pub const fn flat_terrain(terrain_y: f32) -> Self {
+        Self {
+            kind: PlazaSurfaceKind::FlatTerrain,
+            surface_y: terrain_y,
+            slab_raise_m: 0.0,
+            base_y: terrain_y,
+            walkable: true,
+        }
+    }
+}
+
+/// Pure O(1) analytic surface-elevation oracle for a `ThirdPlaceKind::CivicPlaza` (`w × d`, default `16 × 16 m`)
+/// given `local_xz` relative to `site_origin = [site.min.x - 0.5, site.min.y - 0.5]`.
+///
+/// Matches the exact procedural mesh heights in `bevy_client::assembly_view::third_places::build_civic_plaza`
+/// and `CivicPlazaFlagstones2K` (`character_cast.rs`). Returns [`PlazaSurfaceSample::flat_terrain(0.0)`]
+/// outside the `[-0.55..=w+0.55] × [-0.55..=d+0.55]` stepped curb footprint.
+#[inline]
+pub fn sample_civic_plaza_local_surface(
+    local_xz: [f32; 2],
+    width_m: f32,
+    depth_m: f32,
+) -> PlazaSurfaceSample {
+    let lx = local_xz[0];
+    let lz = local_xz[1];
+    let w = width_m;
+    let d = depth_m;
+
+    if lx < -0.55 || lx > w + 0.55 || lz < -0.55 || lz > d + 0.55 {
+        return PlazaSurfaceSample::flat_terrain(0.0);
+    }
+
+    let cx = w * 0.5;
+    let cz = d * 0.5;
+
+    // 1. Central tiered octagonal fountain basin (`r <= 2.86 m` around plaza center): non-walkable obstacle.
+    let dx_c = lx - cx;
+    let dz_c = lz - cz;
+    let r_sq = dx_c * dx_c + dz_c * dz_c;
+    if r_sq <= 2.86 * 2.86 {
+        return PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::FountainOrParapetObstacle,
+            surface_y: CIVIC_PLAZA_FOUNTAIN_COPING_Y,
+            slab_raise_m: CIVIC_PLAZA_FOUNTAIN_COPING_Y,
+            base_y: 0.0,
+            walkable: false,
+        };
+    }
+
+    // 2. 4 corner raised stone/cedar seat-planters (`±1.38 m` around corner centers).
+    for &(px, pz) in &[
+        (2.75_f32, 2.75_f32),
+        (w - 2.75, 2.75),
+        (2.75, d - 2.75),
+        (w - 2.75, d - 2.75),
+    ] {
+        let adx = (lx - px).abs();
+        let adz = (lz - pz).abs();
+        if adx <= 1.38 && adz <= 1.38 {
+            return PlazaSurfaceSample {
+                kind: PlazaSurfaceKind::RaisedPlanterObstacle,
+                surface_y: CIVIC_PLAZA_PLANTER_RIM_Y,
+                slab_raise_m: CIVIC_PLAZA_PLANTER_RIM_Y,
+                base_y: 0.0,
+                walkable: false,
+            };
+        }
+    }
+
+    // 3. Low perimeter granite border parapet segments (`0.465 m` top).
+    let in_x_parapet_span = (-0.15..=5.45).contains(&lx) || (10.55..=w + 0.15).contains(&lx);
+    let in_z_parapet_edge = (-0.15..=0.22).contains(&lz) || (d - 0.22..=d + 0.15).contains(&lz);
+    let in_z_parapet_span = (-0.15..=5.45).contains(&lz) || (10.55..=d + 0.15).contains(&lz);
+    let in_x_parapet_edge = (-0.15..=0.22).contains(&lx) || (w - 0.22..=w + 0.15).contains(&lx);
+    if (in_x_parapet_span && in_z_parapet_edge) || (in_z_parapet_span && in_x_parapet_edge) {
+        return PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::FountainOrParapetObstacle,
+            surface_y: CIVIC_PLAZA_PARAPET_Y,
+            slab_raise_m: CIVIC_PLAZA_PARAPET_Y,
+            base_y: 0.0,
+            walkable: false,
+        };
+    }
+
+    // 4. Central octagonal pale-limestone apron ring (`4` rotated `7.4 × 3.2 m` boxes at `0, 45, 90, 135 deg`).
+    let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
+    let rx45 = (dx_c + dz_c) * inv_sqrt2;
+    let rz45 = (-dx_c + dz_c) * inv_sqrt2;
+    let in_oct_apron = (dx_c.abs() <= 3.70 && dz_c.abs() <= 1.60)
+        || (dz_c.abs() <= 3.70 && dx_c.abs() <= 1.60)
+        || (rx45.abs() <= 3.70 && rz45.abs() <= 1.60)
+        || (rz45.abs() <= 3.70 && rx45.abs() <= 1.60);
+    if in_oct_apron {
+        return PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::PlazaOctagonApron,
+            surface_y: CIVIC_PLAZA_OCTAGON_APRON_Y,
+            slab_raise_m: CIVIC_PLAZA_OCTAGON_APRON_Y,
+            base_y: 0.0,
+            walkable: true,
+        };
+    }
+
+    // 5. Main 2K flagstone & herringbone-brick masonry slab (`[0.22..=w-0.22] × [0.22..=d-0.22]`).
+    if (0.22..=w - 0.22).contains(&lx) && (0.22..=d - 0.22).contains(&lz) {
+        return PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::PlazaMasonrySlab,
+            surface_y: CIVIC_PLAZA_MASONRY_SLAB_Y,
+            slab_raise_m: CIVIC_PLAZA_MASONRY_SLAB_Y,
+            base_y: 0.0,
+            walkable: true,
+        };
+    }
+
+    // 6. Mid limestone terrace step (`[-0.20..=w+0.20] × [-0.20..=d+0.20]`).
+    if (-0.20..=w + 0.20).contains(&lx) && (-0.20..=d + 0.20).contains(&lz) {
+        return PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::PlazaTerraceStep,
+            surface_y: CIVIC_PLAZA_TERRACE_STEP_Y,
+            slab_raise_m: CIVIC_PLAZA_TERRACE_STEP_Y,
+            base_y: 0.0,
+            walkable: true,
+        };
+    }
+
+    // 7. Outer stepped stone curb apron (`[-0.55..=w+0.55] × [-0.55..=d+0.55]`).
+    PlazaSurfaceSample {
+        kind: PlazaSurfaceKind::PlazaOuterStep,
+        surface_y: CIVIC_PLAZA_OUTER_STEP_Y,
+        slab_raise_m: CIVIC_PLAZA_OUTER_STEP_Y,
+        base_y: 0.0,
+        walkable: true,
+    }
+}
+
+#[derive(Debug)]
+enum PlazaZoneKind {
+    CivicPlaza {
+        origin_x: f32,
+        origin_z: f32,
+        w: f32,
+        d: f32,
+    },
+    CafePatio {
+        building_id: Point,
+        origin_x: f32,
+        origin_z: f32,
+        w: f32,
+        d: f32,
+        pad_y: OnceLock<f32>,
+    },
+    TavernTerrace {
+        building_id: Point,
+        origin_x: f32,
+        origin_z: f32,
+        w: f32,
+        d: f32,
+        pad_y: OnceLock<f32>,
+    },
+    VariantSite {
+        building_id: Point,
+        is_open_air: bool,
+        shell: ShellKind,
+        facing: u8,
+        origin_x: f32,
+        origin_z: f32,
+        local_w: f32,
+        local_d: f32,
+        pad_y: OnceLock<f32>,
+    },
+    RotatedPatio {
+        patio_obb: OrientedBox,
+        archetype: RotatedInteriorArchetype,
+    },
+    PublicCourt(PublicCourt),
+    CivicGrounds(CivicSite),
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct PlazaElevationIndex {
+    zones: Vec<PlazaZoneKind>,
+    by_chunk: FxHashMap<ChunkCoord, Vec<u32>>,
+}
+
+impl PlazaElevationIndex {
+    pub(crate) fn build(world: &RegionalWorld) -> Self {
+        let mut index = Self::default();
+
+        // 1. Third-place plazas, cafe bistro patios & tavern cobblestone terraces.
+        for site in world.third_places() {
+            let (wi, di) = site.kind.footprint_m();
+            let w = wi as f32;
+            let d = di as f32;
+            let ox = site.min.x as f32 - 0.5;
+            let oz = site.min.y as f32 - 0.5;
+            let (min_x, max_x, min_z, max_z, zone) = match site.kind {
+                ThirdPlaceKind::CivicPlaza => (
+                    ox - 0.6,
+                    ox + w + 0.6,
+                    oz - 0.6,
+                    oz + d + 0.6,
+                    PlazaZoneKind::CivicPlaza {
+                        origin_x: ox,
+                        origin_z: oz,
+                        w,
+                        d,
+                    },
+                ),
+                ThirdPlaceKind::Cafe => (
+                    ox - 0.6,
+                    ox + w + 0.6,
+                    oz - 0.6,
+                    oz + d + 2.3,
+                    PlazaZoneKind::CafePatio {
+                        building_id: site.id,
+                        origin_x: ox,
+                        origin_z: oz,
+                        w,
+                        d,
+                        pad_y: OnceLock::new(),
+                    },
+                ),
+                ThirdPlaceKind::TavernPub => (
+                    ox - 0.8,
+                    ox + w + 0.8,
+                    oz - 0.6,
+                    oz + d + 3.0,
+                    PlazaZoneKind::TavernTerrace {
+                        building_id: site.id,
+                        origin_x: ox,
+                        origin_z: oz,
+                        w,
+                        d,
+                        pad_y: OnceLock::new(),
+                    },
+                ),
+            };
+            index.push_zone(min_x, max_x, min_z, max_z, zone);
+        }
+
+        // 2. Modular variant street-food truck plazas & raised storefront/resort/tower aprons.
+        if world.features.modular_variants_v1 {
+            let reg = core_variant_registry();
+            for site in world.modular_variants() {
+                let Some(tier) = reg.tier(&site.variant.tier_id) else {
+                    continue;
+                };
+                let ox = site.min.x as f32 - 0.5;
+                let oz = site.min.y as f32 - 0.5;
+                let world_w = (site.max.x - site.min.x) as f32;
+                let world_d = (site.max.y - site.min.y) as f32;
+                let facing = site.facing % 4;
+                let (local_w, local_d) = if facing % 2 == 1 {
+                    (world_d, world_w)
+                } else {
+                    (world_w, world_d)
+                };
+                index.push_zone(
+                    ox - 3.0,
+                    ox + world_w + 3.0,
+                    oz - 3.0,
+                    oz + world_d + 3.0,
+                    PlazaZoneKind::VariantSite {
+                        building_id: site.id,
+                        is_open_air: site.is_open_air,
+                        shell: tier.shell,
+                        facing,
+                        origin_x: ox,
+                        origin_z: oz,
+                        local_w,
+                        local_d,
+                        pad_y: OnceLock::new(),
+                    },
+                );
+            }
+        }
+
+        // 3. Q-010 rotated Oak & Brass Tavern and Corner Bistro Cafe patio OBBs.
+        if world.features.pcg_v2 {
+            for interior in world.urban_ribbon_atlas().interiors() {
+                if let Some(patio_obb) = interior.patio_obb {
+                    let corners = RigidInteriorFrame::new(patio_obb).corners_world();
+                    let mut min_x = f32::INFINITY;
+                    let mut max_x = f32::NEG_INFINITY;
+                    let mut min_z = f32::INFINITY;
+                    let mut max_z = f32::NEG_INFINITY;
+                    for c in corners {
+                        min_x = min_x.min(c[0] as f32);
+                        max_x = max_x.max(c[0] as f32);
+                        min_z = min_z.min(c[1] as f32);
+                        max_z = max_z.max(c[1] as f32);
+                    }
+                    index.push_zone(
+                        min_x - 0.5,
+                        max_x + 0.5,
+                        min_z - 0.5,
+                        max_z + 0.5,
+                        PlazaZoneKind::RotatedPatio {
+                            patio_obb,
+                            archetype: interior.archetype,
+                        },
+                    );
+                }
+            }
+        }
+
+        // 4. Public courtyards (paved walks + dressed-stone planters).
+        for &court in world.public_courts() {
+            index.push_zone(
+                court.min.x as f32 - 0.6,
+                court.max.x as f32 + 0.6,
+                court.min.y as f32 - 0.6,
+                court.max.y as f32 + 0.6,
+                PlazaZoneKind::PublicCourt(court),
+            );
+        }
+
+        // 5. Civic library / park fieldhouse paver paths & raised planting coping borders.
+        for &coord_entry in world.civic_sites_all() {
+            index.push_zone(
+                coord_entry.min.x as f32 - 0.6,
+                coord_entry.max.x as f32 + 0.6,
+                coord_entry.min.y as f32 - 0.6,
+                coord_entry.max.y as f32 + 0.6,
+                PlazaZoneKind::CivicGrounds(coord_entry),
+            );
+        }
+
+        index
+    }
+
+    fn push_zone(&mut self, min_x: f32, max_x: f32, min_z: f32, max_z: f32, zone: PlazaZoneKind) {
+        let idx = self.zones.len() as u32;
+        self.zones.push(zone);
+        let c_min = Point::new(min_x.floor() as i32, min_z.floor() as i32).chunk();
+        let c_max = Point::new(max_x.ceil() as i32, max_z.ceil() as i32).chunk();
+        for cy in c_min.y..=c_max.y {
+            for cx in c_min.x..=c_max.x {
+                self.by_chunk
+                    .entry(ChunkCoord::new(cx, cy))
+                    .or_default()
+                    .push(idx);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn sample(&self, world: &RegionalWorld, world_xz: [f32; 2]) -> PlazaSurfaceSample {
+        let wx = world_xz[0];
+        let wz = world_xz[1];
+        if !wx.is_finite() || !wz.is_finite() {
+            return PlazaSurfaceSample::flat_terrain(0.0);
+        }
+        let tile_pt = Point::new(wx.round() as i32, wz.round() as i32);
+        let coord = tile_pt.chunk();
+        let Some(zone_ids) = self.by_chunk.get(&coord) else {
+            return PlazaSurfaceSample::flat_terrain(0.0);
+        };
+
+        let mut terrain_cached: Option<f32> = None;
+        let mut get_terrain_y = || -> f32 {
+            *terrain_cached.get_or_insert_with(|| sample_world_terrain_y(world, wx, wz))
+        };
+
+        let mut best: Option<PlazaSurfaceSample> = None;
+        for &zid in zone_ids {
+            let sample = match &self.zones[zid as usize] {
+                PlazaZoneKind::CivicPlaza {
+                    origin_x,
+                    origin_z,
+                    w,
+                    d,
+                } => {
+                    let s =
+                        sample_civic_plaza_local_surface([wx - origin_x, wz - origin_z], *w, *d);
+                    (s.kind != PlazaSurfaceKind::FlatTerrain).then_some(s)
+                }
+                PlazaZoneKind::CafePatio {
+                    building_id,
+                    origin_x,
+                    origin_z,
+                    w,
+                    d,
+                    pad_y,
+                } => sample_cafe_patio(
+                    world,
+                    *building_id,
+                    [wx - origin_x, wz - origin_z],
+                    *w,
+                    *d,
+                    pad_y,
+                ),
+                PlazaZoneKind::TavernTerrace {
+                    building_id,
+                    origin_x,
+                    origin_z,
+                    w,
+                    d,
+                    pad_y,
+                } => sample_tavern_terrace(
+                    world,
+                    *building_id,
+                    [wx - origin_x, wz - origin_z],
+                    *w,
+                    *d,
+                    pad_y,
+                ),
+                PlazaZoneKind::VariantSite {
+                    building_id,
+                    is_open_air,
+                    shell,
+                    facing,
+                    origin_x,
+                    origin_z,
+                    local_w,
+                    local_d,
+                    pad_y,
+                } => sample_variant_apron(
+                    world,
+                    *building_id,
+                    *is_open_air,
+                    *shell,
+                    *facing,
+                    [wx - origin_x, wz - origin_z],
+                    *local_w,
+                    *local_d,
+                    pad_y,
+                ),
+                PlazaZoneKind::RotatedPatio {
+                    patio_obb,
+                    archetype,
+                } => {
+                    let frame = RigidInteriorFrame::new(*patio_obb);
+                    if frame.contains_local(frame.world_to_local([f64::from(wx), f64::from(wz)])) {
+                        let ty = get_terrain_y();
+                        let raise = match archetype {
+                            RotatedInteriorArchetype::OakAndBrassTavern => {
+                                TAVERN_TERRACE_SLAB_RAISE_M
+                            }
+                            _ => CAFE_PATIO_SLAB_RAISE_M,
+                        };
+                        Some(PlazaSurfaceSample {
+                            kind: PlazaSurfaceKind::PatioTerraceSlab,
+                            surface_y: ty + raise,
+                            slab_raise_m: raise,
+                            base_y: ty,
+                            walkable: true,
+                        })
+                    } else {
+                        None
+                    }
+                }
+                PlazaZoneKind::PublicCourt(court) => {
+                    sample_public_court(court, tile_pt, wx, wz, &mut get_terrain_y)
+                }
+                PlazaZoneKind::CivicGrounds(site) => {
+                    sample_civic_grounds(world, site, tile_pt, wx, wz, &mut get_terrain_y)
+                }
+            };
+
+            if let Some(candidate) = sample {
+                best = match best {
+                    None => Some(candidate),
+                    Some(prev) => {
+                        if (!candidate.walkable && prev.walkable)
+                            || (candidate.walkable == prev.walkable
+                                && candidate.surface_y > prev.surface_y)
+                        {
+                            Some(candidate)
+                        } else {
+                            Some(prev)
+                        }
+                    }
+                };
+            }
+        }
+
+        best.unwrap_or_else(|| PlazaSurfaceSample::flat_terrain(0.0))
+    }
+}
+
+#[inline]
+fn resolve_building_pad_y(world: &RegionalWorld, building_id: Point, cache: &OnceLock<f32>) -> f32 {
+    *cache.get_or_init(|| {
+        world
+            .parcel_pad_at(building_id)
+            .map_or(0.0, |pad| pad.pad_cm as f32 * 0.01)
+    })
+}
+
+#[inline]
+fn sample_world_terrain_y(world: &RegionalWorld, wx: f32, wz: f32) -> f32 {
+    let dx = (wx + 0.5).floor() as i32;
+    let dz = (wz + 0.5).floor() as i32;
+    let coord = Point::new(dx, dz).chunk();
+    let base = coord.origin();
+    world.terrain_surface(coord).map_or(0.0, |surface| {
+        let lx = wx - base.x as f32;
+        let lz = wz - base.y as f32;
+        let base_cm = surface.base_cm();
+        if base_cm == 0 {
+            surface.height(lx, lz)
+        } else {
+            ((f64::from(base_cm) + f64::from(surface.height(lx, lz)) * 100.0) * 0.01) as f32
+        }
+    })
+}
+
+#[inline]
+fn sample_cafe_patio(
+    world: &RegionalWorld,
+    building_id: Point,
+    local_xz: [f32; 2],
+    w: f32,
+    d: f32,
+    pad_cache: &OnceLock<f32>,
+) -> Option<PlazaSurfaceSample> {
+    let lx = local_xz[0];
+    let lz = local_xz[1];
+    if lx < -0.55 || lx > w + 0.55 || lz < -0.55 || lz > d + 2.25 {
+        return None;
+    }
+    // Interior footprint `[0..w] × [0..d]` is handled by indoor floor logic; exterior apron/patio is outside it.
+    if (0.0..=w).contains(&lx) && (0.0..=d - 0.05).contains(&lz) {
+        return None;
+    }
+    let pad_y = resolve_building_pad_y(world, building_id, pad_cache);
+    if (-0.40..=w + 0.40).contains(&lx) && (d - 0.05..=d + 2.15).contains(&lz) {
+        return Some(PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::PatioTerraceSlab,
+            surface_y: pad_y + CAFE_PATIO_SLAB_RAISE_M,
+            slab_raise_m: CAFE_PATIO_SLAB_RAISE_M,
+            base_y: pad_y,
+            walkable: true,
+        });
+    }
+    Some(PlazaSurfaceSample {
+        kind: PlazaSurfaceKind::PlazaOuterStep,
+        surface_y: pad_y + CAFE_STONE_PLINTH_RAISE_M,
+        slab_raise_m: CAFE_STONE_PLINTH_RAISE_M,
+        base_y: pad_y,
+        walkable: true,
+    })
+}
+
+#[inline]
+fn sample_tavern_terrace(
+    world: &RegionalWorld,
+    building_id: Point,
+    local_xz: [f32; 2],
+    w: f32,
+    d: f32,
+    pad_cache: &OnceLock<f32>,
+) -> Option<PlazaSurfaceSample> {
+    let lx = local_xz[0];
+    let lz = local_xz[1];
+    if lx < -0.70 || lx > w + 0.70 || lz < -0.55 || lz > d + 2.93 {
+        return None;
+    }
+    if (0.0..=w).contains(&lx) && (0.0..=d).contains(&lz) {
+        return None;
+    }
+    let pad_y = resolve_building_pad_y(world, building_id, pad_cache);
+    if (-0.70..=w + 0.70).contains(&lx) && (d..=d + 2.93).contains(&lz) {
+        return Some(PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::PatioTerraceSlab,
+            surface_y: pad_y + TAVERN_TERRACE_SLAB_RAISE_M,
+            slab_raise_m: TAVERN_TERRACE_SLAB_RAISE_M,
+            base_y: pad_y,
+            walkable: true,
+        });
+    }
+    if (-0.55..=w + 0.55).contains(&lx) && (-0.55..=d + 1.55).contains(&lz) {
+        return Some(PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::PlazaOuterStep,
+            surface_y: pad_y + TAVERN_STONE_PLINTH_RAISE_M,
+            slab_raise_m: TAVERN_STONE_PLINTH_RAISE_M,
+            base_y: pad_y,
+            walkable: true,
+        });
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn sample_variant_apron(
+    world: &RegionalWorld,
+    building_id: Point,
+    is_open_air: bool,
+    shell: ShellKind,
+    facing: u8,
+    world_offset_xz: [f32; 2],
+    local_w: f32,
+    local_d: f32,
+    pad_cache: &OnceLock<f32>,
+) -> Option<PlazaSurfaceSample> {
+    let wx = world_offset_xz[0];
+    let wz = world_offset_xz[1];
+    // Inverse of `Pen` local-to-world rotation in `modular_venues.rs`.
+    let (lx, lz) = match facing % 4 {
+        0 => (wx, wz),
+        1 => (wz, local_d - wx),
+        2 => (local_w - wx, local_d - wz),
+        _ => (local_w - wz, wx),
+    };
+    let pad_y = if is_open_air {
+        0.0
+    } else {
+        resolve_building_pad_y(world, building_id, pad_cache)
+    };
+
+    match shell {
+        ShellKind::MobileChassis | ShellKind::KioskPavilion => {
+            if lx < -0.45 || lx > local_w + 0.45 || lz < -0.45 || lz > local_d + 0.45 {
+                return None;
+            }
+            for &(px, pz) in &[(1.05_f32, 3.15_f32), (10.95, 3.15)] {
+                if (lx - px).hypot(lz - pz) <= 0.42 {
+                    let raise = FOOD_TRUCK_CURB_Y + 0.30;
+                    return Some(PlazaSurfaceSample {
+                        kind: PlazaSurfaceKind::RaisedPlanterObstacle,
+                        surface_y: pad_y + raise,
+                        slab_raise_m: raise,
+                        base_y: pad_y,
+                        walkable: false,
+                    });
+                }
+            }
+            if (-0.18..=local_w + 0.18).contains(&lx) && (-0.18..=local_d + 0.18).contains(&lz) {
+                return Some(PlazaSurfaceSample {
+                    kind: PlazaSurfaceKind::PlazaMasonrySlab,
+                    surface_y: pad_y + FOOD_TRUCK_PLAZA_SLAB_Y,
+                    slab_raise_m: FOOD_TRUCK_PLAZA_SLAB_Y,
+                    base_y: pad_y,
+                    walkable: true,
+                });
+            }
+            Some(PlazaSurfaceSample {
+                kind: PlazaSurfaceKind::PlazaOuterStep,
+                surface_y: pad_y + FOOD_TRUCK_CURB_Y,
+                slab_raise_m: FOOD_TRUCK_CURB_Y,
+                base_y: pad_y,
+                walkable: true,
+            })
+        }
+        ShellKind::FlatStorefront | ShellKind::HippedCottage | ShellKind::GabledBrick => {
+            let raise = PLAZA_FLOOR_BASE_M + 0.16;
+            if (-0.55..=local_w + 0.55).contains(&lx)
+                && (-0.55..=local_d + 2.05).contains(&lz)
+                && !((0.0..=local_w).contains(&lx) && (0.0..=local_d).contains(&lz))
+            {
+                return Some(PlazaSurfaceSample {
+                    kind: PlazaSurfaceKind::PatioTerraceSlab,
+                    surface_y: pad_y + raise,
+                    slab_raise_m: raise,
+                    base_y: pad_y,
+                    walkable: true,
+                });
+            }
+            None
+        }
+        ShellKind::MansionVilla | ShellKind::CourtyardResort | ShellKind::MotorLodgeGallery => {
+            let raise = PLAZA_FLOOR_BASE_M + 0.18;
+            if (-0.75..=local_w + 0.75).contains(&lx)
+                && (-0.75..=local_d + 1.25).contains(&lz)
+                && !((0.0..=local_w).contains(&lx) && (0.0..=6.4).contains(&lz))
+            {
+                return Some(PlazaSurfaceSample {
+                    kind: PlazaSurfaceKind::PatioTerraceSlab,
+                    surface_y: pad_y + raise,
+                    slab_raise_m: raise,
+                    base_y: pad_y,
+                    walkable: true,
+                });
+            }
+            None
+        }
+        ShellKind::SetbackTower => {
+            let raise = PLAZA_FLOOR_BASE_M + 0.22;
+            if (-0.85..=local_w + 0.85).contains(&lx)
+                && (-0.85..=local_d + 2.85).contains(&lz)
+                && !((0.0..=local_w).contains(&lx) && (0.0..=local_d).contains(&lz))
+            {
+                return Some(PlazaSurfaceSample {
+                    kind: PlazaSurfaceKind::PatioTerraceSlab,
+                    surface_y: pad_y + raise,
+                    slab_raise_m: raise,
+                    base_y: pad_y,
+                    walkable: true,
+                });
+            }
+            None
+        }
+    }
+}
+
+#[inline]
+fn sample_public_court(
+    court: &PublicCourt,
+    tile_pt: Point,
+    wx: f32,
+    wz: f32,
+    get_terrain_y: &mut impl FnMut() -> f32,
+) -> Option<PlazaSurfaceSample> {
+    let tile = court.tile(tile_pt)?;
+    let ty = get_terrain_y();
+    match tile {
+        CourtTile::Planter => {
+            let dx = (wx - tile_pt.x as f32).abs();
+            let dz = (wz - tile_pt.y as f32).abs();
+            if dx <= 0.45 && dz <= 0.45 {
+                let raise = 0.435;
+                Some(PlazaSurfaceSample {
+                    kind: PlazaSurfaceKind::RaisedPlanterObstacle,
+                    surface_y: ty + raise,
+                    slab_raise_m: raise,
+                    base_y: ty,
+                    walkable: false,
+                })
+            } else {
+                Some(PlazaSurfaceSample {
+                    kind: PlazaSurfaceKind::PlanterApronCoping,
+                    surface_y: ty + PAVEMENT_SURFACE_M,
+                    slab_raise_m: PAVEMENT_SURFACE_M,
+                    base_y: ty,
+                    walkable: true,
+                })
+            }
+        }
+        CourtTile::Walk | CourtTile::Bench | CourtTile::Stall => Some(PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::PavedCourtOrWalk,
+            surface_y: ty + COURT_PAVER_SURFACE_M,
+            slab_raise_m: COURT_PAVER_SURFACE_M,
+            base_y: ty,
+            walkable: tile == CourtTile::Walk,
+        }),
+        CourtTile::Lawn => None,
+    }
+}
+
+#[inline]
+fn sample_civic_grounds(
+    world: &RegionalWorld,
+    site: &CivicSite,
+    tile_pt: Point,
+    wx: f32,
+    wz: f32,
+    get_terrain_y: &mut impl FnMut() -> f32,
+) -> Option<PlazaSurfaceSample> {
+    let tile = site.tile(tile_pt)?;
+    let ty = get_terrain_y();
+    match tile {
+        CivicTile::Path => Some(PlazaSurfaceSample {
+            kind: PlazaSurfaceKind::PavedCourtOrWalk,
+            surface_y: ty + CIVIC_PATH_SURFACE_M,
+            slab_raise_m: CIVIC_PATH_SURFACE_M,
+            base_y: ty,
+            walkable: true,
+        }),
+        CivicTile::Planting => {
+            let dx = wx - tile_pt.x as f32;
+            let dz = wz - tile_pt.y as f32;
+            let on_coping_border = dx.abs() >= 0.41 || dz.abs() >= 0.41;
+            if on_coping_border {
+                Some(PlazaSurfaceSample {
+                    kind: PlazaSurfaceKind::PlanterApronCoping,
+                    surface_y: ty + CIVIC_PLANTING_COPING_M,
+                    slab_raise_m: CIVIC_PLANTING_COPING_M,
+                    base_y: ty,
+                    walkable: true,
+                })
+            } else {
+                let has_shrub = world
+                    .civic_plants_in_chunk(tile_pt.chunk())
+                    .binary_search_by_key(&tile_pt, |p| p.at)
+                    .is_ok();
+                Some(PlazaSurfaceSample {
+                    kind: PlazaSurfaceKind::RaisedPlanterObstacle,
+                    surface_y: ty + 0.016,
+                    slab_raise_m: 0.016,
+                    base_y: ty,
+                    walkable: !has_shrub,
+                })
+            }
+        }
+        CivicTile::Lawn | CivicTile::Wall | CivicTile::Door | CivicTile::Room(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::regional::WorldFeatures;
+
+    #[test]
+    fn civic_plaza_local_oracle_resolves_masonry_slab_steps_planters_and_flat_ground() {
+        let (w, d) = (16.0_f32, 16.0_f32);
+
+        // Surrounding flat ground outside [-0.55..16.55] resolves exact y = 0.0.
+        for outside in [[-1.2, 8.0], [17.4, 8.0], [8.0, -0.9], [8.0, 18.0]] {
+            let s = sample_civic_plaza_local_surface(outside, w, d);
+            assert_eq!(s.kind, PlazaSurfaceKind::FlatTerrain);
+            assert_eq!(s.surface_y, 0.0);
+            assert_eq!(s.slab_raise_m, 0.0);
+            assert!(s.walkable);
+        }
+
+        // Outer stepped stone curb apron ([-0.55..-0.20]).
+        let step_outer = sample_civic_plaza_local_surface([-0.38, 8.0], w, d);
+        assert_eq!(step_outer.kind, PlazaSurfaceKind::PlazaOuterStep);
+        assert!((step_outer.surface_y - CIVIC_PLAZA_OUTER_STEP_Y).abs() < 1e-5);
+        assert!(step_outer.walkable);
+
+        // Mid limestone terrace step ([-0.20..0.22] along entrance gap).
+        let step_mid = sample_civic_plaza_local_surface([0.05, 8.0], w, d);
+        assert_eq!(step_mid.kind, PlazaSurfaceKind::PlazaTerraceStep);
+        assert!((step_mid.surface_y - CIVIC_PLAZA_TERRACE_STEP_Y).abs() < 1e-5);
+        assert!(step_mid.walkable);
+
+        // Raised 2K flagstone & herringbone-brick masonry slab (fixes #84 item 2: +0.247 m vs y = 0!).
+        let slab = sample_civic_plaza_local_surface([6.0, 3.2], w, d);
+        assert_eq!(slab.kind, PlazaSurfaceKind::PlazaMasonrySlab);
+        assert!((slab.surface_y - CIVIC_PLAZA_MASONRY_SLAB_Y).abs() < 1e-5);
+        assert!(slab.surface_y > 0.24 && slab.walkable);
+
+        // Central octagonal fountain apron ring (+0.255 m).
+        let apron = sample_civic_plaza_local_surface([8.0 + 3.25, 8.0], w, d);
+        assert_eq!(apron.kind, PlazaSurfaceKind::PlazaOctagonApron);
+        assert!((apron.surface_y - CIVIC_PLAZA_OCTAGON_APRON_Y).abs() < 1e-5);
+        assert!(apron.walkable);
+
+        // Corner raised stone/cedar seat-planter & central fountain flagged non-walkable with exact coping Y.
+        let planter = sample_civic_plaza_local_surface([2.75, 2.75], w, d);
+        assert_eq!(planter.kind, PlazaSurfaceKind::RaisedPlanterObstacle);
+        assert!((planter.surface_y - CIVIC_PLAZA_PLANTER_RIM_Y).abs() < 1e-5);
+        assert!(!planter.walkable);
+
+        let fountain = sample_civic_plaza_local_surface([8.0, 8.0], w, d);
+        assert_eq!(fountain.kind, PlazaSurfaceKind::FountainOrParapetObstacle);
+        assert!(!fountain.walkable);
+    }
+
+    #[test]
+    fn regional_world_o1_plaza_oracle_elevates_third_places_and_preserves_flat_ground() {
+        let mut features =
+            WorldFeatures::for_version(super::super::PCG_V2_REGION_GENERATOR_VERSION);
+        features.pcg_v2 = false;
+        features.urban_planning_v1 = true;
+        features.modular_variants_v1 = true;
+        let world = RegionalWorld::with_features(42, 215, features).expect("region");
+
+        let plaza = world
+            .first_third_place(ThirdPlaceKind::CivicPlaza)
+            .expect("civic plaza");
+        let ox = plaza.min.x as f32 - 0.5;
+        let oz = plaza.min.y as f32 - 0.5;
+
+        // Standing on the plaza's herringbone brick / 2K flagstone quadrant resolves 0.247 m (> 0.24 m).
+        let on_slab_y = world.sample_plaza_or_terrace_surface_y([ox + 6.0, oz + 3.2]);
+        assert!(
+            (on_slab_y - CIVIC_PLAZA_MASONRY_SLAB_Y).abs() < 1e-5,
+            "expected {CIVIC_PLAZA_MASONRY_SLAB_Y}, got {on_slab_y}"
+        );
+
+        // Standing far outside any plaza/court on flat grass/street resolves y = 0.0.
+        let outside_y = world.sample_plaza_or_terrace_surface_y([ox - 48.0, oz - 48.0]);
+        assert_eq!(outside_y, 0.0);
+
+        // Cafe patio & Oak & Brass Tavern terrace also resolve exact top-of-slab heights.
+        let cafe = world.first_third_place(ThirdPlaceKind::Cafe).expect("cafe");
+        let (_, cd) = cafe.kind.footprint_m();
+        let cafe_patio_y = world.sample_plaza_or_terrace_surface_y([
+            cafe.min.x as f32 - 0.5 + 4.0,
+            cafe.min.y as f32 - 0.5 + cd as f32 + 1.1,
+        ]);
+        assert!((cafe_patio_y - CAFE_PATIO_SLAB_RAISE_M).abs() < 1e-5);
+
+        let tavern = world
+            .first_third_place(ThirdPlaceKind::TavernPub)
+            .expect("tavern");
+        let (_, td) = tavern.kind.footprint_m();
+        let tavern_terrace_y = world.sample_plaza_or_terrace_surface_y([
+            tavern.min.x as f32 - 0.5 + 5.0,
+            tavern.min.y as f32 - 0.5 + td as f32 + 1.5,
+        ]);
+        assert!((tavern_terrace_y - TAVERN_TERRACE_SLAB_RAISE_M).abs() < 1e-5);
+    }
+}

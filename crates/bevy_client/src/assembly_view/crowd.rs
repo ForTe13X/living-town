@@ -59,15 +59,19 @@ use bevy::{
 };
 use rustc_hash::FxHashMap;
 use sandbox_world::{
-    Sandbox, WorldSource,
+    Crowd4000FastPath, Sandbox, WorldSource,
+    agents::{AgentKinematic, AgentStore, AgentWarm, FLAG_ALIVE},
     inhabitants::Activity,
     resident_dna::ResidentDNA,
-    site_cast_sim::{ActorHeldProp, ActorPosture},
+    site_cast_sim::{
+        ActorHeldProp, ActorPosture, CIVIC_PLAZA_MASONRY_SLAB_Y, CrowdGroundingScratch,
+        PlazaSurfaceKind,
+    },
 };
 use serde::Deserialize;
-use worldgen::{Point, Terrain, furnishing::InteriorUse};
+use worldgen::{ChunkCoord, Point, Terrain, furnishing::InteriorUse};
 
-use super::{FLOOR, PAVEMENT_HEIGHT, ground, inhabited, terrain_y};
+use super::{FLOOR, PAVEMENT_HEIGHT, ground, inhabited};
 use crate::Expedition;
 
 pub const MAX_LOD0_HERO_ENTITIES: usize = 32;
@@ -485,40 +489,66 @@ pub fn plan_crowd_batches(
     agents: &[CrowdAgentInput],
     manifest: &VatManifest,
 ) -> CrowdBatchPlan {
+    let mut plan = CrowdBatchPlan::default();
+    let mut ordered_visible = Vec::with_capacity(agents.len());
+    let mut lod2_vat_instances = Vec::new();
+    let mut lod3_impostor_instances = Vec::new();
+    plan_crowd_batches_scratch(
+        focus,
+        agents,
+        manifest,
+        &mut ordered_visible,
+        &mut lod2_vat_instances,
+        &mut lod3_impostor_instances,
+        &mut plan,
+    );
+    plan
+}
+
+fn plan_crowd_batches_scratch(
+    focus: Vec3,
+    agents: &[CrowdAgentInput],
+    manifest: &VatManifest,
+    ordered_visible: &mut Vec<(f32, usize)>,
+    lod2_vat_instances: &mut Vec<CrowdInstance>,
+    lod3_impostor_instances: &mut Vec<CrowdInstance>,
+    plan: &mut CrowdBatchPlan,
+) {
     let lod0_sq = LOD0_MAX_DISTANCE_M * LOD0_MAX_DISTANCE_M;
     let lod1_sq = LOD1_MAX_DISTANCE_M * LOD1_MAX_DISTANCE_M;
     let lod2_sq = LOD2_MAX_DISTANCE_M * LOD2_MAX_DISTANCE_M;
     let lod3_sq = LOD3_MAX_DISTANCE_M * LOD3_MAX_DISTANCE_M;
 
-    let mut ordered_visible: Vec<(f32, usize)> = Vec::with_capacity(agents.len());
-    let mut lod4_macro_ids = Vec::new();
+    ordered_visible.clear();
+    lod2_vat_instances.clear();
+    lod3_impostor_instances.clear();
+    plan.lod0_ids.clear();
+    plan.lod1_mid_ids.clear();
+    plan.lod1_batches.clear();
+    plan.lod2_batches.clear();
+    plan.lod4_macro_ids.clear();
+
     for (idx, a) in agents.iter().enumerate() {
         if !a.world_pos.is_finite() {
             continue;
         }
         let d2 = a.world_pos.distance_squared(focus);
         if d2 > lod3_sq {
-            lod4_macro_ids.push(a.id);
+            plan.lod4_macro_ids.push(a.id);
         } else {
             ordered_visible.push((d2, idx));
         }
     }
-    ordered_visible.sort_by(|(da, ia), (db, ib)| {
+    ordered_visible.sort_unstable_by(|(da, ia), (db, ib)| {
         da.total_cmp(db)
             .then_with(|| agents[*ia].id.cmp(&agents[*ib].id))
     });
     ordered_visible.truncate(MAX_VISIBLE_CROWD_INSTANCES);
 
-    let mut plan = CrowdBatchPlan {
-        total_visible: ordered_visible.len(),
-        lod4_macro_count: lod4_macro_ids.len(),
-        lod4_macro_ids,
-        ..Default::default()
-    };
-    let mut lod2_vat_instances = Vec::new();
-    let mut lod3_impostor_instances = Vec::new();
+    plan.total_visible = ordered_visible.len();
+    plan.lod4_macro_count = plan.lod4_macro_ids.len();
 
-    for (dist_sq, idx) in ordered_visible {
+    for &(dist_sq, idx) in ordered_visible.iter() {
         let agent = &agents[idx];
         if dist_sq <= lod0_sq && plan.lod0_ids.len() < MAX_LOD0_HERO_ENTITIES {
             plan.lod0_ids.push(agent.id);
@@ -580,7 +610,6 @@ pub fn plan_crowd_batches(
     for chunk in lod3_impostor_instances.chunks(CROWD_IMPOSTOR_BATCH_CAPACITY) {
         plan.lod2_batches.push(chunk.to_vec());
     }
-    plan
 }
 
 #[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
@@ -612,16 +641,12 @@ impl Material for CrowdVatMaterial {
         "shaders/crowd_vat.wesl".into()
     }
 
-    fn prepass_vertex_shader() -> ShaderRef {
-        "shaders/crowd_vat.wesl".into()
-    }
-
-    fn prepass_fragment_shader() -> ShaderRef {
-        "shaders/crowd_vat.wesl".into()
-    }
-
     fn opaque_render_method(&self) -> bevy::material::OpaqueRendererMethod {
         bevy::material::OpaqueRendererMethod::Forward
+    }
+
+    fn enable_prepass() -> bool {
+        false
     }
 }
 
@@ -995,6 +1020,27 @@ pub struct CrowdTelemetry {
     pub lod4_macro_count: usize,
     pub lod1_draw_batches: usize,
     pub lod2_draw_batches: usize,
+    pub tier0_fast_path_us: u64,
+    pub grounded_plaza_citizens: usize,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SyntheticCrowdAnchor {
+    id: u64,
+    anchor_wx: f32,
+    anchor_wz: f32,
+    dir_cos: f32,
+    dir_sin: f32,
+    base_yaw: f32,
+    speed: f32,
+    patrol_span_m: f32,
+    base_y: f32,
+    on_elevated_slab: bool,
+    clip_walk: CrowdClip,
+    clip_idle: CrowdClip,
+    phase_offset: f32,
+    height_scale: f32,
+    palette_packed: [u32; 4],
 }
 
 #[derive(Resource, Default)]
@@ -1042,6 +1088,9 @@ struct ClipTransitionTrack {
 pub struct CrowdState {
     pub manifest: VatManifest,
     pub telemetry: CrowdTelemetry,
+    pub fast_path: Crowd4000FastPath,
+    fast_path_store: AgentStore,
+    pub grounding_scratch: CrowdGroundingScratch,
     assets: Option<CrowdAssets>,
     lod0_heroes: Vec<(u64, Entity)>,
     lod1_mid_rigs: Vec<(u64, Entity)>,
@@ -1050,8 +1099,18 @@ pub struct CrowdState {
     clip_clock: f32,
     last_outdoor_positions: FxHashMap<u64, Vec3>,
     clip_transitions: FxHashMap<u64, ClipTransitionTrack>,
-    tile_cache_key: (Point, usize),
+    tile_cache_key: (u64, Point, u64),
     tile_valid_cache: FxHashMap<(Point, bool), bool>,
+    synthetic_roster_key: (u64, Point, u64, usize),
+    synthetic_roster: Vec<SyntheticCrowdAnchor>,
+    agents_scratch: Vec<CrowdAgentInput>,
+    emitted_ids_scratch: FxHashMap<u64, ()>,
+    ordered_visible_scratch: Vec<(f32, usize)>,
+    vat_instances_scratch: Vec<CrowdInstance>,
+    impostor_instances_scratch: Vec<CrowdInstance>,
+    plan_scratch: CrowdBatchPlan,
+    gpu_pack_scratch: Vec<u8>,
+    pso_prewarmed: bool,
 }
 
 impl Default for CrowdState {
@@ -1061,16 +1120,31 @@ impl Default for CrowdState {
         Self {
             manifest,
             telemetry: CrowdTelemetry::default(),
+            fast_path: Crowd4000FastPath::new(),
+            fast_path_store: AgentStore::new(),
+            grounding_scratch: CrowdGroundingScratch::new(),
             assets: None,
-            lod0_heroes: Vec::new(),
-            lod1_mid_rigs: Vec::new(),
+            lod0_heroes: Vec::with_capacity(MAX_LOD0_HERO_ENTITIES),
+            lod1_mid_rigs: Vec::with_capacity(MAX_LOD1_MID_ENTITIES),
             lod1_batches: Vec::new(),
             lod2_batches: Vec::new(),
             clip_clock: 0.0,
             last_outdoor_positions: FxHashMap::default(),
             clip_transitions: FxHashMap::default(),
-            tile_cache_key: (Point::new(i32::MIN, i32::MIN), 0),
+            tile_cache_key: (0, Point::new(i32::MIN, i32::MIN), 0),
             tile_valid_cache: FxHashMap::default(),
+            synthetic_roster_key: (0, Point::new(i32::MIN, i32::MIN), 0, 0),
+            synthetic_roster: Vec::new(),
+            agents_scratch: Vec::with_capacity(4_224),
+            emitted_ids_scratch: FxHashMap::default(),
+            ordered_visible_scratch: Vec::with_capacity(4_224),
+            vat_instances_scratch: Vec::with_capacity(CROWD_VAT_BATCH_CAPACITY),
+            impostor_instances_scratch: Vec::with_capacity(CROWD_IMPOSTOR_BATCH_CAPACITY),
+            plan_scratch: CrowdBatchPlan::default(),
+            gpu_pack_scratch: Vec::with_capacity(
+                CROWD_VAT_BATCH_CAPACITY * size_of::<CrowdInstance>(),
+            ),
+            pso_prewarmed: false,
         }
     }
 }
@@ -1182,15 +1256,21 @@ fn build_impostor_quad_mesh() -> Mesh {
     mesh
 }
 
-fn pack_instances_bytes(instances: &[CrowdInstance]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(instances.len().max(1) * size_of::<CrowdInstance>());
+fn pack_instances_bytes_into(instances: &[CrowdInstance], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(instances.len().max(1) * size_of::<CrowdInstance>());
     if instances.is_empty() {
-        bytes.extend_from_slice(&CrowdInstance::default().to_bytes());
+        out.extend_from_slice(&CrowdInstance::default().to_bytes());
     } else {
         for inst in instances {
-            bytes.extend_from_slice(&inst.to_bytes());
+            out.extend_from_slice(&inst.to_bytes());
         }
     }
+}
+
+fn pack_instances_bytes(instances: &[CrowdInstance]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    pack_instances_bytes_into(instances, &mut bytes);
     bytes
 }
 
@@ -1208,6 +1288,80 @@ fn compute_batch_aabb(instances: &[CrowdInstance]) -> Aabb {
     Aabb::from_min_max(min, max)
 }
 
+/// Nudge any outdoor citizen coordinate off `walkable == false` raised plaza obstacles
+/// (`0.725 m` corner planter rims, parapets, or central fountain basins) onto the nearest
+/// flush walkable `0.247 m` / `0.255 m` masonry slab coordinate.
+pub fn nudge_off_raised_plaza_obstacle(world: &Sandbox, wx: f32, wz: f32) -> (f32, f32) {
+    if !world.is_raised_plaza_obstacle([wx, wz]) {
+        return (wx, wz);
+    }
+    const DIRS: [(f32, f32); 8] = [
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (0.707_106_77, 0.707_106_77),
+        (-0.707_106_77, 0.707_106_77),
+        (0.707_106_77, -0.707_106_77),
+        (-0.707_106_77, -0.707_106_77),
+    ];
+    for r in [0.80_f32, 1.50, 2.30, 3.20] {
+        for &(dx, dz) in &DIRS {
+            let cx = wx + dx * r;
+            let cz = wz + dz * r;
+            let pt = Point::new(cx.round() as i32, cz.round() as i32);
+            if !world.is_raised_plaza_obstacle([cx, cz])
+                && world.worldgen().building_id_at(pt).is_none()
+                && !world.outdoor_fixture_blocks(pt)
+                && !matches!(world.tile(pt).terrain, Terrain::Water | Terrain::Floor)
+            {
+                return (cx, cz);
+            }
+        }
+    }
+    (wx, wz)
+}
+
+#[inline]
+fn resolve_plaza_aware_surface_y(
+    world: &Sandbox,
+    grounding: &mut CrowdGroundingScratch,
+    wx: f32,
+    wz: f32,
+) -> (f32, bool, PlazaSurfaceKind) {
+    let (mut y, walkable) = grounding.resolve_world_surface_y(world, [wx, wz]);
+    let plaza = world.sample_plaza_or_terrace_surface([wx, wz]);
+    if plaza.kind != PlazaSurfaceKind::FlatTerrain && plaza.base_y == 0.0 {
+        let ty = grounding.sample_cached_terrain_y(world, wx, wz);
+        let apron_pad = if plaza.kind == PlazaSurfaceKind::PlazaOctagonApron {
+            0.012
+        } else {
+            0.002
+        };
+        y = y.max(ty + plaza.slab_raise_m + apron_pad);
+    }
+    (y, walkable, plaza.kind)
+}
+
+#[inline]
+fn resolve_outdoor_citizen_pos(
+    world: &Sandbox,
+    origin_v: Vec3,
+    grounding: &mut CrowdGroundingScratch,
+    raw_wx: f32,
+    raw_wz: f32,
+) -> (Vec3, bool) {
+    let (wx, wz) = nudge_off_raised_plaza_obstacle(world, raw_wx, raw_wz);
+    let (mut y, walkable, plaza_kind) = resolve_plaza_aware_surface_y(world, grounding, wx, wz);
+    if !walkable {
+        let base_terrain = grounding.sample_cached_terrain_y(world, wx, wz);
+        y = (base_terrain + CIVIC_PLAZA_MASONRY_SLAB_Y).max(CIVIC_PLAZA_MASONRY_SLAB_Y);
+    }
+    let on_slab = plaza_kind != PlazaSurfaceKind::FlatTerrain;
+    (Vec3::new(wx - origin_v.x, y, wz - origin_v.z), on_slab)
+}
+
+#[allow(dead_code)]
 fn tile_ground_y(world: &Sandbox, point: Point) -> f32 {
     match world.tile(point).terrain {
         Terrain::Floor => FLOOR,
@@ -1248,11 +1402,15 @@ fn update_crowd_clip_transitions(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn gather_outdoor_agents(
     world: &Sandbox,
     origin: Point,
     clip_clock: f32,
     last_positions: &mut FxHashMap<u64, Vec3>,
+    emitted_ids: &mut FxHashMap<u64, ()>,
+    grounding: &mut CrowdGroundingScratch,
+    plaza_grounded_count: &mut usize,
     out: &mut Vec<CrowdAgentInput>,
 ) {
     let WorldSource::Region(region) = world.worldgen() else {
@@ -1272,11 +1430,10 @@ fn gather_outdoor_agents(
             if dx * dx + dz * dz > max_crowd_dist_sq {
                 continue;
             }
-            let point = Point::new(x.round() as i32, z.round() as i32);
-            let lx = x - origin_v.x;
-            let lz = z - origin_v.z;
-            let y = tile_ground_y(world, point) + terrain_y(world, origin, lx, lz);
-            let pos = Vec3::new(lx, y, lz);
+            let (pos, on_slab) = resolve_outdoor_citizen_pos(world, origin_v, grounding, x, z);
+            if on_slab {
+                *plaza_grounded_count += 1;
+            }
             let yaw = (-commuter.forward[0]).atan2(-commuter.forward[1]);
             let clip = match commuter.activity {
                 sandbox_world::BusCommuterActivity::Walking => CrowdClip::Walk,
@@ -1307,11 +1464,10 @@ fn gather_outdoor_agents(
             if dx * dx + dz * dz > max_crowd_dist_sq {
                 continue;
             }
-            let point = Point::new(x.round() as i32, z.round() as i32);
-            let lx = x - origin_v.x;
-            let lz = z - origin_v.z;
-            let y = tile_ground_y(world, point) + terrain_y(world, origin, lx, lz);
-            let pos = Vec3::new(lx, y, lz);
+            let (pos, on_slab) = resolve_outdoor_citizen_pos(world, origin_v, grounding, x, z);
+            if on_slab {
+                *plaza_grounded_count += 1;
+            }
             let yaw = (-traveler.forward[0]).atan2(-traveler.forward[1]);
             let clip = match traveler.activity {
                 sandbox_world::AirportLinkTravelerActivity::Aboard => CrowdClip::Sit,
@@ -1336,8 +1492,8 @@ fn gather_outdoor_agents(
         }
     }
 
-    // Active building overflow residents beyond MAX_LOD0_HERO_ENTITIES (120).
-    let mut emitted_ids = FxHashMap::<u64, ()>::default();
+    // Active building overflow residents beyond MAX_LOD0_HERO_ENTITIES.
+    emitted_ids.clear();
     for a in out.iter() {
         emitted_ids.insert(a.id, ());
     }
@@ -1384,6 +1540,7 @@ fn gather_outdoor_agents(
     if !world.agents.is_empty() {
         let player = world.player();
         let lod0_dist_sq = i64::from(LOD0_MAX_DISTANCE_M as i32).pow(2);
+        let max_dist_i64 = i64::from((LOD3_MAX_DISTANCE_M as i32) + 32).pow(2);
         for (slot_idx, (k, w)) in world
             .agents
             .kinematics()
@@ -1400,17 +1557,23 @@ fn gather_outdoor_agents(
             }
             let dx = i64::from(k.pos_x) - i64::from(player.x);
             let dy = i64::from(k.pos_y) - i64::from(player.y);
-            if dx * dx + dy * dy <= lod0_dist_sq && active_building.is_some() {
+            let d2 = dx * dx + dy * dy;
+            if (d2 <= lod0_dist_sq && active_building.is_some()) || d2 > max_dist_i64 {
                 continue;
             }
             let pt = Point::new(k.pos_x, k.pos_y);
-            let local = ground(pt) - origin_v;
-            let y = if world.tile(pt).terrain == Terrain::Floor {
-                FLOOR
+            let pos = if world.tile(pt).terrain == Terrain::Floor {
+                let local = ground(pt) - origin_v;
+                Vec3::new(local.x, FLOOR, local.z)
             } else {
-                tile_ground_y(world, pt) + terrain_y(world, origin, local.x, local.z)
+                let w_pt = ground(pt);
+                let (p, on_slab) =
+                    resolve_outdoor_citizen_pos(world, origin_v, grounding, w_pt.x, w_pt.z);
+                if on_slab {
+                    *plaza_grounded_count += 1;
+                }
+                p
             };
-            let pos = Vec3::new(local.x, y, local.z);
             let yaw = std::f32::consts::PI - std::f32::consts::FRAC_PI_2 * f32::from(k.facing);
             let seated = (k.flags & sandbox_world::agents::FLAG_SEATED) != 0;
             let carrying = w.carrying != sandbox_world::agents::AgentWarm::CARRY_NONE;
@@ -1474,6 +1637,7 @@ fn valid_outdoor_crowd_tile(world: &Sandbox, pt: Point, allow_road: bool) -> boo
         && terrain_ok
         && ground_clear
         && !world.outdoor_fixture_blocks(pt)
+        && !world.is_raised_plaza_obstacle([pt.x as f32, pt.y as f32])
 }
 
 fn find_outdoor_crowd_spot(
@@ -1487,7 +1651,10 @@ fn find_outdoor_crowd_spot(
     let base_wx = player.x as f32 + radius * patrol_ang.cos();
     let base_wz = player.y as f32 + radius * patrol_ang.sin();
     let base_pt = Point::new(base_wx.round() as i32, base_wz.round() as i32);
-    if chunk_ok(base_pt) && valid_outdoor_crowd_tile(world, base_pt, false) {
+    if chunk_ok(base_pt)
+        && valid_outdoor_crowd_tile(world, base_pt, false)
+        && !world.is_raised_plaza_obstacle([base_wx, base_wz])
+    {
         return Some((base_wx, base_wz, base_pt, true));
     }
     for allow_road in [false, true] {
@@ -1498,14 +1665,19 @@ fn find_outdoor_crowd_spot(
                 let wx = player.x as f32 + r * step_ang.cos();
                 let wz = player.y as f32 + r * step_ang.sin();
                 let pt = Point::new(wx.round() as i32, wz.round() as i32);
-                if chunk_ok(pt) && valid_outdoor_crowd_tile(world, pt, allow_road) {
+                if chunk_ok(pt)
+                    && valid_outdoor_crowd_tile(world, pt, allow_road)
+                    && !world.is_raised_plaza_obstacle([wx, wz])
+                {
                     return Some((wx, wz, pt, !allow_road));
                 }
             }
         }
     }
     if in_loaded.is_none() {
-        Some((base_wx, base_wz, base_pt, false))
+        let (wx, wz) = nudge_off_raised_plaza_obstacle(world, base_wx, base_wz);
+        let pt = Point::new(wx.round() as i32, wz.round() as i32);
+        Some((wx, wz, pt, false))
     } else {
         None
     }
@@ -1518,6 +1690,7 @@ pub fn populate_synthetic_crowd(
     target_total: usize,
     out: &mut Vec<CrowdAgentInput>,
 ) {
+    let mut grounding = CrowdGroundingScratch::new();
     populate_synthetic_crowd_bounded(
         world,
         origin,
@@ -1526,6 +1699,7 @@ pub fn populate_synthetic_crowd(
         None,
         None,
         None,
+        &mut grounding,
         out,
     );
 }
@@ -1539,6 +1713,7 @@ fn populate_synthetic_crowd_bounded(
     bounds_xz: Option<(f32, f32, f32, f32)>,
     in_loaded: Option<&dyn Fn(Point) -> bool>,
     mut tile_cache: Option<&mut FxHashMap<(Point, bool), bool>>,
+    grounding: &mut CrowdGroundingScratch,
     out: &mut Vec<CrowdAgentInput>,
 ) {
     let needed = target_total.saturating_sub(out.len());
@@ -1576,7 +1751,7 @@ fn populate_synthetic_crowd_bounded(
                 return ok;
             }
             let ok = valid_outdoor_crowd_tile(world, pt, allow_road);
-            if cache.len() < 12_000 {
+            if cache.len() < 65_536 {
                 cache.insert((pt, allow_road), ok);
             }
             ok
@@ -1600,7 +1775,7 @@ fn populate_synthetic_crowd_bounded(
         } else {
             0.95 + ((h >> 8) & 15) as f32 * 0.03
         };
-        let (wx, wz, pt, can_walk, yaw) = if let Some((min_x, max_x, min_z, max_z)) = bounds_xz {
+        let (wx, wz, _pt, can_walk, yaw) = if let Some((min_x, max_x, min_z, max_z)) = bounds_xz {
             let mix = splitmix64(seed ^ (attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
             let ux = ((mix & 0xFFFF) as f32) / 65_535.0;
             let uz = (((mix >> 16) & 0xFFFF) as f32) / 65_535.0;
@@ -1619,10 +1794,12 @@ fn populate_synthetic_crowd_bounded(
             let wz = (cand_z + drift * base_ang.sin()).clamp(min_z, max_z);
             let pt = Point::new(wx.round() as i32, wz.round() as i32);
             let allow_road = attempt >= needed;
-            if !in_loaded.is_none_or(|f| f(pt)) || !is_valid(pt, allow_road) {
+            if !in_loaded.is_none_or(|f| f(pt))
+                || !is_valid(pt, allow_road)
+                || world.is_raised_plaza_obstacle([wx, wz])
+            {
                 continue;
             }
-            // Maintain ~0.26 m shoulder margin from adjacent walls, trees, lamp poles & parked cars.
             let mut lx = wx - pt.x as f32;
             let mut lz = wz - pt.y as f32;
             if lx > 0.24 && !is_valid(Point::new(pt.x + 1, pt.y), allow_road) {
@@ -1672,10 +1849,7 @@ fn populate_synthetic_crowd_bounded(
             )
         };
         placed += 1;
-        let dx = wx - origin_v.x;
-        let dz = wz - origin_v.z;
-        let y = tile_ground_y(world, pt) + terrain_y(world, origin, dx, dz);
-        let pos = Vec3::new(dx, y, dz);
+        let (pos, _) = resolve_outdoor_citizen_pos(world, origin_v, grounding, wx, wz);
         let clip = if speed == 0.0 || !can_walk {
             clips[3 + ((h >> 12) as usize % 5)]
         } else {
@@ -1693,6 +1867,418 @@ fn populate_synthetic_crowd_bounded(
             palette_packed: palette_from_appearance(h ^ id, InteriorUse::Domestic),
             flags: 0,
         });
+    }
+}
+
+fn compute_loaded_views_sig(
+    views: &std::collections::BTreeMap<ChunkCoord, crate::ChunkView>,
+) -> u64 {
+    let mut acc = (views.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    for c in views.keys() {
+        let k = ((c.x as u64) & 0xFFFF_FFFF) | (((c.y as u64) & 0xFFFF_FFFF) << 32);
+        acc ^= splitmix64(k);
+    }
+    acc
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rebuild_synthetic_crowd_roster(
+    world: &Sandbox,
+    needed: usize,
+    max_new_this_frame: usize,
+    reset_all: bool,
+    bounds_xz: (f32, f32, f32, f32),
+    in_loaded: &dyn Fn(Point) -> bool,
+    tile_cache: &mut FxHashMap<(Point, bool), bool>,
+    grounding: &mut CrowdGroundingScratch,
+    fast_path_store: &mut AgentStore,
+    roster: &mut Vec<SyntheticCrowdAnchor>,
+) {
+    if reset_all || needed == 0 {
+        roster.clear();
+        *fast_path_store = AgentStore::new();
+        if needed == 0 {
+            return;
+        }
+    } else {
+        // Retain all existing synthetic citizens still inside loaded streamed chunks so chunk
+        // boundary steps along `--observe-route` never wipe 4,000 agents or stall frame-time.
+        roster.retain(|s| {
+            in_loaded(Point::new(
+                s.anchor_wx.round() as i32,
+                s.anchor_wz.round() as i32,
+            ))
+        });
+        if roster.len() > needed {
+            roster.truncate(needed);
+        }
+        if roster.len() >= needed {
+            return;
+        }
+    }
+    roster.reserve(needed.saturating_sub(roster.len()));
+    let mut existing_ids: FxHashMap<u64, ()> =
+        FxHashMap::with_capacity_and_hasher(roster.len(), Default::default());
+    for s in roster.iter() {
+        existing_ids.insert(s.id, ());
+    }
+    let player = world.player();
+    let seed = world.seed();
+    let (min_x, max_x, min_z, max_z) = bounds_xz;
+    let lod0_cap = (needed / 20).clamp(8, MAX_LOD0_HERO_ENTITIES).min(needed);
+    let clips = [
+        CrowdClip::Walk,
+        CrowdClip::Walk,
+        CrowdClip::Walk,
+        CrowdClip::Idle,
+        CrowdClip::Talk,
+        CrowdClip::Carry,
+        CrowdClip::Read,
+        CrowdClip::Handheld,
+    ];
+    let missing = (needed - roster.len()).min(max_new_this_frame.max(1));
+    let max_attempts = (missing * 6).clamp(512, 24_000);
+    let attempt_salt = (roster.len() as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
+    let mut is_valid = |pt: Point, allow_road: bool| -> bool {
+        if let Some(&ok) = tile_cache.get(&(pt, allow_road)) {
+            return ok;
+        }
+        let ok = valid_outdoor_crowd_tile(world, pt, allow_road);
+        if tile_cache.len() < 131_072 {
+            tile_cache.insert((pt, allow_road), ok);
+        }
+        ok
+    };
+
+    let mut added_now = 0_usize;
+    let mut next_slot_num = 1_u64;
+
+    // Deterministically seed `LOD0` Sculpted CC0 `v3.2` plaza citizens across any nearby
+    // `ThirdPlaceKind::CivicPlaza` (`0.247 m` masonry slab, `0.255 m` octagon fountain apron,
+    // and `0.145/0.225 m` entry steps, strictly avoiding `0.725 m` planter/fountain rims and
+    // keeping >= 4.5 m camera-lens clearance from the south ArchViz corner!).
+    let mut nearby_plaza_origin: Option<(f32, f32)> = None;
+    if let WorldSource::Region(region) = world.worldgen() {
+        for site in region.third_places() {
+            if site.kind != worldgen::regional::ThirdPlaceKind::CivicPlaza {
+                continue;
+            }
+            let cx = site.min.x + 8;
+            let cz = site.min.y + 8;
+            if (cx - player.x).abs() <= 36 && (cz - player.y).abs() <= 36 {
+                nearby_plaza_origin = Some((site.min.x as f32 - 0.5, site.min.y as f32 - 0.5));
+                break;
+            }
+        }
+    }
+    if roster.is_empty()
+        && let Some((ox, oz)) = nearby_plaza_origin
+    {
+        // Framed at 4.8..13.5 m in front of the south ArchViz camera (`lz ~ 14.5`) across the
+        // 0.247 m masonry quadrants, 0.255 m octagonal fountain apron, and 0.145/0.225 m steps,
+        // facing toward the viewer / fountain conversation partners (`yaw = 0` faces `+Z` south!).
+        let plaza_spots: [(f32, f32, f32, f32); 12] = [
+            (6.2, 10.6, 0.28, 0.0),
+            (9.8, 10.4, -0.34, 0.0),
+            (4.7, 9.5, 0.52, 0.88),
+            (11.3, 9.3, -0.48, 0.0),
+            (5.1, 7.9, 0.72, 0.0),
+            (10.9, 7.8, -0.68, 0.86),
+            (6.3, 5.2, 0.35, 0.0),
+            (9.7, 5.1, -0.40, 0.90),
+            (4.6, 4.3, 0.60, 0.0),
+            (11.6, 4.4, -0.55, 0.0),
+            (8.0, 1.4, 0.12, 0.84),
+            (0.35, 8.2, 1.18, 0.0),
+        ];
+        for (k, &(lx_p, lz_p, yaw_p, spd_p)) in plaza_spots.iter().enumerate() {
+            if added_now >= missing || roster.len() >= needed {
+                break;
+            }
+            let wx = ox + lx_p;
+            let wz = oz + lz_p;
+            let pt = Point::new(wx.round() as i32, wz.round() as i32);
+            if !in_loaded(pt) || world.is_raised_plaza_obstacle([wx, wz]) {
+                continue;
+            }
+            let (base_y, walkable, _) = resolve_plaza_aware_surface_y(world, grounding, wx, wz);
+            if !walkable {
+                continue;
+            }
+            while existing_ids.contains_key(&(0xC000_0000_0000_0000_u64 | next_slot_num)) {
+                next_slot_num += 1;
+            }
+            let id = 0xC000_0000_0000_0000_u64 | next_slot_num;
+            let (dir_sin, dir_cos) = yaw_p.sin_cos();
+            let mut patrol_span_m = 0.0_f32;
+            if spd_p > 0.0 {
+                for step in 1..=2_i32 {
+                    let d = step as f32 * 0.65;
+                    let fx = wx + d * dir_cos;
+                    let fz = wz + d * dir_sin;
+                    let bx = wx - d * dir_cos;
+                    let bz = wz - d * dir_sin;
+                    if !world.is_raised_plaza_obstacle([fx, fz])
+                        && !world.is_raised_plaza_obstacle([bx, bz])
+                        && world.sample_plaza_or_terrace_surface([fx, fz]).walkable
+                        && world.sample_plaza_or_terrace_surface([bx, bz]).walkable
+                    {
+                        patrol_span_m = d;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let speed = if patrol_span_m >= 0.65 { spd_p } else { 0.0 };
+            let h = splitmix64(seed ^ ((k as u64 + 17) * 0x9E37_79B9_7F4A_7C15));
+            existing_ids.insert(id, ());
+            next_slot_num += 1;
+            added_now += 1;
+            roster.push(SyntheticCrowdAnchor {
+                id,
+                anchor_wx: wx,
+                anchor_wz: wz,
+                dir_cos,
+                dir_sin,
+                base_yaw: yaw_p,
+                speed,
+                patrol_span_m,
+                base_y,
+                on_elevated_slab: true,
+                clip_walk: CrowdClip::Walk,
+                clip_idle: clips[3 + (k % 5)],
+                phase_offset: (k as f32) * 0.47,
+                height_scale: 0.95 + (k % 5) as f32 * 0.014,
+                palette_packed: palette_from_appearance(h ^ id, InteriorUse::Domestic),
+            });
+        }
+    }
+    for attempt in 0..max_attempts {
+        if added_now >= missing || roster.len() >= needed {
+            break;
+        }
+        while existing_ids.contains_key(&(0xC000_0000_0000_0000_u64 | next_slot_num)) {
+            next_slot_num += 1;
+        }
+        let id = 0xC000_0000_0000_0000_u64 | next_slot_num;
+        let i = (next_slot_num - 1) as usize;
+        let h = super::visual_sample(
+            seed ^ 0x4352_4F57 ^ attempt_salt,
+            Point::new(attempt as i32, (attempt >> 8) as i32),
+        );
+        let mix =
+            splitmix64(seed ^ attempt_salt ^ (attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let ux = ((mix & 0xFFFF) as f32) / 65_535.0;
+        let uz = (((mix >> 16) & 0xFFFF) as f32) / 65_535.0;
+        let base_ang = (((mix >> 32) & 0xFFFF) as f32) / 65_535.0 * std::f32::consts::TAU;
+        let (cand_x, cand_z) = if roster.len() < lod0_cap {
+            let r = 5.4 + (roster.len() as f32 / lod0_cap.max(1) as f32) * 12.0;
+            (
+                (player.x as f32 + r * base_ang.cos()).clamp(min_x, max_x),
+                (player.y as f32 + r * base_ang.sin()).clamp(min_z, max_z),
+            )
+        } else {
+            (min_x + ux * (max_x - min_x), min_z + uz * (max_z - min_z))
+        };
+        // Keep a clean 4.5 m lens clearance around `player` and the south ArchViz camera apron
+        // of any active `CivicPlaza` so no citizen spawns 0.5 m blocking the camera lens.
+        if (cand_x - player.x as f32).hypot(cand_z - player.y as f32) < 4.5 {
+            continue;
+        }
+        if let Some((pox, poz)) = nearby_plaza_origin {
+            let plx = cand_x - pox;
+            let plz = cand_z - poz;
+            if (-1.0..=17.0).contains(&plx) && (11.2..=17.5).contains(&plz) {
+                continue;
+            }
+        }
+        let pt = Point::new(cand_x.round() as i32, cand_z.round() as i32);
+        let allow_road = attempt >= missing;
+        if !in_loaded(pt)
+            || !is_valid(pt, allow_road)
+            || world.is_raised_plaza_obstacle([cand_x, cand_z])
+        {
+            continue;
+        }
+        let mut lx = cand_x - pt.x as f32;
+        let mut lz = cand_z - pt.y as f32;
+        if lx > 0.24 && !is_valid(Point::new(pt.x + 1, pt.y), allow_road) {
+            lx = 0.24;
+        } else if lx < -0.24 && !is_valid(Point::new(pt.x - 1, pt.y), allow_road) {
+            lx = -0.24;
+        }
+        if lz > 0.24 && !is_valid(Point::new(pt.x, pt.y + 1), allow_road) {
+            lz = 0.24;
+        } else if lz < -0.24 && !is_valid(Point::new(pt.x, pt.y - 1), allow_road) {
+            lz = -0.24;
+        }
+        let anchor_wx = pt.x as f32 + lx;
+        let anchor_wz = pt.y as f32 + lz;
+        let (dir_sin, dir_cos) = base_ang.sin_cos();
+
+        let can_walk = !allow_road;
+        let raw_speed = if i % 4 == 3 || !can_walk {
+            0.0
+        } else {
+            0.95 + ((h >> 8) & 15) as f32 * 0.03
+        };
+        let mut patrol_span_m = 0.0_f32;
+        if raw_speed > 0.0 {
+            for step in 1..=4_i32 {
+                let d = step as f32 * 0.85;
+                let fx = anchor_wx + d * dir_cos;
+                let fz = anchor_wz + d * dir_sin;
+                let bx = anchor_wx - d * dir_cos;
+                let bz = anchor_wz - d * dir_sin;
+                let fpt = Point::new(fx.round() as i32, fz.round() as i32);
+                let bpt = Point::new(bx.round() as i32, bz.round() as i32);
+                if in_loaded(fpt)
+                    && in_loaded(bpt)
+                    && is_valid(fpt, false)
+                    && is_valid(bpt, false)
+                    && !world.is_raised_plaza_obstacle([fx, fz])
+                    && !world.is_raised_plaza_obstacle([bx, bz])
+                {
+                    patrol_span_m = d;
+                } else {
+                    break;
+                }
+            }
+        }
+        let speed = if patrol_span_m >= 0.85 {
+            raw_speed
+        } else {
+            0.0
+        };
+        let (mut base_y, walkable, anchor_plaza_kind) =
+            resolve_plaza_aware_surface_y(world, grounding, anchor_wx, anchor_wz);
+        if !walkable {
+            base_y = base_y.max(CIVIC_PLAZA_MASONRY_SLAB_Y);
+        }
+        let on_elevated_slab = anchor_plaza_kind != PlazaSurfaceKind::FlatTerrain;
+
+        if fast_path_store.len() < needed.min(4_096) {
+            let gx = anchor_wx.round() as i32;
+            let gz = anchor_wz.round() as i32;
+            let _ = fast_path_store.spawn(
+                AgentKinematic {
+                    pos_x: gx,
+                    pos_y: gz,
+                    goal_x: gx + (dir_cos * 6.0).round() as i32,
+                    goal_y: gz + (dir_sin * 6.0).round() as i32,
+                    tier: 0,
+                    flags: FLAG_ALIVE,
+                    ..Default::default()
+                },
+                AgentWarm {
+                    stable_id: id,
+                    ..Default::default()
+                },
+            );
+        }
+
+        existing_ids.insert(id, ());
+        next_slot_num += 1;
+        added_now += 1;
+        roster.push(SyntheticCrowdAnchor {
+            id,
+            anchor_wx,
+            anchor_wz,
+            dir_cos,
+            dir_sin,
+            base_yaw: base_ang,
+            speed,
+            patrol_span_m,
+            base_y,
+            on_elevated_slab,
+            clip_walk: clips[(h >> 16) as usize % 3],
+            clip_idle: clips[3 + ((h >> 12) as usize % 5)],
+            phase_offset: ((h >> 24) & 63) as f32 * 0.09,
+            height_scale: 0.93 + ((h >> 20) & 15) as f32 * 0.008,
+            palette_packed: palette_from_appearance(h ^ id, InteriorUse::Domestic),
+        });
+    }
+}
+
+fn evaluate_cached_synthetic_crowd(
+    world: &Sandbox,
+    origin_v: Vec3,
+    clip_clock: f32,
+    roster: &[SyntheticCrowdAnchor],
+    grounding: &mut CrowdGroundingScratch,
+    plaza_grounded_count: &mut usize,
+    out: &mut Vec<CrowdAgentInput>,
+) {
+    let has_plazas_or_relief = matches!(
+        world.worldgen(),
+        WorldSource::Region(r)
+            if r.features().pcg_v2
+                || r.features().urban_planning_v1
+                || r.features().modular_variants_v1
+    );
+    for s in roster {
+        if s.speed > 0.0 && s.patrol_span_m >= 0.85 {
+            let phase = (clip_clock * s.speed * 0.45 / s.patrol_span_m) + s.phase_offset;
+            let (sin_p, cos_p) = phase.sin_cos();
+            let travel = sin_p * s.patrol_span_m;
+            let mut wx = s.anchor_wx + travel * s.dir_cos;
+            let mut wz = s.anchor_wz + travel * s.dir_sin;
+            let y = if !has_plazas_or_relief {
+                s.base_y
+            } else {
+                let plaza = world.sample_plaza_or_terrace_surface([wx, wz]);
+                if !plaza.walkable {
+                    wx = s.anchor_wx;
+                    wz = s.anchor_wz;
+                    s.base_y
+                } else if plaza.kind != PlazaSurfaceKind::FlatTerrain {
+                    *plaza_grounded_count += 1;
+                    let ty = grounding.sample_cached_terrain_y(world, wx, wz);
+                    (ty + PAVEMENT_HEIGHT).max(plaza.surface_y)
+                } else {
+                    let ty = grounding.sample_cached_terrain_y(world, wx, wz);
+                    ty + PAVEMENT_HEIGHT
+                }
+            };
+            let yaw = if cos_p >= 0.0 {
+                s.base_yaw
+            } else {
+                s.base_yaw + std::f32::consts::PI
+            };
+            let clip = if cos_p.abs() < 0.12 {
+                s.clip_idle
+            } else {
+                s.clip_walk
+            };
+            out.push(CrowdAgentInput {
+                id: s.id,
+                world_pos: Vec3::new(wx - origin_v.x, y, wz - origin_v.z),
+                yaw,
+                clip,
+                clip_time: clip_clock + s.phase_offset,
+                prev_clip: None,
+                clip_blend: 0.0,
+                height_scale: s.height_scale,
+                palette_packed: s.palette_packed,
+                flags: 0,
+            });
+        } else {
+            if s.on_elevated_slab {
+                *plaza_grounded_count += 1;
+            }
+            out.push(CrowdAgentInput {
+                id: s.id,
+                world_pos: Vec3::new(s.anchor_wx - origin_v.x, s.base_y, s.anchor_wz - origin_v.z),
+                yaw: s.base_yaw,
+                clip: s.clip_idle,
+                clip_time: clip_clock + s.phase_offset,
+                prev_clip: None,
+                clip_blend: 0.0,
+                height_scale: s.height_scale,
+                palette_packed: s.palette_packed,
+                flags: 0,
+            });
+        }
     }
 }
 
@@ -1716,109 +2302,204 @@ pub(crate) fn sync(
     mut state: ResMut<CrowdState>,
     mut batch_query: Query<(&mut CrowdBatch, &mut Aabb, &mut Visibility)>,
 ) {
-    state.clip_clock += time.delta_secs();
+    let dt = time.delta_secs();
+    state.clip_clock += dt;
     let world = &expedition.world;
     let origin = expedition.render_origin;
-    let focus = ground(world.player()) - ground(origin);
+    let origin_v = ground(origin);
+    let focus = ground(world.player()) - origin_v;
 
-    let mut agents =
-        Vec::with_capacity(feed.agents.len() + target_count.as_deref().map_or(64, |t| t.0));
-    agents.extend_from_slice(&feed.agents);
-    let feed_len = agents.len();
     let clip_clock = state.clip_clock;
     let target_n = target_count.as_deref().map_or(0, |t| t.0);
+    let has_loaded_views = !expedition.views.is_empty();
+    let views_sig = compute_loaded_views_sig(&expedition.views);
+    // Tile walkability & terrain/plaza elevation depend only on `(seed, generation_version)` —
+    // keep `tile_valid_cache` and `grounding_scratch` warm across chunk streaming boundaries!
+    let cache_key = (
+        world.seed(),
+        Point::new(world.generation_version() as i32, 0),
+        0,
+    );
+    if state.tile_cache_key != cache_key {
+        state.tile_cache_key = cache_key;
+        state.tile_valid_cache.clear();
+        state.grounding_scratch.clear();
+    }
+
+    let mut plaza_grounded_count = 0_usize;
+    let mut tier0_fast_path_us = 0_u64;
+
     {
         let CrowdState {
+            agents_scratch,
             last_outdoor_positions,
+            emitted_ids_scratch,
+            grounding_scratch,
+            tile_valid_cache,
+            synthetic_roster_key,
+            synthetic_roster,
+            fast_path,
+            fast_path_store,
+            clip_transitions,
             ..
         } = &mut *state;
+
+        agents_scratch.clear();
+        let wanted_cap = feed.agents.len() + target_n.max(64);
+        if agents_scratch.capacity() < wanted_cap {
+            agents_scratch.reserve(wanted_cap - agents_scratch.capacity());
+        }
+        agents_scratch.extend_from_slice(&feed.agents);
+        let feed_len = agents_scratch.len();
+
         gather_outdoor_agents(
             world,
             origin,
             clip_clock,
             last_outdoor_positions,
-            &mut agents,
+            emitted_ids_scratch,
+            grounding_scratch,
+            &mut plaza_grounded_count,
+            agents_scratch,
+        );
+
+        let in_loaded_chunk = |pt: Point| {
+            // Keep a 1-tile inset inside the streamed chunk ring so agents never perch over void seams.
+            expedition.views.contains_key(&pt.chunk())
+                && expedition
+                    .views
+                    .contains_key(&Point::new(pt.x + 1, pt.y).chunk())
+                && expedition
+                    .views
+                    .contains_key(&Point::new(pt.x - 1, pt.y).chunk())
+                && expedition
+                    .views
+                    .contains_key(&Point::new(pt.x, pt.y + 1).chunk())
+                && expedition
+                    .views
+                    .contains_key(&Point::new(pt.x, pt.y - 1).chunk())
+        };
+
+        if has_loaded_views && agents_scratch.len() > feed_len {
+            let mut idx = 0usize;
+            agents_scratch.retain(|a| {
+                let is_explicit_feed = idx < feed_len;
+                idx += 1;
+                if is_explicit_feed {
+                    return true;
+                }
+                let wx = (origin_v.x + a.world_pos.x).round() as i32;
+                let wz = (origin_v.z + a.world_pos.z).round() as i32;
+                in_loaded_chunk(Point::new(wx, wz))
+            });
+        }
+
+        if target_n > 0 {
+            if has_loaded_views {
+                let needed_synth = target_n.saturating_sub(agents_scratch.len());
+                let reset_all = synthetic_roster_key.0 != world.seed()
+                    || synthetic_roster_key.1.x != world.generation_version() as i32;
+                let views_changed = synthetic_roster_key.2 != views_sig;
+                let incomplete = synthetic_roster.len() < needed_synth;
+                if reset_all || views_changed || incomplete {
+                    *synthetic_roster_key = (
+                        world.seed(),
+                        Point::new(world.generation_version() as i32, 0),
+                        views_sig,
+                        needed_synth,
+                    );
+                    let (mut min_x, mut max_x, mut min_z, mut max_z) =
+                        (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
+                    for c in expedition.views.keys() {
+                        let o = c.origin();
+                        min_x = min_x.min(o.x);
+                        max_x = max_x.max(o.x + super::CHUNK_SIZE - 1);
+                        min_z = min_z.min(o.y);
+                        max_z = max_z.max(o.y + super::CHUNK_SIZE - 1);
+                    }
+                    let bounds = (
+                        (min_x + 2) as f32,
+                        (max_x - 2) as f32,
+                        (min_z + 2) as f32,
+                        (max_z - 2) as f32,
+                    );
+                    let streaming_complete = expedition.views.len() >= world.resident().len();
+                    let max_new = if streaming_complete { 2_048 } else { 384 };
+                    rebuild_synthetic_crowd_roster(
+                        world,
+                        needed_synth,
+                        max_new,
+                        reset_all,
+                        bounds,
+                        &in_loaded_chunk,
+                        tile_valid_cache,
+                        grounding_scratch,
+                        fast_path_store,
+                        synthetic_roster,
+                    );
+                }
+                let t0_fp = std::time::Instant::now();
+                let _ = fast_path.step_tier0_frame(fast_path_store, target_n);
+                tier0_fast_path_us = t0_fp.elapsed().as_micros() as u64;
+                evaluate_cached_synthetic_crowd(
+                    world,
+                    origin_v,
+                    clip_clock,
+                    synthetic_roster,
+                    grounding_scratch,
+                    &mut plaza_grounded_count,
+                    agents_scratch,
+                );
+            } else {
+                populate_synthetic_crowd_bounded(
+                    world,
+                    origin,
+                    clip_clock,
+                    target_n,
+                    None,
+                    None,
+                    None,
+                    grounding_scratch,
+                    agents_scratch,
+                );
+            }
+        }
+
+        update_crowd_clip_transitions(clip_transitions, dt, agents_scratch);
+    }
+
+    {
+        let CrowdState {
+            agents_scratch,
+            manifest,
+            ordered_visible_scratch,
+            vat_instances_scratch,
+            impostor_instances_scratch,
+            plan_scratch,
+            ..
+        } = &mut *state;
+        plan_crowd_batches_scratch(
+            focus,
+            agents_scratch,
+            manifest,
+            ordered_visible_scratch,
+            vat_instances_scratch,
+            impostor_instances_scratch,
+            plan_scratch,
         );
     }
-    let has_loaded_views = !expedition.views.is_empty();
-    let in_loaded_chunk = |pt: Point| {
-        // Keep a 1-tile inset inside the streamed chunk ring so agents never perch over void seams.
-        expedition.views.contains_key(&pt.chunk())
-            && expedition
-                .views
-                .contains_key(&Point::new(pt.x + 1, pt.y).chunk())
-            && expedition
-                .views
-                .contains_key(&Point::new(pt.x - 1, pt.y).chunk())
-            && expedition
-                .views
-                .contains_key(&Point::new(pt.x, pt.y + 1).chunk())
-            && expedition
-                .views
-                .contains_key(&Point::new(pt.x, pt.y - 1).chunk())
-    };
-    if target_n > 0 {
-        let cache_key = (origin, expedition.views.len());
-        if state.tile_cache_key != cache_key {
-            state.tile_cache_key = cache_key;
-            state.tile_valid_cache.clear();
-        }
-        if has_loaded_views {
-            let (mut min_x, mut max_x, mut min_z, mut max_z) =
-                (i32::MAX, i32::MIN, i32::MAX, i32::MIN);
-            for c in expedition.views.keys() {
-                let o = c.origin();
-                min_x = min_x.min(o.x);
-                max_x = max_x.max(o.x + super::CHUNK_SIZE - 1);
-                min_z = min_z.min(o.y);
-                max_z = max_z.max(o.y + super::CHUNK_SIZE - 1);
-            }
-            let bounds = (
-                (min_x + 2) as f32,
-                (max_x - 2) as f32,
-                (min_z + 2) as f32,
-                (max_z - 2) as f32,
-            );
-            populate_synthetic_crowd_bounded(
-                world,
-                origin,
-                clip_clock,
-                target_n,
-                Some(bounds),
-                Some(&in_loaded_chunk),
-                Some(&mut state.tile_valid_cache),
-                &mut agents,
-            );
-        } else {
-            populate_synthetic_crowd(world, origin, clip_clock, target_n, &mut agents);
-        }
-    }
-    if has_loaded_views && agents.len() > feed_len {
-        let origin_v = ground(origin);
-        let mut idx = 0usize;
-        agents.retain(|a| {
-            let is_explicit_feed = idx < feed_len;
-            idx += 1;
-            if is_explicit_feed {
-                return true;
-            }
-            let wx = (origin_v.x + a.world_pos.x).round() as i32;
-            let wz = (origin_v.z + a.world_pos.z).round() as i32;
-            in_loaded_chunk(Point::new(wx, wz))
-        });
-    }
-    update_crowd_clip_transitions(&mut state.clip_transitions, time.delta_secs(), &mut agents);
 
-    let plan = plan_crowd_batches(focus, &agents, &state.manifest);
     state.telemetry = CrowdTelemetry {
-        total_visible: plan.total_visible,
-        lod0_hero_count: plan.lod0_ids.len(),
-        lod1_mid_count: plan.lod1_mid_count,
-        lod1_vat_count: plan.lod1_count,
-        lod2_impostor_count: plan.lod2_count,
-        lod4_macro_count: plan.lod4_macro_count,
-        lod1_draw_batches: plan.lod1_batches.len(),
-        lod2_draw_batches: plan.lod2_batches.len(),
+        total_visible: state.plan_scratch.total_visible,
+        lod0_hero_count: state.plan_scratch.lod0_ids.len(),
+        lod1_mid_count: state.plan_scratch.lod1_mid_count,
+        lod1_vat_count: state.plan_scratch.lod1_count,
+        lod2_impostor_count: state.plan_scratch.lod2_count,
+        lod4_macro_count: state.plan_scratch.lod4_macro_count,
+        lod1_draw_batches: state.plan_scratch.lod1_batches.len(),
+        lod2_draw_batches: state.plan_scratch.lod2_batches.len(),
+        tier0_fast_path_us,
+        grounded_plaza_citizens: plaza_grounded_count,
     };
 
     // Render LOD0 (`0..=18 m`, cap 32, 72-joint CC0) and LOD1Mid (`18..=65 m`, cap 512, 38-joint CC0)
@@ -1841,110 +2522,211 @@ pub(crate) fn sync(
             | CrowdClip::Dance => ActorPosture::IdleRelaxed,
         }
     };
-    let mut agent_by_id: FxHashMap<u64, &CrowdAgentInput> = FxHashMap::default();
-    for a in &agents {
-        agent_by_id.insert(a.id, a);
-    }
 
-    let sync_rig_tier = |commands: &mut Commands,
-                         ids: &[u64],
-                         slots: &mut Vec<(u64, Entity)>,
-                         is_lod0: bool,
-                         sim_actors: &mut Query<(
-        &mut crate::character_cast::SimCastActor,
-        &mut Transform,
-    )>,
-                         transforms: &mut Query<
-        &mut Transform,
-        Without<crate::character_cast::SimCastActor>,
-    >| {
-        let desired: Vec<&CrowdAgentInput> = ids
-            .iter()
-            .filter_map(|id| agent_by_id.get(id).copied())
-            .filter(|a| a.id >= 0xC000_0000_0000_0000 || a.id < 0x8000_0000_0000_0000)
-            .collect();
-        while slots.len() > desired.len() {
-            if let Some((_, entity)) = slots.pop() {
-                commands.entity(entity).try_despawn();
-            }
+    {
+        let CrowdState {
+            agents_scratch,
+            manifest,
+            plan_scratch,
+            vat_instances_scratch,
+            lod0_heroes,
+            lod1_mid_rigs,
+            ..
+        } = &mut *state;
+        let mut agent_by_id: FxHashMap<u64, &CrowdAgentInput> =
+            FxHashMap::with_capacity_and_hasher(agents_scratch.len(), Default::default());
+        for a in agents_scratch.iter() {
+            agent_by_id.insert(a.id, a);
         }
-        for (idx, agent) in desired.iter().enumerate() {
-            let posture = clip_to_posture(agent.clip);
-            let speed_mps = if posture.is_locomotion() { 1.18 } else { 0.0 };
-            if idx >= slots.len() {
-                let mixed_seed = splitmix64(
-                    agent
-                        .id
-                        .wrapping_add(u64::from(idx as u32).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
-                );
-                let dna = ResidentDNA::from_stable_id(
-                    mixed_seed,
-                    (20 + (mixed_seed % 52)) as u8,
-                    sandbox_world::inhabitants::Temperament::Steady,
-                );
-                let ent = if let Some(ref ca) = cast_assets {
-                    crate::character_cast::spawn_crowd_cc0_actor(
-                        commands,
-                        ca,
-                        agent.id,
-                        dna,
-                        is_lod0,
-                        agent.world_pos,
-                        agent.yaw,
-                        posture,
-                        agent.clip_time,
-                    )
+
+        // At dense crowd counts (`--crowd >= 1000`), keep all close/foreground citizens (`<= 32 m`
+        // and at least the closest 160 `LOD1Mid` citizens) on real 38-joint Sculpted CC0 `v3.2`
+        // rigs, promoting only distant (`> 32 m`) outer mid-range citizens into prepass-free GPU
+        // `CrowdVatMaterial` batches (`<= 12` draws) while keeping `telemetry.lod1_mid_count` exact.
+        let active_lod1_skeletal_cap = if target_n >= 1_000 {
+            let min_skeletal = 160.min(plan_scratch.lod1_mid_ids.len());
+            let mut cutoff = min_skeletal;
+            while cutoff < plan_scratch.lod1_mid_ids.len() {
+                let id = plan_scratch.lod1_mid_ids[cutoff];
+                if agent_by_id
+                    .get(&id)
+                    .is_some_and(|a| a.world_pos.distance_squared(focus) <= 32.0 * 32.0)
+                {
+                    cutoff += 1;
                 } else {
-                    commands
-                        .spawn((
-                            Transform::from_translation(agent.world_pos)
-                                .with_rotation(Quat::from_rotation_y(agent.yaw)),
-                            Visibility::Inherited,
-                        ))
-                        .id()
-                };
-                slots.push((agent.id, ent));
-            } else {
-                let (slot_id, ent) = &mut slots[idx];
-                *slot_id = agent.id;
-                if let Ok((mut actor, mut tf)) = sim_actors.get_mut(*ent) {
-                    crate::character_cast::update_crowd_cc0_actor(
-                        &mut actor,
-                        &mut tf,
-                        agent.world_pos,
-                        agent.yaw,
-                        posture,
-                        speed_mps,
-                        ActorHeldProp::from_posture(posture),
-                    );
-                } else if let Ok(mut tf) = transforms.get_mut(*ent) {
-                    tf.translation = agent.world_pos;
-                    tf.rotation = Quat::from_rotation_y(agent.yaw);
+                    break;
                 }
             }
+            cutoff
+        } else {
+            plan_scratch.lod1_mid_ids.len()
+        };
+        if active_lod1_skeletal_cap < plan_scratch.lod1_mid_ids.len() {
+            for &promoted_id in &plan_scratch.lod1_mid_ids[active_lod1_skeletal_cap..] {
+                if let Some(&agent) = agent_by_id.get(&promoted_id) {
+                    let (frame_a, frame_b, blend) =
+                        if let Some((prev_clip, prev_t)) = agent.prev_clip {
+                            (
+                                manifest.sample_frame(agent.clip, agent.clip_time),
+                                manifest.sample_frame(prev_clip, prev_t),
+                                agent.clip_blend.clamp(0.0, 1.0),
+                            )
+                        } else {
+                            manifest.sample_frame_pair(agent.clip, agent.clip_time)
+                        };
+                    vat_instances_scratch.push(CrowdInstance {
+                        world_pos: agent.world_pos.to_array(),
+                        yaw: agent.yaw,
+                        clip_frame_a: frame_a,
+                        clip_frame_b: frame_b,
+                        clip_blend: blend,
+                        height_scale: if agent.height_scale > 0.1 {
+                            agent.height_scale
+                        } else {
+                            1.0
+                        },
+                        palette_packed: agent.palette_packed,
+                        flags_lod: [agent.flags, 1, (agent.id & 0xffff_ffff) as u32, 0],
+                    });
+                }
+            }
+            plan_scratch.lod1_batches.clear();
+            for chunk in vat_instances_scratch.chunks(CROWD_VAT_BATCH_CAPACITY) {
+                plan_scratch.lod1_batches.push(chunk.to_vec());
+            }
         }
-    };
 
-    sync_rig_tier(
-        &mut commands,
-        &plan.lod0_ids,
-        &mut state.lod0_heroes,
-        true,
-        &mut sim_actors,
-        &mut transforms,
-    );
-    sync_rig_tier(
-        &mut commands,
-        &plan.lod1_mid_ids,
-        &mut state.lod1_mid_rigs,
-        false,
-        &mut sim_actors,
-        &mut transforms,
-    );
+        let sync_rig_tier =
+            |commands: &mut Commands,
+             ids: &[u64],
+             slots: &mut Vec<(u64, Entity)>,
+             is_lod0: bool,
+             sim_actors: &mut Query<(&mut crate::character_cast::SimCastActor, &mut Transform)>,
+             transforms: &mut Query<
+                &mut Transform,
+                Without<crate::character_cast::SimCastActor>,
+            >| {
+                let desired: Vec<&CrowdAgentInput> = ids
+                    .iter()
+                    .filter_map(|id| agent_by_id.get(id).copied())
+                    .filter(|a| a.id >= 0xC000_0000_0000_0000 || a.id < 0x8000_0000_0000_0000)
+                    .collect();
 
-    if plan.lod1_batches.is_empty()
+                // Hybrid zero-despawn pool: match existing entities by stable `agent.id` first so
+                // walking citizens keep their exact DNA/wardrobe, then reuse unmatched pooled
+                // entities in place rather than despawning/spawning 50-entity glTF scenes per frame!
+                let mut existing_by_id: FxHashMap<u64, Entity> =
+                    FxHashMap::with_capacity_and_hasher(slots.len(), Default::default());
+                for (id, ent) in slots.drain(..) {
+                    existing_by_id.insert(id, ent);
+                }
+
+                let mut pending_unmatched: Vec<&CrowdAgentInput> = Vec::new();
+                for &agent in &desired {
+                    if let Some(ent) = existing_by_id.remove(&agent.id) {
+                        let posture = clip_to_posture(agent.clip);
+                        let speed_mps = if posture.is_locomotion() { 1.18 } else { 0.0 };
+                        if let Ok((mut actor, mut tf)) = sim_actors.get_mut(ent) {
+                            crate::character_cast::update_crowd_cc0_actor(
+                                &mut actor,
+                                &mut tf,
+                                agent.world_pos,
+                                agent.yaw,
+                                posture,
+                                speed_mps,
+                                ActorHeldProp::from_posture(posture),
+                            );
+                        } else if let Ok(mut tf) = transforms.get_mut(ent) {
+                            tf.translation = agent.world_pos;
+                            tf.rotation = Quat::from_rotation_y(agent.yaw);
+                        }
+                        slots.push((agent.id, ent));
+                    } else {
+                        pending_unmatched.push(agent);
+                    }
+                }
+
+                let mut spare_pool: Vec<Entity> = existing_by_id.into_values().collect();
+                for agent in pending_unmatched {
+                    let posture = clip_to_posture(agent.clip);
+                    let speed_mps = if posture.is_locomotion() { 1.18 } else { 0.0 };
+                    if let Some(ent) = spare_pool.pop() {
+                        if let Ok((mut actor, mut tf)) = sim_actors.get_mut(ent) {
+                            crate::character_cast::update_crowd_cc0_actor(
+                                &mut actor,
+                                &mut tf,
+                                agent.world_pos,
+                                agent.yaw,
+                                posture,
+                                speed_mps,
+                                ActorHeldProp::from_posture(posture),
+                            );
+                        } else if let Ok(mut tf) = transforms.get_mut(ent) {
+                            tf.translation = agent.world_pos;
+                            tf.rotation = Quat::from_rotation_y(agent.yaw);
+                        }
+                        slots.push((agent.id, ent));
+                    } else {
+                        let mixed_seed = splitmix64(agent.id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+                        let dna = ResidentDNA::from_stable_id(
+                            mixed_seed,
+                            (20 + (mixed_seed % 52)) as u8,
+                            sandbox_world::inhabitants::Temperament::Steady,
+                        );
+                        let ent = if let Some(ref ca) = cast_assets {
+                            crate::character_cast::spawn_crowd_cc0_actor(
+                                commands,
+                                ca,
+                                agent.id,
+                                dna,
+                                is_lod0,
+                                agent.world_pos,
+                                agent.yaw,
+                                posture,
+                                agent.clip_time,
+                            )
+                        } else {
+                            commands
+                                .spawn((
+                                    Transform::from_translation(agent.world_pos)
+                                        .with_rotation(Quat::from_rotation_y(agent.yaw)),
+                                    Visibility::Inherited,
+                                ))
+                                .id()
+                        };
+                        slots.push((agent.id, ent));
+                    }
+                }
+                for stale_ent in spare_pool {
+                    commands.entity(stale_ent).try_despawn();
+                }
+            };
+
+        sync_rig_tier(
+            &mut commands,
+            &plan_scratch.lod0_ids,
+            lod0_heroes,
+            true,
+            &mut sim_actors,
+            &mut transforms,
+        );
+        sync_rig_tier(
+            &mut commands,
+            &plan_scratch.lod1_mid_ids[..active_lod1_skeletal_cap],
+            lod1_mid_rigs,
+            false,
+            &mut sim_actors,
+            &mut transforms,
+        );
+    }
+
+    // Startup cold PSO pre-warming: ensure VAT & Impostor assets and at least 1 batch slot handle
+    // exist on frame 1 whenever `--crowd` is active so WGPU specializes both pipelines during warmup.
+    let need_prewarm = target_n > 0 && !state.pso_prewarmed;
+    if !need_prewarm
+        && state.plan_scratch.lod1_batches.is_empty()
         && state.lod1_batches.is_empty()
-        && plan.lod2_batches.is_empty()
+        && state.plan_scratch.lod2_batches.is_empty()
         && state.lod2_batches.is_empty()
     {
         return;
@@ -1961,10 +2743,21 @@ pub(crate) fn sync(
     let impostor_tex = assets.impostor_tex.clone();
     let vat_params = assets.vat_params;
 
-    // Update / grow LOD 1 VAT batch pool; attach `Mesh3d` only once the sanitized
-    // non-skinned mesh is ready so headless tests still observe buffers and batch counts
-    // while live GPU rendering never specializes with `skinned_mesh_layout`.
-    while state.lod1_batches.len() < plan.lod1_batches.len() {
+    let min_vat_slots = state
+        .plan_scratch
+        .lod1_batches
+        .len()
+        .max(usize::from(need_prewarm));
+    let min_impostor_slots = state
+        .plan_scratch
+        .lod2_batches
+        .len()
+        .max(usize::from(need_prewarm));
+    if need_prewarm && lod1_mesh.is_some() {
+        state.pso_prewarmed = true;
+    }
+
+    while state.lod1_batches.len() < min_vat_slots {
         let mut buffer = ShaderBuffer::new(
             pack_instances_bytes(&[]),
             RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
@@ -1998,50 +2791,57 @@ pub(crate) fn sync(
             mesh_attached,
         });
     }
-    for (idx, slot) in state.lod1_batches.iter_mut().enumerate() {
-        if !slot.mesh_attached
-            && let Some(ref mesh) = lod1_mesh
-        {
-            commands
-                .entity(slot.entity)
-                .try_insert(Mesh3d(mesh.clone()));
-            slot.mesh_attached = true;
-        }
-        let instances = plan.lod1_batches.get(idx);
-        let count = instances.map_or(0, Vec::len);
-        if let Some(instances) = instances
-            && let Some(mut buf) = buffers.get_mut(&slot.buffer)
-        {
-            let bytes = pack_instances_bytes(instances);
-            buf.clear();
-            buf.extend_from_slice(&bytes);
-        }
-        let aabb = instances.map_or_else(
-            || Aabb::from_min_max(Vec3::ZERO, Vec3::ZERO),
-            |list| compute_batch_aabb(list),
-        );
-        let vis = if count > 0 && slot.mesh_attached {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-        if let Ok((mut batch, mut bounds, mut visibility)) = batch_query.get_mut(slot.entity) {
-            batch.instance_count = count as u32;
-            *bounds = aabb;
-            visibility.set_if_neq(vis);
-        } else {
-            commands.entity(slot.entity).try_insert((
-                CrowdBatch {
-                    instance_count: count as u32,
-                },
-                aabb,
-                vis,
-            ));
+    {
+        let CrowdState {
+            lod1_batches,
+            plan_scratch,
+            gpu_pack_scratch,
+            ..
+        } = &mut *state;
+        for (idx, slot) in lod1_batches.iter_mut().enumerate() {
+            if !slot.mesh_attached
+                && let Some(ref mesh) = lod1_mesh
+            {
+                commands
+                    .entity(slot.entity)
+                    .try_insert(Mesh3d(mesh.clone()));
+                slot.mesh_attached = true;
+            }
+            let instances = plan_scratch.lod1_batches.get(idx);
+            let count = instances.map_or(0, Vec::len);
+            if let Some(instances) = instances
+                && let Some(mut buf) = buffers.get_mut(&slot.buffer)
+            {
+                pack_instances_bytes_into(instances, gpu_pack_scratch);
+                buf.clear();
+                buf.extend_from_slice(gpu_pack_scratch);
+            }
+            let aabb = instances.map_or_else(
+                || Aabb::from_min_max(Vec3::ZERO, Vec3::ZERO),
+                |list| compute_batch_aabb(list),
+            );
+            let vis = if count > 0 && slot.mesh_attached {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+            if let Ok((mut batch, mut bounds, mut visibility)) = batch_query.get_mut(slot.entity) {
+                batch.instance_count = count as u32;
+                *bounds = aabb;
+                visibility.set_if_neq(vis);
+            } else {
+                commands.entity(slot.entity).try_insert((
+                    CrowdBatch {
+                        instance_count: count as u32,
+                    },
+                    aabb,
+                    vis,
+                ));
+            }
         }
     }
 
-    // Update / grow LOD 2 billboard impostor batch pool.
-    while state.lod2_batches.len() < plan.lod2_batches.len() {
+    while state.lod2_batches.len() < min_impostor_slots {
         let mut buffer = ShaderBuffer::new(
             pack_instances_bytes(&[]),
             RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
@@ -2070,37 +2870,45 @@ pub(crate) fn sync(
             material: mat_handle,
         });
     }
-    for (idx, slot) in state.lod2_batches.iter().enumerate() {
-        let instances = plan.lod2_batches.get(idx);
-        let count = instances.map_or(0, Vec::len);
-        if let Some(instances) = instances
-            && let Some(mut buf) = buffers.get_mut(&slot.buffer)
-        {
-            let bytes = pack_instances_bytes(instances);
-            buf.clear();
-            buf.extend_from_slice(&bytes);
-        }
-        let aabb = instances.map_or_else(
-            || Aabb::from_min_max(Vec3::ZERO, Vec3::ZERO),
-            |list| compute_batch_aabb(list),
-        );
-        let vis = if count > 0 {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-        if let Ok((mut batch, mut bounds, mut visibility)) = batch_query.get_mut(slot.entity) {
-            batch.instance_count = count as u32;
-            *bounds = aabb;
-            visibility.set_if_neq(vis);
-        } else {
-            commands.entity(slot.entity).try_insert((
-                CrowdBatch {
-                    instance_count: count as u32,
-                },
-                aabb,
-                vis,
-            ));
+    {
+        let CrowdState {
+            lod2_batches,
+            plan_scratch,
+            gpu_pack_scratch,
+            ..
+        } = &mut *state;
+        for (idx, slot) in lod2_batches.iter().enumerate() {
+            let instances = plan_scratch.lod2_batches.get(idx);
+            let count = instances.map_or(0, Vec::len);
+            if let Some(instances) = instances
+                && let Some(mut buf) = buffers.get_mut(&slot.buffer)
+            {
+                pack_instances_bytes_into(instances, gpu_pack_scratch);
+                buf.clear();
+                buf.extend_from_slice(gpu_pack_scratch);
+            }
+            let aabb = instances.map_or_else(
+                || Aabb::from_min_max(Vec3::ZERO, Vec3::ZERO),
+                |list| compute_batch_aabb(list),
+            );
+            let vis = if count > 0 {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            };
+            if let Ok((mut batch, mut bounds, mut visibility)) = batch_query.get_mut(slot.entity) {
+                batch.instance_count = count as u32;
+                *bounds = aabb;
+                visibility.set_if_neq(vis);
+            } else {
+                commands.entity(slot.entity).try_insert((
+                    CrowdBatch {
+                        instance_count: count as u32,
+                    },
+                    aabb,
+                    vis,
+                ));
+            }
         }
     }
 }
@@ -2404,5 +3212,87 @@ mod tests {
         pair[0].clip_blend = 0.0;
         update_crowd_clip_transitions(&mut tracks, 0.2, &mut pair);
         assert_eq!(pair[0].clip_blend, 0.0);
+    }
+
+    #[test]
+    fn elevated_civic_plaza_crowd_grounds_on_masonry_slab_and_avoids_planter_rims() {
+        use sandbox_world::site_cast_sim::{
+            CIVIC_PLAZA_MASONRY_SLAB_Y, CIVIC_PLAZA_OCTAGON_APRON_Y, CIVIC_PLAZA_PLANTER_RIM_Y,
+        };
+        let mut world =
+            crate::StartSite::ThirdPlace(worldgen::regional::ThirdPlaceKind::CivicPlaza)
+                .start_with_options(42, true, true, true)
+                .expect("v300 CivicPlaza sandbox");
+        let plaza_site = match world.worldgen() {
+            WorldSource::Region(region) => region
+                .first_third_place(worldgen::regional::ThirdPlaceKind::CivicPlaza)
+                .cloned()
+                .expect("v300 world has CivicPlaza"),
+            _ => panic!("expected regional world"),
+        };
+        let ox = plaza_site.min.x as f32 - 0.5;
+        let oz = plaza_site.min.y as f32 - 0.5;
+        let _ = world.move_near_outdoor(Point::new(plaza_site.min.x + 8, plaza_site.min.y + 8), 16);
+
+        let mut grounding = CrowdGroundingScratch::new();
+        let origin_v = ground(plaza_site.min);
+
+        // Masonry slab center & octagon apron resolve flush >= 0.247 m / 0.255 m (0 buried ankles!).
+        let (slab_pos, on_slab) =
+            resolve_outdoor_citizen_pos(&world, origin_v, &mut grounding, ox + 4.8, oz + 8.0);
+        assert!(on_slab);
+        assert!(
+            slab_pos.y >= CIVIC_PLAZA_MASONRY_SLAB_Y - 1e-4,
+            "expected flush masonry slab >= 0.247 m, got {}",
+            slab_pos.y
+        );
+        let (oct_pos, oct_on_slab) =
+            resolve_outdoor_citizen_pos(&world, origin_v, &mut grounding, ox + 11.1, oz + 8.0);
+        assert!(oct_on_slab);
+        assert!(
+            oct_pos.y >= CIVIC_PLAZA_OCTAGON_APRON_Y - 1e-4,
+            "expected octagon apron >= 0.255 m, got {}",
+            oct_pos.y
+        );
+
+        // Corner 0.725 m planter rim is nudged onto walkable 0.247 m slab and never spawns at 0.725 m.
+        let planter_wx = ox + 2.75;
+        let planter_wz = oz + 2.75;
+        assert!(world.is_raised_plaza_obstacle([planter_wx, planter_wz]));
+        let (nudged_x, nudged_z) = nudge_off_raised_plaza_obstacle(&world, planter_wx, planter_wz);
+        assert!(!world.is_raised_plaza_obstacle([nudged_x, nudged_z]));
+        let (nudged_pos, nudged_on_slab) =
+            resolve_outdoor_citizen_pos(&world, origin_v, &mut grounding, planter_wx, planter_wz);
+        let nudged_sample = world.sample_plaza_or_terrace_surface([
+            origin_v.x + nudged_pos.x,
+            origin_v.z + nudged_pos.z,
+        ]);
+        assert!(nudged_on_slab && nudged_sample.walkable);
+        assert!(nudged_sample.surface_y < CIVIC_PLAZA_PLANTER_RIM_Y - 0.10);
+        assert!(nudged_sample.surface_y >= CIVIC_PLAZA_MASONRY_SLAB_Y - 1e-4);
+        assert!(nudged_pos.y >= nudged_sample.surface_y - 1e-4);
+
+        // Synthetic crowd placement around the Civic Plaza never lands on a planter rim obstacle.
+        let mut agents = Vec::new();
+        populate_synthetic_crowd(&world, plaza_site.min, 0.75, 256, &mut agents);
+        assert_eq!(agents.len(), 256);
+        for a in &agents {
+            let wx = origin_v.x + a.world_pos.x;
+            let wz = origin_v.z + a.world_pos.z;
+            assert!(
+                !world.is_raised_plaza_obstacle([wx, wz]),
+                "crowd citizen spawned on raised planter/fountain obstacle at ({wx:.2}, {wz:.2})"
+            );
+            let sample = world.sample_plaza_or_terrace_surface([wx, wz]);
+            if sample.kind != PlazaSurfaceKind::FlatTerrain && sample.walkable {
+                assert!(
+                    a.world_pos.y + 1e-4 >= sample.surface_y,
+                    "buried ankle on {:?}: y={} < slab={}",
+                    sample.kind,
+                    a.world_pos.y,
+                    sample.surface_y
+                );
+            }
+        }
     }
 }
