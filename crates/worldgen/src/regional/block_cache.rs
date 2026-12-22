@@ -74,6 +74,30 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
         self.tail = NONE;
     }
 
+    pub(crate) fn remove(&mut self, key: &K) -> Option<V> {
+        let idx = self.map.remove(key)?;
+        self.unlink(idx);
+        let removed = self.nodes.swap_remove(idx);
+        if idx < self.nodes.len() {
+            if let Some(slot) = self.map.get_mut(&self.nodes[idx].key) {
+                *slot = idx;
+            }
+            let prev = self.nodes[idx].prev;
+            let next = self.nodes[idx].next;
+            if prev != NONE {
+                self.nodes[prev].next = idx;
+            } else {
+                self.head = idx;
+            }
+            if next != NONE {
+                self.nodes[next].prev = idx;
+            } else {
+                self.tail = idx;
+            }
+        }
+        Some(removed.val)
+    }
+
     pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
         let &idx = self.map.get(key)?;
         if idx != self.head {
@@ -282,6 +306,24 @@ impl<T: Clone> BlockCache<T> {
         fit
     }
 
+    pub(super) fn get_or_insert(&self, key: Key, compute: impl FnOnce() -> T) -> T {
+        let shard = self.shard(key);
+        if let Some(Some(hit)) = shard.lock().get(&key) {
+            return hit.clone();
+        }
+        let value = compute();
+        let mut cache = shard.lock();
+        if let Some(Some(existing)) = cache.get(&key) {
+            return existing.clone();
+        }
+        cache.insert(key, Some(value.clone()));
+        value
+    }
+
+    pub(super) fn remove(&self, key: Key) -> bool {
+        self.shard(key).lock().remove(&key).is_some()
+    }
+
     pub(super) fn clear(&self) {
         for shard in &self.shards {
             shard.lock().clear();
@@ -331,6 +373,13 @@ mod tests {
         assert!(std::ptr::eq(slot, moved.shard(key)));
         assert_eq!(moved.fit(key, || Some(11)), Some(11));
         assert_eq!(moved.fit(empty, || Some(13)), Some(13));
+        assert_eq!(moved.get_or_insert(key, || panic!("lost cached value")), 11);
+        let fresh = (14, key.1);
+        assert_eq!(moved.get_or_insert(fresh, || 99), 99);
+        assert_eq!(
+            moved.get_or_insert(fresh, || panic!("recomputed cached value")),
+            99
+        );
     }
 
     #[test]
@@ -350,5 +399,87 @@ mod tests {
         assert_eq!(cache.get(&3), None);
         assert_eq!(cache.get(&1), Some(&"a2"));
         assert_eq!(cache.get(&4), Some(&"d"));
+    }
+
+    #[test]
+    fn lru_cache_remove_preserves_order_and_reclaims_capacity() {
+        let mut cache = LruCache::new(3);
+        assert_eq!(cache.remove(&1), None);
+
+        cache.insert(1, "a");
+        assert_eq!(cache.remove(&1), Some("a"));
+        assert_eq!(cache.get(&1), None);
+
+        // Fill to capacity: LRU order head -> 3 -> 2 -> 1 <- tail.
+        cache.insert(1, "a");
+        cache.insert(2, "b");
+        cache.insert(3, "c");
+
+        // Remove middle node (idx 1, swap_remove moves idx 2 -> idx 1).
+        assert_eq!(cache.remove(&2), Some("b"));
+        assert_eq!(cache.remove(&2), None);
+        assert_eq!(cache.get(&1), Some(&"a"));
+        assert_eq!(cache.get(&3), Some(&"c"));
+
+        // Reclaimed slot must allow inserting a 3rd entry without evicting 1 or 3.
+        cache.insert(4, "d");
+        assert_eq!(cache.get(&1), Some(&"a"));
+        assert_eq!(cache.get(&3), Some(&"c"));
+        assert_eq!(cache.get(&4), Some(&"d"));
+
+        // Touch 1 so LRU order is head -> 1 -> 4 -> 3 <- tail; inserting 5 evicts 3.
+        assert_eq!(cache.get(&1), Some(&"a"));
+        cache.insert(5, "e");
+        assert_eq!(cache.get(&3), None);
+        assert_eq!(cache.get(&1), Some(&"a"));
+        assert_eq!(cache.get(&4), Some(&"d"));
+        assert_eq!(cache.get(&5), Some(&"e"));
+
+        // Drain all entries from a full cache and verify fresh inserts work cleanly.
+        assert_eq!(cache.remove(&1), Some("a"));
+        assert_eq!(cache.remove(&5), Some("e"));
+        assert_eq!(cache.remove(&4), Some("d"));
+        assert_eq!(cache.get(&4), None);
+
+        cache.insert(10, "x");
+        cache.insert(11, "y");
+        cache.insert(12, "z");
+        assert_eq!(cache.get(&10), Some(&"x"));
+        assert_eq!(cache.get(&11), Some(&"y"));
+        assert_eq!(cache.get(&12), Some(&"z"));
+    }
+
+    #[test]
+    fn block_cache_remove_invalidates_only_targeted_block() {
+        let cache = BlockCache::<u32>::default();
+        let target = (7, Point::new(3, -5));
+        // Shares the exact same shard as `target` because `64 == BLOCK_CACHE_SHARDS`.
+        let same_shard = (7, Point::new(3, -5 + BLOCK_CACHE_SHARDS as i32));
+        let sibling_block = (7, Point::new(4, -5));
+        let other_settlement = (8, Point::new(3, -5));
+        assert!(std::ptr::eq(cache.shard(target), cache.shard(same_shard)));
+
+        assert_eq!(cache.get_or_insert(target, || 100), 100);
+        assert_eq!(cache.get_or_insert(same_shard, || 200), 200);
+        assert_eq!(cache.get_or_insert(sibling_block, || 300), 300);
+        assert_eq!(cache.get_or_insert(other_settlement, || 400), 400);
+
+        assert!(cache.remove(target));
+        assert!(!cache.remove(target));
+
+        // Targeted block recomputes; unrelated blocks (including same-shard) stay resident.
+        assert_eq!(cache.get_or_insert(target, || 101), 101);
+        assert_eq!(
+            cache.get_or_insert(same_shard, || panic!("same-shard block evicted")),
+            200
+        );
+        assert_eq!(
+            cache.get_or_insert(sibling_block, || panic!("sibling block evicted")),
+            300
+        );
+        assert_eq!(
+            cache.get_or_insert(other_settlement, || panic!("other settlement evicted")),
+            400
+        );
     }
 }

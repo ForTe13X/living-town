@@ -707,8 +707,8 @@ fn track(seed: u64, cell: Point, tile: &mut impl FnMut(Point) -> Option<Tile>) -
         species.inhabits(t).then_some((p, species))
     })?;
     let mut route = vec![home];
+    let mut last = home;
     for step in 0..5 {
-        let last = *route.last().unwrap();
         let draw = sample(id, WALK, step, 1);
         let first = draw as usize % 4;
         let stride = if draw & 4 == 0 { 1 } else { 3 };
@@ -723,6 +723,7 @@ fn track(seed: u64, cell: Point, tile: &mut impl FnMut(Point) -> Option<Tile>) -
         });
         let Some(p) = next else { break };
         route.push(p);
+        last = p;
     }
     if route.len() < 2 {
         return None;

@@ -125,6 +125,32 @@ fn loading_respects_priority_and_budget_across_negative_chunk_boundary() {
     approach(&mut world, destination, false);
     let new_center = world.player().chunk();
     assert_eq!(new_center.x, -1);
+    // Crossing one chunk retains the trailing edge inside `UNLOAD_RADIUS = STREAM_RADIUS + 1`.
+    let keep_hysteresis = world.update_stream(0);
+    assert!(keep_hysteresis.removals.is_empty());
+    assert!(keep_hysteresis.loaded.is_empty());
+
+    let refill = world.update_stream(1);
+    assert_eq!(refill.loaded.len(), 1);
+    assert_eq!(
+        refill.loaded[0],
+        ChunkCoord::new(new_center.x - STREAM_RADIUS, new_center.y)
+    );
+    assert_eq!(world.update_stream(usize::MAX).loaded.len(), 4);
+    assert_eq!(
+        world.resident().len(),
+        MAX_RESIDENT_CHUNKS + (2 * STREAM_RADIUS as usize + 1)
+    );
+    assert!(world.resident().len() <= MAX_RETAINED_CHUNKS);
+    assert_eq!(world.update_stream(1), StreamDelta::default());
+
+    // Moving another chunk west puts `origin.x + STREAM_RADIUS` beyond `UNLOAD_RADIUS`, evicting it.
+    let west_two = (-35..=35)
+        .map(|y| Point::new(-CHUNK_SIZE - 1, y))
+        .find(|point| world.tile(*point).terrain == Terrain::Road && world.is_walkable(*point))
+        .expect("the west road crosses chunk x = -2");
+    approach(&mut world, west_two, false);
+    assert_eq!(world.player().chunk().x, -2);
     let evict_only = world.update_stream(0);
     assert_eq!(evict_only.removals.len(), 2 * STREAM_RADIUS as usize + 1);
     assert!(evict_only.loaded.is_empty());
@@ -134,16 +160,6 @@ fn loading_respects_priority_and_budget_across_negative_chunk_boundary() {
             .iter()
             .all(|coord| coord.x == origin.x + STREAM_RADIUS)
     );
-
-    let refill = world.update_stream(1);
-    assert_eq!(refill.loaded.len(), 1);
-    assert_eq!(
-        refill.loaded[0],
-        ChunkCoord::new(new_center.x - STREAM_RADIUS, new_center.y)
-    );
-    assert_eq!(world.update_stream(usize::MAX).loaded.len(), 4);
-    assert_eq!(world.resident().len(), MAX_RESIDENT_CHUNKS);
-    assert_eq!(world.update_stream(1), StreamDelta::default());
 }
 
 #[test]
@@ -248,9 +264,20 @@ fn route_prefetch_retains_the_core_and_caps_forward_columns() {
             .resident()
             .contains_key(&ChunkCoord::new(center.x - STREAM_RADIUS - 2, center.y))
     );
-    assert_eq!(
-        world.update_stream(0).removals.len(),
-        MAX_DRIVE_CHUNKS - MAX_RESIDENT_CHUNKS
+    // Clearing lookahead evicts the outer prefetch column (`STREAM_RADIUS + 2`) beyond `UNLOAD_RADIUS`
+    // while retaining the inner hysteresis column (`UNLOAD_RADIUS = STREAM_RADIUS + 1`).
+    let dropped = world.update_stream(0);
+    assert_eq!(dropped.removals.len(), 3);
+    assert!(
+        dropped
+            .removals
+            .iter()
+            .all(|coord| coord.x == center.x - STREAM_RADIUS - 2)
+    );
+    assert!(
+        world
+            .resident()
+            .contains_key(&ChunkCoord::new(center.x - UNLOAD_RADIUS, center.y))
     );
 }
 

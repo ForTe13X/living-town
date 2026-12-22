@@ -67,12 +67,12 @@ impl RegionalWorld {
             let access = street(self, tract, parcel)?;
             Some((plan, min, max, access))
         });
-        if let Some((plan, min, max, access)) = choice {
-            let parcel = self
+        if let Some((plan, min, max, access)) = choice
+            && let Some(parcel) = self
                 .tracts
                 .service_parcels_mut()
                 .find(|p| p.id == access.entrance)
-                .expect("selected service parcel");
+        {
             parcel.min = min;
             parcel.max = max;
             parcel.plan = Some(plan);

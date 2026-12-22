@@ -323,7 +323,9 @@ impl RegionalWorld {
                 campus
                     .obstructions
                     .extend(islands.iter().flat_map(MedicalParkingIsland::cells));
-                campus.parking.as_mut().unwrap().islands = islands;
+                if let Some(parking) = campus.parking.as_mut() {
+                    parking.islands = islands;
+                }
             }
             if self.version >= super::MEDICAL_EMERGENCY_COURT_REGION_GENERATOR_VERSION
                 && let Some(mut court) = emergency::fit(self, &campus)

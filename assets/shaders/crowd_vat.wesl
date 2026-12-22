@@ -96,6 +96,17 @@ fn rotate_y(v: vec3<f32>, yaw: f32) -> vec3<f32> {
     return vec3<f32>(v.x * c + v.z * s, v.y, -v.x * s + v.z * c);
 }
 
+// Inverse-transpose normal transform for non-uniform (xz_scale, h_scale, xz_scale) + Y rotation.
+fn transform_vat_normal(local_n: vec3<f32>, xz_scale: f32, h_scale: f32, yaw: f32) -> vec3<f32> {
+    let inv_scale = vec3<f32>(
+        1.0 / max(xz_scale, 1e-4),
+        1.0 / max(h_scale, 1e-4),
+        1.0 / max(xz_scale, 1e-4),
+    );
+    let scaled_n = normalize(local_n * inv_scale);
+    return normalize(rotate_y(scaled_n, yaw));
+}
+
 @vertex
 fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     var out: VertexOutput;
@@ -131,16 +142,29 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 @if(NORMAL_PREPASS_OR_DEFERRED_PREPASS) {
     let nrm_a = sample_vat_normal(vat_u, inst.clip_frame_a);
     let nrm_b = sample_vat_normal(vat_u, inst.clip_frame_b);
-    out.world_normal = normalize(rotate_y(normalize(mix(nrm_a, nrm_b, blend)), inst.yaw));
+    let local_n = normalize(mix(nrm_a, nrm_b, blend));
+    out.world_normal = transform_vat_normal(local_n, xz_scale, h_scale, inst.yaw);
 }
 @if(MOTION_VECTOR_PREPASS) {
-    out.previous_world_position = out.world_position;
+    // Reconstruct genuine previous-frame world vertex position from per-instance XZ locomotion
+    // delta packed into `flags_lod.w` (2x16 snorm in [-4, 4] m/frame) plus VAT clip frame delta.
+    let world_delta_xz = unpack2x16snorm(inst.flags_lod.w) * 4.0;
+    let prev_inst_pos = inst.world_pos - vec3<f32>(world_delta_xz.x, 0.0, world_delta_xz.y);
+    let prev_local_pos = local_pos - (pos_b - pos_a) * 0.35;
+    let prev_scaled_pos = vec3<f32>(
+        prev_local_pos.x * xz_scale,
+        prev_local_pos.y * h_scale,
+        prev_local_pos.z * xz_scale,
+    );
+    let prev_world_pos = rotate_y(prev_scaled_pos, inst.yaw) + prev_inst_pos;
+    out.previous_world_position = vec4<f32>(prev_world_pos, 1.0);
 }
 }
 @else {
     let nrm_a = sample_vat_normal(vat_u, inst.clip_frame_a);
     let nrm_b = sample_vat_normal(vat_u, inst.clip_frame_b);
-    out.world_normal = normalize(rotate_y(normalize(mix(nrm_a, nrm_b, blend)), inst.yaw));
+    let local_n = normalize(mix(nrm_a, nrm_b, blend));
+    out.world_normal = transform_vat_normal(local_n, xz_scale, h_scale, inst.yaw);
 }
 
 @if(VERTEX_UVS_A)

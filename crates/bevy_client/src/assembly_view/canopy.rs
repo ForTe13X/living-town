@@ -5,10 +5,15 @@ use crate::Expedition;
 use bevy::{
     asset::RenderAssetUsages,
     image::{ImageAddressMode, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor},
+    material::OpaqueRendererMethod,
     mesh::{Indices, PrimitiveTopology, VertexAttributeValues},
+    pbr::{ExtendedMaterial, MaterialExtension},
     prelude::*,
+    render::render_resource::{AsBindGroup, ShaderType},
+    shader::ShaderRef,
 };
 use sandbox_world::Sandbox;
+use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, TAU};
 use worldgen::{
     CHUNK_SIZE, ChunkCoord, Point, Terrain,
@@ -168,14 +173,14 @@ impl TreeAssets {
     ) -> Self {
         let classic = TreeSurface {
             bark: materials.add(StandardMaterial {
+                base_color_texture: Some(server.load("kits/vegetation/oak-bark.ktx2")),
                 perceptual_roughness: 0.99,
                 ..default()
             }),
             foliage: materials.add(StandardMaterial {
-                base_color_texture: Some(server.load(weathering::prefer_ktx2(
-                    "kits/vegetation/woodland-bough-Diffuse.ktx2",
-                    "kits/models/woodland-bough.png",
-                ))),
+                base_color_texture: Some(
+                    server.load("kits/vegetation/woodland-bough-Diffuse.ktx2"),
+                ),
                 alpha_mode: AlphaMode::Mask(0.38),
                 cull_mode: None,
                 double_sided: true,
@@ -846,6 +851,67 @@ struct Crown {
     fade: Option<CrownFade>,
 }
 
+/// Uniform payload for `assets/shaders/canopy_dither.wesl` screen-door 4x4 Bayer cutout.
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
+pub struct CanopyDitherParams {
+    /// `.x` = cutaway fade_out `[0..1]` (`0.0` solid canopy, `1.0` fully dithered away).
+    pub params: Vec4,
+}
+
+/// Screen-door Bayer dither extension replacing transparent blend overdraw on foliage.
+#[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
+pub struct CanopyDitherExt {
+    #[uniform(100)]
+    pub dither: CanopyDitherParams,
+}
+
+impl MaterialExtension for CanopyDitherExt {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/canopy_dither.wesl".into()
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+}
+
+pub type CanopyDitherMaterial = ExtendedMaterial<StandardMaterial, CanopyDitherExt>;
+
+#[derive(Resource, Default)]
+struct CanopyDitherCache {
+    sets: HashMap<AssetId<StandardMaterial>, [Handle<CanopyDitherMaterial>; 4]>,
+}
+
+fn get_or_build_dither_set(
+    cache: &mut CanopyDitherCache,
+    solid_id: AssetId<StandardMaterial>,
+    std_materials: &Assets<StandardMaterial>,
+    dither_materials: &mut Assets<CanopyDitherMaterial>,
+) -> Option<[Handle<CanopyDitherMaterial>; 4]> {
+    if let Some(existing) = cache.sets.get(&solid_id) {
+        return Some(existing.clone());
+    }
+    let mut base = std_materials.get(solid_id)?.clone();
+    base.opaque_render_method = OpaqueRendererMethod::Forward;
+    if !matches!(base.alpha_mode, AlphaMode::Mask(_) | AlphaMode::Opaque) {
+        base.alpha_mode = AlphaMode::Mask(0.36);
+    }
+    // 4 cached Bayer screen-door cutaway steps: inner core (84% cut), mid veil (60% cut),
+    // outer halo (32% cut), and solid canopy (0% cut) — zero transparent blend overdraw!
+    let set = [0.84_f32, 0.60, 0.32, 0.0].map(|fade_out| {
+        dither_materials.add(ExtendedMaterial {
+            base: base.clone(),
+            extension: CanopyDitherExt {
+                dither: CanopyDitherParams {
+                    params: Vec4::new(fade_out, 0.0, 0.0, 0.0),
+                },
+            },
+        })
+    });
+    cache.sets.insert(solid_id, set.clone());
+    Some(set)
+}
+
 fn build_fade_steps(
     materials: &mut Assets<StandardMaterial>,
     solid: &Handle<StandardMaterial>,
@@ -854,13 +920,11 @@ fn build_fade_steps(
         .get(solid)
         .expect("crown foliage material")
         .clone();
-    // Three translucent steps (inner core -> soft halo) keep the explorer legible without
-    // stripping nearby woodland trees down to bare dead snag trunks.
-    [0.12_f32, 0.34, 0.66].map(|alpha| {
+    // Masked cutout fallback steps (zero transparent blend overdraw on foliage when Bayer extension
+    // materials are absent in bare headless apps).
+    [0.86_f32, 0.72, 0.56].map(|cutoff| {
         let mut mat = base.clone();
-        let lin = mat.base_color.to_linear();
-        mat.base_color = Color::linear_rgba(lin.red, lin.green, lin.blue, alpha);
-        mat.alpha_mode = AlphaMode::Blend;
+        mat.alpha_mode = AlphaMode::Mask(cutoff);
         mat.depth_bias = -0.002;
         materials.add(mat)
     })
@@ -872,25 +936,52 @@ struct CrownFade {
 }
 
 pub(super) fn install(app: &mut App) {
-    app.add_systems(
-        PostUpdate,
-        clear_sight
-            .before(bevy::transform::TransformSystems::Propagate)
-            .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
-            .run_if(resource_exists::<Expedition>),
-    );
+    if !app.is_plugin_added::<MaterialPlugin<CanopyDitherMaterial>>() {
+        if app.is_plugin_added::<AssetPlugin>() {
+            app.add_plugins(MaterialPlugin::<CanopyDitherMaterial>::default());
+        } else {
+            app.init_asset::<CanopyDitherMaterial>();
+        }
+    }
+    app.init_resource::<CanopyDitherCache>()
+        .allow_ambiguous_resource::<Assets<CanopyDitherMaterial>>()
+        .add_systems(
+            PostUpdate,
+            clear_sight
+                .before(bevy::transform::TransformSystems::Propagate)
+                .before(bevy::camera::visibility::VisibilitySystems::CheckVisibility)
+                .run_if(resource_exists::<Expedition>),
+        );
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn clear_sight(
+    mut commands: Commands,
     expedition: Res<Expedition>,
     camera: Query<(&GlobalTransform, &Projection), With<Camera3d>>,
     explorer: Query<&Transform, (With<crate::ExplorerView>, Without<Crown>)>,
-    mut crowns: Query<(
-        &Crown,
-        &mut Visibility,
-        &mut Transform,
-        &mut MeshMaterial3d<StandardMaterial>,
-    )>,
+    std_materials: Option<Res<Assets<StandardMaterial>>>,
+    mut dither_materials: Option<ResMut<Assets<CanopyDitherMaterial>>>,
+    mut dither_cache: Option<ResMut<CanopyDitherCache>>,
+    mut std_crowns: Query<
+        (
+            Entity,
+            &Crown,
+            &mut Visibility,
+            &mut Transform,
+            &mut MeshMaterial3d<StandardMaterial>,
+        ),
+        Without<MeshMaterial3d<CanopyDitherMaterial>>,
+    >,
+    mut dither_crowns: Query<
+        (
+            &Crown,
+            &mut Visibility,
+            &mut Transform,
+            &mut MeshMaterial3d<CanopyDitherMaterial>,
+        ),
+        Without<MeshMaterial3d<StandardMaterial>>,
+    >,
 ) {
     let Ok((camera, projection)) = camera.single() else {
         return;
@@ -916,11 +1007,12 @@ fn clear_sight(
     let eye_world_xz = Vec2::new(eye.x + origin_w.x, eye.z + origin_w.z);
     let time =
         (expedition.world.inhabitant_tick() % 4096) as f32 + expedition.world.tick_fraction();
-    for (c, mut visible, mut pose, mut material) in &mut crowns {
+
+    let eval_step = |c: &Crown, pose_y: f32| -> (f32, usize) {
         let crown_xz = ground(c.at).xz() + c.offset;
         let delta = crown_xz - eye_world_xz;
         let along = delta.dot(heading);
-        let altitude = eye.y + along * ray.y / length - pose.translation.y;
+        let altitude = eye.y + along * ray.y / length - pose_y;
         let cone_expand = (along.max(0.0) * 0.045).min(1.25);
         let clear_r = c.radius + 1.35 + cone_expand;
         let feather_band = 2.6_f32;
@@ -932,18 +1024,71 @@ fn clear_sight(
         } else {
             1.0
         };
+        let step_idx = if radial_t < 0.34 {
+            0
+        } else if radial_t < 0.66 {
+            1
+        } else if radial_t < 0.96 {
+            2
+        } else {
+            3
+        };
+        (radial_t, step_idx)
+    };
+
+    for (ent, c, mut visible, mut pose, mut material) in &mut std_crowns {
+        let (radial_t, step_idx) = eval_step(c, pose.translation.y);
         let target = if let Some(fade) = &c.fade {
-            let wanted = if radial_t < 0.34 {
-                &fade.steps[0]
-            } else if radial_t < 0.66 {
-                &fade.steps[1]
-            } else if radial_t < 0.96 {
-                &fade.steps[2]
+            if let (Some(std_mats), Some(dither_mats), Some(cache)) = (
+                std_materials.as_deref(),
+                dither_materials.as_deref_mut(),
+                dither_cache.as_deref_mut(),
+            ) && let Some(set) =
+                get_or_build_dither_set(cache, fade.solid.id(), std_mats, dither_mats)
+            {
+                commands
+                    .entity(ent)
+                    .remove::<MeshMaterial3d<StandardMaterial>>()
+                    .insert(MeshMaterial3d(set[step_idx].clone()));
             } else {
-                &fade.solid
-            };
-            if material.0 != *wanted {
-                material.0 = wanted.clone();
+                let wanted = if step_idx < 3 {
+                    &fade.steps[step_idx]
+                } else {
+                    &fade.solid
+                };
+                if material.0 != *wanted {
+                    material.0 = wanted.clone();
+                }
+            }
+            Visibility::Inherited
+        } else if radial_t < 0.5 {
+            Visibility::Hidden
+        } else {
+            Visibility::Inherited
+        };
+        if *visible != target {
+            *visible = target;
+        }
+        if let Some(yaw) = c.sway {
+            let wind = 0.005 * (time * 0.72 + yaw).sin() + 0.002 * (time * 1.19 + yaw * 0.64).sin();
+            pose.rotation = Quat::from_rotation_z(wind) * Quat::from_rotation_y(yaw);
+        }
+    }
+
+    for (c, mut visible, mut pose, mut material) in &mut dither_crowns {
+        let (radial_t, step_idx) = eval_step(c, pose.translation.y);
+        let target = if let Some(fade) = &c.fade {
+            if let (Some(std_mats), Some(dither_mats), Some(cache)) = (
+                std_materials.as_deref(),
+                dither_materials.as_deref_mut(),
+                dither_cache.as_deref_mut(),
+            ) && let Some(set) =
+                get_or_build_dither_set(cache, fade.solid.id(), std_mats, dither_mats)
+            {
+                let wanted = &set[step_idx];
+                if material.0 != *wanted {
+                    material.0 = wanted.clone();
+                }
             }
             Visibility::Inherited
         } else if radial_t < 0.5 {
@@ -1163,6 +1308,42 @@ mod tests {
                 assert!(totals[0] < 1200 && totals[1] * 2 < totals[0] && totals[2] < totals[1]);
             }
         }
+    }
+
+    #[test]
+    fn canopy_cutaway_fade_uses_masked_bayer_dither_never_alpha_blend() {
+        let mut std_mats = Assets::<StandardMaterial>::default();
+        let solid = std_mats.add(StandardMaterial {
+            base_color: Color::linear_rgb(0.86, 0.90, 0.78),
+            alpha_mode: AlphaMode::Mask(0.36),
+            ..default()
+        });
+        let steps = build_fade_steps(&mut std_mats, &solid);
+        for handle in &steps {
+            let mat = std_mats.get(handle).expect("fade step material");
+            assert!(
+                matches!(mat.alpha_mode, AlphaMode::Mask(_) | AlphaMode::Opaque),
+                "canopy cutaway step must not use AlphaMode::Blend, got {:?}",
+                mat.alpha_mode
+            );
+        }
+
+        let mut dither_mats = Assets::<CanopyDitherMaterial>::default();
+        let mut cache = CanopyDitherCache::default();
+        let set = get_or_build_dither_set(&mut cache, solid.id(), &std_mats, &mut dither_mats)
+            .expect("dither set built");
+        let fades: Vec<f32> = set
+            .iter()
+            .map(|h| {
+                let m = dither_mats.get(h).expect("dither mat");
+                assert!(matches!(
+                    m.base.alpha_mode,
+                    AlphaMode::Mask(_) | AlphaMode::Opaque
+                ));
+                m.extension.dither.params.x
+            })
+            .collect();
+        assert!(fades[0] > fades[1] && fades[1] > fades[2] && fades[3] == 0.0);
     }
 }
 

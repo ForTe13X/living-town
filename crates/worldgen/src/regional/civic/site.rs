@@ -315,8 +315,10 @@ impl CivicSite {
             props: props.clone(),
         }];
         let mut stairs = Vec::new();
-        if let Some(upper) = self.upper {
-            floors.push(upper.floor(self).expect("fitted upper reading floor"));
+        if let Some(upper) = self.upper
+            && let Some(upper_floor) = upper.floor(self)
+        {
+            floors.push(upper_floor);
             stairs.push(upper.flight);
         }
         BuildingPlan {
@@ -536,13 +538,8 @@ impl CivicSite {
     fn facing(self, [across, inward]: [i32; 2]) -> u8 {
         let [fx, fy] = self.forward;
         let across = across * self.mirror;
-        match [across * fy + inward * fx, inward * fy - across * fx] {
-            [0, -1] => 0,
-            [1, 0] => 1,
-            [0, 1] => 2,
-            [-1, 0] => 3,
-            _ => unreachable!("library furnishing faces a cardinal direction"),
-        }
+        crate::geom::facing_from_delta(across * fy + inward * fx, inward * fy - across * fx)
+            .unwrap_or(0)
     }
 
     fn local(self, point: Point) -> (i32, i32) {

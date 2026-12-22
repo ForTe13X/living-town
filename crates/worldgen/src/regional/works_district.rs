@@ -256,18 +256,17 @@ impl WorksAtlas {
                         (use_kind, width, depth),
                     ) {
                         let tenant = district.tenants.len();
-                        for cell in &address
+                        if let Some(floor) = address
                             .building
                             .resolved_storeys
                             .as_ref()
-                            .unwrap()
-                            .floor(0)
-                            .unwrap()
-                            .cells
+                            .and_then(|storeys| storeys.floor(0))
                         {
-                            let chunk = atlas.chunks.entry(cell.point.chunk()).or_default();
-                            chunk.floors.insert(cell.point, (index, tenant, cell.kind));
-                            chunk.addresses.insert((index, tenant));
+                            for cell in &floor.cells {
+                                let chunk = atlas.chunks.entry(cell.point.chunk()).or_default();
+                                chunk.floors.insert(cell.point, (index, tenant, cell.kind));
+                                chunk.addresses.insert((index, tenant));
+                            }
                         }
                         for (p, surface) in surfaces {
                             atlas
@@ -507,9 +506,12 @@ fn frontages(kind: WorksDistrictKind, first: bool, roll: u64) -> Vec<(WorksTenan
 }
 
 fn path(corners: &[Point]) -> Vec<Point> {
-    let mut points = vec![corners[0]];
+    let Some(&first) = corners.first() else {
+        return Vec::new();
+    };
+    let mut points = vec![first];
+    let mut p = first;
     for &target in &corners[1..] {
-        let mut p = *points.last().unwrap();
         debug_assert!(p.x == target.x || p.y == target.y);
         while p != target {
             p = Point::new(

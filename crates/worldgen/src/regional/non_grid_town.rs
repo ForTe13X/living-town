@@ -1187,9 +1187,10 @@ fn coalesce_block_edges(raw: &[[f64; 2]]) -> Vec<([f64; 2], [f64; 2])> {
         }
         out.push((a, b));
     }
-    if out.len() >= 2 {
+    if out.len() >= 2
+        && let Some(&last) = out.last()
+    {
         let first = out[0];
-        let last = *out.last().unwrap();
         let fl = hypot2(first.0, first.1);
         let ll = hypot2(last.0, last.1);
         if fl >= 0.8 && ll >= 0.8 {

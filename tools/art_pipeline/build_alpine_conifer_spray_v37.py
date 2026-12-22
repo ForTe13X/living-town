@@ -353,7 +353,7 @@ def main() -> None:
         "--qa-png",
         type=Path,
         default=Path(
-            r"%USERPROFILE%\.gemini\antigravity\brain\d0dbfbff-09d8-439f-b52b-61566df55eb8"
+            r"C:\Users\yp\.gemini\antigravity\brain\d0dbfbff-09d8-439f-b52b-61566df55eb8"
             r"\v6b_v7_slides\v37_alpine_conifer_spray_qa.png"
         ),
     )

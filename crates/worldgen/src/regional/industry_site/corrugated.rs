@@ -283,12 +283,10 @@ fn signed(point: Point, stand: Point, capacity: u16) -> GrainStation {
 }
 
 fn facing(direction: [i32; 2]) -> u8 {
-    DIRS.into_iter()
-        .position(|d| d == direction)
-        .expect("a cardinal working side") as u8
+    DIRS.into_iter().position(|d| d == direction).unwrap_or(0) as u8
 }
 
 fn side(point: Point, facing: u8) -> Point {
-    let [dx, dy] = DIRS[usize::from(facing)];
+    let [dx, dy] = DIRS[usize::from(facing) & 3];
     Point::new(point.x + dx, point.y + dy)
 }

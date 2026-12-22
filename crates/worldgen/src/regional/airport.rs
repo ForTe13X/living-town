@@ -289,11 +289,7 @@ impl Frame {
 
     fn facing(self, [x, z]: [i32; 2]) -> u8 {
         let at = self.at(x, z);
-        const CARDINAL: [[i32; 2]; 4] = [[0, -1], [1, 0], [0, 1], [-1, 0]];
-        CARDINAL
-            .iter()
-            .position(|&v| v == [at.x - self.origin.x, at.y - self.origin.y])
-            .expect("a signed cardinal airport direction") as u8
+        crate::geom::facing_between(self.origin, at).unwrap_or(0)
     }
 
     fn bounds(self, x: (i32, i32), z: (i32, i32)) -> AirportBounds {

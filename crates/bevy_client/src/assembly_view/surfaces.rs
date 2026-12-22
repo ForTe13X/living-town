@@ -561,7 +561,7 @@ impl Materials {
                 perceptual_roughness: if matte_plaster { 0.90 } else { 1.0 },
                 reflectance: if matte_plaster { 0.24 } else { 0.5 },
                 alpha_mode: if matches!(surface, ShoulderGravel | YardGravelShoulder) {
-                    AlphaMode::Blend
+                    AlphaMode::Mask(0.35)
                 } else {
                     AlphaMode::Opaque
                 },
@@ -999,6 +999,21 @@ fn material_mesh(mut batch: Batch, surface: Surface, origin: Point) -> Mesh {
             for c in &mut tint[..3] {
                 *c = c.min(0.82);
             }
+            if matches!(surface, ShoulderGravel | YardGravelShoulder) {
+                // Organic masked/vertex-blended roadside shoulder: subtly break up the alpha mask
+                // transition with deterministic world-phase pebble grain (zero blend overdraw).
+                let a = tint[3].clamp(0.0, 1.0);
+                if a > 0.05 && a < 0.95 {
+                    let pebble = ((p.x * 7.3 + p.z * 5.7).sin() * 0.5
+                        + (p.x * 13.1 - p.z * 11.9).cos() * 0.5)
+                        * 0.06;
+                    tint[3] = (a + pebble).clamp(0.0, 1.0);
+                    let verge_mix = (1.0 - a) * 0.16;
+                    tint[0] = tint[0] * (1.0 - verge_mix) + 0.30 * verge_mix;
+                    tint[1] = tint[1] * (1.0 - verge_mix) + 0.32 * verge_mix;
+                    tint[2] = tint[2] * (1.0 - verge_mix) + 0.24 * verge_mix;
+                }
+            }
         }
     }
     let mut mesh = batch.into_mesh();
@@ -1305,6 +1320,37 @@ mod tests {
             let t = Vec3::from_slice(&actual[..3]);
             let b = actual[3] * n.cross(t);
             assert!(b.y > 0.5, "roof bitangent must point up-slope, got {b:?}");
+        }
+    }
+
+    #[test]
+    fn road_gravel_shoulders_avoid_blend_overdraw_and_use_masked_vertex_blending() {
+        // Verify material_mesh preserves opaque/masked gravel shoulder alpha without NaN or >0.82 albedo.
+        for surface in [ShoulderGravel, YardGravelShoulder] {
+            let mut batch = Batch::default();
+            batch.face_colors(
+                [
+                    Vec3::new(0.0, 0.0, 0.0),
+                    Vec3::new(1.0, 0.0, 0.0),
+                    Vec3::new(1.0, 0.0, 1.0),
+                    Vec3::new(0.0, 0.0, 1.0),
+                ],
+                [
+                    [0.45, 0.42, 0.38, 1.0],
+                    [0.45, 0.42, 0.38, 0.5],
+                    [0.45, 0.42, 0.38, 0.0],
+                    [0.45, 0.42, 0.38, 0.5],
+                ],
+            );
+            let mesh = material_mesh(batch, surface, Point::new(0, 0));
+            let Some(bevy::mesh::VertexAttributeValues::Float32x4(colors)) =
+                mesh.attribute(Mesh::ATTRIBUTE_COLOR)
+            else {
+                panic!("missing shoulder vertex colors");
+            };
+            assert_eq!(colors[0][3], 1.0);
+            assert_eq!(colors[2][3], 0.0);
+            assert!(colors.iter().all(|c| c[0] <= 0.82 && c[3].is_finite()));
         }
     }
 }

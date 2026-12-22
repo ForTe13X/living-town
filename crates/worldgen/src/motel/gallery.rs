@@ -442,8 +442,12 @@ impl MotelGallery {
     }
 
     pub(crate) fn install(&self, site: &MotelSite, building: &mut BuildingPlan) {
-        let model = building.resolved_storeys.as_mut().unwrap();
-        let grade = &mut model.floors[0];
+        let Some(model) = building.resolved_storeys.as_mut() else {
+            return;
+        };
+        let Some(grade) = model.floor_mut(0) else {
+            return;
+        };
         for flight in &self.stairs {
             for p in std::iter::once(flight.lower.point).chain(flight.treads) {
                 grade.cells.push(FloorCell {

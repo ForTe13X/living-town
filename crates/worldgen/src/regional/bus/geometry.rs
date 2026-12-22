@@ -120,14 +120,20 @@ impl Circuit {
     }
 
     fn section(&self, progress: f32) -> (usize, f32) {
-        let mut remaining = progress.rem_euclid(self.metres as f32);
+        let total = self.metres as f32;
+        let mut remaining = if progress.is_finite() && total > 0.0 {
+            let wrapped = progress.rem_euclid(total);
+            if wrapped >= total { 0.0 } else { wrapped }
+        } else {
+            0.0
+        };
         for (i, (_, _, length)) in self.legs.iter().enumerate() {
             if remaining < *length as f32 {
                 return (i, remaining);
             }
             remaining -= *length as f32;
         }
-        unreachable!("progress was reduced to the length of the circuit")
+        (0, 0.0)
     }
 
     fn local_pose(&self, progress: f32) -> BusPose {
@@ -228,4 +234,35 @@ fn overlaps(pose: BusPose, tile: [i32; 2], half_length: f32, half_width: f32) ->
         && y.abs() < 0.5 + half_length * fy.abs() + half_width * right[1].abs()
         && (x * fx + y * fy).abs() < half_length + cell_radius
         && (x * right[0] + y * right[1]).abs() < half_width + cell_radius
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bus_circuit_section_handles_boundary_negative_and_non_finite_progress() {
+        let circuit = Circuit::new_for_version(
+            [
+                Point::new(0, 0),
+                Point::new(40, 0),
+                Point::new(40, 40),
+                Point::new(0, 40),
+            ],
+            0,
+        );
+        for p in [
+            -1.0e-10_f32,
+            0.0,
+            40.0,
+            160.0,
+            f32::NAN,
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+        ] {
+            let (leg, offset) = circuit.section(p);
+            assert!(leg < 4);
+            assert!(offset.is_finite() && offset >= 0.0);
+        }
+    }
 }

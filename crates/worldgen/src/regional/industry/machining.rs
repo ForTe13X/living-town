@@ -63,12 +63,15 @@ impl IndustryAtlas {
         if warehouse_road > shop_road {
             road.reverse();
         }
+        let (Some(&road_start), Some(&road_end)) = (road.first(), road.last()) else {
+            return;
+        };
         let route_metres = road
             .windows(2)
             .map(|edge| metres(edge[0], edge[1]))
             .sum::<u32>()
-            + metres(road[0], warehouse.access)
-            + metres(*road.last().expect("retained approach"), shop.access)
+            + metres(road_start, warehouse.access)
+            + metres(road_end, shop.access)
             + metres(shop.access, shop.loading_door)
             + metres(warehouse.access, warehouse.loading_door);
         self.sites[shop_index] = shop;

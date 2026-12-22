@@ -116,7 +116,7 @@ fn add_closet(
                 let facing = neighbors(storage[0])
                     .iter()
                     .position(|p| *p == storage[1])
-                    .unwrap() as u8;
+                    .unwrap_or(0) as u8;
                 floor.props.push(PropSlot {
                     point: storage[0],
                     role: PropRole::Shelf,

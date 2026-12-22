@@ -38,10 +38,7 @@ fn load(
 ) {
     let foliage = materials.add(StandardMaterial {
         base_color: Color::srgb(0.83, 0.95, 0.73),
-        base_color_texture: Some(server.load(crate::assembly_view::weathering::prefer_ktx2(
-            "kits/vegetation/woodland-bough-Diffuse.ktx2",
-            "kits/models/woodland-bough.png",
-        ))),
+        base_color_texture: Some(server.load("kits/vegetation/woodland-bough-Diffuse.ktx2")),
         alpha_mode: AlphaMode::Mask(0.38),
         cull_mode: None,
         double_sided: true,

@@ -201,7 +201,7 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::{
     BuildingKind, BuildingPlan, CHUNK_SIZE, Chunk, ChunkCoord, Feature, Point, PublicCourt,
@@ -1382,9 +1382,7 @@ impl RegionalWorld {
         };
         if since_epoch(version, DOWNTOWN_REGION_GENERATOR_VERSION) {
             world.downtown_landmarks = world.plan_downtown_landmarks(anchor);
-            world.lots_cache.clear();
-            world.live_lots_cache.clear();
-            world.retained_lots_cache.clear();
+            world.clear_lot_caches();
         }
         match (
             since_epoch(version, PUBLIC_COURT_REGION_GENERATOR_VERSION),
@@ -1409,6 +1407,9 @@ impl RegionalWorld {
         }
         if since_epoch(version, FRINGE_REGION_GENERATOR_VERSION) {
             world.fringe = FringeAtlas::plan(&world);
+            world.invalidate_lot_caches_for_donors(
+                world.fringe_sites().iter().map(|site| site.donor),
+            );
         }
         if since_epoch(version, ESTATE_REGION_GENERATOR_VERSION) {
             world.estates = EstateAtlas::plan(&world);
@@ -1418,21 +1419,33 @@ impl RegionalWorld {
         }
         if since_epoch(version, TRACT_REGION_GENERATOR_VERSION) {
             world.tracts = TractAtlas::plan(&world);
+            world.invalidate_lot_caches_for_donors(
+                world
+                    .settlement_tracts()
+                    .iter()
+                    .flat_map(|tract| tract.parcels.iter())
+                    .filter_map(|parcel| parcel.donor_lot().map(|lot| lot.door)),
+            );
         }
         if since_epoch(version, URBAN_LINK_REGION_GENERATOR_VERSION) {
             world.urban = UrbanAtlas::plan(&world);
+            if !since_epoch(version, HOUSING_MIX_REGION_GENERATOR_VERSION) {
+                world.invalidate_lot_caches_for_donors(world.urban_districts().iter().flat_map(
+                    |site| {
+                        site.dwelling_relocations()
+                            .map(|relocation| relocation.donor)
+                    },
+                ));
+            }
         }
         if since_epoch(version, HOUSING_MIX_REGION_GENERATOR_VERSION) {
             world.housing_mix = Some(HousingMix::default());
-            world.lots_cache.clear();
-            world.live_lots_cache.clear();
-            world.retained_lots_cache.clear();
         }
         if since_epoch(version, ATTACHED_HOMES_REGION_GENERATOR_VERSION) {
             world.attached = Some(AttachedCache::default());
-            world.lots_cache.clear();
-            world.live_lots_cache.clear();
-            world.retained_lots_cache.clear();
+        }
+        if world.housing_mix.is_some() || world.attached.is_some() {
+            world.clear_lot_caches();
         }
         if since_epoch(version, STUDIO_REGION_GENERATOR_VERSION) {
             world.studios = StudioAtlas::new(&world);
@@ -2517,10 +2530,9 @@ impl RegionalWorld {
         block: Block,
     ) -> crate::district::BlockV2GroundInfo {
         self.block_v2_ground
-            .fit((anchor.id, block.key), || {
-                Some(district.block_v2_ground_info(block, |p| self.atlas.base_height_cm(p)))
+            .get_or_insert((anchor.id, block.key), || {
+                district.block_v2_ground_info(block, |p| self.atlas.base_height_cm(p))
             })
-            .expect("block_v2_ground_info is always Some")
     }
 
     #[inline]
@@ -2862,6 +2874,35 @@ impl RegionalWorld {
         })
     }
 
+    fn clear_lot_caches(&self) {
+        self.lots_cache.clear();
+        self.live_lots_cache.clear();
+        self.retained_lots_cache.clear();
+    }
+
+    fn invalidate_lot_cache_block(&self, key: (u32, Point)) {
+        self.lots_cache.remove(key);
+        self.live_lots_cache.remove(key);
+        self.retained_lots_cache.remove(key);
+    }
+
+    fn invalidate_lot_caches_for_donors(&self, donors: impl IntoIterator<Item = Point>) {
+        let mut evicted = FxHashSet::default();
+        for donor in donors {
+            let Some(anchor) = self
+                .atlas
+                .sample(donor)
+                .and_then(|sample| sample.settlement)
+            else {
+                continue;
+            };
+            let key = (anchor.id, self.district(anchor).block_at(donor).key);
+            if evicted.insert(key) {
+                self.invalidate_lot_cache_block(key);
+            }
+        }
+    }
+
     fn live_lots_for_block(
         &self,
         district: District,
@@ -2869,15 +2910,14 @@ impl RegionalWorld {
         anchor: Settlement,
     ) -> Arc<Vec<BuildingLot>> {
         self.live_lots_cache
-            .fit((anchor.id, block.key), || {
+            .get_or_insert((anchor.id, block.key), || {
                 let min = Point::new(block.rect.min.x - 4, block.rect.min.y - 4);
                 let max = Point::new(block.rect.max.x + 4, block.rect.max.y + 4);
-                Some(Arc::new(
+                Arc::new(
                     self.live_lots_in_uncached(district, block, anchor, min, max)
                         .collect(),
-                ))
+                )
             })
-            .expect("live_lots_for_block is always Some")
     }
 
     fn live_lots_in(
@@ -2963,8 +3003,9 @@ impl RegionalWorld {
                 }
             })
             .chain(
-                (0..cottages.as_ref().map_or(0, |lots| lots.len()))
-                    .map(move |i| cottages.as_ref().unwrap()[i])
+                cottages
+                    .into_iter()
+                    .flat_map(|lots| (0..lots.len()).map(move |i| lots[i]))
                     .filter(move |lot| lot.intersects(min, max)),
             )
     }
@@ -3008,7 +3049,7 @@ impl RegionalWorld {
         anchor: Settlement,
     ) -> Arc<Vec<BuildingLot>> {
         self.retained_lots_cache
-            .fit((anchor.id, block.key), || {
+            .get_or_insert((anchor.id, block.key), || {
                 let base_lots = self.lots_for_block(district, block, anchor);
                 // TransferAtlas::Ward donors are strictly `belt_apartment_units().is_some()` lots
                 // excluding `first_outpost()`. When a block contains no such lot, skip waking the
@@ -3017,18 +3058,17 @@ impl RegionalWorld {
                     lot.belt_apartment_units().is_some() && lot.door != self.objective.door
                 });
                 if !has_transfer_candidate {
-                    return Some(base_lots);
+                    return base_lots;
                 }
                 let ward = self.transfers.by_block(self, anchor, block.key);
-                Some(Arc::new(
+                Arc::new(
                     base_lots
                         .iter()
                         .copied()
                         .filter(move |lot| ward.is_none_or(|w| !w.donors.contains(&lot.door)))
                         .collect(),
-                ))
+                )
             })
-            .expect("retained_lots_for_block is always Some")
     }
 
     fn retained_lots_in(
@@ -3051,26 +3091,24 @@ impl RegionalWorld {
         block: Block,
         anchor: Settlement,
     ) -> Arc<Vec<BuildingLot>> {
-        self.lots_cache
-            .fit((anchor.id, block.key), || {
-                let min = Point::new(block.rect.min.x - 4, block.rect.min.y - 4);
-                let max = Point::new(block.rect.max.x + 4, block.rect.max.y + 4);
-                let fit = self.housing_mix_fit(district, block, anchor);
-                let row = self.attached_fit(district, block, anchor);
-                let replaced = row.clone();
-                let lots: Vec<BuildingLot> = self
-                    .baseline_lots_in(district, block, anchor, min, max)
-                    .filter(move |lot| !replaced.as_ref().is_some_and(|r| r.removes(lot.door)))
-                    .map(move |lot| fit.map_or(lot, |pair| pair.apply(lot)))
-                    .chain(
-                        row.into_iter()
-                            .flat_map(move |r| (0..r.lots.len()).map(move |i| r.lots[i]))
-                            .filter(move |lot| lot.intersects(min, max)),
-                    )
-                    .collect();
-                Some(Arc::new(lots))
-            })
-            .expect("lots_for_block is always Some")
+        self.lots_cache.get_or_insert((anchor.id, block.key), || {
+            let min = Point::new(block.rect.min.x - 4, block.rect.min.y - 4);
+            let max = Point::new(block.rect.max.x + 4, block.rect.max.y + 4);
+            let fit = self.housing_mix_fit(district, block, anchor);
+            let row = self.attached_fit(district, block, anchor);
+            let replaced = row.clone();
+            let lots: Vec<BuildingLot> = self
+                .baseline_lots_in(district, block, anchor, min, max)
+                .filter(move |lot| !replaced.as_ref().is_some_and(|r| r.removes(lot.door)))
+                .map(move |lot| fit.map_or(lot, |pair| pair.apply(lot)))
+                .chain(
+                    row.into_iter()
+                        .flat_map(move |r| (0..r.lots.len()).map(move |i| r.lots[i]))
+                        .filter(move |lot| lot.intersects(min, max)),
+                )
+                .collect();
+            Arc::new(lots)
+        })
     }
 
     fn lots_in(
@@ -3249,7 +3287,10 @@ impl RegionalWorld {
             (tile.feature.is_none() && tile.walkable()).then_some(tile.terrain)
         };
         if let Some((side, margin)) = corner {
-            let foot = fit.shop_access().unwrap().resident_entrance;
+            let Some(access) = fit.shop_access() else {
+                return false;
+            };
+            let foot = access.resident_entrance;
             let district = self.district(anchor);
             let block = district.block_at(foot);
             // Only the unoccupied end margin of this very block is eligible for a
@@ -4961,5 +5002,61 @@ mod tests {
         assert!(!s215.enabled);
         assert_eq!(s215.rotated_interior_count, 0);
         assert_eq!(s215.spline_ribbon_count, 0);
+    }
+
+    #[test]
+    fn surgical_donor_block_invalidation_clears_only_targeted_blocks() {
+        let world = RegionalWorld::new(42).expect("v215 world");
+        let donor = world
+            .fringe_sites()
+            .first()
+            .expect("fringe donor site")
+            .donor;
+        let anchor = world
+            .atlas
+            .sample(donor)
+            .and_then(|sample| sample.settlement)
+            .expect("donor settlement");
+        let district = world.district(anchor);
+        let donor_block = district.block_at(donor);
+        let preserved_block = district.block(Point::new(donor_block.key.x + 1, donor_block.key.y));
+
+        // Warm all three lot caches for both the donor block and an unrelated sibling block.
+        let donor_lots_before = world.lots_for_block(district, donor_block, anchor);
+        let donor_retained_before = world.retained_lots_for_block(district, donor_block, anchor);
+        let donor_live_before = world.live_lots_for_block(district, donor_block, anchor);
+        let preserved_lots_before = world.lots_for_block(district, preserved_block, anchor);
+        let preserved_retained_before =
+            world.retained_lots_for_block(district, preserved_block, anchor);
+        let preserved_live_before = world.live_lots_for_block(district, preserved_block, anchor);
+
+        // Donor must already be absent from cached baseline/live lots.
+        assert!(donor_lots_before.iter().all(|lot| lot.door != donor));
+        assert!(donor_live_before.iter().all(|lot| lot.door != donor));
+
+        world.invalidate_lot_caches_for_donors([donor]);
+
+        // Targeted donor block must miss and recompute across all three caches.
+        let donor_lots_after = world.lots_for_block(district, donor_block, anchor);
+        let donor_retained_after = world.retained_lots_for_block(district, donor_block, anchor);
+        let donor_live_after = world.live_lots_for_block(district, donor_block, anchor);
+        assert!(!Arc::ptr_eq(&donor_lots_before, &donor_lots_after));
+        assert!(!Arc::ptr_eq(&donor_retained_before, &donor_retained_after));
+        assert!(!Arc::ptr_eq(&donor_live_before, &donor_live_after));
+        assert_eq!(*donor_lots_before, *donor_lots_after);
+        assert_eq!(*donor_retained_before, *donor_retained_after);
+        assert_eq!(*donor_live_before, *donor_live_after);
+
+        // Unrelated sibling block must stay resident in all three caches.
+        let preserved_lots_after = world.lots_for_block(district, preserved_block, anchor);
+        let preserved_retained_after =
+            world.retained_lots_for_block(district, preserved_block, anchor);
+        let preserved_live_after = world.live_lots_for_block(district, preserved_block, anchor);
+        assert!(Arc::ptr_eq(&preserved_lots_before, &preserved_lots_after));
+        assert!(Arc::ptr_eq(
+            &preserved_retained_before,
+            &preserved_retained_after
+        ));
+        assert!(Arc::ptr_eq(&preserved_live_before, &preserved_live_after));
     }
 }

@@ -739,7 +739,8 @@ pub fn build_canonical_1248_sku_atlas_catalog() -> Vec<SkuAtlasArchetypeEntry> {
 
             let sku_id = ItemSkuId::try_pack(fam, var, terroir, craft, pack, vintage)
                 .unwrap_or_else(|| ItemSkuId::pack(fam, var, 0, 0, 0, 0));
-            let spec = decode_sku_checked(sku_id).expect("canonical HS_FAMILIES ItemSkuId");
+            let spec = decode_sku_checked(sku_id)
+                .unwrap_or_else(|| crate::sku_catalog::decode_sku(sku_id));
 
             let tile_idx = entries.len() as u16;
             let col = tile_idx % Q013_ATLAS_COLS;
@@ -803,6 +804,9 @@ fn build_sku_batch_for_frame(
     let mut total_units = 0_u32;
 
     for i in 0..slot_count {
+        if catalog.is_empty() {
+            break;
+        }
         // Every 3rd slot pulls directly from `global_sku_cursor` so all 1,248 canonical SKUs are
         // guaranteed stocked across the 24 default towns; remaining slots sample preferred domain shelves.
         let entry = if i.is_multiple_of(3) {

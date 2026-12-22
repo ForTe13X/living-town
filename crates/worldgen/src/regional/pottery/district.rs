@@ -125,9 +125,12 @@ fn fit(
         streets: Vec::new(),
         bays: Vec::new(),
     };
+    let Some(end_sample) = w.atlas().sample(end) else {
+        return add;
+    };
     let mut survey = Survey {
         world: w,
-        elevation: w.atlas().sample(end).unwrap().elevation_m,
+        elevation: end_sample.elevation_m,
         protected,
         cache: HashMap::new(),
     };
@@ -210,21 +213,16 @@ fn fit(
         .potters
         .iter()
         .filter(|s| s.level == 0)
-        .map(|s| {
-            let f = add
-                .parcels
-                .iter()
-                .find(|p| p.id == s.building)
-                .unwrap()
-                .forward;
-            (
+        .filter_map(|s| {
+            let f = add.parcels.iter().find(|p| p.id == s.building)?.forward;
+            Some((
                 Frame {
                     origin: s.building,
                     forward: f,
                 },
                 s.building,
                 s.program,
-            )
+            ))
         })
         .collect::<Vec<_>>()
     {
@@ -370,8 +368,12 @@ fn finish_sales_frontages(w: &RegionalWorld, add: &mut Addition) {
         .iter()
         .filter(|shop| shop.fitted_sales_displays && shop.program == PotteryProgram::Production)
     {
-        let parcel = add.parcels.iter().find(|p| p.id == shop.building).unwrap();
-        let receiving = shop.work_entrance.unwrap();
+        let Some(parcel) = add.parcels.iter().find(|p| p.id == shop.building) else {
+            continue;
+        };
+        let Some(receiving) = shop.work_entrance else {
+            continue;
+        };
         let [dx, dy] = parcel.forward;
         let plots = w.working_plots_in(parcel.min, parcel.max);
         for x in parcel.min.x..parcel.max.x {
@@ -447,13 +449,19 @@ fn claim(
 ) {
     let left = -width / 2;
     let (min, max) = bounds(f.at(left, 0), f.at(left + width - 1, depth - 1));
-    let floor = plan.resolved_storeys.as_ref().unwrap().floor(0).unwrap();
+    let Some(floor) = plan
+        .resolved_storeys
+        .as_ref()
+        .and_then(|storeys| storeys.floor(0))
+    else {
+        return;
+    };
     for cell in &floor.cells {
         let role = match cell.kind {
             FloorCellKind::Door => TractTile::Door,
             FloorCellKind::Room(r) => TractTile::Room(r),
             FloorCellKind::Wall => TractTile::Wall,
-            FloorCellKind::Opening => unreachable!(),
+            FloorCellKind::Opening => continue,
         };
         add.tiles.insert(cell.point, role);
     }
@@ -493,7 +501,9 @@ impl RegionalWorld {
             let Some(tract) = self.settlement_tract_at(b.entrance) else {
                 continue;
             };
-            let end = *tract.street_centerline().last().unwrap();
+            let Some(end) = tract.street_centerline().last().copied() else {
+                continue;
+            };
             let tract_id = tract.id;
             let protected = self
                 .public_courts()

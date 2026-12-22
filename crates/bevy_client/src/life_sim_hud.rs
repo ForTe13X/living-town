@@ -193,6 +193,7 @@ pub struct GameplayHudSnapshot {
     pub pacing_short: String,
     // `v53` Inter-Town Treaties, Rival Embargoes & HRTF/Coupled Reverb telemetry
     pub intertown_treaties_active: usize,
+    pub embargoes_active: usize,
     pub embargoes_settled: usize,
     pub hrtf_coupled_summary: String,
 }
@@ -259,6 +260,7 @@ impl Default for GameplayHudSnapshot {
             active_ordinance_short: "None",
             pacing_short: "Balanced 1.00x".to_string(),
             intertown_treaties_active: 0,
+            embargoes_active: 0,
             embargoes_settled: 0,
             hrtf_coupled_summary: "HRTF +0deg->7.9kHz | Coupled 0.42s".to_string(),
         }
@@ -789,6 +791,7 @@ fn hud_text(s: &str, size: f32, color: Color) -> impl Bundle {
 fn setup_life_sim_hud(
     mut commands: Commands,
     launch: Option<Res<LifeSimHudLaunch>>,
+    hud: Option<Res<crate::HudVisibility>>,
     mut state: ResMut<LifeSimHudState>,
     mut follow: ResMut<ResidentFollowCamState>,
 ) {
@@ -806,7 +809,8 @@ fn setup_life_sim_hud(
             state.dirty = true;
         }
     }
-    let vis = if state.visible {
+    let hud_hidden = hud.as_deref().is_some_and(|h| h.0 == Visibility::Hidden);
+    let vis = if state.visible && !hud_hidden {
         Visibility::Inherited
     } else {
         Visibility::Hidden
@@ -844,6 +848,7 @@ fn setup_life_sim_hud(
                 bottom: PANEL_BORDER,
             },
             BoxShadow::new(PANEL_SHADOW, px(0), px(10), px(0), px(24)),
+            GlobalZIndex(crate::hud::layers::Z_LIFE_SIM_HUD),
             LifeSimHudRoot,
             vis,
         ))
@@ -1242,6 +1247,7 @@ pub fn snapshot_q004_gameplay_hud(
         f32::from(gl.pacing.reward_pacing_bps) / 10_000.0
     );
     let intertown_treaties_active = world.active_intertown_treaties().count();
+    let embargoes_active = gl.guild_embargoes.iter().filter(|e| !e.settled).count();
     let embargoes_settled = gl.guild_embargoes.iter().filter(|e| e.settled).count();
 
     let (dlg_npc, dlg_stage, dlg_turn, dlg_prov, dlg_snippet) = if let Some(dlg) = active_dialogue {
@@ -1346,6 +1352,7 @@ pub fn snapshot_q004_gameplay_hud(
         || snap.active_ordinance_short != active_ordinance_short
         || snap.pacing_short != pacing_short
         || snap.intertown_treaties_active != intertown_treaties_active
+        || snap.embargoes_active != embargoes_active
         || snap.embargoes_settled != embargoes_settled;
 
     if changed {
@@ -1393,6 +1400,7 @@ pub fn snapshot_q004_gameplay_hud(
         snap.active_ordinance_short = active_ordinance_short;
         snap.pacing_short = pacing_short;
         snap.intertown_treaties_active = intertown_treaties_active;
+        snap.embargoes_active = embargoes_active;
         snap.embargoes_settled = embargoes_settled;
         snap.next_commission = gl
             .active_commissions
@@ -1775,6 +1783,7 @@ fn refresh_life_sim_hud(
     acoustics: Option<Res<LiveAcoustics3dState>>,
     expedition: Option<Res<Expedition>>,
     hud: Option<Res<crate::HudVisibility>>,
+    hud_layout: Option<Res<crate::hud::HudLayout>>,
     windows: Query<&Window, With<PrimaryWindow>>,
     mut root_q: Query<(&mut Visibility, &mut Node), With<LifeSimHudRoot>>,
     mut text_q: Query<(&LifeHudText, &mut Text, &mut Node), Without<LifeSimHudRoot>>,
@@ -1789,19 +1798,32 @@ fn refresh_life_sim_hud(
     } else {
         Visibility::Hidden
     };
-    let right_margin_px = windows.single().map_or(16.0, |win| {
+    let (right_margin_px, panel_width_px) = if let Some(layout) = hud_layout.as_deref() {
+        let safe_x = layout.safe_column_ui[0];
+        let safe_w = layout.safe_column_ui[2];
+        (safe_x + 16.0, 468.0_f32.min((safe_w - 32.0).max(320.0)))
+    } else if let Ok(win) = windows.single() {
         let layout = sandbox_world::evaluate_multi_aspect_hidpi_layout(
             win.physical_width(),
             win.physical_height(),
             win.scale_factor(),
         );
-        layout.safe_column[0] + 16.0
-    });
+        (
+            layout.safe_column[0] + 16.0,
+            468.0_f32.min((layout.safe_column[2] - 32.0).max(320.0)),
+        )
+    } else {
+        (16.0, 468.0)
+    };
     for (mut vis, mut node) in &mut root_q {
         vis.set_if_neq(target_vis);
         let desired_right = px(right_margin_px);
         if node.right != desired_right {
             node.right = desired_right;
+        }
+        let desired_width = px(panel_width_px);
+        if node.width != desired_width {
+            node.width = desired_width;
         }
     }
 
@@ -2091,13 +2113,14 @@ fn refresh_life_sim_hud(
                     Color::srgb(0.24, 0.86, 0.56)
                 },
                 format!(
-                    "Q: {} | {} | CoOp {}/3 (${:.0}) Ord:{} | Trty:{} Emb:{} | {}",
+                    "Q: {} | {} | CoOp {}/3 (${:.0}) Ord:{} | Trty:{} Emb:{}/{} | {}",
                     truncate_hud_ascii(&gs.active_quest_label, 14),
                     gs.crisis_summary,
                     gs.coop_guilds_enrolled,
                     gs.coop_escrow_total_usd,
                     gs.active_ordinance_short,
                     gs.intertown_treaties_active,
+                    gs.embargoes_active,
                     gs.embargoes_settled,
                     gs.pacing_short
                 ),
@@ -2319,5 +2342,28 @@ mod tests {
             "expected F12 cycle to exercise DualGpuSlmDirector"
         );
         assert!(gs.slm_director_status.contains("Stalls 0"));
+    }
+
+    #[test]
+    fn life_sim_hud_assigns_explicit_z_layer_and_honors_unified_hidpi_layout() {
+        let mut app = App::new();
+        app.insert_resource(LifeSimHudState::new(true, 4))
+            .init_resource::<ResidentFollowCamState>()
+            .insert_resource(crate::HudVisibility(Visibility::Inherited))
+            .insert_resource(crate::hud::HudLayout::from_window(3_440, 1_440, 1.0, 1.0))
+            .add_systems(Startup, setup_life_sim_hud)
+            .add_systems(Update, refresh_life_sim_hud);
+        app.update();
+
+        let (vis, z, right) = {
+            let world = app.world_mut();
+            let mut q =
+                world.query_filtered::<(&Visibility, &GlobalZIndex, &Node), With<LifeSimHudRoot>>();
+            let (v, z, n) = q.single(world).expect("LifeSimHudRoot spawned");
+            (*v, z.0, n.right)
+        };
+        assert_eq!(vis, Visibility::Inherited);
+        assert_eq!(z, crate::hud::layers::Z_LIFE_SIM_HUD);
+        assert_eq!(right, px(440.0 + 16.0));
     }
 }

@@ -86,13 +86,13 @@ pub(crate) fn fit(seed: u64, version: u32, building: &mut BuildingPlan, single_f
         })
         .collect();
 
-    let storeys = building.resolved_storeys.as_deref_mut().unwrap();
+    let Some(storeys) = building.resolved_storeys.as_deref_mut() else {
+        return;
+    };
     for (level, runs) in results {
-        let floor = storeys
-            .floors
-            .iter_mut()
-            .find(|floor| floor.level == level)
-            .expect("fitted storey still exists");
+        let Some(floor) = storeys.floors.iter_mut().find(|floor| floor.level == level) else {
+            continue;
+        };
         for prop in runs
             .iter()
             .flat_map(|run| &run.modules)

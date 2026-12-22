@@ -84,7 +84,10 @@ impl RegionalWorld {
             .chain(self.urban.service_parcels_mut())
         {
             if let Some(&kind) = selected.get(&p.id) {
-                fit(p.plan.as_mut().unwrap(), p.forward, kind);
+                let forward = p.forward;
+                if let Some(plan) = p.plan.as_mut() {
+                    fit(plan, forward, kind);
+                }
             }
         }
     }
@@ -102,10 +105,22 @@ fn fit(plan: &mut BuildingPlan, [dx, dy]: [i32; 2], venue: CivicVenue) {
         )
     };
     let world = |x: i32, y: i32| Point::new(origin.x + x * dy + y * dx, origin.y - x * dx + y * dy);
-    let floor = &mut plan.resolved_storeys.as_mut().unwrap().floors[0];
-    let left = floor.cells.iter().map(|c| local(c.point).0).min().unwrap();
-    let right = floor.cells.iter().map(|c| local(c.point).0).max().unwrap();
-    let back = floor.cells.iter().map(|c| local(c.point).1).max().unwrap();
+    let Some(floor) = plan
+        .resolved_storeys
+        .as_mut()
+        .and_then(|storeys| storeys.floor_mut(0))
+    else {
+        return;
+    };
+    let Some(left) = floor.cells.iter().map(|c| local(c.point).0).min() else {
+        return;
+    };
+    let Some(right) = floor.cells.iter().map(|c| local(c.point).0).max() else {
+        return;
+    };
+    let Some(back) = floor.cells.iter().map(|c| local(c.point).1).max() else {
+        return;
+    };
     // The bank has a public teller lobby, a private office and a lockbox room.
     // The auditorium has a continuous central aisle and a separate ticket lobby and WC.
     let divider = match venue {
@@ -150,13 +165,7 @@ fn fit(plan: &mut BuildingPlan, [dx, dy]: [i32; 2], venue: CivicVenue) {
     let mut add = |x, y, role, fx, fy| {
         let a = world(x, y);
         let b = world(x + fx, y + fy);
-        let facing = match (b.x - a.x, b.y - a.y) {
-            (0, -1) => 0,
-            (1, 0) => 1,
-            (0, 1) => 2,
-            (-1, 0) => 3,
-            _ => unreachable!(),
-        };
+        let facing = crate::geom::facing_between(a, b).unwrap_or(0);
         floor.props.push(PropSlot {
             point: a,
             role,

@@ -60,7 +60,7 @@ fn foam_noise(p: vec2<f32>) -> f32 {
 fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
     var pbr = pbr_input_from_standard_material(in, is_front);
 
-    let t = globals.time;
+    let t = globals.time % 3600.0;
     let uv_scale = select(0.25, water.flow_params.w, water.flow_params.w > 0.001);
     let flow_len = length(water.flow_params.xy);
     let flow_dir = select(vec2(0.85, 0.52), water.flow_params.xy / max(flow_len, 1e-5), flow_len > 1e-4);

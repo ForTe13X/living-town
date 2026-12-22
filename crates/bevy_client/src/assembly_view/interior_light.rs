@@ -269,7 +269,7 @@ pub(crate) fn update(
     mut exterior_shades: ResMut<Assets<exterior::ExteriorShade>>,
     mut images: ResMut<Assets<Image>>,
     server: Res<AssetServer>,
-    camera: Single<Entity, With<Camera3d>>,
+    cameras: Query<(Entity, Option<&Camera>), With<Camera3d>>,
     quality: Option<Res<super::quality::QualityTier>>,
 ) {
     let world = &expedition.world;
@@ -802,9 +802,13 @@ pub(crate) fn update(
             }
         }
         if had_mask != state.mask.is_some() && state.mask.is_some() {
-            commands
-                .entity(*camera)
-                .insert(bevy::core_pipeline::prepass::DepthPrepass);
+            for (camera_entity, cam) in &cameras {
+                if cam.is_none_or(|c| c.is_active) {
+                    commands
+                        .entity(camera_entity)
+                        .insert(bevy::core_pipeline::prepass::DepthPrepass);
+                }
+            }
         }
     }
     // An outdoor restore consumes the epoch too, so a later doorway still fades normally.

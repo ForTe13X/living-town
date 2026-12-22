@@ -2581,7 +2581,7 @@ pub(super) struct FacadeFace {
 pub(crate) struct ExteriorDetailFacing(pub(in crate::assembly_view) Vec3);
 
 pub(crate) fn face_exterior_detail(
-    camera: Single<&Transform, With<Camera3d>>,
+    cameras: Query<(&Transform, Option<&Camera>), With<Camera3d>>,
     expedition: Option<Res<crate::Expedition>>,
     mut details: Query<(&ExteriorDetailFacing, &mut Visibility)>,
 ) {
@@ -2591,6 +2591,13 @@ pub(crate) fn face_exterior_detail(
         }
         return;
     }
+    let Some((camera, _)) = cameras
+        .iter()
+        .find(|(_, cam)| cam.is_none_or(|c| c.is_active))
+        .or_else(|| cameras.iter().next())
+    else {
+        return;
+    };
     let toward_viewer = camera.back().as_vec3();
     for (normal, mut visible) in &mut details {
         visible.set_if_neq(if normal.0.dot(toward_viewer) > 0.0001 {

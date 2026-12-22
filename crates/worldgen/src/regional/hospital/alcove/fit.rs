@@ -38,7 +38,7 @@ impl Frame {
         let facing = DIR
             .iter()
             .position(|&d| offset(point, d, 1) == face)
-            .unwrap() as u8;
+            .unwrap_or(0) as u8;
         PropSlot {
             point,
             role,

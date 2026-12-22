@@ -64,15 +64,13 @@ impl SideStreets {
         block: Block,
         anchor: Settlement,
     ) -> Arc<Vec<BuildingLot>> {
-        self.frontages
-            .fit((anchor.id, block.key), || {
-                Some(Arc::new(
-                    world
-                        .frontage_lots_in(district, block, anchor, block.rect.min, block.rect.max)
-                        .collect(),
-                ))
-            })
-            .unwrap()
+        self.frontages.get_or_insert((anchor.id, block.key), || {
+            Arc::new(
+                world
+                    .frontage_lots_in(district, block, anchor, block.rect.min, block.rect.max)
+                    .collect(),
+            )
+        })
     }
 
     pub(super) fn cottages(

@@ -102,10 +102,9 @@ fn consider(
     ground: &mut impl FnMut(Point) -> Option<(Surface, u16)>,
 ) {
     let last = turn.unwrap_or(first);
-    let tip = *last
-        .centers
-        .last()
-        .expect("each strip has at least one row");
+    let Some(&tip) = last.centers.last() else {
+        return;
+    };
     let Some(contact) = street_contact(tip, last.heading, ground) else {
         return;
     };
@@ -127,8 +126,10 @@ fn consider(
                 .flat_map(move |&p| row(p, strip.heading))
         })
         .collect();
-    if turn.is_some() {
-        paving.extend(corner(*first.centers.last().unwrap()));
+    if turn.is_some()
+        && let Some(&joint) = first.centers.last()
+    {
+        paving.extend(corner(joint));
     }
     let crossing: BTreeSet<_> = contact
         .centers

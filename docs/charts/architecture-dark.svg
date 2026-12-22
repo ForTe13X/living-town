@@ -18,9 +18,9 @@
     <text x="16" y="28" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.6" fill="#a371f7">02 · SIMULATION</text>
     <text x="16" y="51" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#e6edf3">sandbox_world</text>
     <line x1="16" y1="63" x2="198" y2="63" stroke="#21262d" stroke-width="1"/>
-    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">4-course dining · +4.7 mm OGC</text>
-    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">12 treaties &amp; 4/4 embargoes</text>
-    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">HRTF pinna · coupled reverb</text>
+    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">Unified SLSAVE01 + JSON save</text>
+    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">A*/FlowField nav · 4-course dine</text>
+    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">24-cap HRTF, cocktail &amp; Doppler</text>
   </g>
   <line x1="470" y1="75" x2="483" y2="75" stroke="#30363d" stroke-width="1.6"/>
   <polygon points="487,75 481,71 481,79" fill="#8b949e"/>
@@ -30,9 +30,9 @@
     <text x="16" y="28" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.6" fill="#d29922">03 · RENDERING</text>
     <text x="16" y="51" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#e6edf3">bevy_client</text>
     <line x1="16" y1="63" x2="198" y2="63" stroke="#21262d" stroke-width="1"/>
-    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">Botanical lindens &amp; Stele</text>
-    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">56.8 FPS crowd-4000 · PSO</text>
-    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">611/611 PBR · snow &amp; puddles</text>
+    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">Live puddles, indirect facades</text>
+    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">dt-invariant cam, cloth &amp; VFX</text>
+    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">626/626 PBR · 56.8 FPS 4K-crowd</text>
   </g>
   <line x1="710" y1="75" x2="723" y2="75" stroke="#30363d" stroke-width="1.6"/>
   <polygon points="727,75 721,71 721,79" fill="#8b949e"/>
@@ -40,11 +40,11 @@
     <rect width="214" height="134" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
     <rect x="16" y="1" width="42" height="3" rx="1.5" fill="#3fb950"/>
     <text x="16" y="28" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.6" fill="#3fb950">04 · VERIFICATION</text>
-    <text x="16" y="51" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#e6edf3">144-Gate Critics</text>
+    <text x="16" y="51" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#e6edf3">152-Gate Critics</text>
     <line x1="16" y1="63" x2="198" y2="63" stroke="#21262d" stroke-width="1"/>
-    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">7-Pillar Master (96.22/100)</text>
+    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">144/144 Master + 8/8 G1–G8</text>
     <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">8060S DX12 ↔ 4090 VK 0.923</text>
-    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">5/5 E2E · 4h soak · R70 93.3%</text>
+    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#8b949e">1,758 tests · WCAG AAA · 93.6%</text>
   </g>
   <rect x="12" y="152" width="936" height="26" rx="8" fill="#161b22" stroke="#30363d" stroke-width="1"/>
   <text x="480" y="169" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#8b949e">100% Native Rust 1.97.1 (Edition 2024)  ·  Bevy 0.20.1 Vulkan/DX12  ·  100% CC0 Zero Paid Assets  ·  Deterministic Seed</text>

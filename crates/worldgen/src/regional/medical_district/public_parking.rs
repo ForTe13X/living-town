@@ -85,13 +85,14 @@ pub(super) fn fit(world: &RegionalWorld, campus: &MedicalCampus) -> Option<Medic
 }
 
 fn room_gap_squared(campus: &MedicalCampus, bays: &[ParkingBay]) -> u32 {
-    let floor = campus
+    let Some(floor) = campus
         .plan
         .resolved_storeys
         .as_ref()
-        .unwrap()
-        .floor(0)
-        .unwrap();
+        .and_then(|storeys| storeys.floor(0))
+    else {
+        return u32::MAX;
+    };
     floor
         .cells
         .iter()
@@ -112,7 +113,7 @@ fn room_gap_squared(campus: &MedicalCampus, bays: &[ParkingBay]) -> u32 {
             })
         })
         .min()
-        .unwrap()
+        .unwrap_or(u32::MAX)
 }
 
 struct Row<'a> {

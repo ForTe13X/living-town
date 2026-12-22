@@ -573,10 +573,12 @@ fn arc(lane: &mut Vec<Position>, center: Position, radius: f64, from: f64, to: f
 
 /// Join two paths at their shared control point, clipping both sides before rounding the corner.
 fn join(mut first: Vec<Position>, second: &[Position]) -> Vec<Position> {
-    let joint = *first.last().expect("endpoint path");
+    let Some(&joint) = first.last() else {
+        return second.to_vec();
+    };
     let (cut, before) = trim(first.iter().copied().rev(), 4.0);
     let (start, after) = trim(second.iter().copied(), 4.0);
-    first.truncate(first.len() - cut - 1);
+    first.truncate(first.len().saturating_sub(cut + 1));
     first.push(before);
     first.extend((1..=20).map(|step| {
         let t = f64::from(step) / 20.;
@@ -586,43 +588,54 @@ fn join(mut first: Vec<Position>, second: &[Position]) -> Vec<Position> {
             t,
         )
     }));
-    first.extend_from_slice(&second[(start + 1)..]);
+    if let Some(tail) = second.get(start + 1..) {
+        first.extend_from_slice(tail);
+    }
     first
 }
 
 fn trim(mut points: impl Iterator<Item = Position>, mut metres: f64) -> (usize, Position) {
-    let mut start = points.next().expect("endpoint path");
+    let Some(mut start) = points.next() else {
+        return (0, [0.0, 0.0]);
+    };
+    let mut last_index = 0;
     for (index, end) in points.enumerate() {
+        last_index = index;
         let interval = distance(start, end);
-        if interval >= metres {
+        if interval >= metres && interval > 0.0 {
             return (index, interpolate(start, end, metres / interval));
         }
         metres -= interval;
         start = end;
     }
-    unreachable!("fitted service legs extend beyond curb transition")
+    (last_index, start)
 }
 
 fn regular(path: &[Position]) -> Vec<Position> {
+    let (Some(&first), Some(&last)) = (path.first(), path.last()) else {
+        return Vec::new();
+    };
     let length: f64 = path.windows(2).map(|pair| distance(pair[0], pair[1])).sum();
-    let steps = length.ceil() as usize;
+    let steps = (length.ceil() as usize).max(1);
     let spacing = length / steps as f64;
     let mut result = Vec::with_capacity(steps + 1);
-    result.push(path[0]);
+    result.push(first);
     let mut walked = 0.;
     for pair in path.windows(2) {
         let segment = distance(pair[0], pair[1]);
         let end = walked + segment;
-        while result.len() < steps && result.len() as f64 * spacing < end {
-            result.push(interpolate(
-                pair[0],
-                pair[1],
-                (result.len() as f64 * spacing - walked) / segment,
-            ));
+        if segment > 0.0 {
+            while result.len() < steps && result.len() as f64 * spacing < end {
+                result.push(interpolate(
+                    pair[0],
+                    pair[1],
+                    (result.len() as f64 * spacing - walked) / segment,
+                ));
+            }
         }
         walked = end;
     }
-    result.push(*path.last().expect("fitted route"));
+    result.push(last);
     result
 }
 

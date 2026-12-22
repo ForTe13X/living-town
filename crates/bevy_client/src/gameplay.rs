@@ -33,6 +33,10 @@ impl Plugin for GameplayPlugin {
             ..default()
         })
         .init_resource::<ObservedPerson>()
+        .init_resource::<crate::InputBuffer>()
+        .init_resource::<crate::ExplorerLocomotion>()
+        .init_resource::<crate::CameraTrauma>()
+        .init_resource::<crate::IsoCameraFeelState>()
         .configure_sets(
             Update,
             ObserveWorld
@@ -661,25 +665,28 @@ pub(super) fn counter_action(
 
 fn controls(
     keys: Res<ButtonInput<KeyCode>>,
+    time: Option<Res<Time>>,
     hud: Option<Res<HudVisibility>>,
+    visuals: Option<Res<LaunchVisuals>>,
     shelves: Query<(&assembly_view::inhabited::DisplayedLoaf, &Visibility)>,
     map: Option<Res<region_map_ui::RegionMapState>>,
+    mut input_buffer: Option<ResMut<crate::InputBuffer>>,
+    mut camera_trauma: Option<ResMut<crate::CameraTrauma>>,
     mut state: ResMut<InventoryPanel>,
     mut expedition: ResMut<Expedition>,
 ) {
     let queued = expedition.visit.bag.take();
-    if region_map_ui::is_open(map.as_deref())
+    let now_secs = time.as_deref().map_or(0.0, Time::elapsed_secs_f64);
+    let demo_active = visuals.is_some_and(|v| v.demo_active);
+    let control_state = crate::ClientControlState::evaluate(
+        &expedition,
+        demo_active,
+        region_map_ui::is_open(map.as_deref()),
+    );
+    if !control_state.allows_inventory_toggle()
         || keys.just_pressed(KeyCode::KeyM)
-        || expedition.desk_draft.is_some()
-        || expedition.world.riding_hotel_escalator()
-        || expedition.world.riding_bus().is_some()
-        || expedition.world.riding_train().is_some()
-        || expedition.world.flying()
-        || expedition.world.subway_lift_rider().is_some()
+        || expedition.visit.consumed
     {
-        return;
-    }
-    if expedition.visit.open() || expedition.visit.consumed {
         return;
     }
     if keys.any_just_pressed([
@@ -692,9 +699,9 @@ fn controls(
         state.last_view = None;
         return;
     }
-    let command = queued.or_else(|| ledger::keyboard(&keys));
+    let direct_command = queued.or_else(|| ledger::keyboard(&keys));
     let shop = shop_encounter::in_shop(&expedition);
-    let toggle = command == Some(BagCommand::Toggle);
+    let toggle = direct_command == Some(BagCommand::Toggle);
     if shop && hud.is_some_and(|v| v.0 == Visibility::Hidden) && !(state.open && toggle) {
         return;
     }
@@ -724,21 +731,35 @@ fn controls(
     if keys.just_pressed(KeyCode::KeyE) {
         state.last_view = None;
     }
-    // The panel is invisible during the exchange. A stray C/R/G must not
-    // consume, return or transfer a second unit from that hidden selection.
-    if !state.open
-        || expedition.bread.beat.is_some()
-        || expedition
-            .shelf_reach
-            .as_ref()
-            .is_some_and(|r| r.pickup(&expedition.world).is_some())
-    {
+    if !state.open {
         return;
     }
+    // The panel is invisible during the exchange or shelf reach. Buffer brief Take/Store
+    // presses for 0.12 s so pressing right before a pickup finishes executes cleanly instead
+    // of dropping, while never firing a stray second unit during the hidden animation.
+    let transfer_locked =
+        !control_state.allows_inventory_transfer() || (shop && expedition.wall_transfer.is_some());
+    if transfer_locked {
+        if let Some(buf) = input_buffer.as_deref_mut() {
+            match direct_command {
+                Some(BagCommand::Take) => buf.push(crate::BufferedAction::BagTake, now_secs),
+                Some(BagCommand::Store) => buf.push(crate::BufferedAction::BagStore, now_secs),
+                _ => {}
+            }
+        }
+        return;
+    }
+    let command = direct_command.or_else(|| {
+        let buf = input_buffer.as_deref_mut()?;
+        if buf.consume(crate::BufferedAction::BagTake, now_secs) {
+            Some(BagCommand::Take)
+        } else if buf.consume(crate::BufferedAction::BagStore, now_secs) {
+            Some(BagCommand::Store)
+        } else {
+            None
+        }
+    });
     let Some(command) = command else { return };
-    if shop && expedition.wall_transfer.is_some() {
-        return;
-    }
     let shift = matches!(command, BagCommand::Person(_));
     state.last_view = None;
     let bins = expedition.world.stock_within_reach();
@@ -792,6 +813,7 @@ fn controls(
         }
     }
     if command == BagCommand::Take {
+        let mut succeeded = false;
         expedition.status = match shelf.zip(rows.get(state.shelf_row)) {
             Some((s, row))
                 if expedition.ordinary_play
@@ -799,9 +821,16 @@ fn controls(
                     && s.room == worldgen::RoomKind::Retail
                     && row.item == ItemKind::Bread =>
             {
-                buy_loaf(&mut expedition, Some(s.at), &shelves).unwrap_or_else(str::to_owned)
+                match buy_loaf(&mut expedition, Some(s.at), &shelves) {
+                    Ok(msg) => {
+                        succeeded = true;
+                        msg
+                    }
+                    Err(msg) => msg.to_owned(),
+                }
             }
             Some((s, row)) if StockTransfer::Take.apply(&mut expedition, s, row.item) => {
+                succeeded = true;
                 if s.wall_mounted {
                     format!("Reaching for {}.", row.item.label().to_lowercase())
                 } else {
@@ -809,13 +838,21 @@ fn controls(
                 }
             }
             _ => match expedition.world.harvest_nearby() {
-                Some(item) => format!("Collected one {}.", item.label().to_lowercase()),
+                Some(item) => {
+                    succeeded = true;
+                    format!("Collected one {}.", item.label().to_lowercase())
+                }
                 None => "Move beside a stocked fixture or harvest plot.".into(),
             },
         };
+        if succeeded && let Some(trauma) = camera_trauma.as_deref_mut() {
+            trauma.add_interaction_recoil(Vec3::new(0.0, -0.015, 0.0), 0.12);
+        }
     } else if command == BagCommand::Store {
+        let mut succeeded = false;
         expedition.status = match shelf.zip(selected) {
             Some((s, item)) if StockTransfer::Return.apply(&mut expedition, s, item) => {
+                succeeded = true;
                 if s.wall_mounted {
                     format!("Placing {} on the ledge.", item.label().to_lowercase())
                 } else {
@@ -824,6 +861,9 @@ fn controls(
             }
             _ => "Stand beside a fixture that carries the selected item.".into(),
         };
+        if succeeded && let Some(trauma) = camera_trauma.as_deref_mut() {
+            trauma.add_interaction_recoil(Vec3::new(0.0, 0.012, 0.0), 0.10);
+        }
     } else if command == BagCommand::Eat {
         expedition.status = match selected {
             Some(item) if expedition.world.eat_item(item) => {
@@ -1216,5 +1256,46 @@ mod tests {
             .press(KeyCode::F9);
         app.update();
         assert!(app.world().resource::<InventoryPanel>().last_view.is_none());
+    }
+
+    #[test]
+    fn controls_consumes_unexpired_buffered_bag_transfer_and_honors_fsm_modal_lock() {
+        let world = Sandbox::new(42);
+        let exp = Expedition::test_instance(world);
+        let mut buffer = crate::InputBuffer::default();
+        buffer.push(crate::BufferedAction::BagTake, 0.0);
+
+        // When RegionMap modal is open, controls must ignore both direct and buffered transfers.
+        let mut app = App::new();
+        let mut map = region_map_ui::RegionMapState::default();
+        map.open = true;
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .insert_resource(map)
+            .insert_resource(buffer)
+            .insert_resource(InventoryPanel {
+                open: true,
+                ..default()
+            })
+            .insert_resource(exp)
+            .add_systems(Update, controls);
+        app.update();
+        assert!(
+            app.world()
+                .resource::<crate::InputBuffer>()
+                .has_pending(crate::BufferedAction::BagTake, 0.0),
+            "buffered bag action must remain untouched while RegionMap modal owns focus"
+        );
+
+        // Once RegionMap closes, controls consumes the unexpired buffered BagTake action.
+        app.world_mut()
+            .resource_mut::<region_map_ui::RegionMapState>()
+            .open = false;
+        app.update();
+        assert!(
+            !app.world()
+                .resource::<crate::InputBuffer>()
+                .has_pending(crate::BufferedAction::BagTake, 0.0),
+            "unexpired buffered BagTake must be consumed when returning to FreeRoam"
+        );
     }
 }

@@ -384,7 +384,10 @@ pub(in crate::regional) fn truck_path(
 }
 
 pub(in crate::regional) fn append_line(path: &mut Vec<Point>, goal: Point) {
-    let mut at = *path.last().expect("start of signed route");
+    let Some(mut at) = path.last().copied() else {
+        path.push(goal);
+        return;
+    };
     let dy = (goal.y - at.y).signum();
     for _ in 0..at.y.abs_diff(goal.y) {
         at.y += dy;

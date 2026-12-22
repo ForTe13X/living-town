@@ -123,14 +123,13 @@ pub(super) fn fit(site: HotelSite, plan: &mut BuildingPlan) -> Option<HotelServi
     edges.sort_unstable_by_key(|edge| (edge.a, edge.b));
     let original_edges = std::mem::replace(&mut grade.edges, edges);
     if handoff(plan) != Some(original_handoff) {
-        let Some(grade) = plan
+        if let Some(grade) = plan
             .resolved_storeys
             .as_deref_mut()
-            .and_then(|storeys| storeys.floors.iter_mut().find(|floor| floor.level == 0))
-        else {
-            unreachable!("same fitted hotel floor")
-        };
-        grade.edges = original_edges;
+            .and_then(|storeys| storeys.floor_mut(0))
+        {
+            grade.edges = original_edges;
+        }
         return None;
     }
 

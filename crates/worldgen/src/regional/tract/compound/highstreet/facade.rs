@@ -447,12 +447,9 @@ fn public_reach(
 ) -> BTreeSet<Point> {
     let (min, max) = site.compound.bounds;
     let dy = site.compound.forward[1];
-    let last = parcels
-        .addresses
-        .iter()
-        .map(|a| a.outside.y * dy)
-        .max()
-        .unwrap();
+    let Some(last) = parcels.addresses.iter().map(|a| a.outside.y * dy).max() else {
+        return BTreeSet::new();
+    };
     let mut grade = BTreeMap::new();
     for x in min.x..max.x {
         for depth in sidewalk.y * dy..=last {

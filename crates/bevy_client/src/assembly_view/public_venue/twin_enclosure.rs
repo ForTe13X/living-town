@@ -253,10 +253,9 @@ pub(crate) fn update(
             .get_or_insert_with(|| {
                 materials.add(StandardMaterial {
                     unlit: true,
-                    base_color_texture: Some(server.load(weathering::prefer_ktx2(
-                        "kits/surfaces/idle-cinema-canvas-Diffuse.ktx2",
-                        "kits/surfaces/idle-cinema-canvas.png",
-                    ))),
+                    base_color_texture: Some(
+                        server.load("kits/surfaces/idle-cinema-canvas-Diffuse.ktx2"),
+                    ),
                     ..default()
                 })
             })

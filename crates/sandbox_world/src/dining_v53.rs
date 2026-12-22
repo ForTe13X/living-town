@@ -289,6 +289,19 @@ pub struct DiningServiceLedger {
 }
 
 impl DiningServiceLedger {
+    pub fn is_empty(&self) -> bool {
+        self.kitchen_bite_units_provisioned == 0
+            && self.kitchen_bite_units_remaining == 0
+            && self.table_bite_units == 0
+            && self.consumed_bite_units == 0
+            && self.portions_served == 0
+            && self.cents_seeded_total == 0
+            && self.diner_wallet_cents.is_empty()
+            && self.host_till_cents == 0
+            && self.diner_satiety.is_empty()
+            && self.diner_morale.is_empty()
+    }
+
     pub fn item_conservation_holds(&self) -> bool {
         self.kitchen_bite_units_remaining + self.table_bite_units + self.consumed_bite_units
             == self.kitchen_bite_units_provisioned
@@ -297,6 +310,35 @@ impl DiningServiceLedger {
     pub fn cent_conservation_holds(&self) -> bool {
         self.diner_wallet_cents.iter().sum::<i64>() + self.host_till_cents
             == self.cents_seeded_total
+    }
+
+    /// Merge a completed dinner's conserved ledger into this cumulative runtime ledger while
+    /// preserving exact item and integer-cent conservation invariants.
+    pub fn accumulate_service_report(&mut self, other: &Self) {
+        self.kitchen_bite_units_provisioned = self
+            .kitchen_bite_units_provisioned
+            .saturating_add(other.kitchen_bite_units_provisioned);
+        self.kitchen_bite_units_remaining = self
+            .kitchen_bite_units_remaining
+            .saturating_add(other.kitchen_bite_units_remaining);
+        self.table_bite_units = self.table_bite_units.saturating_add(other.table_bite_units);
+        self.consumed_bite_units = self
+            .consumed_bite_units
+            .saturating_add(other.consumed_bite_units);
+        self.portions_served = self.portions_served.saturating_add(other.portions_served);
+        self.cents_seeded_total = self
+            .cents_seeded_total
+            .saturating_add(other.cents_seeded_total);
+        self.host_till_cents = self.host_till_cents.saturating_add(other.host_till_cents);
+        for (i, &wallet) in other.diner_wallet_cents.iter().enumerate() {
+            if let Some(slot) = self.diner_wallet_cents.get_mut(i) {
+                *slot = slot.saturating_add(wallet);
+            } else {
+                self.diner_wallet_cents.push(wallet);
+            }
+        }
+        self.diner_satiety.clone_from(&other.diner_satiety);
+        self.diner_morale.clone_from(&other.diner_morale);
     }
 }
 
@@ -1006,6 +1048,16 @@ pub const fn course_kitchen_item(course: DiningCourseStage) -> crate::stock::Ite
 }
 
 impl crate::Sandbox {
+    /// Read-only access to the cumulative seated multi-course dining ledger for this sandbox.
+    pub fn dining_ledger(&self) -> &DiningServiceLedger {
+        &self.dining_ledger
+    }
+
+    /// Mutable access to the cumulative seated multi-course dining ledger for this sandbox.
+    pub fn dining_ledger_mut(&mut self) -> &mut DiningServiceLedger {
+        &mut self.dining_ledger
+    }
+
     /// Host a seated `4`-course dinner at `venue_site`: verifies kitchen stock for every course and
     /// the player's funds BEFORE any mutation, replays the full choreography, then consumes exactly
     /// `diners` portions per course from the venue pantry and settles the bill into the venue's
@@ -1074,6 +1126,7 @@ impl crate::Sandbox {
         self.agents.set_needs(crate::agents::AgentId(0), p);
         self.gameplay_loop.seated_dinners_hosted =
             self.gameplay_loop.seated_dinners_hosted.saturating_add(1);
+        self.dining_ledger.accumulate_service_report(&report.ledger);
         let day = self.gameplay_loop.days_elapsed;
         let tick = self.inhabitant_tick();
         let shock = self.gameplay_loop.supply_shock_active;

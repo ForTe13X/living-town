@@ -470,7 +470,13 @@ fn fit_displays(
     if version < crate::regional::HIGHSTREET_COMPOUND_REGION_GENERATOR_VERSION {
         return (Vec::new(), None);
     }
-    let grade = &mut plan.resolved_storeys.as_mut().expect("shop storey").floors[0];
+    let Some(grade) = plan
+        .resolved_storeys
+        .as_mut()
+        .and_then(|storeys| storeys.floor_mut(0))
+    else {
+        return (Vec::new(), None);
+    };
     let mut sites = displays::fit(grade, shop, kind, seed);
     let mut glazing = None;
     if version >= crate::regional::HIGHSTREET_WINDOW_REGION_GENERATOR_VERSION
@@ -625,17 +631,17 @@ pub(super) fn fit_sites(seed: u64, version: u32, tract: &mut SettlementTract) {
         let former = compound.id;
         let public_doors = [compound.produce.entrance, compound.stationery.entrance];
         let sibling_count = siblings.len();
-        let old = tract
-            .parcels
-            .splice(i..=i, siblings)
-            .next()
-            .expect("former service parcel");
+        let Some(old) = tract.parcels.splice(i..=i, siblings).next() else {
+            continue;
+        };
         tract.compounds.push(compound);
         if let Some(park) = &tract.park {
             if let Some(frontages) =
                 park.compound_frontages(former, public_doors, |p| tract.tile(p))
             {
-                tract.park.as_mut().unwrap().frontages = frontages;
+                if let Some(park_mut) = tract.park.as_mut() {
+                    park_mut.frontages = frontages;
+                }
             } else {
                 tract.compounds.pop();
                 tract.parcels.splice(i..i + sibling_count, [old]);

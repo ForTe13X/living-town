@@ -96,7 +96,9 @@ impl ThirdFlat {
         let doors = [
             gallery.first_door(layout),
             gallery.second_door(layout),
-            gallery.third_door(layout).unwrap(),
+            gallery
+                .third_door(layout)
+                .unwrap_or_else(|| gallery.second_door(layout)),
         ];
         let mut units = doors.map(|p| DwellingPlan {
             entrance: StoreyPosition {

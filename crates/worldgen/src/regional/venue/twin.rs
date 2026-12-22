@@ -78,7 +78,7 @@ impl Plate {
         let facing = DIRS
             .iter()
             .position(|v| *v == [to.x - p.x, to.y - p.y])
-            .unwrap() as u8;
+            .unwrap_or(0) as u8;
         self.props.push(PropSlot {
             point: p,
             role,

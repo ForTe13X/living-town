@@ -40,6 +40,9 @@ struct Row(usize);
 struct Tab(usize);
 
 #[derive(Component)]
+struct ShoulderKey;
+
+#[derive(Component)]
 struct Tip(Option<usize>);
 
 #[derive(Component)]
@@ -118,8 +121,8 @@ fn setup(mut commands: Commands, ink: Res<Print>) {
                 position_type: PositionType::Absolute,
                 top: percent(50.),
                 right: percent(3.05),
-                width: px(344),
-                max_width: percent(37.),
+                width: px(388),
+                max_width: percent(40.),
                 padding: UiRect::axes(px(17), px(18)),
                 border: UiRect::all(px(1)),
                 border_radius: BorderRadius::all(px(12)),
@@ -129,10 +132,11 @@ fn setup(mut commands: Commands, ink: Res<Print>) {
                 ..default()
             },
             UiTransform::from_translation(Val2::new(px(0), percent(-50.))),
+            crate::hud::PanelTransition::new(false),
             print::panel(),
             BorderColor::all(print::RULE),
             crate::hud::card_shadow(),
-            GlobalZIndex(26),
+            GlobalZIndex(crate::hud::layers::Z_SHOP_MENU),
         ))
         .with_children(|p| {
             p.spawn(Node {
@@ -179,31 +183,38 @@ fn setup(mut commands: Commands, ink: Res<Print>) {
             .with_children(|tabs| {
                 let key = |tabs: &mut ChildSpawnerCommands, left| {
                     tabs.spawn((
+                        ShoulderKey,
                         Node {
-                            min_width: px(25),
-                            height: px(19),
+                            min_width: px(crate::hud::MIN_TOUCH_TARGET_PX),
+                            min_height: px(crate::hud::MIN_TOUCH_TARGET_PX),
+                            height: px(crate::hud::MIN_TOUCH_TARGET_PX),
                             border: UiRect::all(px(1)),
-                            border_radius: BorderRadius::all(px(4)),
+                            border_radius: BorderRadius::all(px(6)),
                             justify_content: JustifyContent::Center,
                             align_items: AlignItems::Center,
                             ..default()
                         },
                         BorderColor::all(print::RULE),
+                        crate::hud::focus_ring(false),
                     ))
-                    .with_child((Label::Shoulder(left), ink.label("", 11., PAPER)));
+                    .with_child((Label::Shoulder(left), ink.label("", 12., PAPER)));
                 };
                 key(tabs, true);
                 for (i, tab) in ["Talk", "Friendship", "Romance"].into_iter().enumerate() {
                     tabs.spawn((
                         Tab(i),
                         Node {
+                            min_width: px(crate::hud::MIN_TOUCH_TARGET_PX),
+                            min_height: px(crate::hud::MIN_TOUCH_TARGET_PX),
                             flex_grow: 1.,
                             justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
                             border: UiRect::bottom(px(2)),
-                            padding: UiRect::vertical(px(6)),
+                            padding: UiRect::axes(px(6), px(10)),
                             ..default()
                         },
                         BorderColor::all(print::RULE),
+                        crate::hud::focus_ring(i == 0),
                     ))
                     .with_child((Label::Category(i), ink.label(tab, 13., MUTE)));
                 }
@@ -216,14 +227,16 @@ fn setup(mut commands: Commands, ink: Res<Print>) {
                 p.spawn((
                     Row(i),
                     Node {
-                        min_height: px(43),
+                        min_width: px(crate::hud::MIN_TOUCH_TARGET_PX),
+                        min_height: px(crate::hud::MIN_TOUCH_TARGET_PX),
                         align_items: AlignItems::Center,
                         column_gap: px(11),
-                        padding: UiRect::axes(px(11), px(6)),
+                        padding: UiRect::axes(px(11), px(8)),
                         border_radius: BorderRadius::all(px(6)),
                         ..default()
                     },
                     BackgroundColor(Color::NONE),
+                    crate::hud::focus_ring(i == 0),
                 ))
                 .with_children(|r| {
                     r.spawn((Glyph(i), ink.mark(mark, 21., AMBER)));
@@ -283,9 +296,10 @@ fn setup(mut commands: Commands, ink: Res<Print>) {
                 display: Display::None,
                 ..default()
             },
+            crate::hud::PanelTransition::new(false),
             print::panel(),
             BorderColor::all(print::RULE),
-            GlobalZIndex(26),
+            GlobalZIndex(crate::hud::layers::Z_SHOP_MENU),
         ))
         .with_children(|p| guide::legend(p, &ink, Legend::Card));
     commands
@@ -305,9 +319,10 @@ fn setup(mut commands: Commands, ink: Res<Print>) {
                 display: Display::None,
                 ..default()
             },
+            crate::hud::PanelTransition::new(false),
             print::panel(),
             BorderColor::all(print::RULE),
-            GlobalZIndex(24),
+            GlobalZIndex(crate::hud::layers::Z_SHOP_PROMPT),
         ))
         .with_children(|p| {
             p.spawn((
@@ -373,10 +388,11 @@ fn anchor(size: Vec2, eyes: Vec2, crown: Vec2, width: f32) -> Option<Anchor> {
     })
 }
 
-#[allow(clippy::type_complexity)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn pin_prompt(
     exp: Res<Expedition>,
     scale: Res<UiScale>,
+    hud_layout: Option<Res<crate::hud::HudLayout>>,
     cameras: Query<(&Camera, &Transform), (With<IsDefaultUiCamera>, With<Camera3d>)>,
     residents: Query<(
         &crate::character_cast::LivingResidentActorRoot,
@@ -429,10 +445,13 @@ fn pin_prompt(
         let left = bag_on_left(x, bag.left != Val::Auto)
             && !exp.visit.details
             && crate::shop_encounter::in_shop(&exp);
+        let edge = hud_layout
+            .as_deref()
+            .map_or(24.0, |l| l.safe_column_ui[0] + 24.0);
         let (l, r) = if left {
-            (px(24), Val::Auto)
+            (px(edge), Val::Auto)
         } else {
-            (Val::Auto, px(24))
+            (Val::Auto, px(edge))
         };
         if bag.left != l || bag.right != r {
             bag.left = l;
@@ -660,16 +679,33 @@ pub(super) fn note(c: &Card, pad: bool) -> (&'static str, bool) {
     )
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn sync(
     exp: Res<Expedition>,
+    time: Option<Res<Time>>,
+    accessibility: Option<Res<crate::hud::AccessibilitySettings>>,
     hud: Res<crate::HudVisibility>,
     bag: Option<Res<crate::gameplay::InventoryPanel>>,
     ink: Res<Print>,
     mut icons: Query<(&Glyph, &mut ImageNode)>,
     mut tips: Query<(&Tip, &mut ImageNode), Without<Glyph>>,
-    mut tabs: Query<(&Tab, &mut BorderColor, &mut Node), Without<Panel>>,
-    mut panels: Query<(&Panel, &mut Node)>,
-    mut rows: Query<(&Row, &mut BackgroundColor)>,
+    mut tabs: Query<
+        (&Tab, &mut BorderColor, &mut Node, &mut Outline),
+        (Without<Panel>, Without<Row>, Without<Milestone>),
+    >,
+    mut panels: Query<
+        (
+            &Panel,
+            &mut Node,
+            &mut crate::hud::PanelTransition,
+            &mut UiTransform,
+        ),
+        (Without<Tab>, Without<Row>, Without<Milestone>),
+    >,
+    mut rows: Query<
+        (&Row, &mut BackgroundColor, &mut Outline),
+        (Without<Panel>, Without<Tab>, Without<Milestone>),
+    >,
     mut history: Query<
         (
             &Milestone,
@@ -696,7 +732,9 @@ fn sync(
         && card.is_none()
         && (hud.0 != Visibility::Hidden || v.rebuffed())
         && (v.focus.is_some() || v.feedback.is_some());
-    for (p, mut node) in &mut panels {
+    let dt = time.as_deref().map_or(0.0, Time::delta_secs);
+    let reduce_motion = accessibility.as_deref().is_some_and(|a| a.reduce_motion);
+    for (p, mut node, mut transition, mut tf) in &mut panels {
         let on = match p {
             Panel::Actions => card.is_some() && (!exp.is_archviz() || v.hold().is_none()),
             Panel::Hands => card.is_some() && exp.is_archviz() && v.hold().is_some(),
@@ -705,6 +743,24 @@ fn sync(
         let display = if on { Display::Flex } else { Display::None };
         if node.display != display {
             node.display = display;
+        }
+        let eased = transition.advance(on, dt, reduce_motion);
+        let offset = if reduce_motion {
+            0.0
+        } else {
+            (1.0 - eased) * 8.0
+        };
+        match p {
+            Panel::Actions => {
+                tf.set_if_neq(UiTransform::from_translation(Val2::new(
+                    px(offset),
+                    percent(-50.),
+                )));
+            }
+            Panel::Hands => {
+                tf.set_if_neq(UiTransform::from_translation(Val2::new(px(0), px(offset))));
+            }
+            Panel::Prompt => {}
         }
     }
     let pad = v.controls.gamepad;
@@ -771,7 +827,7 @@ fn sync(
                 image.image = symbol.clone();
             }
         }
-        for (Tab(i), mut border, mut node) in &mut tabs {
+        for (Tab(i), mut border, mut node, mut outline) in &mut tabs {
             let value = if *i < c.page_count() {
                 Display::Flex
             } else {
@@ -780,11 +836,13 @@ fn sync(
             if node.display != value {
                 node.display = value;
             }
-            border.set_if_neq(BorderColor::all(if c.page == *i {
+            let active_tab = c.page == *i;
+            border.set_if_neq(BorderColor::all(if active_tab {
                 accent
             } else {
                 print::RULE
             }));
+            outline.set_if_neq(crate::hud::focus_ring(active_tab));
         }
         for (Glyph(i), mut image) in &mut icons {
             let choice = options.actions[*i];
@@ -807,7 +865,7 @@ fn sync(
                 image.color = color
             }
         }
-        for (Row(i), mut bg) in &mut rows {
+        for (Row(i), mut bg, mut outline) in &mut rows {
             let chosen = c.row == *i;
             bg.set_if_neq(BackgroundColor(if chosen {
                 if disabled(*i) {
@@ -822,6 +880,7 @@ fn sync(
                     Color::srgba(0.53, 0.65, 0.58, 0.14)
                 }
             }));
+            outline.set_if_neq(crate::hud::focus_ring(chosen));
         }
         for (label, mut text, mut color) in &mut labels {
             let value = match label {
@@ -917,5 +976,56 @@ fn sync(
                 text.0 = value.into();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod hit_target_tests {
+    use super::*;
+
+    #[test]
+    fn shop_menu_controls_meet_44px_hit_targets_and_have_focus_rings() {
+        let mut app = App::new();
+        app.init_resource::<Print>().add_systems(Startup, setup);
+        app.update();
+
+        let val_px = |v: Val| match v {
+            Val::Px(p) => p,
+            _ => 0.0,
+        };
+        let world = app.world_mut();
+        let mut shoulders = 0;
+        for (node, _outline) in world
+            .query_filtered::<(&Node, &Outline), With<ShoulderKey>>()
+            .iter(world)
+        {
+            assert!(val_px(node.min_width) >= crate::hud::MIN_TOUCH_TARGET_PX);
+            assert!(val_px(node.min_height) >= crate::hud::MIN_TOUCH_TARGET_PX);
+            assert!(val_px(node.height) >= crate::hud::MIN_TOUCH_TARGET_PX);
+            shoulders += 1;
+        }
+        assert_eq!(shoulders, 2);
+
+        let mut tabs = 0;
+        for (node, _outline) in world
+            .query_filtered::<(&Node, &Outline), With<Tab>>()
+            .iter(world)
+        {
+            assert!(val_px(node.min_width) >= crate::hud::MIN_TOUCH_TARGET_PX);
+            assert!(val_px(node.min_height) >= crate::hud::MIN_TOUCH_TARGET_PX);
+            tabs += 1;
+        }
+        assert_eq!(tabs, 3);
+
+        let mut rows = 0;
+        for (node, _outline) in world
+            .query_filtered::<(&Node, &Outline), With<Row>>()
+            .iter(world)
+        {
+            assert!(val_px(node.min_width) >= crate::hud::MIN_TOUCH_TARGET_PX);
+            assert!(val_px(node.min_height) >= crate::hud::MIN_TOUCH_TARGET_PX);
+            rows += 1;
+        }
+        assert_eq!(rows, 4);
     }
 }

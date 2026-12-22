@@ -16,6 +16,32 @@ pub const CARDINAL_POINTS: [Point; 4] = [
     Point::new(-1, 0),
 ];
 
+/// Advance `point` by one cardinal tile in clockwise quarter-turn `facing` (`0=N, 1=E, 2=S, 3=W`).
+/// Wraps `facing` modulo 4 so malformed facing indices never panic.
+#[inline]
+pub const fn cardinal_step(point: Point, facing: u8) -> Point {
+    let [dx, dy] = CARDINAL[(facing as usize) & 3];
+    Point::new(point.x + dx, point.y + dy)
+}
+
+/// Map a unit cardinal offset `(dx, dy)` to its clockwise facing index (`0=N, 1=E, 2=S, 3=W`).
+#[inline]
+pub const fn facing_from_delta(dx: i32, dy: i32) -> Option<u8> {
+    match (dx, dy) {
+        (0, -1) => Some(0),
+        (1, 0) => Some(1),
+        (0, 1) => Some(2),
+        (-1, 0) => Some(3),
+        _ => None,
+    }
+}
+
+/// Map two cardinally adjacent points (`from -> to`) to the clockwise facing index (`0..=3`).
+#[inline]
+pub const fn facing_between(from: Point, to: Point) -> Option<u8> {
+    facing_from_delta(to.x.saturating_sub(from.x), to.y.saturating_sub(from.y))
+}
+
 /// Orthogonal local coordinate frame anchored at `origin` with unit cardinal `forward`.
 ///
 /// `right` is 90 degrees clockwise from `forward` in screen/world-XY coordinates (`y` south):
@@ -168,5 +194,19 @@ mod tests {
             Point::new(10, 0),
             2
         ));
+    }
+
+    #[test]
+    fn cardinal_facing_helpers_handle_valid_and_out_of_range_inputs() {
+        let origin = Point::new(10, -20);
+        for facing in 0..4u8 {
+            let next = cardinal_step(origin, facing);
+            assert_eq!(facing_between(origin, next), Some(facing));
+            assert_eq!(cardinal_step(origin, facing + 4), next);
+        }
+        assert_eq!(facing_from_delta(0, 0), None);
+        assert_eq!(facing_from_delta(1, 1), None);
+        assert_eq!(facing_between(origin, origin), None);
+        assert_eq!(facing_between(origin, Point::new(12, -20)), None);
     }
 }

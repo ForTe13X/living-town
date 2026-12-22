@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 OUT_DIR = Path(r"E:\Dev\Bevy\survival-lab-audit\captures\v31-master-reel")
 SLIDE_OUT = Path(
-    r"%USERPROFILE%\.gemini\antigravity\brain\d0dbfbff-09d8-439f-b52b-61566df55eb8\v6b_v7_slides"
+    r"C:\Users\yp\.gemini\antigravity\brain\d0dbfbff-09d8-439f-b52b-61566df55eb8\v6b_v7_slides"
     r"\127_v31_dual_critic_five_axis_balance_and_alpine_physiology.jpg"
 )
 

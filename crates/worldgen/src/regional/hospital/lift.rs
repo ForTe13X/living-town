@@ -72,10 +72,9 @@ impl RegionalWorld {
                 continue;
             };
             let plan = campus.building_mut();
-            let floor_stack = plan
-                .resolved_storeys
-                .as_deref_mut()
-                .expect("fitted lift floor stack");
+            let Some(floor_stack) = plan.resolved_storeys.as_deref_mut() else {
+                continue;
+            };
             for floor in &mut floor_stack.floors {
                 for slot in &mut floor.cells {
                     if lift.contains(slot.point) {

@@ -639,7 +639,7 @@ impl AcousticObvh {
             t_max,
         )?;
 
-        let mut stack = [(0u32, 0.0f32); 32];
+        let mut stack = [(0u32, 0.0f32); 64];
         let mut sp = 1usize;
         stack[0] = (0, 0.0);
 
@@ -691,7 +691,7 @@ impl AcousticObvh {
                     best_t,
                 );
                 match (dl, dr) {
-                    (Some(tl), Some(tr)) => {
+                    (Some(tl), Some(tr)) if sp + 2 <= stack.len() => {
                         if tl < tr {
                             stack[sp] = (right, tr);
                             stack[sp + 1] = (left, tl);
@@ -701,15 +701,19 @@ impl AcousticObvh {
                         }
                         sp += 2;
                     }
-                    (Some(tl), None) => {
+                    (Some(tl), Some(tr)) if sp < stack.len() => {
+                        stack[sp] = if tl < tr { (left, tl) } else { (right, tr) };
+                        sp += 1;
+                    }
+                    (Some(tl), None) if sp < stack.len() => {
                         stack[sp] = (left, tl);
                         sp += 1;
                     }
-                    (None, Some(tr)) => {
+                    (None, Some(tr)) if sp < stack.len() => {
                         stack[sp] = (right, tr);
                         sp += 1;
                     }
-                    (None, None) => {}
+                    _ => {}
                 }
             }
         }
@@ -733,7 +737,7 @@ impl AcousticObvh {
         let dir = delta.scale(1.0 / dist);
         let inv_dir = safe_inv_dir(dir);
 
-        let mut stack = [0u32; 32];
+        let mut stack = [0u32; 64];
         let mut sp = 0usize;
         stack[sp] = 0;
         sp += 1;
@@ -765,7 +769,7 @@ impl AcousticObvh {
                         min_lpf_hz = min_lpf_hz.min(cascaded).max(340.0);
                     }
                 }
-            } else {
+            } else if sp + 2 <= stack.len() {
                 stack[sp] = node.left_or_start;
                 stack[sp + 1] = node.left_or_start + 1;
                 sp += 2;
@@ -1645,6 +1649,12 @@ impl DelayLine {
     }
 
     #[inline]
+    fn clear(&mut self) {
+        self.buf.fill(0.0);
+        self.write_idx = 0;
+    }
+
+    #[inline]
     fn push(&mut self, sample: f32) {
         self.buf[self.write_idx] = sample;
         self.write_idx += 1;
@@ -1680,6 +1690,12 @@ impl AllPassDiffuser {
             idx: 0,
             feedback,
         }
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.buf.fill(0.0);
+        self.idx = 0;
     }
 
     #[inline]
@@ -1727,6 +1743,18 @@ impl StereoFdnReverb {
             ],
             line_delays,
             damp: [OnePoleLpf::default(); 4],
+        }
+    }
+
+    /// Zero delay lines, diffusers, and damping filters in-place (zero allocations).
+    pub fn clear(&mut self) {
+        self.diffuser_l.clear();
+        self.diffuser_r.clear();
+        for line in &mut self.lines {
+            line.clear();
+        }
+        for d in &mut self.damp {
+            d.z1 = 0.0;
         }
     }
 
@@ -4018,6 +4046,15 @@ impl Biquad48k {
         self.a2 = other.a2;
     }
 
+    /// Zero filter delay memory while keeping current biquad coefficients intact.
+    #[inline]
+    pub fn clear_state(&mut self) {
+        self.x1 = 0.0;
+        self.x2 = 0.0;
+        self.y1 = 0.0;
+        self.y2 = 0.0;
+    }
+
     #[inline]
     pub fn process(&mut self, x: f32) -> f32 {
         let x = finite_or(x, 0.0);
@@ -4097,6 +4134,15 @@ impl HrtfPinnaElevationFilter {
             .retune_from(Biquad48k::high_shelf(4_000.0, self.shelf_gain_db_left));
         self.shelf_r
             .retune_from(Biquad48k::high_shelf(4_000.0, self.shelf_gain_db_right));
+    }
+
+    /// Clear internal biquad delay state in-place while retaining current elevation/azimuth tuning.
+    #[inline]
+    pub fn clear_state(&mut self) {
+        self.notch_l.clear_state();
+        self.notch_r.clear_state();
+        self.shelf_l.clear_state();
+        self.shelf_r.clear_state();
     }
 
     #[inline]
@@ -4321,30 +4367,50 @@ impl CoupledApertureReverbBus {
             (SPEED_OF_SOUND_MPS / (PI * a_eq) * 6.0).clamp(900.0, 8_000.0);
     }
 
+    /// Zero internal FDN delay lines and diffraction LPFs in-place (zero allocations) and snap
+    /// smoothed coupling controls to their current targets so discrete one-shot renders start cleanly.
+    pub fn clear_tails(&mut self) {
+        self.fdn_b.clear();
+        self.fdn_a.clear();
+        self.lpf_l.z1 = 0.0;
+        self.lpf_r.z1 = 0.0;
+        self.coupled_gain = self.coupled_gain_target;
+        self.diffraction_lpf_hz = self.diffraction_lpf_hz_target;
+    }
+
     #[inline]
     pub fn process_stereo(&mut self, in_l: f32, in_r: f32) -> (f32, f32) {
         const GLIDE: f32 = 0.0008;
         self.coupled_gain += GLIDE * (self.coupled_gain_target - self.coupled_gain);
         self.diffraction_lpf_hz +=
             GLIDE * (self.diffraction_lpf_hz_target - self.diffraction_lpf_hz);
-        let in_l = finite_or(in_l, 0.0);
-        let in_r = finite_or(in_r, 0.0);
+        let in_l = flush_denormal_f32(finite_or(in_l, 0.0));
+        let in_r = flush_denormal_f32(finite_or(in_r, 0.0));
         let (bl, br) = self
             .fdn_b
             .process_stereo(in_l, in_r, self.rt60_early_s, 4_800.0);
+        for d in &mut self.fdn_b.damp {
+            d.z1 = flush_denormal_f32(d.z1);
+        }
         let (al, ar) = self.fdn_a.process_stereo(
             in_l,
             in_r,
             self.rt60_coupled_late_s,
             self.diffraction_lpf_hz.max(2_200.0),
         );
-        let dl = self.lpf_l.process(al, self.diffraction_lpf_hz);
-        let dr = self.lpf_r.process(ar, self.diffraction_lpf_hz);
+        for d in &mut self.fdn_a.damp {
+            d.z1 = flush_denormal_f32(d.z1);
+        }
+        let dl = flush_denormal_f32(self.lpf_l.process(al, self.diffraction_lpf_hz));
+        let dr = flush_denormal_f32(self.lpf_r.process(ar, self.diffraction_lpf_hz));
+        self.lpf_l.z1 = flush_denormal_f32(self.lpf_l.z1);
+        self.lpf_r.z1 = flush_denormal_f32(self.lpf_r.z1);
         let w_b = 1.0 - 0.5 * self.coupled_gain;
-        soft_limit_stereo(
+        let (sl, sr) = soft_limit_stereo(
             w_b * bl + self.coupled_gain * dl,
             w_b * br + self.coupled_gain * dr,
-        )
+        );
+        (flush_denormal_f32(sl), flush_denormal_f32(sr))
     }
 
     /// Render a `48 kHz` impulse response (with an optional mid-render aperture swing) and
@@ -4420,6 +4486,281 @@ impl CoupledApertureReverbBus {
             max_sample_step: max_step,
         }
     }
+}
+
+// =============================================================================
+// UNIFIED FLOOR-GRID ENCLOSURE, APERTURE, TRANSMISSION & VENUE ACOUSTIC QUERIES
+// =============================================================================
+
+/// Unified acoustic query combining floor-plan enclosure/aperture geometry with `acoustics_3d`
+/// material absorption, boundary transmission loss, and Eyring reverberation scaling.
+/// Shared single source of truth for per-venue sound modules (`clinical_sound`, `hotel_sound`,
+/// `mill_sound`, `shop_sound`, `works_sound`) and live 3D Bevy playback.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FloorAcousticQuery {
+    /// Flood-filled indoor enclosure fraction (`0.0` = outdoor/terrace, `1.0` = sealed room).
+    pub enclosure_01: f32,
+    /// Open-perimeter leakage ratio (`0.0` = sealed room, `1.0` = open air).
+    pub aperture_leak_fraction: f32,
+    /// Effective open doorway/hatch coupling area (`m^2`) feeding [`CoupledApertureReverbBus`].
+    pub effective_aperture_area_m2: f32,
+    /// Representative architectural venue class for mixer & OBVH coupling.
+    pub venue: VenueAcousticClass,
+    /// Dominant architectural surface acoustic material at the sampled tile.
+    pub surface_material: AcousticMaterial,
+    /// Enclosure- and material-calibrated Eyring reverberation time (`s`).
+    pub estimated_rt60_s: f32,
+    /// Calibrated wet reverb send gain (`0.05..=0.85`).
+    pub reverb_wet_gain: f32,
+    /// Effective boundary transmission loss (`dB`) for closed walls of this material.
+    pub boundary_transmission_loss_db: f32,
+    /// Direct-path low-pass warmth cutoff (`Hz`) matching enclosure and surface damping.
+    pub direct_lpf_hz: f32,
+}
+
+/// Cardinal wall-gap & facade-clearance probe shared between shop/venue sound queries and 3D room
+/// acoustics (`compat_math::wall_distance` semantics preserved identically).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FloorWallClearance {
+    pub all_wall_gaps: [Option<u8>; 4],
+    pub exterior_facade_gaps: [Option<u8>; 4],
+    pub wall_span: u16,
+    pub exterior_wall_clearance: u16,
+}
+
+/// Map a fitted step-surface label (`"Carpet"`, `"Wood"`, `"Ceramic"`, `"Concrete"`, `"Metal"`,
+/// `"Gravel"`) onto its physical [`AcousticMaterial`].
+#[inline]
+pub fn material_from_step_surface(
+    surface: Option<&str>,
+    fallback: AcousticMaterial,
+) -> AcousticMaterial {
+    match surface {
+        Some("Carpet") => AcousticMaterial::Velvet,
+        Some("Wood") => AcousticMaterial::Wood,
+        Some("Ceramic" | "Concrete" | "Metal" | "Gravel") => AcousticMaterial::Stone,
+        _ => fallback,
+    }
+}
+
+/// Sample local acoustic enclosure (`0.0..=1.0`) on an 18x18 horizontal neighborhood using the
+/// canonical flood-fill perimeter-leakage kernel shared across all venue sound modules.
+pub fn sample_grid_enclosure(
+    center: worldgen::Point,
+    interior: impl Fn(worldgen::Point) -> bool,
+    passes: impl Fn(worldgen::Point, worldgen::Point) -> bool,
+) -> f32 {
+    if !interior(center) {
+        return 0.0;
+    }
+    let mut grid = [0u8; crate::compat_math::CELLS];
+    for (i, value) in grid.iter_mut().enumerate() {
+        let x = center.x + (i % crate::compat_math::SIDE) as i32 - 9;
+        let y = center.y + (i / crate::compat_math::SIDE) as i32 - 9;
+        let point = worldgen::Point::new(x, y);
+        let membership = if interior(point) { 1 } else { 2 };
+        *value = membership
+            | (u8::from(passes(point, worldgen::Point::new(x, y - 1))) << 2)
+            | (u8::from(passes(point, worldgen::Point::new(x - 1, y))) << 3);
+    }
+    crate::compat_math::inside_fraction(&grid)
+}
+
+/// Sample acoustic enclosure on a [`worldgen::storeys::FloorPlan`] that combines full-cell walls
+/// and doors with edge-mounted walls, windows, doors, and optional overhead-open screens.
+pub fn sample_floor_plan_enclosure(
+    center: worldgen::Point,
+    floor: &worldgen::storeys::FloorPlan,
+    door_open: impl Fn(worldgen::storeys::StoreyPosition) -> bool,
+    indoors: impl Fn(worldgen::Point) -> bool,
+    open_above: impl Fn(worldgen::Point, worldgen::Point) -> bool,
+) -> f32 {
+    use worldgen::storeys::{FloorCellKind, FloorEdgeKind, StoreyPosition};
+    let level = floor.level;
+    let open_cell = |at| match floor.cell(at) {
+        Some(FloorCellKind::Wall) => false,
+        Some(FloorCellKind::Door) => door_open(StoreyPosition { point: at, level }),
+        _ => true,
+    };
+    let passes = |a, b| {
+        open_cell(a)
+            && open_cell(b)
+            && match floor.edge_between(a, b).map(|e| e.kind) {
+                None => true,
+                Some(FloorEdgeKind::Door { anchor }) => door_open(StoreyPosition {
+                    point: anchor,
+                    level,
+                }),
+                Some(FloorEdgeKind::Wall) => open_above(a, b),
+                Some(FloorEdgeKind::Window) => false,
+            }
+    };
+    sample_grid_enclosure(center, indoors, passes)
+}
+
+/// Sample acoustic enclosure on a thin-edge [`worldgen::storeys::FloorPlan`] (hotel/hall-hotel
+/// layouts where partitions live strictly on cell edges).
+pub fn sample_edge_floor_enclosure(
+    center: worldgen::Point,
+    floor: &worldgen::storeys::FloorPlan,
+    door_open: impl Fn(worldgen::storeys::StoreyPosition) -> bool,
+    indoors: impl Fn(worldgen::Point) -> bool,
+) -> f32 {
+    use worldgen::storeys::{FloorEdgeKind, StoreyPosition};
+    let level = floor.level;
+    let passes = |a, b| match floor.edge_between(a, b).map(|e| e.kind) {
+        None => true,
+        Some(FloorEdgeKind::Wall | FloorEdgeKind::Window) => false,
+        Some(FloorEdgeKind::Door { anchor }) => door_open(StoreyPosition {
+            point: anchor,
+            level,
+        }),
+    };
+    sample_grid_enclosure(center, indoors, passes)
+}
+
+/// March west, east, north, and south on `floor` up to 32 cells (bounded to +/-3 8-cell sectors)
+/// to measure distances to the nearest interior/exterior wall and exterior facade.
+pub fn sample_floor_wall_gaps(
+    floor: &worldgen::storeys::FloorPlan,
+    center: worldgen::Point,
+    indoors: impl Fn(worldgen::Point) -> bool,
+) -> ([Option<u8>; 4], [Option<u8>; 4]) {
+    use worldgen::storeys::FloorCellKind;
+    let mut all = [None; 4];
+    let mut facades = [None; 4];
+    for (i, (dx, dy)) in [(-1, 0), (1, 0), (0, -1), (0, 1)].into_iter().enumerate() {
+        let advance = |p: worldgen::Point| worldgen::Point::new(p.x + dx, p.y + dy);
+        let mut here = center;
+        for gap in 0..32u8 {
+            let next = advance(here);
+            if next.x.div_euclid(8).abs_diff(center.x.div_euclid(8)) > 3
+                || next.y.div_euclid(8).abs_diff(center.y.div_euclid(8)) > 3
+            {
+                break;
+            }
+            // Legacy partitions can occupy a whole cell; measure to the near face and inspect
+            // the far side to distinguish an exterior facade from an internal room divider.
+            let facing = if floor.edge_between(here, next).is_some() {
+                Some(indoors(here) != indoors(next))
+            } else if matches!(
+                floor.cell(next),
+                Some(FloorCellKind::Wall | FloorCellKind::Door)
+            ) {
+                Some(indoors(here) != indoors(advance(next)))
+            } else {
+                None
+            };
+            if let Some(facade) = facing {
+                all[i].get_or_insert(gap);
+                if facade {
+                    facades[i] = Some(gap);
+                    break;
+                }
+            }
+            here = next;
+        }
+    }
+    (all, facades)
+}
+
+/// Compute unified cardinal wall gaps, interior `wall_span`, and `exterior_wall_clearance`.
+pub fn sample_floor_wall_clearance(
+    floor: &worldgen::storeys::FloorPlan,
+    center: worldgen::Point,
+    indoors: impl Fn(worldgen::Point) -> bool,
+) -> FloorWallClearance {
+    let outside = !indoors(center);
+    let (all_wall_gaps, exterior_facade_gaps) = sample_floor_wall_gaps(floor, center, indoors);
+    FloorWallClearance {
+        all_wall_gaps,
+        exterior_facade_gaps,
+        wall_span: crate::compat_math::wall_distance(all_wall_gaps, outside, false),
+        exterior_wall_clearance: crate::compat_math::wall_distance(
+            exterior_facade_gaps,
+            outside,
+            true,
+        ),
+    }
+}
+
+/// Derive a complete [`FloorAcousticQuery`] from a sampled floor enclosure (`0.0..=1.0`),
+/// [`VenueAcousticClass`], and dominant [`AcousticMaterial`].
+pub fn evaluate_floor_acoustics(
+    enclosure_01: f32,
+    venue: VenueAcousticClass,
+    surface_material: AcousticMaterial,
+) -> FloorAcousticQuery {
+    let enc = finite_or(enclosure_01, 0.0).clamp(0.0, 1.0);
+    let aperture_leak_fraction = if enc > 0.0 {
+        (1.0 - enc).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let effective_aperture_area_m2 = if enc <= 0.0 {
+        0.0
+    } else if enc >= 0.999 {
+        0.08
+    } else {
+        (0.08 + 2.80 * aperture_leak_fraction).clamp(0.08, 3.20)
+    };
+    let preset = venue.preset();
+    let props = surface_material.props();
+    let mat_rt60_scale = (0.14 / props.absorption_mid.clamp(0.03, 0.80))
+        .powf(0.32)
+        .clamp(0.55, 1.55);
+    let target_rt60 = (preset.rt60_s * mat_rt60_scale).clamp(0.18, 2.80);
+    let estimated_rt60_s = (0.18 + (target_rt60 - 0.18) * enc).clamp(0.14, 2.80);
+    let reverb_wet_gain = (0.06
+        + preset.reverb_wet_gain * enc * (0.65 + 0.35 * (1.0 - props.absorption_mid)))
+        .clamp(0.05, 0.85);
+    let boundary_transmission_loss_db = props.transmission_loss_db * (0.25 + 0.75 * enc);
+    let indoor_lpf = preset
+        .direct_lpf_hz
+        .min(props.reflection_lpf_hz.max(4_500.0));
+    let direct_lpf_hz = (18_200.0 * (1.0 - enc) + indoor_lpf * enc).clamp(1_200.0, 20_000.0);
+
+    FloorAcousticQuery {
+        enclosure_01: enc,
+        aperture_leak_fraction,
+        effective_aperture_area_m2,
+        venue,
+        surface_material,
+        estimated_rt60_s,
+        reverb_wet_gain,
+        boundary_transmission_loss_db,
+        direct_lpf_hz,
+    }
+}
+
+/// Shared acoustic transmission/attenuation loss (`dB`, non-negative) across distance, storeys,
+/// walls, closed doors, and listener room enclosure.
+pub fn evaluate_barrier_attenuation_db(
+    distance_m: f32,
+    level_diff: f32,
+    wall_hits: u32,
+    closed_doors: u32,
+    wall_material: AcousticMaterial,
+    listener_enclosure_01: f32,
+) -> f32 {
+    let dist = finite_or(distance_m, 0.0).max(0.0);
+    let levels = finite_or(level_diff, 0.0).abs();
+    let enc = finite_or(listener_enclosure_01, 0.0).clamp(0.0, 1.0);
+    let dist_loss = if dist <= 1.0 {
+        0.0
+    } else {
+        16.0 * dist.log10() + 0.65 * dist
+    };
+    let props = wall_material.props();
+    let barrier_loss = levels * 18.0
+        + (wall_hits as f32) * props.transmission_loss_db
+        + (closed_doors as f32) * (props.transmission_loss_db * 0.65);
+    let room_gain = if barrier_loss <= 1.0e-4 {
+        enc * 3.0
+    } else {
+        -enc * 2.0
+    };
+    (dist_loss + barrier_loss - room_gain).max(0.0)
 }
 
 #[cfg(test)]
@@ -5155,5 +5496,148 @@ mod tests {
             clip.early_lr_balance_db,
             clip.late_lr_balance_db
         );
+    }
+
+    #[test]
+    fn unified_floor_enclosure_aperture_and_material_rt60_follow_acoustics_3d_physics() {
+        use worldgen::{
+            Point, RoomKind,
+            storeys::{
+                FloorCell, FloorCellKind, FloorEdge, FloorEdgeKind, FloorPlan, StoreyPosition,
+            },
+        };
+
+        let mut floor = FloorPlan {
+            level: 0,
+            cells: Vec::new(),
+            edges: Vec::new(),
+            props: Vec::new(),
+        };
+        let door_anchor = Point::new(0, -2);
+        for x in -2..=2 {
+            for y in -2..=2 {
+                let point = Point::new(x, y);
+                floor.cells.push(FloorCell {
+                    point,
+                    kind: FloorCellKind::Room(RoomKind::Ward),
+                });
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let next = Point::new(x + dx, y + dy);
+                    if next.x.abs() > 2 || next.y.abs() > 2 {
+                        let kind = if point == door_anchor && next == Point::new(0, -3) {
+                            FloorEdgeKind::Door {
+                                anchor: door_anchor,
+                            }
+                        } else {
+                            FloorEdgeKind::Wall
+                        };
+                        floor.edges.push(FloorEdge {
+                            a: point.min(next),
+                            b: point.max(next),
+                            kind,
+                        });
+                    }
+                }
+            }
+        }
+        floor.cells.sort_by_key(|c| c.point);
+        floor.edges.sort_by_key(|e| (e.a, e.b));
+        let center = Point::new(0, 0);
+        let indoors = |p: Point| floor.cell(p).is_some();
+
+        let enc_sealed =
+            sample_floor_plan_enclosure(center, &floor, |_| false, indoors, |_, _| false);
+        let enc_edge_sealed = sample_edge_floor_enclosure(center, &floor, |_| false, indoors);
+        let enc_vented = sample_floor_plan_enclosure(
+            center,
+            &floor,
+            |pos: StoreyPosition| pos.point == door_anchor && pos.level == 0,
+            indoors,
+            |_, _| false,
+        );
+        let enc_edge_vented = sample_edge_floor_enclosure(
+            center,
+            &floor,
+            |pos: StoreyPosition| pos.point == door_anchor && pos.level == 0,
+            indoors,
+        );
+        let enc_outside = sample_floor_plan_enclosure(
+            Point::new(0, -5),
+            &floor,
+            |_| false,
+            indoors,
+            |_, _| false,
+        );
+        assert!((enc_sealed - 1.0).abs() < 1e-5);
+        assert_eq!(enc_sealed, enc_edge_sealed);
+        assert!(enc_vented < enc_sealed && enc_vented > 0.8);
+        assert_eq!(enc_vented, enc_edge_vented);
+        assert_eq!(enc_outside, 0.0);
+
+        let q_stone_sealed = evaluate_floor_acoustics(
+            enc_sealed,
+            VenueAcousticClass::MarketHall,
+            material_from_step_surface(Some("Ceramic"), AcousticMaterial::Wood),
+        );
+        let q_stone_vented = evaluate_floor_acoustics(
+            enc_vented,
+            VenueAcousticClass::MarketHall,
+            material_from_step_surface(Some("Ceramic"), AcousticMaterial::Wood),
+        );
+        let q_carpet_sealed = evaluate_floor_acoustics(
+            enc_sealed,
+            VenueAcousticClass::MarketHall,
+            material_from_step_surface(Some("Carpet"), AcousticMaterial::Wood),
+        );
+        let q_outside = evaluate_floor_acoustics(
+            enc_outside,
+            VenueAcousticClass::MarketHall,
+            AcousticMaterial::Stone,
+        );
+
+        assert!(
+            q_stone_vented.effective_aperture_area_m2 > q_stone_sealed.effective_aperture_area_m2
+        );
+        assert!(q_stone_sealed.estimated_rt60_s > q_stone_vented.estimated_rt60_s);
+        assert!(q_stone_sealed.estimated_rt60_s > q_carpet_sealed.estimated_rt60_s);
+        assert!(
+            q_stone_sealed.boundary_transmission_loss_db
+                > q_carpet_sealed.boundary_transmission_loss_db
+        );
+        assert_eq!(q_outside.effective_aperture_area_m2, 0.0);
+
+        let clear = sample_floor_wall_clearance(&floor, center, indoors);
+        assert_eq!(clear.wall_span, 5);
+        assert_eq!(clear.exterior_wall_clearance, 2);
+
+        let loss_open =
+            evaluate_barrier_attenuation_db(4.0, 0.0, 0, 0, AcousticMaterial::Stone, enc_sealed);
+        let loss_wall =
+            evaluate_barrier_attenuation_db(4.0, 0.0, 1, 0, AcousticMaterial::Stone, enc_sealed);
+        assert!(loss_wall > loss_open + 20.0);
+    }
+
+    #[test]
+    fn coupled_aperture_reverb_clear_tails_and_long_silence_have_zero_denormals() {
+        let mut bus = CoupledApertureReverbBus::new(
+            CoupledRoomSpec::STONE_ROOT_CELLAR,
+            CoupledRoomSpec::DAMPED_HOMESTEAD_ROOM,
+            1.1,
+        );
+        let _ = bus.process_stereo(0.85, -0.72);
+        for _ in 0..12_000 {
+            let (l, r) = bus.process_stereo(0.0, 0.0);
+            assert!(l.is_finite() && r.is_finite());
+            assert!(l == 0.0 || !l.is_subnormal());
+            assert!(r == 0.0 || !r.is_subnormal());
+            assert!(l.abs() < 1.0 && r.abs() < 1.0);
+        }
+        let prev_kappa = bus.kappa;
+        let prev_late = bus.rt60_coupled_late_s;
+        bus.clear_tails();
+        assert_eq!(bus.kappa, prev_kappa);
+        assert_eq!(bus.rt60_coupled_late_s, prev_late);
+        let (zl, zr) = bus.process_stereo(0.0, 0.0);
+        assert_eq!((zl, zr), (0.0, 0.0));
     }
 }

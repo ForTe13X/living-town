@@ -619,16 +619,28 @@ impl HydrologyModel {
             Ok(head)
         }
         let read_u32 = |cur: &mut &[u8]| -> Result<u32, String> {
-            Ok(u32::from_le_bytes(read_bytes(cur, 4)?.try_into().unwrap()))
+            Ok(u32::from_le_bytes(super::read_array::<4>(
+                cur,
+                "hydrology payload",
+            )?))
         };
         let read_i32 = |cur: &mut &[u8]| -> Result<i32, String> {
-            Ok(i32::from_le_bytes(read_bytes(cur, 4)?.try_into().unwrap()))
+            Ok(i32::from_le_bytes(super::read_array::<4>(
+                cur,
+                "hydrology payload",
+            )?))
         };
         let read_f32 = |cur: &mut &[u8]| -> Result<f32, String> {
-            Ok(f32::from_le_bytes(read_bytes(cur, 4)?.try_into().unwrap()))
+            Ok(f32::from_le_bytes(super::read_array::<4>(
+                cur,
+                "hydrology payload",
+            )?))
         };
         let read_f64 = |cur: &mut &[u8]| -> Result<f64, String> {
-            Ok(f64::from_le_bytes(read_bytes(cur, 8)?.try_into().unwrap()))
+            Ok(f64::from_le_bytes(super::read_array::<8>(
+                cur,
+                "hydrology payload",
+            )?))
         };
 
         let total_runoff_input = read_f64(cur)?;
@@ -881,7 +893,7 @@ fn outlet(seed: u64, column: i32, row: i32) -> i32 {
             let local_relief = noise(seed, VALLEY, node(seed, *candidate, row + 1), 16_000);
             ((*candidate - axis).abs() * 38 + local_relief, *candidate)
         })
-        .expect("every drainage cell has a downstream candidate")
+        .unwrap_or(low)
 }
 
 fn meander(seed: u64, from: Point, to: Point, width_m: u16, rivers: &mut Vec<RiverSegment>) {

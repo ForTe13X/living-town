@@ -188,7 +188,7 @@ impl Frame {
         let facing = CARDINAL
             .iter()
             .position(|&side| side == [face.x - point.x, face.y - point.y])
-            .expect("a hall fixture has a cardinal facing") as u8;
+            .unwrap_or(0) as u8;
         PropSlot {
             point,
             role,

@@ -186,7 +186,7 @@ fn setup(mut cmd: Commands) {
             row_gap: px(10),
             ..default()
         },
-        GlobalZIndex(8),
+        GlobalZIndex(crate::hud::layers::Z_HOUSEHOLD_DESK),
         Visibility::Hidden,
         BackgroundColor(Color::srgb(0.055, 0.10, 0.095)),
     ))
@@ -206,23 +206,46 @@ fn setup(mut cmd: Commands) {
 }
 
 fn display(
-    exp: Res<Expedition>,
-    mut panel: Single<&mut Visibility, With<Desktop>>,
-    mut text: Single<&mut Text, With<DocumentText>>,
+    exp: Option<Res<Expedition>>,
+    hud: Option<Res<crate::HudVisibility>>,
+    hud_layout: Option<Res<crate::hud::HudLayout>>,
+    mut panels: Query<(&mut Visibility, &mut Node), With<Desktop>>,
+    mut texts: Query<&mut Text, With<DocumentText>>,
 ) {
-    **panel = if exp.desk_draft.is_some() {
+    let hud_hidden = hud.as_deref().is_some_and(|h| h.0 == Visibility::Hidden);
+    let draft = exp.as_deref().and_then(|e| e.desk_draft.as_ref());
+    let desired = if draft.is_some() && !hud_hidden {
         Visibility::Visible
     } else {
         Visibility::Hidden
     };
-    if let Some(d) = &exp.desk_draft {
+    for (mut panel, mut node) in &mut panels {
+        panel.set_if_neq(desired);
+        if let Some(layout) = hud_layout.as_deref() {
+            let safe_x = layout.safe_column_ui[0];
+            let safe_w = layout.safe_column_ui[2];
+            let desired_width = px(490.0_f32.min((safe_w - 36.0).max(320.0)));
+            let desired_left = px(safe_x + (safe_w * 0.06).max(18.0));
+            if node.width != desired_width {
+                node.width = desired_width;
+            }
+            if node.left != desired_left {
+                node.left = desired_left;
+            }
+        }
+    }
+    if desired == Visibility::Visible
+        && let Some(d) = draft
+    {
         let visible = if d.selected {
             format!("▸{}◂", d.text)
         } else {
             format!("{}│{}", &d.text[..d.cursor], &d.text[d.cursor..])
         };
-        if text.0 != visible {
-            text.0 = visible;
+        for mut text in &mut texts {
+            if text.0 != visible {
+                text.0.clone_from(&visible);
+            }
         }
     }
 }
@@ -244,5 +267,60 @@ mod tests {
         assert_eq!(d.text, "陶é器");
         d.insert("日誌");
         assert_eq!((d.text.as_str(), d.cursor), ("日誌", 6));
+    }
+
+    #[test]
+    fn desk_overlay_handles_missing_entities_safely_and_honors_f2_visibility() {
+        // Without setup entities or Expedition, display must be a safe no-op (no Single<> panic).
+        let mut empty_app = App::new();
+        empty_app.add_systems(Update, display);
+        empty_app.update();
+
+        let mut app = App::new();
+        let mut exp = Expedition::test_instance(sandbox_world::Sandbox::new(42));
+        exp.desk_draft = Some(Draft::new("Ledger note".into()));
+        app.insert_resource(exp)
+            .insert_resource(crate::HudVisibility(Visibility::Inherited))
+            .init_resource::<crate::hud::HudLayout>()
+            .add_systems(Startup, setup)
+            .add_systems(Update, display);
+        app.update();
+
+        let (vis, z, body) = {
+            let world = app.world_mut();
+            let (v, z) = {
+                let mut pq = world.query_filtered::<(&Visibility, &GlobalZIndex), With<Desktop>>();
+                let (v, z) = pq.single(world).expect("Desktop entity");
+                (*v, z.0)
+            };
+            let body = {
+                let mut tq = world.query_filtered::<&Text, With<DocumentText>>();
+                tq.single(world).expect("DocumentText entity").0.clone()
+            };
+            (v, z, body)
+        };
+        assert_eq!(vis, Visibility::Visible);
+        assert_eq!(z, crate::hud::layers::Z_HOUSEHOLD_DESK);
+        assert_eq!(body, "Ledger note│");
+
+        // Pressing F2 hides the household desk overlay even while a draft is open.
+        app.world_mut().resource_mut::<crate::HudVisibility>().0 = Visibility::Hidden;
+        app.update();
+        let hidden_vis = {
+            let world = app.world_mut();
+            let mut pq = world.query_filtered::<&Visibility, With<Desktop>>();
+            *pq.single(world).expect("Desktop entity")
+        };
+        assert_eq!(hidden_vis, Visibility::Hidden);
+
+        // Restoring F2 brings the draft editor back cleanly.
+        app.world_mut().resource_mut::<crate::HudVisibility>().0 = Visibility::Inherited;
+        app.update();
+        let restored_vis = {
+            let world = app.world_mut();
+            let mut pq = world.query_filtered::<&Visibility, With<Desktop>>();
+            *pq.single(world).expect("Desktop entity")
+        };
+        assert_eq!(restored_vis, Visibility::Visible);
     }
 }

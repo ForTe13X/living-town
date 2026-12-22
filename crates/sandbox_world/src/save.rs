@@ -305,6 +305,14 @@ pub(crate) struct Snapshot {
     pinned_legacy_building: Option<Point>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     resident_dna: Vec<(u64, crate::resident_dna::ResidentDNA)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    parking: Option<crate::nav::ParkingLedger>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tiers: Option<crate::save_binary::TierSimSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agents: Option<crate::save_binary::AgentStoreJsonSnapshot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    living_world: Option<crate::save_binary::LivingWorldBinarySnapshot>,
 }
 
 /// Zero-clone borrowing view of `Snapshot` for `to_json(&self)` without cloning `self.life`.
@@ -385,6 +393,14 @@ struct SnapshotRef<'a> {
     pinned_legacy_building: Option<Point>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     resident_dna: Vec<(u64, crate::resident_dna::ResidentDNA)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parking: Option<&'a crate::nav::ParkingLedger>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tiers: Option<crate::save_binary::TierSimSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agents: Option<crate::save_binary::AgentStoreJsonSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    living_world: Option<crate::save_binary::LivingWorldBinarySnapshot>,
 }
 
 fn is_ground_floor(level: &i8) -> bool {
@@ -419,6 +435,12 @@ impl Sandbox {
     pub fn to_json(&self) -> Result<String, SaveError> {
         let stock = self.stock_snapshot();
         let default_recipe = crate::stock::RecipeVersion::for_version(self.generation_version());
+        let parking = (!(self.parking.bays.is_empty() && self.parking.vehicles.is_empty()))
+            .then_some(&self.parking);
+        let tiers = crate::save_binary::TierSimSnapshot::from_tiers(&self.tiers);
+        let agents = crate::save_binary::AgentStoreJsonSnapshot::from_agents(&self.agents)?;
+        let living_world =
+            crate::save_binary::LivingWorldBinarySnapshot::from_sandbox(self, false)?;
         Ok(serde_json::to_string_pretty(&SnapshotRef {
             schema_version: SAVE_SCHEMA_VERSION,
             generator_version: self.generation_version(),
@@ -431,6 +453,10 @@ impl Sandbox {
             weather: self.weather.snapshot(),
             pinned_legacy_building: self.pinned_legacy_building,
             resident_dna: self.agents.saved_dnas(),
+            parking,
+            tiers,
+            agents,
+            living_world,
             player: self.player,
             player_level: self.player_level(),
             bed_rest: self.player_bed_rest(),
@@ -788,6 +814,18 @@ impl Sandbox {
             .restore_life(snapshot.life)
             .map_err(SaveError::InvalidLife)?;
         sandbox.agents.restore_stable_dnas(snapshot.resident_dna);
+        if let Some(parking) = snapshot.parking {
+            sandbox.parking = parking;
+        }
+        if let Some(tiers) = snapshot.tiers {
+            sandbox.tiers = tiers.into_tiers();
+        }
+        if let Some(agents) = snapshot.agents {
+            agents.apply_to_sandbox(&mut sandbox)?;
+        }
+        if let Some(living_world) = snapshot.living_world {
+            living_world.apply_to_sandbox(&mut sandbox)?;
+        }
         if !sandbox.restore_postal(snapshot.postal) {
             return Err(SaveError::InvalidPostal);
         }

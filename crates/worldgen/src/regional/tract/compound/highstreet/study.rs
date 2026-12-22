@@ -311,14 +311,15 @@ fn install(
     street: (i32, i32),
 ) -> BuildingPlan {
     let mut building = original.clone();
-    let unit = building
+    if let Some(unit) = building
         .dwellings
         .iter_mut()
         .find(|u| u.entrance == study.entrance)
-        .unwrap();
-    unit.cells
-        .extend(cells.iter().copied().chain([study.door.point]));
-    unit.cells.sort_unstable();
+    {
+        unit.cells
+            .extend(cells.iter().copied().chain([study.door.point]));
+        unit.cells.sort_unstable();
+    }
     let fixtures = vec![study.desk, study.chair];
     floor.props.extend(fixtures.iter().map(|s| PropSlot {
         point: s.point,
@@ -352,9 +353,12 @@ fn install(
         walls: Vec::new(),
     };
     let room = frontage::describe_walls(room, &floor, &building.dwellings, street);
-    let levels = building.resolved_storeys.as_deref_mut().unwrap();
-    *levels.floors.iter_mut().find(|f| f.level == LEVEL).unwrap() = floor;
-    levels.upper_home.entry(LEVEL).or_default().push(room);
+    if let Some(levels) = building.resolved_storeys.as_deref_mut() {
+        if let Some(existing) = levels.floors.iter_mut().find(|f| f.level == LEVEL) {
+            *existing = floor;
+        }
+        levels.upper_home.entry(LEVEL).or_default().push(room);
+    }
     building
 }
 

@@ -170,11 +170,9 @@ pub(super) fn fit_property(
             HallUse::Passage
         };
         let plant = main && (profile >> 8) % 3 < 2;
-        let f = storeys
-            .floors
-            .iter_mut()
-            .find(|f| f.level == a.level)
-            .unwrap();
+        let Some(f) = storeys.floors.iter_mut().find(|f| f.level == a.level) else {
+            continue;
+        };
         furnish(seed, f, &storeys.stairs, a, use_, plant);
         if let Some(w) = &a.waiting {
             storeys

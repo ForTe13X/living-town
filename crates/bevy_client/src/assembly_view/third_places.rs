@@ -2044,9 +2044,9 @@ fn build_civic_plaza(
     );
 
     // `v53` Priority `3` (`T4` `WetWeatherPuddleProfile`): Thin specular rain-puddle water films &
-    // damp stone reflection rims across the paved brick & limestone CivicPlaza apron (`--visit wet-puddles`).
+    // damp stone reflection rims across the paved brick & limestone CivicPlaza apron.
     if wet_puddles_01 > 0.05 {
-        let cov = wet_puddles_01.clamp(0.42, 0.95);
+        let cov = wet_puddles_01.clamp(0.18, 0.95);
         let damp_rim = color([0.24, 0.22, 0.20], 0.85);
         let puddle_film = color([0.13, 0.25, 0.34], 0.94);
         for (px_p, pz_p, hw_p, hd_p) in [

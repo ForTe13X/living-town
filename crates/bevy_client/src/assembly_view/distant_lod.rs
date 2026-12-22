@@ -35,6 +35,12 @@ pub const RING3_OUTER_RADIUS_M: i32 = 2_600;
 pub const MAX_INFLIGHT_LOD_TASKS: usize = 12;
 pub const MAX_LOD_COMMITS_PER_FRAME: usize = 10;
 pub const LOD_COMMIT_BUDGET: Duration = Duration::from_micros(600);
+/// Hysteresis deadband (metres) beyond `RING3_CELL_M / 2` (`192 m`) before shifting the
+/// Ring 2 / Ring 3 macro-grid anchor (`240 m` switch threshold; preserves `>= 528 m` Ring 2
+/// reach and `>= 2,832 m` Ring 3 reach while eliminating boundary oscillation flicker).
+pub const DISTANT_LOD_HYSTERESIS_M: i32 = CHUNK_SIZE * 2;
+/// Extra Ring-3 outer retention band (in Ring-3 macro-cells) kept resident before despawning.
+pub const DISTANT_LOD_UNLOAD_MARGIN_CELLS: i32 = 1;
 
 const RING2_SUBDIV: usize = 8; // 12 m step inside 96 m cell
 const RING3_SUBDIV: usize = 8; // 48 m step inside 384 m cell
@@ -108,6 +114,7 @@ pub struct DistantLodState {
     fast_travel_resets: u64,
     active_town_index: Option<u8>,
     active_ring3_draw_calls: usize,
+    anchor_c3: Option<Point>,
     last_player_cell: Option<Point>,
     last_render_origin: Option<Point>,
     last_resident_sig: u64,
@@ -125,6 +132,7 @@ pub struct DistantLodState {
     fallback_world: Option<Arc<Sandbox>>,
     dropped_stale_tasks: u64,
     total_committed_cells: u64,
+    evictions: u64,
 }
 
 impl DistantLodState {
@@ -154,6 +162,14 @@ impl DistantLodState {
         self.total_committed_cells
     }
 
+    pub fn evictions(&self) -> u64 {
+        self.evictions
+    }
+
+    pub fn anchor_c3(&self) -> Option<Point> {
+        self.anchor_c3
+    }
+
     pub fn fast_travel_resets(&self) -> u64 {
         self.fast_travel_resets
     }
@@ -172,6 +188,7 @@ impl DistantLodState {
 
     pub fn advance_epoch(&mut self, commands: &mut Commands, epoch: u64) {
         self.request_epoch = epoch;
+        self.anchor_c3 = None;
         self.last_player_cell = None;
         self.desired.clear();
         self.inflight.clear();
@@ -179,6 +196,54 @@ impl DistantLodState {
         for (_, (_, entity)) in self.spawned.drain() {
             commands.entity(entity).try_despawn();
         }
+    }
+
+    /// Returns `true` when an already-spawned distant-LOD cell should remain resident
+    /// (either actively desired or inside the outer Ring-3 unload hysteresis margin,
+    /// never overlapping Ring 2).
+    pub fn should_retain_spawned_cell(&self, ring: LodRing, cell: Point) -> bool {
+        if self.desired.contains_key(&(ring, cell)) {
+            return true;
+        }
+        if ring != LodRing::Ring3 {
+            return false;
+        }
+        let Some(anchor) = self.anchor_c3 else {
+            return false;
+        };
+        let r2_min_x = anchor.x - 2;
+        let r2_max_x = anchor.x + 2;
+        let r2_min_z = anchor.y - 2;
+        let r2_max_z = anchor.y + 2;
+        if (r2_min_x..r2_max_x).contains(&cell.x) && (r2_min_z..r2_max_z).contains(&cell.y) {
+            return false;
+        }
+        let r3_min_x = anchor.x - 8 - DISTANT_LOD_UNLOAD_MARGIN_CELLS;
+        let r3_max_x = anchor.x + 8 + DISTANT_LOD_UNLOAD_MARGIN_CELLS;
+        let r3_min_z = anchor.y - 8 - DISTANT_LOD_UNLOAD_MARGIN_CELLS;
+        let r3_max_z = anchor.y + 8 + DISTANT_LOD_UNLOAD_MARGIN_CELLS;
+        (r3_min_x..r3_max_x).contains(&cell.x) && (r3_min_z..r3_max_z).contains(&cell.y)
+    }
+
+    /// Update the Ring 2 / Ring 3 macro-grid anchor and `desired` table using hysteresis around
+    /// `self.anchor_c3`. Returns spawned cell IDs that exited the retention band (empty whenever
+    /// the player remains inside the anchor hysteresis deadband).
+    pub fn update_desired_with_hysteresis(&mut self, player: Point) -> Vec<(LodRing, Point)> {
+        let next_anchor = distant_lod_anchor(player, self.anchor_c3);
+        if self.anchor_c3 == Some(next_anchor) && !self.desired.is_empty() {
+            return Vec::new();
+        }
+        self.anchor_c3 = Some(next_anchor);
+        let next_cells = desired_ring_cells_for_anchor(next_anchor);
+        self.desired.clear();
+        for &(ring, cell, border_mask) in &next_cells {
+            self.desired.insert((ring, cell), border_mask);
+        }
+        self.spawned
+            .keys()
+            .copied()
+            .filter(|&(ring, cell)| !self.should_retain_spawned_cell(ring, cell))
+            .collect()
     }
 
     /// Bounded async task launcher (capped at `MAX_INFLIGHT_LOD_TASKS`), exposed for unit/integration tests.
@@ -262,16 +327,43 @@ impl Plugin for DistantLodPlugin {
     }
 }
 
+/// Compute the Ring-3 macro-grid anchor `(c3x, c3z)` with an explicit
+/// `DISTANT_LOD_HYSTERESIS_M` deadband around `prev_anchor` so oscillating across chunk,
+/// Ring-2, or Ring-3 boundaries never thrashes distant-LOD cells.
+pub fn distant_lod_anchor(player: Point, prev_anchor: Option<Point>) -> Point {
+    let half3 = i64::from(RING3_CELL_M / 2);
+    let cell3 = i64::from(RING3_CELL_M);
+    let limit = half3 + i64::from(DISTANT_LOD_HYSTERESIS_M);
+    let snap = |coord: i32| (i64::from(coord) + half3).div_euclid(cell3) as i32;
+    match prev_anchor {
+        None => Point::new(snap(player.x), snap(player.y)),
+        Some(prev) => {
+            let ax = i64::from(prev.x) * cell3;
+            let az = i64::from(prev.y) * cell3;
+            let cx = if (i64::from(player.x) - ax).abs() <= limit {
+                prev.x
+            } else {
+                snap(player.x)
+            };
+            let cz = if (i64::from(player.y) - az).abs() <= limit {
+                prev.y
+            } else {
+                snap(player.y)
+            };
+            Point::new(cx, cz)
+        }
+    }
+}
+
 /// Compute the deterministic Ring 2 (`96 m`, `>= 500 m` radius) and Ring 3 (`384 m`, `>= 1.5 km`
-/// radius) macro-cell grid around `player` aligned to `RING3_CELL_M` boundaries so Ring 2 ↔ Ring 3
-/// edges share exact corner coordinates with zero T-junction gaps.
-pub fn desired_ring_cells(player: Point) -> Vec<(LodRing, Point, u8)> {
-    let half3 = RING3_CELL_M / 2;
-    let c3x = (player.x + half3).div_euclid(RING3_CELL_M);
-    let c3z = (player.y + half3).div_euclid(RING3_CELL_M);
+/// radius) macro-cell grid for an explicit Ring-3 anchor `anchor` so Ring 2 ↔ Ring 3 edges share
+/// exact corner coordinates with zero T-junction gaps.
+pub fn desired_ring_cells_for_anchor(anchor: Point) -> Vec<(LodRing, Point, u8)> {
+    let c3x = anchor.x;
+    let c3z = anchor.y;
 
     let r2_min_x3 = c3x - 2;
-    let r2_max_x3 = c3x + 2; // exclusive, spans >= 576 m from player in all directions
+    let r2_max_x3 = c3x + 2; // exclusive, spans >= 576 m from anchor in all directions
     let r2_min_z3 = c3z - 2;
     let r2_max_z3 = c3z + 2;
 
@@ -285,7 +377,7 @@ pub fn desired_ring_cells(player: Point) -> Vec<(LodRing, Point, u8)> {
     let r2_min_z = r2_min_z3 * 4;
     let r2_max_z = r2_max_z3 * 4;
 
-    let mut out = Vec::with_capacity(256 + 84);
+    let mut out = Vec::with_capacity(256 + 240);
     for mz in r2_min_z..r2_max_z {
         for mx in r2_min_x..r2_max_x {
             let mut border_mask = 0u8;
@@ -314,6 +406,23 @@ pub fn desired_ring_cells(player: Point) -> Vec<(LodRing, Point, u8)> {
         }
     }
     out
+}
+
+/// Compute the deterministic Ring 2 (`96 m`, `>= 500 m` radius) and Ring 3 (`384 m`, `>= 1.5 km`
+/// radius) macro-cell grid around `player` aligned to `RING3_CELL_M` boundaries so Ring 2 ↔ Ring 3
+/// edges share exact corner coordinates with zero T-junction gaps.
+pub fn desired_ring_cells(player: Point) -> Vec<(LodRing, Point, u8)> {
+    desired_ring_cells_for_anchor(distant_lod_anchor(player, None))
+}
+
+/// Compute desired Ring 2 / Ring 3 macro-cells with explicit anchor hysteresis relative to
+/// `prev_anchor`, returning `(next_anchor, cells)`.
+pub fn desired_ring_cells_with_hysteresis(
+    player: Point,
+    prev_anchor: Option<Point>,
+) -> (Point, Vec<(LodRing, Point, u8)>) {
+    let anchor = distant_lod_anchor(player, prev_anchor);
+    (anchor, desired_ring_cells_for_anchor(anchor))
 }
 
 /// Pure CPU builder for one Ring 2 or Ring 3 macro-cell using world-signed `i32` coordinates
@@ -1146,8 +1255,17 @@ fn emit_ring2_buildings(
                 };
                 let roof_tint = color([0.34, 0.30, 0.28], 1.0);
                 if plan.storeys >= 4 && sx >= 5.0 && sz >= 5.0 {
-                    let podium_h = (h * (2.0 / storeys)).clamp(5.2, 6.8);
+                    let bid = ((plan.id.x as u32 as u64) << 32) | (plan.id.y as u32 as u64);
+                    let hr = worldgen::HighRiseMassingProfile::for_footprint(
+                        bid,
+                        plan.storeys,
+                        sx,
+                        sz,
+                        key,
+                    );
+                    let podium_h = hr.glazed_podium_height_m.min(h * 0.55).max(4.4);
                     let shaft_h = (h - podium_h).max(2.6);
+                    let setback = hr.cornice_setback_m.clamp(0.55, 1.8);
                     let podium_tint = color(
                         [
                             (wall_tint[0] * 1.10).min(0.92),
@@ -1163,28 +1281,48 @@ fn emit_ring2_buildings(
                     );
                     batch.box_at(
                         Vec3::new(cx_local, base_y + podium_h + 0.14, cz_local),
-                        Vec3::new(sx + 0.28, 0.28, sz + 0.28),
+                        Vec3::new(sx + 0.28, hr.cornice_height_m.clamp(0.26, 0.55), sz + 0.28),
                         roof_tint,
                     );
-                    let shaft_sx = (sx * 0.76).max(3.6);
-                    let shaft_sz = (sz * 0.76).max(3.6);
+                    let shaft_sx = (sx - 2.0 * setback).clamp(sx * 0.62, sx - 0.8).max(3.6);
+                    let shaft_sz = (sz - 2.0 * setback).clamp(sz * 0.62, sz - 0.8).max(3.6);
                     batch.box_at(
                         Vec3::new(cx_local, base_y + podium_h + shaft_h * 0.5, cz_local),
                         Vec3::new(shaft_sx, shaft_h, shaft_sz),
                         wall_tint,
                     );
+                    let cornice_h = hr.cornice_height_m.clamp(0.42, 0.90);
                     batch.box_at(
-                        Vec3::new(cx_local, base_y + h + 0.22, cz_local),
-                        Vec3::new(shaft_sx + 0.28, 0.44, shaft_sz + 0.28),
+                        Vec3::new(cx_local, base_y + h + cornice_h * 0.5, cz_local),
+                        Vec3::new(shaft_sx + 0.34, cornice_h, shaft_sz + 0.34),
                         roof_tint,
                     );
+                    let mut top_y = base_y + h + cornice_h;
+                    let mut top_sx = shaft_sx;
+                    let mut top_sz = shaft_sz;
+                    if hr.crown_storeys > 0 && shaft_sx >= 6.0 && shaft_sz >= 5.4 {
+                        let crown_sx = (shaft_sx - setback).max(3.2);
+                        let crown_sz = (shaft_sz - setback).max(3.0);
+                        let crown_h = 2.6_f32;
+                        batch.box_at(
+                            Vec3::new(cx_local, top_y + crown_h * 0.5, cz_local),
+                            Vec3::new(crown_sx, crown_h, crown_sz),
+                            podium_tint,
+                        );
+                        top_y += crown_h;
+                        top_sx = crown_sx;
+                        top_sz = crown_sz;
+                    }
+                    let pent_w = hr.penthouse_footprint_m[0].clamp(1.8, (top_sx * 0.65).max(1.8));
+                    let pent_d = hr.penthouse_footprint_m[1].clamp(1.8, (top_sz * 0.60).max(1.8));
+                    let pent_h = hr.penthouse_height_m.clamp(1.1, 3.2);
+                    let max_px = ((top_sx - pent_w) * 0.45).max(0.0);
+                    let max_pz = ((top_sz - pent_d) * 0.45).max(0.0);
+                    let px = hr.penthouse_anchor_local_xz[0].clamp(-max_px, max_px);
+                    let pz = hr.penthouse_anchor_local_xz[1].clamp(-max_pz, max_pz);
                     batch.box_at(
-                        Vec3::new(cx_local, base_y + h + 0.94, cz_local),
-                        Vec3::new(
-                            (shaft_sx * 0.46).clamp(1.8, 4.4),
-                            1.05,
-                            (shaft_sz * 0.44).clamp(1.8, 3.8),
-                        ),
+                        Vec3::new(cx_local + px, top_y + pent_h * 0.5, cz_local + pz),
+                        Vec3::new(pent_w, pent_h, pent_d),
                         podium_tint,
                     );
                 } else {
@@ -1246,13 +1384,19 @@ fn emit_ring2_buildings(
                     );
                     let storeys = spec.storeys.clamp(1, 10);
                     let sh = h / storeys as f32;
-                    let has_setback_tier = storeys >= 5;
-                    let lower_storeys = if has_setback_tier {
+                    let has_setback_tier = spec.highrise.is_some() || storeys >= 5;
+                    let lower_storeys = if let Some(hr) = spec.highrise {
+                        u32::from(hr.podium_storeys.max(1)).min(storeys.saturating_sub(1).max(1))
+                    } else if has_setback_tier {
                         storeys - 2
                     } else {
                         storeys
                     };
-                    let lower_h = lower_storeys as f32 * sh;
+                    let lower_h = if let Some(hr) = spec.highrise {
+                        hr.glazed_podium_height_m.min(h * 0.55).max(sh)
+                    } else {
+                        lower_storeys as f32 * sh
+                    };
                     let w_bot = mul_c(spec.wall_tint, 0.72);
                     let w_top = mul_c(spec.wall_tint, 0.98);
                     // Tuck wall shaft slightly into adjacent corners & cornice rim (`v12b`) to seal hairline AA seams.
@@ -1291,9 +1435,13 @@ fn emit_ring2_buildings(
                             mul_c(spec.wall_tint, 0.62),
                         );
                     }
-                    // `0.74x` setback upper tier (`lower_h..h`) for `5+`F buildings (`0` extra draw calls).
-                    let up_hw = hw * 0.74;
-                    let up_hd = hd * 0.74;
+                    // Setback upper tier (`lower_h..h`) driven by `HighRiseMassingProfile` when present (`0` extra draw calls).
+                    let setback_ratio = spec.highrise.map_or(0.74_f32, |hr| {
+                        let sb = hr.cornice_setback_m.clamp(0.60, 2.10);
+                        ((hw - sb) / hw.max(1.0)).clamp(0.62, 0.86)
+                    });
+                    let up_hw = hw * setback_ratio;
+                    let up_hd = hd * setback_ratio;
                     let up_sx = up_hw * 2.0;
                     let up_sz = up_hd * 2.0;
                     if has_setback_tier {
@@ -1332,9 +1480,9 @@ fn emit_ring2_buildings(
                         let frot = rot * Quat::from_rotation_y(yaw);
                         for st in 0..storeys {
                             let on_upper = has_setback_tier && st >= lower_storeys;
-                            let tier_span = if on_upper { span * 0.74 } else { span };
+                            let tier_span = if on_upper { span * setback_ratio } else { span };
                             let tier_depth = if on_upper {
-                                depth_off * 0.74 + 0.04
+                                depth_off * setback_ratio + 0.04
                             } else if st == 0 && storeys >= 3 {
                                 depth_off + 0.08
                             } else {
@@ -1408,6 +1556,46 @@ fn emit_ring2_buildings(
                             Vec3::new((top_sx - 0.10).max(0.8), 0.10, (top_sz - 0.10).max(0.8)),
                             rot,
                             color([0.17, 0.19, 0.22], 1.0),
+                        );
+                    }
+                    if let Some(hr) = spec.highrise {
+                        let mut roof_top = h + 0.34;
+                        let mut cap_sx = top_sx;
+                        let mut cap_sz = top_sz;
+                        if hr.crown_storeys > 0 && top_sx >= 5.6 && top_sz >= 5.0 {
+                            let crown_sx = (top_sx - hr.cornice_setback_m).max(3.2);
+                            let crown_sz = (top_sz - hr.cornice_setback_m).max(3.0);
+                            let crown_h = 2.6_f32;
+                            batch.oriented_box(
+                                center + Vec3::Y * (roof_top + crown_h * 0.5),
+                                Vec3::new(crown_sx, crown_h, crown_sz),
+                                rot,
+                                spec.trim_tint,
+                            );
+                            roof_top += crown_h;
+                            cap_sx = crown_sx;
+                            cap_sz = crown_sz;
+                        }
+                        let pent_w =
+                            hr.penthouse_footprint_m[0].clamp(1.8, (cap_sx * 0.62).max(1.8));
+                        let pent_d =
+                            hr.penthouse_footprint_m[1].clamp(1.8, (cap_sz * 0.58).max(1.8));
+                        let pent_h = hr.penthouse_height_m.clamp(1.2, 3.4);
+                        let max_px = ((cap_sx - pent_w) * 0.42).max(0.0);
+                        let max_pz = ((cap_sz - pent_d) * 0.42).max(0.0);
+                        let px = hr.penthouse_anchor_local_xz[0].clamp(-max_px, max_px);
+                        let pz = hr.penthouse_anchor_local_xz[1].clamp(-max_pz, max_pz);
+                        batch.oriented_box(
+                            pt(px, roof_top + pent_h * 0.5, pz),
+                            Vec3::new(pent_w, pent_h, pent_d),
+                            rot,
+                            spec.trim_tint,
+                        );
+                        batch.oriented_box(
+                            pt(px, roof_top + pent_h + 0.09, pz),
+                            Vec3::new(pent_w + 0.18, 0.18, pent_d + 0.18),
+                            rot,
+                            spec.roof_tint,
                         );
                     }
                     let ch = spec.crown_h.max(0.45);
@@ -1800,26 +1988,18 @@ pub(crate) fn sync_distant_lod(
             lod_state.active_ring3_draw_calls = nearest.merged_ring3_draw_calls.min(24);
         }
     }
-    let mut resident_changed = false;
-    if lod_state.last_player_cell != Some(player_cell) || lod_state.last_resident_sig != res_sig {
-        resident_changed = lod_state.last_resident_sig != res_sig;
+    let resident_changed = lod_state.last_resident_sig != res_sig;
+    if lod_state.last_player_cell != Some(player_cell) {
         lod_state.last_player_cell = Some(player_cell);
+    }
+    if resident_changed {
         lod_state.last_resident_sig = res_sig;
-        let next_cells = desired_ring_cells(player);
-        lod_state.desired.clear();
-        for &(ring, cell, border_mask) in &next_cells {
-            lod_state.desired.insert((ring, cell), border_mask);
-        }
-        let stale_spawned: Vec<(LodRing, Point)> = lod_state
-            .spawned
-            .keys()
-            .copied()
-            .filter(|id| !lod_state.desired.contains_key(id))
-            .collect();
-        for id in stale_spawned {
-            if let Some((_, entity)) = lod_state.spawned.remove(&id) {
-                commands.entity(entity).try_despawn();
-            }
+    }
+    let stale_spawned = lod_state.update_desired_with_hysteresis(player);
+    for id in stale_spawned {
+        if let Some((_, entity)) = lod_state.spawned.remove(&id) {
+            commands.entity(entity).try_despawn();
+            lod_state.evictions = lod_state.evictions.saturating_add(1);
         }
     }
 
@@ -2244,5 +2424,109 @@ mod tests {
             }
         }
         assert_eq!(state.dropped_stale_tasks(), 1);
+    }
+
+    #[test]
+    fn distant_lod_hysteresis_zero_flickers_on_10x_boundary_oscillation() {
+        // Initial deterministic cell set matches `desired_ring_cells`.
+        let start = Point::new(15, 0);
+        let (anchor0, init_cells) = desired_ring_cells_with_hysteresis(start, None);
+        assert_eq!(init_cells, desired_ring_cells(start));
+
+        let mut state = DistantLodState::default();
+        assert!(state.update_desired_with_hysteresis(start).is_empty());
+        assert_eq!(state.anchor_c3(), Some(anchor0));
+
+        // Seed synthetic spawned handles for all initial desired cells.
+        let mut world = World::new();
+        for (&(ring, cell), &border_mask) in &state.desired {
+            let entity = world.spawn_empty().id();
+            state.spawned.insert(
+                (ring, cell),
+                (
+                    DistantCellKey {
+                        ring,
+                        cell,
+                        border_mask,
+                        request_epoch: 0,
+                    },
+                    entity,
+                ),
+            );
+        }
+
+        // 10x oscillations across chunk seams (`15 <-> 16`, `23 <-> 24`), Ring-2 seam (`95 <-> 96`),
+        // and Ring-3 midpoint (`191 <-> 192`) trigger 0 anchor shifts and 0 evictions.
+        let seams = [
+            (15, 16),
+            (CHUNK_SIZE - 1, CHUNK_SIZE),
+            (RING2_CELL_M - 1, RING2_CELL_M),
+            (RING3_CELL_M / 2 - 1, RING3_CELL_M / 2),
+        ];
+        for &(xa, xb) in &seams {
+            for _ in 0..10 {
+                let ev_a = state.update_desired_with_hysteresis(Point::new(xa, 0));
+                assert!(ev_a.is_empty(), "evicted at x={xa}");
+                assert_eq!(state.anchor_c3(), Some(anchor0));
+
+                let ev_b = state.update_desired_with_hysteresis(Point::new(xb, 0));
+                assert!(ev_b.is_empty(), "evicted at x={xb}");
+                assert_eq!(state.anchor_c3(), Some(anchor0));
+            }
+        }
+
+        // Coverage right at the hysteresis edge (`192 + 48 = 240 m`) still exceeds Ring 2 & Ring 3 radii.
+        let edge_x = RING3_CELL_M / 2 + DISTANT_LOD_HYSTERESIS_M;
+        assert_eq!(
+            distant_lod_anchor(Point::new(edge_x, 0), Some(anchor0)),
+            anchor0
+        );
+        let mut r2_max_x = i32::MIN;
+        let mut r3_max_x = i32::MIN;
+        for &(ring, cell, _) in &init_cells {
+            let (_, bmax) = cell_world_bounds(ring, cell);
+            match ring {
+                LodRing::Ring2 => r2_max_x = r2_max_x.max(bmax.x),
+                LodRing::Ring3 => r3_max_x = r3_max_x.max(bmax.x),
+            }
+        }
+        assert!(r2_max_x - edge_x >= RING2_OUTER_RADIUS_M);
+        assert!(r3_max_x - edge_x >= RING3_OUTER_RADIUS_M);
+
+        // Stepping past `edge_x` (`241`) shifts anchor once to `(1, 0)`, then 10x oscillation
+        // `240 <-> 241` triggers 0 further shifts and 0 evictions, while outer Ring-3 margin
+        // retains the 1-cell trailing Ring-3 border without overlapping Ring 2.
+        let shifted = state.update_desired_with_hysteresis(Point::new(edge_x + 1, 0));
+        assert_eq!(state.anchor_c3(), Some(Point::new(1, 0)));
+        assert!(!shifted.is_empty());
+        for id in &shifted {
+            state.spawned.remove(id);
+        }
+        assert!(
+            state.should_retain_spawned_cell(LodRing::Ring3, Point::new(-8, 0)),
+            "trailing Ring-3 cell within 1-cell hysteresis margin should be retained"
+        );
+        assert!(
+            !state.should_retain_spawned_cell(LodRing::Ring3, Point::new(-9, 0)),
+            "Ring-3 cell beyond 1-cell hysteresis margin should be evicted"
+        );
+        assert!(
+            !state.should_retain_spawned_cell(LodRing::Ring2, Point::new(-8, 0)),
+            "old Ring-2 cells transitioning into Ring-3 must not overlap Ring-3"
+        );
+        for _ in 0..10 {
+            assert!(
+                state
+                    .update_desired_with_hysteresis(Point::new(edge_x, 0))
+                    .is_empty()
+            );
+            assert_eq!(state.anchor_c3(), Some(Point::new(1, 0)));
+            assert!(
+                state
+                    .update_desired_with_hysteresis(Point::new(edge_x + 1, 0))
+                    .is_empty()
+            );
+            assert_eq!(state.anchor_c3(), Some(Point::new(1, 0)));
+        }
     }
 }

@@ -78,10 +78,6 @@ fn unpack_bc5_normal(rg: vec2<f32>) -> vec3<f32> {
     return vec3(xy, z);
 }
 
-fn blend_whiteout(n1: vec3<f32>, n2: vec3<f32>) -> vec3<f32> {
-    return normalize(vec3(n1.xy + n2.xy, max(n1.z * n2.z, 1e-4)));
-}
-
 // Mikkelsen / Heitz-Neyret simplex hex-tiling: computes 3 triangle vertices & barycentric weights.
 struct HexCell {
     v1: vec2<f32>,
@@ -111,6 +107,8 @@ fn hex_grid(uv: vec2<f32>) -> HexCell {
     return HexCell(v1, v2, v3, weights);
 }
 
+// Bounded 6-tap hex-tiled soil layer sample (3 diffuse hex taps + top-2 normal hex taps + 1 ARM tap).
+// Worst-case fragment budget stays <= 16 taps/px across top-2 dominant splat layers + POM or cliff!
 fn sample_soil_hex(
     diffuse: texture_2d<f32>,
     normal_map: texture_2d<f32>,
@@ -128,21 +126,77 @@ fn sample_soil_hex(
     let c2 = textureSampleGrad(diffuse, ground_sampler, uv2, du, dv);
     let c3 = textureSampleGrad(diffuse, ground_sampler, uv3, du, dv);
 
-    let n1 = unpack_bc5_normal(textureSampleGrad(normal_map, ground_sampler, uv1, du, dv).rg);
-    let n2 = unpack_bc5_normal(textureSampleGrad(normal_map, ground_sampler, uv2, du, dv).rg);
-    let n3 = unpack_bc5_normal(textureSampleGrad(normal_map, ground_sampler, uv3, du, dv).rg);
-
-    let a1 = textureSampleGrad(arm, ground_sampler, uv1, du, dv).rg;
-    let a2 = textureSampleGrad(arm, ground_sampler, uv2, du, dv).rg;
-    let a3 = textureSampleGrad(arm, ground_sampler, uv3, du, dv).rg;
-
     let w = hex.w;
+    var n_uv_a = uv1;
+    var n_uv_b = uv2;
+    var nw_a = w.x;
+    var nw_b = w.y;
+    if w.z > nw_a {
+        if nw_a >= nw_b {
+            n_uv_b = n_uv_a;
+            nw_b = nw_a;
+        }
+        n_uv_a = uv3;
+        nw_a = w.z;
+    } else if w.z > nw_b {
+        n_uv_b = uv3;
+        nw_b = w.z;
+    }
+    let nw_sum = max(nw_a + nw_b, 1e-6);
+    let n1 = unpack_bc5_normal(textureSampleGrad(normal_map, ground_sampler, n_uv_a, du, dv).rg);
+    let n2 = unpack_bc5_normal(textureSampleGrad(normal_map, ground_sampler, n_uv_b, du, dv).rg);
+    let n_blend = normalize(n1 * (nw_a / nw_sum) + n2 * (nw_b / nw_sum));
+
+    let ao_r = textureSampleGrad(arm, ground_sampler, uv, du, dv).rg;
     let color_h = c1 * w.x + c2 * w.y + c3 * w.z;
-    let n_blend = normalize(n1 * w.x + n2 * w.y + n3 * w.z);
-    let ao_r = a1 * w.x + a2 * w.y + a3 * w.z;
     return GroundLayer(color_h.rgb, color_h.a, n_blend, ao_r);
 }
 
+fn sample_splat_layer(
+    layer_idx: u32,
+    uv: vec2<f32>,
+    du: vec2<f32>,
+    dv: vec2<f32>,
+    hex: HexCell,
+    roadside: f32,
+) -> GroundLayer {
+    if layer_idx == 0u {
+        var loam = sample_soil_hex(dry_color, dry_normal, dry_arm, uv, du, dv, hex);
+        // Lift dry topsoil out of near-black charcoal under overcast dawn light.
+        loam.albedo *= vec3(1.18, 1.06, 0.86);
+        return loam;
+    }
+    if layer_idx == 1u {
+        var litter = sample_soil_hex(litter_color, litter_normal, litter_arm, uv, du, dv, hex);
+        litter.albedo *= vec3(1.12, 1.08, 0.98);
+        return litter;
+    }
+    if layer_idx == 2u {
+        var silt = sample_soil_hex(silt_color, silt_normal, silt_arm, uv, du, dv, hex);
+        silt.albedo *= vec3(1.04, 1.02, 0.96);
+        return silt;
+    }
+    let grass_scale = max(shore.grass.w, 0.1);
+    let grass_uv = uv * grass_scale;
+    let grass_hex = hex_grid(grass_uv);
+    var turf = sample_soil_hex(
+        grass_color,
+        grass_normal,
+        grass_arm,
+        grass_uv,
+        du * grass_scale,
+        dv * grass_scale,
+        grass_hex,
+    );
+    turf.albedo *= shore.grass.rgb * vec3(1.02, 1.10, 0.94);
+    if roadside > 0.0 {
+        turf.normal = normalize(vec3(turf.normal.xy * (1.0 - 0.46 * roadside), turf.normal.z));
+        turf.albedo *= 1.0 - 0.06 * roadside;
+    }
+    return turf;
+}
+
+// Bounded POM: max 3 march steps + 1 initial tap = <= 4 taps (reuses prev_h, zero redundant tap).
 fn parallax_offset_uv(
     height_tex: texture_2d<f32>,
     uv: vec2<f32>,
@@ -152,7 +206,7 @@ fn parallax_offset_uv(
     steps: i32,
     depth_scale: f32,
 ) -> vec2<f32> {
-    let n_steps = clamp(steps, 1, 12);
+    let n_steps = clamp(steps, 1, 3);
     let layer_step = 1.0 / f32(n_steps);
     let dir = view_ts.xy / max(view_ts.z, 0.25) * depth_scale;
     let delta_uv = dir * layer_step;
@@ -160,11 +214,13 @@ fn parallax_offset_uv(
     var cur_uv = uv;
     var cur_depth = 0.0;
     var h_sample = 1.0 - textureSampleGrad(height_tex, ground_sampler, cur_uv, du, dv).a;
+    var prev_h = h_sample;
 
     for (var i = 0; i < n_steps; i++) {
         if cur_depth >= h_sample {
             break;
         }
+        prev_h = h_sample;
         cur_uv -= delta_uv;
         cur_depth += layer_step;
         h_sample = 1.0 - textureSampleGrad(height_tex, ground_sampler, cur_uv, du, dv).a;
@@ -172,10 +228,32 @@ fn parallax_offset_uv(
 
     let prev_uv = cur_uv + delta_uv;
     let after_depth = h_sample - cur_depth;
-    let before_depth = (1.0 - textureSampleGrad(height_tex, ground_sampler, prev_uv, du, dv).a) - (cur_depth - layer_step);
+    let before_depth = prev_h - (cur_depth - layer_step);
     let denom = after_depth - before_depth;
     let weight = select(0.5, clamp(after_depth / denom, 0.0, 1.0), abs(denom) > 1e-5);
     return mix(cur_uv, prev_uv, weight);
+}
+
+// Single-axis triplanar rock PBR fetch (3 taps: color + normal + ARM).
+fn sample_cliff_axis(
+    uv: vec2<f32>,
+    dx: vec2<f32>,
+    dy: vec2<f32>,
+) -> GroundLayer {
+    let c = textureSampleGrad(dry_color, ground_sampler, uv, dx, dy);
+    let n = unpack_bc5_normal(textureSampleGrad(dry_normal, ground_sampler, uv, dx, dy).rg);
+    let a = textureSampleGrad(dry_arm, ground_sampler, uv, dx, dy).rg;
+    return GroundLayer(c.rgb, c.a, n, a);
+}
+
+fn cliff_axis_world_normal(n_ts: vec3<f32>, axis: u32, wn: vec3<f32>) -> vec3<f32> {
+    if axis == 0u {
+        return vec3(0.0, n_ts.y, n_ts.x) * sign(wn.x);
+    }
+    if axis == 1u {
+        return vec3(n_ts.x, 0.0, n_ts.y) * sign(wn.y);
+    }
+    return vec3(n_ts.x, n_ts.y, 0.0) * sign(wn.z);
 }
 
 @fragment
@@ -188,6 +266,12 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     var uv = vertex.uv;
     let du = dpdx(uv) * lod_bias;
     let dv = dpdy(uv) * lod_bias;
+
+    // Precompute triplanar coordinates and derivatives in uniform control flow (DXC/SPIR-V safe).
+    let cliff_scale = select(0.35, soil_params.w, soil_params.w > 0.01);
+    let wp = vertex.world_position.xyz * cliff_scale;
+    let dwp_x = dpdx(wp) * lod_bias;
+    let dwp_y = dpdy(wp) * lod_bias;
 
     var weights = max(vertex.color - vec4(0.003), vec4(0.0));
     weights /= max(dot(weights, vec4(1.0)), 1e-6);
@@ -211,84 +295,116 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         weights /= max(dot(weights, vec4(1.0)), 1e-6);
     }
 
-    // Zoom-faded Parallax Occlusion Mapping (active when zoom <= 1.3 and pom_steps >= 1)
+    // Select only top-2 dominant splat weights (pruning sub-5% minor channels to cap taps <= 16/px).
+    var idx0: u32 = 0u;
+    var w0: f32 = weights.r;
+    var idx1: u32 = 1u;
+    var w1: f32 = weights.g;
+    if w1 > w0 {
+        let ti = idx0;
+        idx0 = idx1;
+        idx1 = ti;
+        let tw = w0;
+        w0 = w1;
+        w1 = tw;
+    }
+    if weights.b > w0 {
+        idx1 = idx0;
+        w1 = w0;
+        idx0 = 2u;
+        w0 = weights.b;
+    } else if weights.b > w1 {
+        idx1 = 2u;
+        w1 = weights.b;
+    }
+    if weights.a > w0 {
+        idx1 = idx0;
+        w1 = w0;
+        idx0 = 3u;
+        w0 = weights.a;
+    } else if weights.a > w1 {
+        idx1 = 3u;
+        w1 = weights.a;
+    }
+    let has_second = w1 > 0.05;
+    if has_second {
+        let inv_top2 = 1.0 / max(w0 + w1, 1e-6);
+        w0 *= inv_top2;
+        w1 *= inv_top2;
+    } else {
+        w0 = 1.0;
+        w1 = 0.0;
+    }
+
+    // Slope & altitude masks computed up front so POM is skipped on cliffs and pure cliffs skip ground taps.
+    let wn = normalize(pbr.world_normal);
+    let alt_m = vertex.world_position.y;
+    let highland_mask = smoothstep(380.0, 620.0, alt_m);
+    let alpine_rock_mask = smoothstep(1050.0, 1480.0, alt_m);
+    let cliff_start = mix(0.78, 0.86, highland_mask);
+    let cliff_end = mix(0.56, 0.62, highland_mask);
+    let cliff_mask = smoothstep(cliff_start, cliff_end, wn.y);
+    let cliff_active = cliff_mask > 0.02 || (highland_mask > 0.01 && weights.r > 0.75);
+    let rock_blend = max(cliff_mask, highland_mask * smoothstep(0.72, 0.92, weights.r) * 0.88);
+    let pure_cliff = cliff_active && rock_blend >= 0.96;
+
+    // Zoom-faded Parallax Occlusion Mapping: skipped when zoomed out (>= 1.15), on cliffs, or outside primary layer.
     let zoom = max(soil_params.x, 0.4);
     let pom_steps = i32(round(soil_params.y));
     let pom_depth = max(soil_params.z, 0.0);
-    let pom_fade = smoothstep(1.32, 0.95, zoom);
-    if pom_steps >= 1 && pom_fade > 0.01 && pom_depth > 0.0005 {
+    let pom_fade = smoothstep(1.15, 0.85, zoom);
+    if !cliff_active && pom_steps >= 1 && pom_fade > 0.01 && pom_depth > 0.0005 && w0 > 0.50 {
         let view_ts = vec3(dot(pbr.V, tbn[0]), dot(pbr.V, tbn[1]), dot(pbr.V, tbn[2]));
         let eff_depth = pom_depth * pom_fade;
-        if weights.a >= max(max(weights.r, weights.g), weights.b) {
+        if idx0 == 3u {
             let gs = max(shore.grass.w, 0.1);
             uv = parallax_offset_uv(grass_color, uv * gs, du * gs, dv * gs, view_ts, pom_steps, eff_depth) / gs;
-        } else if weights.g >= max(weights.r, weights.b) {
+        } else if idx0 == 1u {
             uv = parallax_offset_uv(litter_color, uv, du, dv, view_ts, pom_steps, eff_depth);
-        } else if weights.b >= weights.r {
+        } else if idx0 == 2u {
             uv = parallax_offset_uv(silt_color, uv, du, dv, view_ts, pom_steps, eff_depth);
         } else {
             uv = parallax_offset_uv(dry_color, uv, du, dv, view_ts, pom_steps, eff_depth);
         }
     }
 
-    let hex = hex_grid(uv);
-    var loam = GroundLayer(vec3(0.0), 0.0, vec3(0.0, 0.0, 1.0), vec2(1.0, 0.9));
-    var litter = GroundLayer(vec3(0.0), 0.0, vec3(0.0, 0.0, 1.0), vec2(1.0, 0.9));
-    var silt = GroundLayer(vec3(0.0), 0.0, vec3(0.0, 0.0, 1.0), vec2(1.0, 0.9));
-    var turf = GroundLayer(vec3(0.0), 0.0, vec3(0.0, 0.0, 1.0), vec2(1.0, 0.9));
+    var ground = GroundLayer(vec3(0.45), 0.5, vec3(0.0, 0.0, 1.0), vec2(1.0, 0.9));
+    var hw = vec4<f32>(0.0);
 
-    if weights.r > 0.0 {
-        loam = sample_soil_hex(dry_color, dry_normal, dry_arm, uv, du, dv, hex);
-        // Lift dry topsoil out of near-black charcoal under overcast dawn light.
-        loam.albedo *= vec3(1.18, 1.06, 0.86);
-    }
-    if weights.g > 0.0 {
-        litter = sample_soil_hex(litter_color, litter_normal, litter_arm, uv, du, dv, hex);
-        litter.albedo *= vec3(1.12, 1.08, 0.98);
-    }
-    if weights.b > 0.0 {
-        silt = sample_soil_hex(silt_color, silt_normal, silt_arm, uv, du, dv, hex);
-        silt.albedo *= vec3(1.04, 1.02, 0.96);
-    }
-    if weights.a > 0.0 {
-        let grass_scale = max(shore.grass.w, 0.1);
-        let grass_uv = uv * grass_scale;
-        let grass_hex = hex_grid(grass_uv);
-        turf = sample_soil_hex(
-            grass_color,
-            grass_normal,
-            grass_arm,
-            grass_uv,
-            du * grass_scale,
-            dv * grass_scale,
-            grass_hex,
-        );
-        turf.albedo *= shore.grass.rgb * vec3(1.02, 1.10, 0.94);
+    if !pure_cliff {
+        let hex = hex_grid(uv);
         let roadside = vertex.uv_b.y;
-        if roadside > 0.0 {
-            turf.normal = normalize(vec3(turf.normal.xy * (1.0 - 0.46 * roadside), turf.normal.z));
-            turf.albedo *= 1.0 - 0.06 * roadside;
+        let layer0 = sample_splat_layer(idx0, uv, du, dv, hex, roadside);
+        var hw0 = 1.0;
+        var hw1 = 0.0;
+        if has_second {
+            let layer1 = sample_splat_layer(idx1, uv, du, dv, hex, roadside);
+            let splat_contrast = 0.22;
+            let s0 = w0 + layer0.height * splat_contrast;
+            let s1 = w1 + layer1.height * splat_contrast;
+            let s_max = max(s0, s1);
+            let b0 = max(s0 - (s_max - splat_contrast), 0.0);
+            let b1 = max(s1 - (s_max - splat_contrast), 0.0);
+            let b_inv = 1.0 / max(b0 + b1, 1e-6);
+            hw0 = b0 * b_inv;
+            hw1 = b1 * b_inv;
+            ground = GroundLayer(
+                layer0.albedo * hw0 + layer1.albedo * hw1,
+                layer0.height * hw0 + layer1.height * hw1,
+                normalize(layer0.normal * hw0 + layer1.normal * hw1),
+                layer0.ao_roughness * hw0 + layer1.ao_roughness * hw1,
+            );
+        } else {
+            ground = layer0;
         }
+
+        if idx0 == 0u { hw.r += hw0; } else if idx0 == 1u { hw.g += hw0; } else if idx0 == 2u { hw.b += hw0; } else { hw.a += hw0; }
+        if has_second {
+            if idx1 == 0u { hw.r += hw1; } else if idx1 == 1u { hw.g += hw1; } else if idx1 == 2u { hw.b += hw1; } else { hw.a += hw1; }
+        }
+    } else {
+        hw = weights;
     }
-
-    // Height-based 4-layer splat blending using Diffuse .a height
-    let splat_contrast = 0.22;
-    let h_scores = vec4(
-        select(-10.0, weights.r + loam.height * splat_contrast, weights.r > 0.0),
-        select(-10.0, weights.g + litter.height * splat_contrast, weights.g > 0.0),
-        select(-10.0, weights.b + silt.height * splat_contrast, weights.b > 0.0),
-        select(-10.0, weights.a + turf.height * splat_contrast, weights.a > 0.0),
-    );
-    let h_max = max(max(h_scores.r, h_scores.g), max(h_scores.b, h_scores.a));
-    var hw = max(h_scores - vec4(h_max - splat_contrast), vec4(0.0));
-    hw /= max(dot(hw, vec4(1.0)), 1e-6);
-
-    var ground = GroundLayer(
-        loam.albedo * hw.r + litter.albedo * hw.g + silt.albedo * hw.b + turf.albedo * hw.a,
-        loam.height * hw.r + litter.height * hw.g + silt.height * hw.b + turf.height * hw.a,
-        normalize(loam.normal * hw.r + litter.normal * hw.g + silt.normal * hw.b + turf.normal * hw.a),
-        loam.ao_roughness * hw.r + litter.ao_roughness * hw.g + silt.ao_roughness * hw.b + turf.ao_roughness * hw.a,
-    );
 
     // Macro low-frequency color & roughness variation (~0.03 m^-1)
     let world_xz = vertex.world_position.xz;
@@ -297,15 +413,7 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     ground.albedo *= macro_tint;
     ground.ao_roughness.y = clamp(ground.ao_roughness.y + (macro_n - 0.5) * 0.10, 0.15, 0.99);
 
-    // Slope-gated triplanar cliff blending + v18 real-geology 3D lithological strata & alpine snowline.
-    let wn = normalize(pbr.world_normal);
-    let alt_m = vertex.world_position.y;
-    let highland_mask = smoothstep(380.0, 620.0, alt_m);
-    let alpine_rock_mask = smoothstep(1050.0, 1480.0, alt_m);
     let arid_rock_mask = smoothstep(0.32, 0.72, hw.r + hw.b) * (1.0 - smoothstep(0.08, 0.36, hw.a)) * smoothstep(135.0, 260.0, alt_m) * (1.0 - alpine_rock_mask);
-    let cliff_start = mix(0.78, 0.86, highland_mask);
-    let cliff_end = mix(0.56, 0.62, highland_mask);
-    let cliff_mask = smoothstep(cliff_start, cliff_end, wn.y);
     let n_mapped = tbn * ground.normal;
     var world_n = select(wn, normalize(n_mapped), dot(n_mapped, n_mapped) > 1e-8);
 
@@ -332,23 +440,62 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         ground.albedo = mix(ground.albedo, redrock_flat * (0.86 + 0.20 * macro_n), mesa_floor_mask * 0.72);
     }
 
-    // Precompute triplanar coordinates and screen-space gradients in uniform control flow
-    // so cliff sampling inside the branch uses explicit textureSampleGrad (DXC/HLSL & SPIR-V safe).
-    let cliff_scale = select(0.35, soil_params.w, soil_params.w > 0.01);
-    let wp = vertex.world_position.xyz * cliff_scale;
-    let dwp_x = dpdx(wp) * lod_bias;
-    let dwp_y = dpdy(wp) * lod_bias;
-    if cliff_mask > 0.001 || (highland_mask > 0.01 && hw.r > 0.75) {
-        let rock_blend = max(cliff_mask, highland_mask * smoothstep(0.72, 0.92, hw.r) * 0.88);
+    // Cliff sampling gated behind `cliff_mask > 0.02` with single-tap distant fallback (zoom > 1.15).
+    // Worst-case cliff rim: 0 (POM) + <= 12 (ground top-2 hex) + <= 4 (cliff) = <= 16 taps/px.
+    // Pure cliff (`rock_blend >= 0.96`): 0 (POM) + 0 (ground) + <= 6 (2-axis triplanar) = <= 6 taps/px.
+    if cliff_active {
         let aw = abs(wn);
         let aw2 = aw * aw;
         let tri_w = aw2 * aw2;
         let tri_norm = tri_w / max(tri_w.x + tri_w.y + tri_w.z, 1e-6);
 
-        let cx = textureSampleGrad(dry_color, ground_sampler, wp.zy, dwp_x.zy, dwp_y.zy);
-        let cy = textureSampleGrad(dry_color, ground_sampler, wp.xz, dwp_x.xz, dwp_y.xz);
-        let cz = textureSampleGrad(dry_color, ground_sampler, wp.xy, dwp_x.xy, dwp_y.xy);
-        let cliff_base = (cx.rgb * tri_norm.x + cy.rgb * tri_norm.y + cz.rgb * tri_norm.z);
+        // Identify top-2 triplanar projection axes.
+        var ax0: u32 = 0u;
+        var tw0: f32 = tri_norm.x;
+        var uv0 = wp.zy;
+        var dx0 = dwp_x.zy;
+        var dy0 = dwp_y.zy;
+
+        var ax1: u32 = 1u;
+        var tw1: f32 = tri_norm.y;
+        var uv1 = wp.xz;
+        var dx1 = dwp_x.xz;
+        var dy1 = dwp_y.xz;
+
+        if tw1 > tw0 {
+            let ta = ax0; ax0 = ax1; ax1 = ta;
+            let tw = tw0; tw0 = tw1; tw1 = tw;
+            let tu = uv0; uv0 = uv1; uv1 = tu;
+            let tdx = dx0; dx0 = dx1; dx1 = tdx;
+            let tdy = dy0; dy0 = dy1; dy1 = tdy;
+        }
+        if tri_norm.z > tw0 {
+            ax1 = ax0; tw1 = tw0; uv1 = uv0; dx1 = dx0; dy1 = dy0;
+            ax0 = 2u; tw0 = tri_norm.z; uv0 = wp.xy; dx0 = dwp_x.xy; dy0 = dwp_y.xy;
+        } else if tri_norm.z > tw1 {
+            ax1 = 2u; tw1 = tri_norm.z; uv1 = wp.xy; dx1 = dwp_x.xy; dy1 = dwp_y.xy;
+        }
+
+        let primary_cliff = sample_cliff_axis(uv0, dx0, dy0);
+        var cliff_base = primary_cliff.albedo;
+        var cliff_wn_delta = cliff_axis_world_normal(primary_cliff.normal, ax0, wn);
+        var cliff_ar = primary_cliff.ao_roughness;
+
+        if zoom <= 1.15 && tw1 > 0.08 {
+            let inv_t2 = 1.0 / max(tw0 + tw1, 1e-6);
+            let k0 = tw0 * inv_t2;
+            let k1 = tw1 * inv_t2;
+            if pure_cliff {
+                let sec_cliff = sample_cliff_axis(uv1, dx1, dy1);
+                cliff_base = cliff_base * k0 + sec_cliff.albedo * k1;
+                cliff_wn_delta = cliff_wn_delta * k0 + cliff_axis_world_normal(sec_cliff.normal, ax1, wn) * k1;
+                cliff_ar = cliff_ar * k0 + sec_cliff.ao_roughness * k1;
+            } else {
+                let sec_col = textureSampleGrad(dry_color, ground_sampler, uv1, dx1, dy1).rgb;
+                cliff_base = cliff_base * k0 + sec_col * k1;
+            }
+        }
+
         // 3D dipping geological rock strata (tilted ~9 deg along E-W tectonic axis).
         let dip_coord = alt_m * 0.24 + vertex.world_position.x * 0.011 - vertex.world_position.z * 0.0045 + macro_n * 2.4;
         let strata_fine = 0.5 + 0.5 * sin(dip_coord * 6.28318);
@@ -364,19 +511,7 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
         lith_tint = mix(lith_tint, redrock_sandstone, arid_rock_mask * 0.88);
         lith_tint = mix(lith_tint, alpine_granite, alpine_rock_mask);
         let cliff_albedo = cliff_base * lith_tint * strata * mix(1.0, 1.38, highland_mask);
-
-        let nx = unpack_bc5_normal(textureSampleGrad(dry_normal, ground_sampler, wp.zy, dwp_x.zy, dwp_y.zy).rg);
-        let ny = unpack_bc5_normal(textureSampleGrad(dry_normal, ground_sampler, wp.xz, dwp_x.xz, dwp_y.xz).rg);
-        let nz = unpack_bc5_normal(textureSampleGrad(dry_normal, ground_sampler, wp.xy, dwp_x.xy, dwp_y.xy).rg);
-        let cliff_wn_x = vec3(0.0, nx.y, nx.x) * sign(wn.x);
-        let cliff_wn_y = vec3(ny.x, 0.0, ny.y) * sign(wn.y);
-        let cliff_wn_z = vec3(nz.x, nz.y, 0.0) * sign(wn.z);
-        let cliff_n = normalize(wn + (cliff_wn_x * tri_norm.x + cliff_wn_y * tri_norm.y + cliff_wn_z * tri_norm.z) * 0.88);
-
-        let ax = textureSampleGrad(dry_arm, ground_sampler, wp.zy, dwp_x.zy, dwp_y.zy).rg;
-        let ay = textureSampleGrad(dry_arm, ground_sampler, wp.xz, dwp_x.xz, dwp_y.xz).rg;
-        let az = textureSampleGrad(dry_arm, ground_sampler, wp.xy, dwp_x.xy, dwp_y.xy).rg;
-        let cliff_ar = ax * tri_norm.x + ay * tri_norm.y + az * tri_norm.z;
+        let cliff_n = normalize(wn + cliff_wn_delta * 0.88);
 
         ground.albedo = mix(ground.albedo, cliff_albedo, rock_blend);
         ground.ao_roughness = mix(ground.ao_roughness, vec2(cliff_ar.x, clamp(cliff_ar.y, 0.68, 0.94)), rock_blend);
@@ -384,7 +519,6 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     }
 
     // Physical altitude- and slope-gated alpine snowline & glacial firn (strictly 0.0 below 1,360 m).
-    // Steep alpine headwalls shed snow cleanly so jagged crystalline granite crags contrast against snowfields.
     let snow_alt = smoothstep(1360.0, 1690.0, alt_m);
     if snow_alt > 0.001 {
         let snow_slope = smoothstep(0.68, 0.88, wn.y);
@@ -406,7 +540,6 @@ fn fragment(vertex: VertexOutput, @builtin(front_facing) is_front: bool) -> Frag
     let exposed = smoothstep(0.0, 1.65, shore_dist);
     if exposed < 1.0 {
         let damp_band = smoothstep(0.0, 1.65, shore_dist);
-        // Capillary water darkens porous albedo while keeping pebble normal relief crisp
         let wet_albedo = ground.albedo * mix(0.46, 1.0, damp_band);
         let wet_rough = mix(0.16, ground.ao_roughness.y, damp_band);
         if shore_dist < 0.0 {

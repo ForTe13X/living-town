@@ -1,4 +1,10 @@
-use crate::{Sandbox, hotel_sound::enclosure_at};
+use crate::{
+    Sandbox,
+    acoustics_3d::{
+        AcousticMaterial, FloorAcousticQuery, VenueAcousticClass, evaluate_floor_acoustics,
+        material_from_step_surface, sample_floor_plan_enclosure, sample_grid_enclosure,
+    },
+};
 use worldgen::storeys::StoreyPosition;
 
 impl Sandbox {
@@ -32,16 +38,40 @@ impl Sandbox {
         })
     }
 
+    /// Unified `acoustics_3d` floor enclosure, aperture, transmission, and RT60 query for
+    /// the active mill gallery at the player's position.
+    pub fn mill_acoustic_query(&self) -> Option<FloorAcousticQuery> {
+        self.mill_acoustic_query_at(StoreyPosition {
+            point: self.player(),
+            level: self.player_level(),
+        })
+    }
+
+    pub(crate) fn mill_acoustic_query_at(&self, pos: StoreyPosition) -> Option<FloorAcousticQuery> {
+        let enclosure = self.mill_enclosure_at(pos)?;
+        let surface = if pos.point == self.player() && pos.level == self.player_level() {
+            self.mill_step_surface()
+        } else {
+            None
+        };
+        let material = material_from_step_surface(surface, AcousticMaterial::Stone);
+        Some(evaluate_floor_acoustics(
+            enclosure,
+            VenueAcousticClass::Atelier,
+            material,
+        ))
+    }
+
     pub(crate) fn mill_enclosure_at(&self, pos: StoreyPosition) -> Option<f32> {
         let gallery = self.active_mill_gallery_site()?.mill_gallery()?;
         let storeys = self.active_interior()?;
         let level = pos.level;
         let grade = storeys.floor(0)?;
         if level == 0 {
-            return Some(crate::hotel_sound::floor_enclosure_at(
-                self,
+            return Some(sample_floor_plan_enclosure(
                 pos.point,
                 grade,
+                |door_pos| self.door_open_at(door_pos),
                 |p| grade.cell(p).is_some(),
                 |_, _| false,
             ));
@@ -55,6 +85,6 @@ impl Sandbox {
             }
         };
         let passes = |a, b| inside(a) && inside(b);
-        Some(enclosure_at(pos.point, inside, passes))
+        Some(sample_grid_enclosure(pos.point, inside, passes))
     }
 }

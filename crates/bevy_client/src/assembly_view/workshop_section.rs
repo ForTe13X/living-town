@@ -54,7 +54,7 @@ fn sight_columns(eye: Point, direction: Vec3, bottom: f32, top: f32) -> BTreeSet
 
 pub(crate) fn update(
     exp: Res<crate::Expedition>,
-    camera: Single<&Transform, With<Camera3d>>,
+    cameras: Query<(&Transform, Option<&Camera>), With<Camera3d>>,
     sales: Res<super::RetailSight>,
     mut sections: Query<(&Cutaway, &Mesh3d, &mut StreetSection)>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -62,20 +62,28 @@ pub(crate) fn update(
     let outdoor = exp.world.active_building_plan().is_none()
         && exp.world.player_level() == 0
         && exp.foreground_cutaways_enabled;
+    let camera_back = cameras
+        .iter()
+        .find(|(_, cam)| cam.is_none_or(|c| c.is_active))
+        .or_else(|| cameras.iter().next())
+        .map(|(tf, _)| *tf.back());
     let player = exp.world.player();
     let chunk = player.chunk();
     for (building, handle, mut part) in &mut sections {
         let owner = part.origin.chunk();
         let nearby = owner.x.abs_diff(chunk.x) <= 1 && owner.y.abs_diff(chunk.y) <= 1;
         let mut cut = BTreeSet::new();
-        if outdoor && nearby {
+        if outdoor
+            && nearby
+            && let Some(back) = camera_back
+        {
             let bottom = f32::from(part.level) * part.height;
             let top = if part.level == part.storeys {
                 bottom + 1.5
             } else {
                 bottom + part.height
             };
-            cut = sight_columns(player, *camera.back(), bottom, top);
+            cut = sight_columns(player, back, bottom, top);
             if part.level > 0
                 && let Some(window) = sales.visible_roof_cut(building.building)
             {

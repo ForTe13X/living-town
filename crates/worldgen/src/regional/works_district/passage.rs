@@ -125,7 +125,7 @@ impl WorksAtlas {
                 let best = frontages
                     .windows(2)
                     .filter_map(|pair| {
-                        let [a, b] = pair else { unreachable!() };
+                        let [a, b] = pair else { return None };
                         let width = b.first - a.last - 1;
                         if !(2..=4).contains(&width) {
                             return None;

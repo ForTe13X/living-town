@@ -194,13 +194,13 @@ pub(super) fn furnish(seed: u64, version: u32, building: &mut BuildingPlan) {
             plans.push((floor.level, index, plan));
         }
     }
-    let storeys = building.resolved_storeys.as_deref_mut().unwrap();
+    let Some(storeys) = building.resolved_storeys.as_deref_mut() else {
+        return;
+    };
     for (level, index, plan) in plans {
-        let floor = storeys
-            .floors
-            .iter_mut()
-            .find(|f| f.level == level)
-            .unwrap();
+        let Some(floor) = storeys.floors.iter_mut().find(|f| f.level == level) else {
+            continue;
+        };
         for slot in plan
             .storage
             .iter()
@@ -216,7 +216,13 @@ pub(super) fn furnish(seed: u64, version: u32, building: &mut BuildingPlan) {
             floor.edges.extend(&subdivision.partitions);
             floor.edges.sort_unstable();
         }
-        storeys.domestic_rooms.get_mut(&level).unwrap()[index].bedroom = Some(plan);
+        if let Some(room) = storeys
+            .domestic_rooms
+            .get_mut(&level)
+            .and_then(|rooms| rooms.get_mut(index))
+        {
+            room.bedroom = Some(plan);
+        }
     }
 }
 

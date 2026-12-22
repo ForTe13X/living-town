@@ -882,6 +882,7 @@ fn hot_reload_film_spec_system(
 fn setup_cinema_scope_overlay(
     mut commands: Commands,
     launch: Option<Res<CinemaScopeLaunch>>,
+    hud: Option<Res<crate::HudVisibility>>,
     mut state: ResMut<CinemaScopeState>,
 ) {
     if let Some(cfg) = launch {
@@ -895,7 +896,8 @@ fn setup_cinema_scope_overlay(
         poll_reload_film_spec(&mut state);
         state.dirty = true;
     }
-    let vis = if state.enabled {
+    let hud_hidden = hud.as_deref().is_some_and(|h| h.0 == Visibility::Hidden);
+    let vis = if state.enabled && !hud_hidden {
         Visibility::Inherited
     } else {
         Visibility::Hidden
@@ -914,7 +916,7 @@ fn setup_cinema_scope_overlay(
                 ..default()
             },
             BackgroundColor(Color::srgb(0.015, 0.018, 0.024)),
-            GlobalZIndex(90),
+            GlobalZIndex(crate::hud::layers::Z_CINEMA_SCOPE),
             CinemaLetterboxBar,
             vis,
         ));
@@ -946,19 +948,20 @@ fn handle_cinema_scope_keys(
 
 fn sync_cinema_scope_overlay(
     mut state: ResMut<CinemaScopeState>,
+    hud: Option<Res<crate::HudVisibility>>,
+    map: Option<Res<crate::region_map_ui::RegionMapState>>,
     mut bars: Query<&mut Visibility, With<CinemaLetterboxBar>>,
 ) {
-    if !state.dirty {
-        return;
-    }
-    state.dirty = false;
-    let vis = if state.enabled {
+    let hidden = hud.as_deref().is_some_and(|h| h.0 == Visibility::Hidden)
+        || crate::region_map_ui::is_open(map.as_deref());
+    let vis = if state.enabled && !hidden {
         Visibility::Inherited
     } else {
         Visibility::Hidden
     };
+    state.dirty = false;
     for mut v in &mut bars {
-        *v = vis;
+        v.set_if_neq(vis);
     }
 }
 
@@ -1501,5 +1504,63 @@ mod tests {
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn cinema_scope_letterbox_bars_honor_f2_hud_visibility_and_map_modal() {
+        let mut app = App::new();
+        app.insert_resource(CinemaScopeState {
+            enabled: true,
+            dirty: false,
+            ..default()
+        })
+        .insert_resource(crate::HudVisibility(Visibility::Inherited))
+        .init_resource::<crate::region_map_ui::RegionMapState>()
+        .add_systems(Startup, setup_cinema_scope_overlay)
+        .add_systems(PostUpdate, sync_cinema_scope_overlay);
+        app.update();
+
+        let bar_states = |app: &mut App| -> Vec<(Visibility, i32)> {
+            let world = app.world_mut();
+            let mut q =
+                world.query_filtered::<(&Visibility, &GlobalZIndex), With<CinemaLetterboxBar>>();
+            q.iter(world).map(|(v, z)| (*v, z.0)).collect()
+        };
+        let initial = bar_states(&mut app);
+        assert_eq!(initial.len(), 2);
+        assert!(
+            initial.iter().all(
+                |&(v, z)| v == Visibility::Inherited && z == crate::hud::layers::Z_CINEMA_SCOPE
+            )
+        );
+
+        // Pressing F2 hides HUD -> CinemaScope bars must hide even with dirty == false.
+        app.world_mut().resource_mut::<crate::HudVisibility>().0 = Visibility::Hidden;
+        app.update();
+        assert!(
+            bar_states(&mut app)
+                .iter()
+                .all(|&(v, _)| v == Visibility::Hidden)
+        );
+
+        // Restoring F2 unhides CinemaScope bars.
+        app.world_mut().resource_mut::<crate::HudVisibility>().0 = Visibility::Inherited;
+        app.update();
+        assert!(
+            bar_states(&mut app)
+                .iter()
+                .all(|&(v, _)| v == Visibility::Inherited)
+        );
+
+        // Opening [M] regional atlas temporarily hides CinemaScope letterbox bars.
+        app.world_mut()
+            .resource_mut::<crate::region_map_ui::RegionMapState>()
+            .open = true;
+        app.update();
+        assert!(
+            bar_states(&mut app)
+                .iter()
+                .all(|&(v, _)| v == Visibility::Hidden)
+        );
     }
 }

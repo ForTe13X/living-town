@@ -103,7 +103,7 @@ impl FringeSite {
         };
         site.id = site.world(0, front);
         site.mailbox = site.world(2, shoulder[4] + 2);
-        let a = site.world(-half_width, 1 + shoulder.into_iter().min().unwrap());
+        let a = site.world(-half_width, 1 + shoulder.into_iter().min().unwrap_or(0));
         let b = site.world(half_width, back);
         site.min = Point::new(a.x.min(b.x), a.y.min(b.y));
         let max = Point::new(a.x.max(b.x), a.y.max(b.y));
@@ -282,14 +282,14 @@ impl FringeSite {
 
     fn relocate_prop(self, prop: &mut PropSlot) {
         const FACINGS: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)];
-        let (dx, dy) = FACINGS[usize::from(prop.facing)];
+        let (dx, dy) = FACINGS[usize::from(prop.facing) & 3];
         let orientation = self.relocate(Point::new(self.donor.x + dx, self.donor.y + dy));
         let direction = (orientation.x - self.id.x, orientation.y - self.id.y);
         prop.point = self.relocate(prop.point);
         prop.facing = FACINGS
             .iter()
             .position(|&facing| facing == direction)
-            .unwrap() as u8;
+            .unwrap_or(0) as u8;
     }
 
     fn donor_point(self, x: i32, y: i32) -> Point {

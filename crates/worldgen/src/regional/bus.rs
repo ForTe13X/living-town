@@ -452,8 +452,13 @@ fn stop_pair(berths: &[Berth], walks: &[(Entrance, Walk)], length: usize) -> Opt
     best.map(|(_, choice)| {
         choice.map(|(berth, (entrance, graph))| {
             let mut walk = vec![berth.boarding];
-            while *walk.last().unwrap() != entrance.approach {
-                walk.push(graph[walk.last().unwrap()].1);
+            let mut cur = berth.boarding;
+            while cur != entrance.approach {
+                let Some(&(_, prev)) = graph.get(&cur) else {
+                    break;
+                };
+                walk.push(prev);
+                cur = prev;
             }
             walk.push(entrance.target);
             walk.reverse();

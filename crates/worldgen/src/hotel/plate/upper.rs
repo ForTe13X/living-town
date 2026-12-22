@@ -308,7 +308,9 @@ impl Upper {
                 fits
             });
             let Some(at) = fit else { break };
-            let face = neighbors(at).find(|b| free.contains(b)).unwrap();
+            let Some(face) = neighbors(at).find(|b| free.contains(b)) else {
+                break;
+            };
             occupied.push(at);
             self.props.push((at, face, kind));
         }

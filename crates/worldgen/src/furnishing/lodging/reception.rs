@@ -83,8 +83,7 @@ pub fn reception(world: &RegionalWorld, plan: &BuildingPlan) -> Option<HotelRece
 }
 
 fn step(point: Point, facing: u8) -> Point {
-    let (x, y) = [(0, -1), (1, 0), (0, 1), (-1, 0)][usize::from(facing)];
-    Point::new(point.x + x, point.y + y)
+    crate::geom::cardinal_step(point, facing)
 }
 
 #[cfg(all(test, feature = "legacy-worldgen"))]

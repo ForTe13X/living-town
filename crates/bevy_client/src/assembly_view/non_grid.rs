@@ -227,6 +227,7 @@ pub(super) struct DistantMassingSpec {
     pub(super) roof_grammar: RoofGrammar,
     pub(super) is_podium: bool,
     pub(super) party_sides: u8,
+    pub(super) highrise: Option<worldgen::HighRiseMassingProfile>,
 }
 
 fn surface_mean_albedo_scale(surface: Surface) -> f32 {
@@ -273,12 +274,28 @@ pub(super) fn building_massing_spec(b: &NonGridBuilding) -> DistantMassingSpec {
             roof_grammar,
             is_podium: false,
             party_sides: 0,
+            highrise: None,
         };
     }
     let st = genre_style(b);
     let storeys = b.storeys.max(1);
     let storey_h = datum_storey_height(b);
-    let min_half = b.obb.half_extents[0].min(b.obb.half_extents[1]) as f32;
+    let hw = b.obb.half_extents[0] as f32;
+    let hd = b.obb.half_extents[1] as f32;
+    let min_half = hw.min(hd);
+    let highrise = ((b.typology == NonGridTypology::SteppedPodiumTower && storeys >= 4)
+        || storeys >= 5)
+        && hw >= 4.4
+        && hd >= 4.2;
+    let highrise_profile = highrise.then(|| {
+        worldgen::HighRiseMassingProfile::for_footprint(
+            b.id,
+            storeys,
+            hw * 2.0,
+            hd * 2.0,
+            b.style_hash,
+        )
+    });
     let crown_h = match roof_grammar {
         RoofGrammar::Gable | RoofGrammar::StandingSeamGable => (min_half * 0.46).clamp(1.1, 2.2),
         RoofGrammar::LowHip | RoofGrammar::MachiyaEave => (min_half * 0.34).clamp(0.9, 1.7),
@@ -289,7 +306,9 @@ pub(super) fn building_massing_spec(b: &NonGridBuilding) -> DistantMassingSpec {
         RoofGrammar::GreenTerrace => 0.78,
     };
     DistantMassingSpec {
-        eave_h: 0.24 + f32::from(storeys) * storey_h,
+        eave_h: highrise_profile.map_or(0.24 + f32::from(storeys) * storey_h, |hr| {
+            0.24 + hr.total_height_m
+        }),
         crown_h,
         storeys: u32::from(storeys),
         wall_tint: scale_tint_rgb(st.wall_rgb, surface_mean_albedo_scale(st.wall_surface)),
@@ -298,6 +317,7 @@ pub(super) fn building_massing_spec(b: &NonGridBuilding) -> DistantMassingSpec {
         roof_grammar,
         is_podium: b.typology == NonGridTypology::SteppedPodiumTower,
         party_sides: b.party_sides,
+        highrise: highrise_profile,
     }
 }
 
@@ -1735,6 +1755,323 @@ fn emit_volume_box(
     eave_y
 }
 
+/// Render an articulated 3-tier [`worldgen::HighRiseMassingProfile`] (glazed podium, recessed
+/// balcony shaft, setback cornice crown, and authoritative `highrise_rooftop_penthouse_hvac.glb`).
+#[allow(clippy::too_many_arguments)]
+fn emit_highrise_massing_profile(
+    sinks: &mut NgSinks<'_>,
+    hr: &worldgen::HighRiseMassingProfile,
+    center: Vec3,
+    rot: Quat,
+    hw: f32,
+    hd: f32,
+    base_y: f32,
+    wall_y0: f32,
+    plinth_h: f32,
+    relief_skirt: f32,
+    front_side: usize,
+    party_sides: u8,
+    st: &GenreStyle,
+    wall_tint: Tint,
+    wing_tint: Tint,
+    roof_tint: Tint,
+    trim_tint: Tint,
+    accent_tint: Tint,
+    plinth_tint: Tint,
+    h: u64,
+) -> f32 {
+    draw_box_projected(
+        sinks.batch,
+        center + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
+        rot,
+        Vec3::new(hw * 2.0 + 0.10, plinth_h, hd * 2.0 + 0.10),
+        plinth_tint,
+        Surface::TowerDressedStone,
+    );
+
+    // Tier 1: Glazed retail/lobby podium driven by `HighRiseMassingProfile`.
+    let pod_st = u32::from(hr.podium_storeys.max(1));
+    let pod_storey_h = (hr.glazed_podium_height_m / pod_st as f32).clamp(3.2, 5.2);
+    let pod_y = emit_volume_box(
+        sinks,
+        center,
+        rot,
+        hw,
+        hd,
+        wall_y0,
+        pod_st,
+        pod_storey_h,
+        front_side,
+        ParcelUse::Commercial,
+        st,
+        wall_tint,
+        trim_tint,
+        accent_tint,
+        false,
+        party_sides,
+        h,
+    );
+    // Seal podium terrace deck before stepping inward to the tower shaft.
+    projected_quad(
+        sinks.batch,
+        [
+            center + rot * Vec3::new(-hw, pod_y, hd),
+            center + rot * Vec3::new(hw, pod_y, hd),
+            center + rot * Vec3::new(hw, pod_y, -hd),
+            center + rot * Vec3::new(-hw, pod_y, -hd),
+        ],
+        rot * Vec3::X,
+        rot * Vec3::Z,
+        color([0.36, 0.38, 0.40], 1.0),
+        Surface::Felt,
+    );
+    // Storefront glazing & mullions along front podium facade (`-hd`) matching `storefront_mullion_spacing_m`.
+    if hr.podium_glazing_ratio_01 >= 0.65 && hw >= 3.2 {
+        let mullion_step = hr.storefront_mullion_spacing_m.clamp(1.2, 2.4);
+        let span = (hw * 2.0 - 0.8).max(1.2);
+        let count = ((span / mullion_step).floor() as usize).clamp(2, 12);
+        let mullion_h = (pod_y - wall_y0 - 0.35).clamp(2.4, hr.glazed_podium_height_m);
+        draw_box_projected(
+            sinks.batch,
+            center + rot * Vec3::new(0.0, wall_y0 + 0.25 + mullion_h * 0.5, -hd - 0.03),
+            rot,
+            Vec3::new(
+                span * hr.podium_glazing_ratio_01.clamp(0.65, 0.92),
+                mullion_h * 0.82,
+                0.05,
+            ),
+            color([0.16, 0.24, 0.32], 1.0),
+            Surface::FacadeGlass,
+        );
+        for i in 0..=count {
+            let mx = -span * 0.5 + span * (i as f32 / count as f32);
+            sinks.batch.surface_oriented_box(
+                center + rot * Vec3::new(mx, wall_y0 + 0.25 + mullion_h * 0.5, -hd - 0.07),
+                Vec3::new(0.09, mullion_h, 0.11),
+                rot,
+                trim_tint,
+                Surface::ResidentialLimestone,
+            );
+        }
+    }
+    let pod_cornice_h = (hr.cornice_height_m * 0.42).clamp(0.24, 0.44);
+    sinks.batch.surface_oriented_box(
+        center + Vec3::Y * (pod_y + pod_cornice_h * 0.5),
+        Vec3::new(hw * 2.0 + 0.58, pod_cornice_h, hd * 2.0 + 0.58),
+        rot,
+        trim_tint,
+        Surface::ResidentialLimestone,
+    );
+
+    // Tier 2: Recessed mullioned window & cantilevered balcony shaft.
+    let setback = hr.cornice_setback_m.clamp(0.60, 2.10);
+    let tw = (hw - setback)
+        .clamp(hw * 0.62, (hw - 0.50).max(2.6))
+        .max(3.0);
+    let td = (hd - setback)
+        .clamp(hd * 0.62, (hd - 0.50).max(2.4))
+        .max(2.8);
+    let shaft_st = u32::from(hr.shaft_storeys.max(1));
+    let shaft_floor_h = hr.shaft_floor_to_floor_m.clamp(2.90, 3.60);
+    let shaft_y0 = pod_y + pod_cornice_h * 0.8;
+    let shaft_y = emit_volume_box(
+        sinks,
+        center,
+        rot,
+        tw,
+        td,
+        shaft_y0,
+        shaft_st,
+        shaft_floor_h,
+        front_side,
+        ParcelUse::Residential,
+        st,
+        wing_tint,
+        trim_tint,
+        accent_tint,
+        false,
+        0,
+        h ^ 0x55,
+    );
+    projected_quad(
+        sinks.batch,
+        [
+            center + rot * Vec3::new(-tw, shaft_y, td),
+            center + rot * Vec3::new(tw, shaft_y, td),
+            center + rot * Vec3::new(tw, shaft_y, -td),
+            center + rot * Vec3::new(-tw, shaft_y, -td),
+        ],
+        rot * Vec3::X,
+        rot * Vec3::Z,
+        color([0.36, 0.38, 0.40], 1.0),
+        Surface::Felt,
+    );
+    if hr.balcony_depth_m >= 0.8 && hr.balcony_every_n_bays >= 1 {
+        let balc_d = (hr.balcony_depth_m * 0.68).clamp(0.65, 1.25);
+        let bays = usize::from(hr.shaft_bay_count.clamp(2, 10));
+        let bay_stride = usize::from(hr.balcony_every_n_bays.max(2));
+        let usable_w = (tw * 2.0 - 0.8).max(1.4);
+        let bay_w = (usable_w / bays as f32).clamp(1.2, 2.8);
+        let rail_tint = color([0.18, 0.20, 0.23], 1.0);
+        for st_i in 0..shaft_st {
+            let by = shaft_y0 + st_i as f32 * shaft_floor_h + 0.12;
+            for side_z in [-1.0_f32, 1.0] {
+                for bay_i in (0..bays).step_by(bay_stride) {
+                    let bx = -usable_w * 0.5 + (bay_i as f32 + 0.5) * (usable_w / bays as f32);
+                    let bz = side_z * (td + balc_d * 0.45);
+                    draw_box_projected(
+                        sinks.batch,
+                        center + rot * Vec3::new(bx, by, bz),
+                        rot,
+                        Vec3::new(bay_w * 0.86, 0.14, balc_d),
+                        trim_tint,
+                        Surface::ResidentialLimestone,
+                    );
+                    sinks.batch.surface_oriented_box(
+                        center + rot * Vec3::new(bx, by + 0.52, side_z * (td + balc_d * 0.90)),
+                        Vec3::new(bay_w * 0.84, 0.08, 0.06),
+                        rot,
+                        rail_tint,
+                        Surface::Sheet,
+                    );
+                }
+            }
+        }
+    }
+
+    // Tier 3: Setback cornice crown, roof parapet/railing & rooftop penthouse / HVAC GLB.
+    let crown_cornice_h = hr.cornice_height_m.clamp(0.45, 1.15);
+    sinks.batch.surface_oriented_box(
+        center + Vec3::Y * (shaft_y + crown_cornice_h * 0.5),
+        Vec3::new(tw * 2.0 + 0.52, crown_cornice_h, td * 2.0 + 0.52),
+        rot,
+        trim_tint,
+        Surface::ResidentialLimestone,
+    );
+    emit_roof_railing(sinks.batch, center, rot, tw, td, shaft_y + crown_cornice_h);
+
+    let (top_hw, top_hd, roof_y) = if hr.crown_storeys > 0 && tw >= 3.6 && td >= 3.2 {
+        let crown_setback = (setback * 0.65).clamp(0.55, 1.45);
+        let cw = (tw - crown_setback).clamp(tw * 0.56, tw - 0.45).max(2.4);
+        let cd = (td - crown_setback).clamp(td * 0.56, td - 0.45).max(2.2);
+        let crown_h = (f32::from(hr.crown_storeys) * 3.1).clamp(2.4, 3.6);
+        let crown_tint = if (h >> 25).is_multiple_of(2) {
+            color([0.32, 0.44, 0.42], 1.0)
+        } else {
+            roof_tint
+        };
+        let crown_y0 = shaft_y + crown_cornice_h;
+        draw_wall_box_projected(
+            sinks.batch,
+            center,
+            rot,
+            cw,
+            cd,
+            crown_y0,
+            crown_y0 + crown_h,
+            trim_tint,
+            st.wall_surface,
+        );
+        let crown_top = crown_y0 + crown_h;
+        let parapet_h = hr.parapet_height_m.clamp(0.45, 1.05);
+        projected_quad(
+            sinks.batch,
+            [
+                center + rot * Vec3::new(-cw, crown_top, cd),
+                center + rot * Vec3::new(cw, crown_top, cd),
+                center + rot * Vec3::new(cw, crown_top, -cd),
+                center + rot * Vec3::new(-cw, crown_top, -cd),
+            ],
+            rot * Vec3::X,
+            rot * Vec3::Z,
+            color([0.34, 0.36, 0.39], 1.0),
+            Surface::Felt,
+        );
+        for (px, pz, sx, sz) in [
+            (0.0, cd - 0.14, cw * 2.0 + 0.16, 0.28),
+            (0.0, -cd + 0.14, cw * 2.0 + 0.16, 0.28),
+            (cw - 0.14, 0.0, 0.28, cd * 2.0),
+            (-cw + 0.14, 0.0, 0.28, cd * 2.0),
+        ] {
+            draw_box_projected(
+                sinks.batch,
+                center + rot * Vec3::new(px, crown_top + parapet_h * 0.5, pz),
+                rot,
+                Vec3::new(sx, parapet_h, sz),
+                crown_tint,
+                Surface::ResidentialLimestone,
+            );
+        }
+        (cw, cd, crown_top)
+    } else {
+        (tw, td, shaft_y + crown_cornice_h)
+    };
+
+    let max_px = (top_hw - 1.35).max(0.0);
+    let max_pz = (top_hd - 1.25).max(0.0);
+    let pent_x = hr.penthouse_anchor_local_xz[0].clamp(-max_px, max_px);
+    let pent_z = hr.penthouse_anchor_local_xz[1].clamp(-max_pz, max_pz);
+    let pent_rot = rot * Quat::from_rotation_y(if top_hw >= top_hd { 0.0 } else { FRAC_PI_2 });
+    if sinks.use_glb_hvac {
+        sinks.imports.push(ImportedFixture {
+            path: hr.rooftop_asset,
+            pose: Transform::from_translation(
+                center + rot * Vec3::new(pent_x, roof_y + 0.02, pent_z),
+            )
+            .with_rotation(pent_rot),
+        });
+    } else if hr.penthouse_height_m > 0.5 {
+        let pw = hr.penthouse_footprint_m[0].clamp(2.2, (top_hw * 1.35).max(2.2));
+        let pd = hr.penthouse_footprint_m[1].clamp(2.0, (top_hd * 1.25).max(2.0));
+        let ph = hr.penthouse_height_m.clamp(2.2, 3.8);
+        draw_box_projected(
+            sinks.batch,
+            center + rot * Vec3::new(pent_x, roof_y + ph * 0.5, pent_z),
+            rot,
+            Vec3::new(pw, ph, pd),
+            trim_tint,
+            Surface::TowerDressedStone,
+        );
+        draw_box_projected(
+            sinks.batch,
+            center + rot * Vec3::new(pent_x, roof_y + ph + 0.10, pent_z),
+            rot,
+            Vec3::new(pw + 0.24, 0.20, pd + 0.24),
+            roof_tint,
+            Surface::Slate,
+        );
+    }
+
+    let hvac_n = usize::from(hr.hvac_unit_count.clamp(1, 3));
+    let hvac_z = (-pent_z).clamp(-max_pz, max_pz);
+    let hvac_rot = rot * Quat::from_rotation_y(if (h >> 25) & 1 == 0 { 0.0 } else { FRAC_PI_2 });
+    for i in 0..hvac_n {
+        let frac = if hvac_n == 1 {
+            0.0
+        } else {
+            (i as f32 / (hvac_n - 1) as f32) * 2.0 - 1.0
+        };
+        let hx = (frac * (top_hw * 0.45)).clamp(-max_px, max_px);
+        let hp = center + rot * Vec3::new(hx, roof_y + 0.02, hvac_z);
+        if sinks.use_glb_hvac {
+            sinks.imports.push(ImportedFixture {
+                path: "kits/models/courtyard-condenser.glb",
+                pose: Transform::from_translation(hp).with_rotation(hvac_rot),
+            });
+        } else {
+            sinks.batch.surface_oriented_box(
+                hp + Vec3::Y * 0.36,
+                Vec3::new(0.92, 0.72, 0.78),
+                hvac_rot,
+                color([0.52, 0.55, 0.58], 1.0),
+                Surface::ResidentialLimestone,
+            );
+        }
+    }
+
+    roof_y
+}
+
 pub(super) fn emit_non_grid_buildings(
     geom: &mut ChunkGeometry,
     world: &Sandbox,
@@ -1769,7 +2106,7 @@ pub(super) fn emit_non_grid_buildings(
                 for rur in &bv.rural_interiors {
                     let dist = (f64::from(player.x) - rur.frame.obb.center[0])
                         .hypot(f64::from(player.y) - rur.frame.obb.center[1]);
-                    if dist <= 36.0 && weather_showcase_override() != WEATHER_SHOWCASE_WINTER_SNOW {
+                    if rural_interior_cutaway_active(world, rur, dist) {
                         if !active_cutaway_obbs.contains(&rur.frame.obb) {
                             active_cutaway_obbs.push(rur.frame.obb);
                         }
@@ -1916,102 +2253,38 @@ pub(super) fn emit_non_grid_buildings(
             use_glb_hvac: geom.habitat_trees && lod != Lod::Far,
             genre: b.identity.genre,
         };
+        let mut snow_top_y = base_y + 0.18 + storeys as f32 * storey_h + 0.22;
         match b.typology {
             NonGridTypology::SteppedPodiumTower if storeys >= 4 && hw >= 4.4 && hd >= 4.2 => {
-                // Full-lot `2F` glazed commercial podium + setback tower shaft + OG-style iron roof rail + crown.
-                draw_box_projected(
-                    sinks.batch,
-                    center + Vec3::Y * (base_y + 0.14 - relief_skirt * 0.5),
-                    rot,
-                    Vec3::new(hw * 2.0 + 0.10, plinth_h, hd * 2.0 + 0.10),
-                    plinth_tint,
-                    Surface::TowerDressedStone,
+                let hr = worldgen::HighRiseMassingProfile::for_footprint(
+                    b.id,
+                    b.storeys,
+                    hw * 2.0,
+                    hd * 2.0,
+                    h,
                 );
-                let pod_st = if storeys >= 8 { 2 } else { 1 }.max(2);
-                let pod_y = emit_volume_box(
+                snow_top_y = emit_highrise_massing_profile(
                     &mut sinks,
+                    &hr,
                     center,
                     rot,
                     hw,
                     hd,
+                    base_y,
                     wall_y0,
-                    pod_st,
-                    storey_h + 0.18,
+                    plinth_h,
+                    relief_skirt,
                     front_side,
-                    ParcelUse::Commercial,
+                    party_sides,
                     &st,
                     wall_tint,
-                    trim_tint,
-                    accent_tint,
-                    true,
-                    party_sides,
-                    h,
-                );
-                // Crisp projecting podium cornice terrace ledge.
-                sinks.batch.surface_oriented_box(
-                    center + Vec3::Y * (pod_y + 0.14),
-                    Vec3::new(hw * 2.0 + 0.58, 0.32, hd * 2.0 + 0.58),
-                    rot,
-                    trim_tint,
-                    Surface::ResidentialLimestone,
-                );
-                let tw = (hw * 0.74).max(3.2);
-                let td = (hd * 0.74).max(3.0);
-                let shaft_st = storeys.saturating_sub(pod_st).max(2);
-                let shaft_y = emit_volume_box(
-                    &mut sinks,
-                    center,
-                    rot,
-                    tw,
-                    td,
-                    pod_y + 0.24,
-                    shaft_st,
-                    storey_h,
-                    front_side,
-                    ParcelUse::Residential,
-                    &st,
                     wing_tint,
+                    roof_tint,
                     trim_tint,
                     accent_tint,
-                    true,
-                    0,
-                    h ^ 0x55,
-                );
-                emit_roof_railing(sinks.batch, center, rot, tw, td, shaft_y + 0.42);
-                if storeys >= 6 && tw >= 3.8 && td >= 3.5 {
-                    let cw = tw * 0.54;
-                    let cd = td * 0.54;
-                    let crown_h = 2.45;
-                    let crown_tint = if (h >> 25).is_multiple_of(2) {
-                        color([0.32, 0.44, 0.42], 1.0) // muted patinated copper
-                    } else {
-                        roof_tint
-                    };
-                    draw_wall_box_projected(
-                        sinks.batch,
-                        center,
-                        rot,
-                        cw,
-                        cd,
-                        shaft_y + 0.26,
-                        shaft_y + 0.26 + crown_h,
-                        trim_tint,
-                        st.wall_surface,
-                    );
-                    draw_flat_parapet_roof(
-                        sinks.batch,
-                        sinks.imports,
-                        sinks.use_glb_hvac,
-                        center,
-                        rot,
-                        cw,
-                        cd,
-                        shaft_y + 0.26 + crown_h,
-                        0.34,
-                        crown_tint,
-                        h ^ 0xaa,
-                    );
-                }
+                    plinth_tint,
+                    h,
+                ) + 0.12;
             }
             NonGridTypology::CornerAnchor => {
                 draw_box_projected(
@@ -2705,6 +2978,37 @@ pub(super) fn emit_non_grid_buildings(
                 let tree_p = to_world(-side * (hw * 0.46), base_y + 0.04, hd * 0.54);
                 emit_courtyard_tree(&mut geom.decor, tree_p, rot, 0.70, kit, lod);
             }
+            _ if storeys >= 5 && hw >= 4.4 && hd >= 4.2 => {
+                let hr = worldgen::HighRiseMassingProfile::for_footprint(
+                    b.id,
+                    b.storeys,
+                    hw * 2.0,
+                    hd * 2.0,
+                    h,
+                );
+                snow_top_y = emit_highrise_massing_profile(
+                    &mut sinks,
+                    &hr,
+                    center,
+                    rot,
+                    hw,
+                    hd,
+                    base_y,
+                    wall_y0,
+                    plinth_h,
+                    relief_skirt,
+                    front_side,
+                    party_sides,
+                    &st,
+                    wall_tint,
+                    wing_tint,
+                    roof_tint,
+                    trim_tint,
+                    accent_tint,
+                    plinth_tint,
+                    h,
+                ) + 0.12;
+            }
             _ => {
                 // `StreetwallShop` or compact angled wedge infill.
                 draw_box_projected(
@@ -2779,7 +3083,7 @@ pub(super) fn emit_non_grid_buildings(
         if snow_here.active {
             let snow_tint = color([0.95, 0.97, 1.0], 1.0);
             let cap_h = snow_here.roof_snow_cap_thickness_m.clamp(0.10, 0.34);
-            let top_y = base_y + 0.18 + storeys as f32 * storey_h + 0.22;
+            let top_y = snow_top_y;
             draw_box_projected(
                 &mut geom.foundation,
                 center + Vec3::Y * (top_y + cap_h * 0.5),
@@ -3498,68 +3802,145 @@ pub(crate) fn point_inside_q022_crop_or_civic_sku_footprint(
     false
 }
 
-static CROP_DAY_OF_YEAR_OVERRIDE: std::sync::atomic::AtomicI32 =
-    std::sync::atomic::AtomicI32::new(-1);
-static WEATHER_SHOWCASE_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+thread_local! {
+    static TEST_CROP_DAY_OF_YEAR_OVERRIDE: std::cell::Cell<Option<u16>> =
+        const { std::cell::Cell::new(None) };
+}
 
-pub const WEATHER_SHOWCASE_AUTO: u8 = 0;
-pub const WEATHER_SHOWCASE_WINTER_SNOW: u8 = 1;
-pub const WEATHER_SHOWCASE_WET_PUDDLES: u8 = 2;
-
+/// Thread-local day-of-year override reserved for legacy unit tests.
+/// Live gameplay and CLI options (`--day-of-year`) configure [`Sandbox::set_season_day`] directly.
 pub fn set_crop_day_of_year_override(day: Option<u16>) {
-    let val = day.map_or(-1, |d| i32::from(d % 365));
-    CROP_DAY_OF_YEAR_OVERRIDE.store(val, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn set_weather_showcase_override(mode: u8) {
-    WEATHER_SHOWCASE_OVERRIDE.store(mode, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn weather_showcase_override() -> u8 {
-    WEATHER_SHOWCASE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed)
+    TEST_CROP_DAY_OF_YEAR_OVERRIDE.with(|slot| slot.set(day.map(|d| d % 365)));
 }
 
 pub fn effective_crop_day_of_year(world: &Sandbox) -> u16 {
-    if weather_showcase_override() == WEATHER_SHOWCASE_WINTER_SNOW {
-        return 25;
-    }
-    let ov = CROP_DAY_OF_YEAR_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
-    if ov >= 0 {
-        return ov as u16;
-    }
-    if let Ok(raw) = std::env::var("SURVIVAL_LAB_DAY_OF_YEAR")
-        && let Ok(parsed) = raw.trim().parse::<u16>()
-    {
-        return parsed % 365;
+    if let Some(day) = TEST_CROP_DAY_OF_YEAR_OVERRIDE.with(std::cell::Cell::get) {
+        return day;
     }
     world.world_clock().day_of_year
 }
 
+/// Evaluate deterministic winter snowpack, roof cap, and windward eave drift directly from live
+/// [`Sandbox::weather`] state (season day, ambient temperature, wind exposure, and snow/cold-snap).
 pub fn evaluate_active_winter_snow(
     world: &Sandbox,
     roof_pitch_deg: f32,
     seed: u64,
 ) -> worldgen::WinterSnowDriftProfile {
+    let weather = world.weather();
     let day = effective_crop_day_of_year(world);
-    let forced = weather_showcase_override() == WEATHER_SHOWCASE_WINTER_SNOW;
-    let temp_c = if forced {
-        -4.5
-    } else if worldgen::is_winter_calendar_day(day) {
-        -2.5
-    } else {
-        16.0
-    };
-    worldgen::WinterSnowDriftProfile::evaluate(day, temp_c, 0.72, roof_pitch_deg, forced, seed)
+    let temp_c = weather.ambient_temp_c();
+    let wind_exposure_01 = (f32::from(weather.wind_exposure) / 1000.0).clamp(0.0, 1.0);
+    let cold_snap = weather.kind == sandbox_world::WeatherKind::ColdSnap
+        || weather.precipitation_state == sandbox_world::PrecipitationState::Snow;
+    worldgen::WinterSnowDriftProfile::evaluate(
+        day,
+        temp_c,
+        wind_exposure_01,
+        roof_pitch_deg,
+        cold_snap,
+        seed,
+    )
 }
 
-pub fn evaluate_active_wet_puddles(_world: &Sandbox) -> worldgen::WetWeatherPuddleProfile {
-    if weather_showcase_override() == WEATHER_SHOWCASE_WET_PUDDLES {
-        return worldgen::WetWeatherPuddleProfile::evaluate(0.82, 0.15, 11.5, 0.25);
+/// Evaluate deterministic wet-weather puddle coverage & planar reflection weights from live
+/// [`Sandbox::weather`] state and an optional elapsed post-rain drying duration (`hours_since_rain`).
+pub fn evaluate_active_wet_puddles_with_drying(
+    world: &Sandbox,
+    hours_since_rain: Option<f32>,
+) -> worldgen::WetWeatherPuddleProfile {
+    let weather = world.weather();
+    let temp_c = weather.ambient_temp_c();
+    let insolation_01 = (f32::from(weather.insolation) / 1000.0).clamp(0.0, 1.0);
+    let is_liquid_rain = matches!(
+        weather.precipitation_state,
+        sandbox_world::PrecipitationState::LightRain
+            | sandbox_world::PrecipitationState::Rain
+            | sandbox_world::PrecipitationState::HeavyStorm
+    );
+    if is_liquid_rain {
+        let precip_01 = (f32::from(weather.precipitation) / 1000.0).clamp(0.05, 1.0);
+        return worldgen::WetWeatherPuddleProfile::evaluate(precip_01, 0.0, temp_c, insolation_01);
     }
-    if weather_showcase_override() == WEATHER_SHOWCASE_WINTER_SNOW {
+    // Freezing temperatures, snowfall, or cold snaps do not produce liquid rain puddles.
+    if weather.precipitation_state == sandbox_world::PrecipitationState::Snow
+        || weather.kind == sandbox_world::WeatherKind::ColdSnap
+        || temp_c <= 0.0
+    {
         return worldgen::WetWeatherPuddleProfile::default();
     }
-    worldgen::WetWeatherPuddleProfile::evaluate(0.0, 99.0, 16.0, 0.65)
+    if let Some(hours) = hours_since_rain {
+        return worldgen::WetWeatherPuddleProfile::evaluate(
+            0.0,
+            hours.max(0.0),
+            temp_c,
+            insolation_01,
+        );
+    }
+    let derived_hours = match weather.kind {
+        sandbox_world::WeatherKind::Fog if weather.moisture >= 720 => {
+            let sat = (f32::from(weather.moisture - 720) / 280.0).clamp(0.0, 1.0);
+            (6.5 - 4.5 * sat).max(1.5)
+        }
+        sandbox_world::WeatherKind::Overcast
+            if weather.moisture >= 780 && weather.runoff_factor >= 620 =>
+        {
+            let sat = (f32::from(weather.moisture - 780) / 220.0).clamp(0.0, 1.0);
+            (7.0 - 4.0 * sat).max(2.0)
+        }
+        _ => 99.0,
+    };
+    worldgen::WetWeatherPuddleProfile::evaluate(0.0, derived_hours, temp_c, insolation_01)
+}
+
+pub fn evaluate_active_wet_puddles(world: &Sandbox) -> worldgen::WetWeatherPuddleProfile {
+    evaluate_active_wet_puddles_with_drying(world, None)
+}
+
+fn rural_interior_cutaway_active(
+    world: &Sandbox,
+    plan: &worldgen::OuterRuralInteriorPlan,
+    viewer_dist: f64,
+) -> bool {
+    if viewer_dist > 36.0 {
+        return false;
+    }
+    if !evaluate_active_winter_snow(world, 28.0, plan.id).active {
+        return true;
+    }
+    // Under active winter snowpack, preserve the snow-capped exterior roof while standing
+    // outdoors and open the cutaway once the player enters the compound footprint or cellar.
+    let player = world.player();
+    let px = f64::from(player.x) + 0.5;
+    let pz = f64::from(player.y) + 0.5;
+    let loc = plan.frame.world_to_local([px, pz]);
+    if loc[0].abs() <= plan.frame.obb.half_extents[0] + 1.5
+        && loc[1].abs() <= plan.frame.obb.half_extents[1] + 1.5
+    {
+        return true;
+    }
+    if let Some(porch) = plan.porch_obb {
+        let pl = worldgen::RigidInteriorFrame::new(porch).world_to_local([px, pz]);
+        if pl[0].abs() <= porch.half_extents[0] + 1.2 && pl[1].abs() <= porch.half_extents[1] + 1.2
+        {
+            return true;
+        }
+    }
+    if let Some(cellar) = plan.root_cellar.as_ref() {
+        let cl = worldgen::RigidInteriorFrame::new(cellar.cellar_obb).world_to_local([px, pz]);
+        if cl[0].abs() <= cellar.cellar_obb.half_extents[0] + 1.5
+            && cl[1].abs() <= cellar.cellar_obb.half_extents[1] + 1.5
+        {
+            return true;
+        }
+        let sl = worldgen::RigidInteriorFrame::new(cellar.stairwell_obb).world_to_local([px, pz]);
+        if sl[0].abs() <= cellar.stairwell_obb.half_extents[0] + 1.5
+            && sl[1].abs() <= cellar.stairwell_obb.half_extents[1] + 1.5
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// True when `pt` falls inside an active `-2.60 m` subterranean `RootCellarPlan` cutaway bay so
@@ -4360,7 +4741,8 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                 plan.id as u32,
                 (
                     max_ty_ext + 0.32,
-                    lod == Lod::Near && viewer_dist_any <= 36.0,
+                    lod == Lod::Near
+                        && rural_interior_cutaway_active(world, plan, f64::from(viewer_dist_any)),
                 ),
             );
             continue;
@@ -4402,9 +4784,8 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
         let viewer_dist = ((f64::from(player.x) - plan.frame.obb.center[0])
             .hypot(f64::from(player.y) - plan.frame.obb.center[1]))
             as f32;
-        let cutaway = lod == Lod::Near
-            && viewer_dist <= 36.0
-            && weather_showcase_override() != WEATHER_SHOWCASE_WINTER_SNOW;
+        let cutaway =
+            lod == Lod::Near && rural_interior_cutaway_active(world, plan, f64::from(viewer_dist));
 
         let (wall_tint, wall_surf, trim_tint, roof_tint, roof_surf) = match plan.archetype {
             worldgen::OuterRuralArchetype::FarmlandHomestead => (
@@ -5342,7 +5723,7 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
         }
         let puddle_yard = evaluate_active_wet_puddles(world);
         if puddle_yard.coverage_01 > 0.05 {
-            let cov = puddle_yard.coverage_01.clamp(0.35, 0.92);
+            let cov = puddle_yard.coverage_01.clamp(0.18, 0.92);
             for (px_p, pz_p, pw_p, pd_p) in [
                 (0.0_f32, -hd - 2.95_f32, 2.85 * cov, 1.95 * cov),
                 (hw * 0.55, -hd - 4.35, 2.15 * cov, 1.45 * cov),
@@ -5504,9 +5885,8 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
     //    across all `24` default `v300` towns (`RetailShop`, `ResidentialHome`, `CivicInterior`,
     //    `24.00 <= 32.00 MiB` shared KTX2 SKU atlas, `<= 24` Ring-3 draws, `0/512` stutter).
     if lod != Lod::Far {
-        let merged_pods = region
-            .default_town_sku_atlas()
-            .compile_chunk_merged_gpu_instances(coord);
+        let merged_pods = world.compile_live_sku_chunk_gpu_instances(coord);
+        let live_floor_stock = world.stock_on_floor(0);
         let gondola_oak = color([0.58, 0.41, 0.25], 1.0);
         let gondola_brass = color([0.80, 0.67, 0.34], 1.0);
         let cold_glass = color([0.62, 0.79, 0.86], 1.0);
@@ -5564,10 +5944,7 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
             // Map 3 shelf tiers (`0.82, 1.24, 1.66` -> `0.36, 0.72, 1.08 m` above floor) neatly inside cutaway height.
             let tier_h = ((pod.yaw_elev_fill_cold[1] - 0.82) * 0.86 + 0.36).clamp(0.32, 1.16);
             let shelf_y = b_floor_y + 0.05 + tier_h;
-            let fill_01 = pod.yaw_elev_fill_cold[2].clamp(0.15, 1.0);
             let is_cold = pod.yaw_elev_fill_cold[3] > 0.5;
-            let tile_idx = (pod.packed_meta[1] & 0xFFFF) as u16;
-            let domain_u8 = ((pod.packed_meta[1] >> 16) & 0xFF) as u8;
 
             // Shelf plank & brass price-strip / chilled case trim
             draw_box_projected(
@@ -5604,30 +5981,40 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                 }
             }
 
-            // Pack 3 stocked 3D SKU facings per slot into the chunk's single `1`-draw `q013_sku_batch`!
-            let facings = ((fill_01 * 3.0).round() as usize).clamp(1, 3);
-            let shape = match (domain_u8, tile_idx % 3) {
-                (0 | 2, 1) => super::sku_atlas::SkuShape::TallBottle,
-                (0 | 2 | 4, 2) => super::sku_atlas::SkuShape::CylinderCanTin,
-                _ => super::sku_atlas::SkuShape::BoxCarton,
+            // Modulate shelf facing density with any live `Sandbox` stock containers nearby
+            // so picking up / depleting stock visibly empties shelves alongside custody pods.
+            let live_fill_scale = {
+                let mut cap_sum = 0_u32;
+                let mut unit_sum = 0_u32;
+                for bin in &live_floor_stock {
+                    let dx = f64::from(bin.at.point.x) + 0.5 - pwx;
+                    let dz = f64::from(bin.at.point.y) + 0.5 - pwz;
+                    if dx * dx + dz * dz <= 9.0 {
+                        cap_sum += u32::from(bin.capacity().max(1));
+                        unit_sum += bin
+                            .stacks
+                            .iter()
+                            .map(|s| u32::from(s.quantity))
+                            .sum::<u32>();
+                    }
+                }
+                if cap_sum > 0 {
+                    (unit_sum as f32 / cap_sum as f32).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                }
             };
-            let item_size = match shape {
-                super::sku_atlas::SkuShape::TallBottle => Vec3::new(0.095, 0.27, 0.095),
-                super::sku_atlas::SkuShape::CylinderCanTin => Vec3::new(0.11, 0.19, 0.11),
-                super::sku_atlas::SkuShape::BoxCarton => Vec3::new(0.16, 0.22, 0.12),
-            };
-            for f_i in 0..facings {
-                let fx_off = (f_i as f32 - (facings as f32 - 1.0) * 0.5) * 0.22;
-                let base_pos = Vec3::new(sx, shelf_y, sz) + srot * Vec3::new(fx_off, 0.0, 0.0);
-                let slot_u8 = ((usize::from(tile_idx) + f_i * 7) % 120) as u8;
-                geom.q013_sku_batch.push(super::sku_atlas::SkuPlacement {
-                    base_center: base_pos,
-                    size: item_size,
-                    yaw,
-                    atlas_slot: slot_u8,
-                    shape,
-                });
-            }
+
+            // Pack stocked 3D SKU facings into the chunk's single `1`-draw `q013_sku_batch`
+            // via the unified `sku_atlas::SkuAtlasBatch::push_live_shelf_pod` pipeline!
+            geom.q013_sku_batch.push_live_shelf_pod(
+                pod,
+                Vec3::new(sx, shelf_y, sz),
+                srot,
+                yaw,
+                live_fill_scale,
+                None,
+            );
         }
     }
 
@@ -5973,5 +6360,99 @@ fn emit_q011_rural_fixture(batch: &mut Batch, base: Vec3, rot: Quat, role: &str)
                 Surface::Concrete,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sandbox_world::WeatherKind;
+
+    #[test]
+    fn wet_puddles_and_winter_snow_follow_live_world_weather_without_globals() {
+        let mut world = Sandbox::new(42);
+
+        // Mild summer clear sky -> dry ground, no snow.
+        world.set_season_day(196);
+        world.set_weather_override(Some(WeatherKind::Clear));
+        let summer_clear_snow = evaluate_active_winter_snow(&world, 28.0, 7);
+        let summer_clear_puddles = evaluate_active_wet_puddles(&world);
+        assert!(!summer_clear_snow.active);
+        assert!(summer_clear_puddles.coverage_01 <= 0.01);
+
+        // Summer rain -> active reflective puddles, no snow.
+        world.set_weather_override(Some(WeatherKind::Rain));
+        let summer_rain_puddles = evaluate_active_wet_puddles(&world);
+        assert!(summer_rain_puddles.coverage_01 > 0.25);
+        assert!(!evaluate_active_winter_snow(&world, 28.0, 7).active);
+
+        // Post-rain drying decays smoothly with elapsed hours.
+        world.set_weather_override(Some(WeatherKind::Clear));
+        let fresh_dry = evaluate_active_wet_puddles_with_drying(&world, Some(0.5));
+        let later_dry = evaluate_active_wet_puddles_with_drying(&world, Some(6.0));
+        assert!(fresh_dry.coverage_01 > later_dry.coverage_01);
+
+        // Winter cold snap -> active snowpack & roof cap, no liquid rain puddles.
+        world.set_season_day(25);
+        world.set_weather_override(Some(WeatherKind::ColdSnap));
+        let winter_snow = evaluate_active_winter_snow(&world, 28.0, 7);
+        let winter_puddles = evaluate_active_wet_puddles(&world);
+        assert!(winter_snow.active);
+        assert!(winter_snow.roof_snow_cap_thickness_m > 0.05);
+        assert_eq!(winter_puddles.coverage_01, 0.0);
+    }
+
+    #[test]
+    fn highrise_massing_profile_spawns_three_tier_geometry_and_penthouse_hvac_glb() {
+        let hr = worldgen::HighRiseMassingProfile::for_footprint(77, 8, 18.0, 14.0, 99);
+        assert!(hr.is_articulated_three_tier());
+        let mut batch = Batch::default();
+        let mut bulbs = Batch::default();
+        let mut imports = Vec::new();
+        let mut sinks = NgSinks {
+            batch: &mut batch,
+            bulbs: &mut bulbs,
+            imports: &mut imports,
+            use_glb_hvac: true,
+            genre: ArchitecturalGenre::ArtDeco,
+        };
+        let st = GenreStyle {
+            wall_rgb: [0.82, 0.78, 0.68],
+            wall_surface: Surface::TowerDressedStone,
+            roof_rgb: [0.58, 0.55, 0.49],
+            roof_surface: Surface::Concrete,
+            trim_rgb: [0.74, 0.69, 0.58],
+            accent_rgb: [0.22, 0.36, 0.38],
+        };
+        let roof_y = emit_highrise_massing_profile(
+            &mut sinks,
+            &hr,
+            Vec3::ZERO,
+            Quat::IDENTITY,
+            9.0,
+            7.0,
+            0.0,
+            0.24,
+            0.28,
+            0.0,
+            3,
+            0,
+            &st,
+            color(st.wall_rgb, 1.0),
+            color(st.wall_rgb, 1.0),
+            color(st.roof_rgb, 1.0),
+            color(st.trim_rgb, 1.0),
+            color(st.accent_rgb, 1.0),
+            color([0.62, 0.61, 0.58], 1.0),
+            99,
+        );
+        assert!(roof_y > hr.glazed_podium_height_m + 6.0);
+        assert!(!batch.positions.is_empty());
+        assert!(
+            imports
+                .iter()
+                .any(|imp| imp.path == worldgen::HIGHRISE_ROOFTOP_PENTHOUSE_ASSET),
+            "HighRiseMassingProfile must spawn highrise_rooftop_penthouse_hvac.glb"
+        );
     }
 }

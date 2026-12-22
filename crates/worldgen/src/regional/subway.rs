@@ -685,10 +685,8 @@ fn floor(
             SubwayFixtureKind::Bench => PropRole::Chair,
             _ => continue,
         };
-        let facing = [[0, -1], [1, 0], [0, 1], [-1, 0]]
-            .iter()
-            .position(|&dir| dir == fixture.facing)
-            .unwrap() as u8;
+        let facing =
+            crate::geom::facing_from_delta(fixture.facing[0], fixture.facing[1]).unwrap_or(0);
         let point = fixture.at.point;
         props.push(PropSlot {
             point,

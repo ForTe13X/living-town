@@ -84,12 +84,13 @@ pub(super) fn fit(world: &mut RegionalWorld) -> BTreeMap<Point, PostalBranch> {
                 &mut towns,
                 BRANCHES_PER_TIER.saturating_sub(already),
             ) {
-                let walk = if frontage == Frontage::Flexible {
-                    let route = &fit.branch.street_to_entrance;
-                    &route[1..route.len() - 1]
-                } else {
-                    &[]
-                };
+                let walk =
+                    if frontage == Frontage::Flexible && fit.branch.street_to_entrance.len() >= 2 {
+                        let route = &fit.branch.street_to_entrance;
+                        &route[1..route.len() - 1]
+                    } else {
+                        &[]
+                    };
                 match fit.location {
                     Location::Tract(site) => world.tracts.infill_postal(site, fit.parcel, walk),
                     Location::Urban(site) => {
@@ -179,11 +180,7 @@ fn infill(
     let eval_loc = |location: Location, blocked_towns: &BTreeSet<u32>| -> Option<Fit> {
         match location {
             Location::Tract(id) => {
-                let site = world
-                    .settlement_tracts()
-                    .iter()
-                    .find(|s| s.id == id)
-                    .unwrap();
+                let site = world.settlement_tracts().iter().find(|s| s.id == id)?;
                 (!blocked_towns.contains(&site.settlement))
                     .then(|| {
                         vacant(
@@ -199,7 +196,7 @@ fn infill(
                     .flatten()
             }
             Location::Urban(id) => {
-                let site = world.urban_districts().iter().find(|s| s.id == id).unwrap();
+                let site = world.urban_districts().iter().find(|s| s.id == id)?;
                 (!blocked_towns.contains(&site.settlement))
                     .then(|| {
                         vacant(

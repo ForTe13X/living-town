@@ -26,7 +26,10 @@ struct Point {
 // The crown heights vary off-centre. No isolated bright white teeth.
 fn oral_surface(fit: Fit, pos: &[[f32; 3]], points: &mut Vec<Point>, triangles: &mut Vec<u32>) {
     const ANCHOR: usize = 474;
-    let a = Vec3::from_array(pos[ANCHOR]) * 1000.;
+    let Some(&anchor) = pos.get(ANCHOR) else {
+        return;
+    };
+    let a = Vec3::from_array(anchor) * 1000.;
     if a.x.abs() > 0.1
         || (a.y - fit.eye.y + fit.mouth_down).abs() > 2.
         || !(16.0..25.0).contains(&(a.z - fit.eye.z))
@@ -97,8 +100,11 @@ fn margin(
     const LOWER: [usize; 11] = [53, 50, 47, 44, 41, 36, 33, 30, 27, 24, 21];
     let mut prev = -18.;
     for i in LOWER {
-        let p = Vec3::from_array(pos[i + mirror]) * 1000.;
-        let a = Vec3::from_array(pos[i]) * 1000.;
+        let (Some(&pm), Some(&pa)) = (pos.get(i + mirror), pos.get(i)) else {
+            return;
+        };
+        let p = Vec3::from_array(pm) * 1000.;
+        let a = Vec3::from_array(pa) * 1000.;
         let d = p - fit.eye;
         if !d.is_finite()
             || !(prev..15.).contains(&d.x)
@@ -164,8 +170,11 @@ pub(super) fn bind(fit: Fit, mesh: &mut Mesh, targets: &mut Vec<MorphAttributes>
     // Reject an altered vertex order before adding triangles or morphs.
     let mut last = -20.;
     for i in RIM {
-        let a = Vec3::from_array(pos[i]) * 1000.;
-        let b = Vec3::from_array(pos[i + mirror]) * 1000.;
+        let (Some(&pa), Some(&pb)) = (pos.get(i), pos.get(i + mirror)) else {
+            return false;
+        };
+        let a = Vec3::from_array(pa) * 1000.;
+        let b = Vec3::from_array(pb) * 1000.;
         let d = b - fit.eye;
         if !d.is_finite()
             || d.x <= last
@@ -226,17 +235,10 @@ pub(super) fn bind(fit: Fit, mesh: &mut Mesh, targets: &mut Vec<MorphAttributes>
     }
     margin(fit, pos, mirror, &mut points, &mut triangles);
     oral_surface(fit, pos, &mut points, &mut triangles);
-    if let Some(Float32x2(uv)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0) {
-        brows::shape(
-            fit,
-            pos,
-            uv,
-            mesh.indices()
-                .expect("indexed HM08 skin checked above")
-                .iter(),
-            &mut points,
-            &mut triangles,
-        );
+    if let Some(Float32x2(uv)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0)
+        && let Some(indices) = mesh.indices()
+    {
+        brows::shape(fit, pos, uv, indices.iter(), &mut points, &mut triangles);
     }
     for (attr, v) in mesh.attributes_mut() {
         match v {
@@ -282,12 +284,13 @@ pub(super) fn bind(fit: Fit, mesh: &mut Mesh, targets: &mut Vec<MorphAttributes>
             Float32x3(xs) => copy(xs, &points),
             Float32x4(xs) => copy(xs, &points),
             Uint16x4(xs) => copy(xs, &points),
-            _ => unreachable!("validated HM08 vertex formats"),
+            _ => {}
         }
     }
-    mesh.indices_mut()
-        .expect("attribute writes retain the index buffer")
-        .extend(triangles);
+    let Some(indices) = mesh.indices_mut() else {
+        return false;
+    };
+    indices.extend(triangles);
     let width = n + points.len();
     targets.resize(width * CHANNELS, MorphAttributes::default());
     for i in (0..CHANNELS).rev() {
@@ -320,96 +323,101 @@ fn copy<T: Copy>(xs: &mut Vec<T>, points: &[Point]) {
     }
 }
 
-#[test]
-#[allow(clippy::unwrap_used)]
-fn the_upper_dental_arch_stays_behind_the_lip_and_faces_outward() {
-    let fit = super::fit("char_claire_parisian_Body").expect("supported Claire skin");
-    let mut vs = vec![[0.; 3]; fit.count];
-    vs[474] = [0., 1.492, 0.045];
-    let mut p = vec![];
-    let mut t = vec![];
-    oral_surface(fit, &vs, &mut p, &mut t);
-    assert_eq!((p.len(), t.len()), (100, 288));
-    assert!(
-        p.iter()
-            .all(|v| v.oral && v.offset.z < -0.0036 && v.source == 474)
-    );
-    // Conservative envelope of the chin 5.5 to 11 mm below the anchor.
-    // Swept over four face bases, eight identity corners and eleven
-    // expressions. Check the actual triangles at each integer mm.
-    let skin_mm = [
-        9.2, 9.3, 9.5, 9.7, 10., 10.3, 10.7, 11., 11.3, 11.6, 11.8, 12.1, 12.7, 13.4, 13.9, 14.5,
-        15.1, 15.6, 16.2, 16.4,
-    ];
-    let floor: Vec<_> = p[..50]
-        .iter()
-        .step_by(2)
-        .map(|v| v.offset * 1000.)
-        .collect();
-    for x in -74_i32..=74 {
-        let x = x as f32 / 4.;
-        let segment = floor
-            .windows(2)
-            .find(|s| s[0].x <= x && x <= s[1].x)
-            .unwrap();
-        let a = segment[0];
-        let b = segment[1];
-        let edge = a.lerp(b, (x - a.x) / (b.x - a.x));
-        assert!(edge.z < -skin_mm[x.abs().round() as usize] - 0.8);
-    }
-    let enamel = &p[50..];
-    let central = enamel[24];
-    assert!(enamel[0].color[0] < central.color[0] * 0.24);
-    assert!(enamel[0].offset.z < central.offset.z - 0.003);
-    for f in t.chunks_exact(3) {
-        let [a, b, c] = [0, 1, 2].map(|i| p[f[i] as usize - fit.count].offset);
-        assert!((b - a).cross(c - a).z > 0.);
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn deformed_lid_and_margin_keep_the_same_skin_and_morph_order() {
-    use bevy::{
-        asset::RenderAssetUsages,
-        mesh::{Indices, PrimitiveTopology},
-    };
-    let fit = super::fit("char_claire_parisian_Body").expect("supported Claire skin");
-    let n = fit.count;
-    let mut m = Mesh::new(
-        PrimitiveTopology::TriangleList,
-        RenderAssetUsages::MAIN_WORLD,
-    );
-    let mut vs = vec![[0.; 3]; n];
-    let mut targets = vec![MorphAttributes::default(); CHANNELS * n];
-    m.insert_indices(Indices::U16(vec![0, 1, 2]));
-    m.insert_attribute(Mesh::ATTRIBUTE_POSITION, vs.clone());
-    assert!(!bind(fit, &mut m, &mut targets));
-    for (i, src) in RIM.into_iter().enumerate() {
-        let p = (fit.eye + Vec3::X * (i as f32 * 2. - 10.)) * 0.001;
-        vs[src + 5966] = p.to_array();
-        vs[src] = [-p.x, p.y, p.z];
-        for j in 0..CHANNELS {
-            targets[j * n + src].position = Vec3::X * (i + 100 * j) as f32
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn the_upper_dental_arch_stays_behind_the_lip_and_faces_outward() {
+        let fit = super::super::fit("char_claire_parisian_Body").expect("supported Claire skin");
+        let mut vs = vec![[0.; 3]; fit.count];
+        vs[474] = [0., 1.492, 0.045];
+        let mut p = vec![];
+        let mut t = vec![];
+        oral_surface(fit, &vs, &mut p, &mut t);
+        assert_eq!((p.len(), t.len()), (100, 288));
+        assert!(
+            p.iter()
+                .all(|v| v.oral && v.offset.z < -0.0036 && v.source == 474)
+        );
+        // Conservative envelope of the chin 5.5 to 11 mm below the anchor.
+        // Swept over four face bases, eight identity corners and eleven
+        // expressions. Check the actual triangles at each integer mm.
+        let skin_mm = [
+            9.2, 9.3, 9.5, 9.7, 10., 10.3, 10.7, 11., 11.3, 11.6, 11.8, 12.1, 12.7, 13.4, 13.9,
+            14.5, 15.1, 15.6, 16.2, 16.4,
+        ];
+        let floor: Vec<_> = p[..50]
+            .iter()
+            .step_by(2)
+            .map(|v| v.offset * 1000.)
+            .collect();
+        for x in -74_i32..=74 {
+            let x = x as f32 / 4.;
+            let segment = floor
+                .windows(2)
+                .find(|s| s[0].x <= x && x <= s[1].x)
+                .unwrap();
+            let a = segment[0];
+            let b = segment[1];
+            let edge = a.lerp(b, (x - a.x) / (b.x - a.x));
+            assert!(edge.z < -skin_mm[x.abs().round() as usize] - 0.8);
+        }
+        let enamel = &p[50..];
+        let central = enamel[24];
+        assert!(enamel[0].color[0] < central.color[0] * 0.24);
+        assert!(enamel[0].offset.z < central.offset.z - 0.003);
+        for f in t.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|i| p[f[i] as usize - fit.count].offset);
+            assert!((b - a).cross(c - a).z > 0.);
         }
     }
-    m.insert_attribute(Mesh::ATTRIBUTE_POSITION, vs);
-    m.insert_attribute(
-        Mesh::ATTRIBUTE_JOINT_INDEX,
-        VertexAttributeValues::Uint16x4(vec![[18, 0, 0, 0]; n]),
-    );
-    assert!(bind(fit, &mut m, &mut targets));
-    assert_eq!(targets.len(), CHANNELS * (n + 80));
-    assert!(m.attributes().all(|(_, v)| v.len() == n + 80));
-    assert!(
-        m.indices()
-            .expect("new lids keep triangle indices")
-            .iter()
-            .all(|index| index < n + 80)
-    );
-    for j in 0..CHANNELS {
-        assert_eq!(
-            targets[j * (n + 80) + n + 12].position.x,
-            (3 + 100 * j) as f32
+
+    #[test]
+    fn deformed_lid_and_margin_keep_the_same_skin_and_morph_order() {
+        use bevy::{
+            asset::RenderAssetUsages,
+            mesh::{Indices, PrimitiveTopology},
+        };
+        let fit = super::super::fit("char_claire_parisian_Body").expect("supported Claire skin");
+        let n = fit.count;
+        let mut m = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::MAIN_WORLD,
         );
+        let mut vs = vec![[0.; 3]; n];
+        let mut targets = vec![MorphAttributes::default(); CHANNELS * n];
+        m.insert_indices(Indices::U16(vec![0, 1, 2]));
+        m.insert_attribute(Mesh::ATTRIBUTE_POSITION, vs.clone());
+        assert!(!bind(fit, &mut m, &mut targets));
+        for (i, src) in RIM.into_iter().enumerate() {
+            let p = (fit.eye + Vec3::X * (i as f32 * 2. - 10.)) * 0.001;
+            vs[src + 5966] = p.to_array();
+            vs[src] = [-p.x, p.y, p.z];
+            for j in 0..CHANNELS {
+                targets[j * n + src].position = Vec3::X * (i + 100 * j) as f32
+            }
+        }
+        m.insert_attribute(Mesh::ATTRIBUTE_POSITION, vs);
+        m.insert_attribute(
+            Mesh::ATTRIBUTE_JOINT_INDEX,
+            VertexAttributeValues::Uint16x4(vec![[18, 0, 0, 0]; n]),
+        );
+        assert!(bind(fit, &mut m, &mut targets));
+        assert_eq!(targets.len(), CHANNELS * (n + 80));
+        assert!(m.attributes().all(|(_, v)| v.len() == n + 80));
+        assert!(
+            m.indices()
+                .expect("new lids keep triangle indices")
+                .iter()
+                .all(|index| index < n + 80)
+        );
+        for j in 0..CHANNELS {
+            assert_eq!(
+                targets[j * (n + 80) + n + 12].position.x,
+                (3 + 100 * j) as f32
+            );
+        }
     }
 }

@@ -64,7 +64,9 @@ impl StudioBuilding {
         })
     }
     pub(super) fn blocks_ground_with_plan(&self, plan: &BuildingPlan, p: Point) -> bool {
-        let floor = plan.resolved_storeys.as_ref().unwrap().floor(0).unwrap();
+        let Some(floor) = plan.resolved_storeys.as_ref().and_then(|s| s.floor(0)) else {
+            return false;
+        };
         floor.cell(p) == Some(FloorCellKind::Opening)
             || floor.props.iter().any(|prop| prop.point == p)
     }

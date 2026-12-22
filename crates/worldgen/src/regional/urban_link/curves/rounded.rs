@@ -23,7 +23,7 @@ pub(super) struct RoundedBend {
 impl RoundedBend {
     pub(super) fn new(start: Point, forward: [i32; 2], length: usize, shift: i32) -> Self {
         let steps = (length * STEPS_PER_METRE) as i64;
-        let denominator = steps.pow(4);
+        let denominator = steps.pow(4).max(1);
         let offsets: Vec<_> = (0..=steps)
             .map(|i| {
                 let numerator = 16 * i64::from(shift.abs()) * METRE * (i * (steps - i)).pow(2);
@@ -31,12 +31,11 @@ impl RoundedBend {
             })
             .collect();
         let mut arc = Vec::with_capacity(offsets.len());
-        arc.push(0);
+        let mut total = 0;
+        arc.push(total);
         for &[a, b] in offsets.array_windows::<2>() {
-            arc.push(
-                arc.last().unwrap()
-                    + (ARC_SCALE * ARC_SCALE * (STEP * STEP + (b - a).pow(2))).isqrt(),
-            );
+            total += (ARC_SCALE * ARC_SCALE * (STEP * STEP + (b - a).pow(2))).isqrt();
+            arc.push(total);
         }
         Self {
             start,

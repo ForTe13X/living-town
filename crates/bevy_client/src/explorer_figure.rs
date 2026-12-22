@@ -730,13 +730,8 @@ fn spawn_routine_props(
         perceptual_roughness: 0.22,
         ..default()
     });
-    let vapor_tex = skin_assets.map(|server| {
-        let path = crate::assembly_view::weathering::prefer_ktx2(
-            "kits/surfaces/kettle-vapour-Diffuse.ktx2",
-            "kits/surfaces/kettle-vapour.png",
-        );
-        server.load::<Image>(path)
-    });
+    let vapor_tex =
+        skin_assets.map(|server| server.load::<Image>("kits/surfaces/kettle-vapour-Diffuse.ktx2"));
     let steam_mat = materials.add(StandardMaterial {
         base_color: Color::srgba(0.96, 0.98, 1.0, 0.16),
         base_color_texture: vapor_tex.clone(),

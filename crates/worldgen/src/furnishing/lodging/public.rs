@@ -198,8 +198,12 @@ pub(crate) fn fit_public_waiting(
                 .side_table
                 .map(|p| slot(p, group.facing, PropRole::Table)),
         );
-    let storeys = building.resolved_storeys.as_mut().unwrap();
-    let floor = storeys.floors.iter_mut().find(|f| f.level == 0).unwrap();
+    let Some(storeys) = building.resolved_storeys.as_mut() else {
+        return;
+    };
+    let Some(floor) = storeys.floors.iter_mut().find(|f| f.level == 0) else {
+        return;
+    };
     floor.props.extend(props);
     floor.props.sort_unstable_by_key(|slot| slot.point);
     building.props.clone_from(&floor.props);

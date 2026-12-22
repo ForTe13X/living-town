@@ -94,10 +94,15 @@ pub(super) fn furnish(fit: &RoomFit<'_>, plan: &mut DomesticBedroomPlan) {
     }
 
     let paths = suite.walk(&division.walls, None);
-    for contact in &mut plan.contacts {
-        contact.route = paths
-            .route(contact.stand)
-            .expect("accepted contact has a route");
+    let mut updated_routes = Vec::with_capacity(plan.contacts.len());
+    for contact in &plan.contacts {
+        let Some(route) = paths.route(contact.stand) else {
+            return;
+        };
+        updated_routes.push(route);
+    }
+    for (contact, route) in plan.contacts.iter_mut().zip(updated_routes) {
+        contact.route = route;
     }
     let pad: Vec<_> = plan
         .zones

@@ -98,11 +98,10 @@ impl RegionalWorld {
         for plan in plans.filter(|p| p.kind == BuildingKind::Hospital) {
             let fitted = fit_plan(seed, plan);
             if !fitted.is_empty() {
-                let floors = &mut plan
-                    .resolved_storeys
-                    .as_mut()
-                    .expect("resolved wards")
-                    .floors;
+                let Some(storeys) = plan.resolved_storeys.as_mut() else {
+                    continue;
+                };
+                let floors = &mut storeys.floors;
                 for floor in floors {
                     let previous = floor.props.len();
                     floor.props.extend(

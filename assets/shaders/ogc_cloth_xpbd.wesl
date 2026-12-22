@@ -1,14 +1,15 @@
 // `v50` WGPU Real-Time OGC Cloth & Hair XPBD Compute Shader (`64`-thread workgroups).
-// Uses cross-vendor `u32` PCG hashing (`pcg_hash_u32`) for deterministic turbulence.
+// Uses cross-vendor `u32` PCG hashing (`pcg_hash_u32`) for deterministic turbulence and
+// analytical dt-invariant exponential damping (`exp(-omega * dt)` / `1.0 - exp(-omega * dt)`).
 
 struct OgcClothVertex {
     // xyz = simulated position (actor-local), w = inv_mass (`0.0` pinned .. `1.0` free, from COLOR_0.r)
     pos: vec4<f32>,
-    // xyz = previous Verlet position, w = OGC safety bubble radius m (COLOR_0.b * 0.020)
+    // xyz = previous Verlet position (reconstructed from velocity * dt), w = OGC safety bubble radius m
     prev_pos: vec4<f32>,
     // xyz = rest/skinned target position (actor-local), w = garment layer (0=inner, 1=mid, 2=outer, 3=hair)
     rest_pos: vec4<f32>,
-    // x = edge compliance (COLOR_0.a), y = pin tether stiffness, z = vertex seed/actor slot, w = flags
+    // x = edge compliance (COLOR_0.a), y = pin tether stiffness, z = vertex seed/actor slot, w = prev_dt
     cloth_meta: vec4<f32>,
 };
 
@@ -41,6 +42,8 @@ struct OgcSimUniforms {
 @group(0) @binding(1) var<storage, read_write> vertices: array<OgcClothVertex>;
 @group(0) @binding(2) var<storage, read> edges: array<OgcEdgeConstraint>;
 @group(0) @binding(3) var<storage, read> obstacles: array<OgcCapsuleObstacle>;
+
+const OGC_TIME_WRAP_SECS: f32 = 3600.0;
 
 fn pcg_hash_u32(v_in: u32) -> u32 {
     let state = v_in * 747796405u + 2891336453u;
@@ -80,44 +83,64 @@ fn verlet_predict(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (inv_mass <= 0.001) {
         v.prev_pos = vec4<f32>(v.rest_pos.xyz, v.prev_pos.w);
         v.pos = vec4<f32>(v.rest_pos.xyz, inv_mass);
+        v.cloth_meta.w = 0.0;
         vertices[v_idx] = v;
         return;
     }
 
     let dt = clamp(u_sim.dt_time_wind.x, 1.0 / 240.0, 1.0 / 30.0);
-    let dt2 = dt * dt;
-    let elapsed = u_sim.dt_time_wind.y;
+    // Midpoint wrapped simulation clock (% 3600.0) preserves f32 precision across long sessions
+    // and achieves O(dt^2) frame-rate invariance for smooth wind forcing across 30/60/144 Hz.
+    let elapsed = (max(u_sim.dt_time_wind.y, 0.0) + 0.5 * dt) % OGC_TIME_WRAP_SECS;
     let wind_strength = u_sim.dt_time_wind.z;
     let gravity = vec3<f32>(0.0, u_sim.dt_time_wind.w, 0.0);
 
-    let damping = 0.955;
     let cur = v.pos.xyz;
-    let vel = (cur - v.prev_pos.xyz) * damping;
-    v.prev_pos = vec4<f32>(cur, v.prev_pos.w);
+    let rest = v.rest_pos.xyz;
+    let prev_dt = v.cloth_meta.w;
+    var vel = vec3<f32>(0.0, 0.0, 0.0);
+    if (prev_dt > 1e-5) {
+        vel = (cur - v.prev_pos.xyz) / prev_dt;
+    }
 
-    // Deterministic PCG gust turbulence.
-    let seed_u = u32(max(v.cloth_meta.z, 0.0)) ^ (v_idx * 1664525u + u32(elapsed * 12.0));
-    let jitter = (pcg_unit_f32(seed_u) - 0.5) * 0.28;
-    let wave_a = cos(elapsed * 2.3 + cur.x * 4.2 + cur.y * 2.8);
-    let wave_b = sin(elapsed * 4.7 - cur.z * 5.1);
+    // Deterministic smoothly interpolated PCG gust turbulence (bit-exact integer hash).
+    let gust_phase = elapsed * 6.0;
+    let g0 = u32(floor(gust_phase));
+    let gf = fract(gust_phase);
+    let base_seed = u32(max(v.cloth_meta.z, 0.0)) ^ (v_idx * 1664525u);
+    let j0 = pcg_unit_f32(base_seed + g0);
+    let j1 = pcg_unit_f32(base_seed + g0 + 1u);
+    let jitter = (mix(j0, j1, gf) - 0.5) * 0.28;
+    let wave_a = cos(elapsed * 2.3 + rest.x * 4.2 + rest.y * 2.8);
+    let wave_b = sin(elapsed * 4.7 - rest.z * 5.1);
     let gust = 0.70 + 0.32 * wave_a + 0.16 * wave_b + jitter;
     let wind_acc = u_sim.wind_dir.xyz * (wind_strength * gust * clamp(inv_mass, 0.15, 1.0));
+    let accel = gravity + wind_acc;
 
-    var next_p = cur + vel + (gravity + wind_acc) * dt2;
+    // Frame-rate-invariant critically-damped tether & aerodynamic drag integrator:
+    // exact analytical solution of x'' + 2*omega*x' + omega^2*(x - rest) = accel.
+    let tether_base = clamp((1.0 - inv_mass) * 0.36 + v.cloth_meta.y * 0.14 + 0.14, 0.14, 0.85);
+    let omega = 12.0 + tether_base * 48.0;
+    let drag_decay = exp(-omega * dt);
+    let tether_alpha = 1.0 - exp(-omega * dt);
 
-    // Soft local-frame restoring tether around rest shape (final world pose adds skinned_world + sim_delta).
-    let tether = clamp((1.0 - inv_mass) * 0.36 + v.cloth_meta.y * 0.14 + 0.14, 0.14, 0.85);
-    next_p = mix(next_p, v.rest_pos.xyz, tether);
+    let eq_pos = rest + accel / (omega * omega);
+    let y0 = cur - eq_pos;
+    let c1 = vel + y0 * omega;
+    var next_p = mix(cur + c1 * dt, eq_pos, tether_alpha);
+    let next_v = (vel - c1 * (omega * dt)) * drag_decay;
 
-    // Guard against runaway velocity spikes and torso collapse.
-    let disp = next_p - v.rest_pos.xyz;
+    // Guard against runaway excursion and torso collapse.
+    let disp = next_p - rest;
     let max_excursion = 0.055;
     let dlen = length(disp);
     if (dlen > max_excursion) {
-        next_p = v.rest_pos.xyz + (disp / dlen) * max_excursion;
+        next_p = rest + (disp / dlen) * max_excursion;
     }
 
+    v.prev_pos = vec4<f32>(next_p - next_v * dt, v.prev_pos.w);
     v.pos = vec4<f32>(next_p, inv_mass);
+    v.cloth_meta.w = dt;
     vertices[v_idx] = v;
 }
 

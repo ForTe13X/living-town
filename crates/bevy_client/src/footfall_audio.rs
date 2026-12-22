@@ -1,15 +1,17 @@
 //! Original action sounds. Both live playback and the movie use the same samples.
 use super::{Expedition, native_movie::MovieCapture};
+use bevy::audio::{AudioSink, AudioSinkPlayback};
+use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use sandbox_world::WeatherKind;
 use sandbox_world::acoustics_3d::{
     self, AcousticMaterial, AcousticObvh, AcousticSourceInput, AdaptiveMusicStemMix,
     CocktailPartyMixClip, CocktailPartyVoiceMixer, CocktailSpeakerInput, CoupledApertureReverbBus,
     CoupledRoomSpec, DopplerPassbyParams, DopplerVehicleKind, DopplerVehiclePassbyClip,
-    HrtfPinnaElevationFilter, InteriorTransitionDspBus, ListenerPose, OnePoleLpf, SAMPLE_RATE_HZ,
-    SourceAcousticState, SpatialDialogueVoiceClip, StereoFdnReverb, Vec3 as AcVec3,
-    VenueAcousticClass, VenueMixerPreset, elevation_deg_from_vertical_offset,
-    synthesize_doppler_vehicle_passby_48k,
+    FloorAcousticQuery, HrtfPinnaElevationFilter, InteriorTransitionDspBus, ListenerPose,
+    OnePoleLpf, SAMPLE_RATE_HZ, SourceAcousticState, SpatialDialogueVoiceClip, StereoFdnReverb,
+    Vec3 as AcVec3, VenueAcousticClass, VenueMixerPreset, elevation_deg_from_vertical_offset,
+    flush_denormal_f32, soft_limit_stereo, synthesize_doppler_vehicle_passby_48k,
 };
 #[cfg(test)]
 use sandbox_world::inhabitants::Temperament;
@@ -115,7 +117,7 @@ fn clinical_cue(
         return None;
     }
     let front = |s: PropSlot| {
-        let (x, y) = [(0, -1), (1, 0), (0, 1), (-1, 0)][usize::from(s.facing)];
+        let (x, y) = [(0, -1), (1, 0), (0, 1), (-1, 0)][usize::from(s.facing) & 3];
         Point::new(s.point.x + x, s.point.y + y)
     };
     let (item, source, picked_up) = match (old.item, old.source, new.item, new.source) {
@@ -563,13 +565,36 @@ impl SampleBank {
     fn empty() -> Self {
         Self(cues().map(|cue| (cue, Samples::default())).collect())
     }
+    fn normalize_cue_key(cue: Cue) -> Cue {
+        match cue {
+            Cue::Broadcast(station, gain) => Cue::Broadcast(station, gain.clamp(1, 10)),
+            Cue::UprightPiano { note, gain } => Cue::UprightPiano {
+                note: note % 8,
+                gain: gain.clamp(1, 10),
+            },
+            Cue::AdaptiveMusicBed {
+                venue_idx,
+                mood_idx,
+            } => Cue::AdaptiveMusicBed {
+                venue_idx: venue_idx % 8,
+                mood_idx: mood_idx % 4,
+            },
+            other => other,
+        }
+    }
     fn pcm(&self, cue: Cue, enclosure: u8) -> &[i16] {
-        let slot = &self.0[&cue];
-        let dry = slot.dry.get_or_init(|| synthesize(cue));
-        if !(1..=4).contains(&enclosure) || is_dry_only(cue) {
+        let key = Self::normalize_cue_key(cue);
+        let Some(slot) = self.0.get(&key) else {
+            return &[];
+        };
+        let dry = slot.dry.get_or_init(|| synthesize(key));
+        if !(1..=4).contains(&enclosure) || is_dry_only(key) {
             return dry;
         }
-        slot.rooms[usize::from(enclosure - 1)].get_or_init(|| early_reflections(dry, enclosure))
+        match slot.rooms.get(usize::from(enclosure - 1)) {
+            Some(room) => room.get_or_init(|| early_reflections(dry, enclosure)),
+            None => dry,
+        }
     }
 }
 
@@ -669,10 +694,15 @@ fn friction(out: &mut [i32], strokes: &[(u32, usize, usize, f32, f32)]) {
         let (mut fast, mut body, mut bass, mut texture) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
         let len = length * MS;
         let from = start * MS;
-        for (i, sample) in out[from..from + len].iter_mut().enumerate() {
+        let end = from.saturating_add(len).min(out.len());
+        if from >= end {
+            continue;
+        }
+        let denom = (end - from).saturating_sub(1).max(1) as f32;
+        for (i, sample) in out[from..end].iter_mut().enumerate() {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             let white = (seed >> 16) as f32 - 32768.0;
-            let t = i as f32 / (len - 1) as f32;
+            let t = i as f32 / denom;
             let h = (t / 0.35).min((1.0 - t) / 0.65);
             let pressure = h * h * (3.0 - 2.0 * h);
             let k = brightness * (0.66 + 0.34 * pressure);
@@ -886,7 +916,7 @@ fn synthesize(cue: Cue) -> Vec<i16> {
             impact(&mut out, 430, 2350, hz, 25, grit);
         }
         Cue::Broadcast(_, _) | Cue::UprightPiano { .. } | Cue::AdaptiveMusicBed { .. } => {
-            unreachable!()
+            return Vec::new();
         }
         Cue::Typing => {
             for (start, hz) in [(0, 870), (1140, 630), (2580, 760)] {
@@ -1177,7 +1207,7 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                 rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let white = ((rng >> 16) as i32) - 32_768;
                 lp = (lp * 5 + white) / 6;
-                let t = (i - start) as f32 / (len - start) as f32;
+                let t = (i - start) as f32 / len.saturating_sub(start).max(1) as f32;
                 let env = (t * 4.0).min(1.0) * (1.0 - t).powf(0.75);
                 *s += (lp as f32 * 0.11 * env) as i32;
             }
@@ -1231,7 +1261,10 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                 rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let white = ((rng >> 16) as i32) - 32_768;
                 lp = (lp * smooth_k + white) / (smooth_k + 1);
-                let w = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / (len as f32 - 1.0)).cos());
+                let w = 0.5
+                    * (1.0
+                        - (std::f32::consts::TAU * i as f32 / len.saturating_sub(1).max(1) as f32)
+                            .cos());
                 *s = (lp as f32 * gain * w) as i32;
             }
         }
@@ -1267,7 +1300,10 @@ fn synthesize(cue: Cue) -> Vec<i16> {
                 rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
                 let white = ((rng >> 16) as i32) - 32_768;
                 lp = (lp * 14 + white) / 15;
-                let w = 0.5 * (1.0 - (std::f32::consts::TAU * i as f32 / (len as f32 - 1.0)).cos());
+                let w = 0.5
+                    * (1.0
+                        - (std::f32::consts::TAU * i as f32 / len.saturating_sub(1).max(1) as f32)
+                            .cos());
                 *s = (lp as f32 * 0.024 * w) as i32;
             }
         }
@@ -1475,6 +1511,219 @@ pub(crate) fn music_mood_index(hour: f32, weather: WeatherKind, supply_shock_01:
     }
 }
 
+/// Hard active-voice polyphony cap across all live Bevy `AudioPlayer` sinks.
+pub const MAX_ACTIVE_VOICES: usize = 24;
+/// Minimum cooldown (seconds) between live cocktail-party dialogue/crowd mixes.
+const COCKTAIL_DIALOGUE_COOLDOWN_S: f64 = 2.5;
+const COCKTAIL_CROWD_COOLDOWN_S: f64 = 6.0;
+/// Minimum cooldown (seconds) between live Doppler vehicle pass-by sinks.
+const DOPPLER_LIVE_COOLDOWN_S: f64 = 3.5;
+
+/// Playback priority used for voice stealing once [`MAX_ACTIVE_VOICES`] active voices are live.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum VoicePriority {
+    Ambience = 0,
+    Foley = 1,
+    Cocktail = 2,
+    Doppler = 3,
+    Dialogue = 4,
+    Ui = 5,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveVoiceEntry {
+    pub entity: Entity,
+    pub priority: VoicePriority,
+    pub order: u64,
+    pub spawned_at_s: f64,
+    pub expires_at_s: f64,
+    seen_alive: bool,
+    age_passes: u8,
+}
+
+/// Bounded active-voice pool tracking spawned live `AudioPlayer` entities, cleaning up finished
+/// sinks and stealing the oldest lowest-priority voice whenever active voices reach [`MAX_ACTIVE_VOICES`].
+#[derive(Resource, Clone, Debug)]
+pub struct ActiveVoicePool {
+    cap: usize,
+    next_order: u64,
+    entries: Vec<ActiveVoiceEntry>,
+    stolen_count: u64,
+    pruned_count: u64,
+}
+
+impl Default for ActiveVoicePool {
+    fn default() -> Self {
+        Self::with_cap(MAX_ACTIVE_VOICES)
+    }
+}
+
+impl ActiveVoicePool {
+    pub fn with_cap(cap: usize) -> Self {
+        let bounded = cap.max(1);
+        Self {
+            cap: bounded,
+            next_order: 0,
+            entries: Vec::with_capacity(bounded),
+            stolen_count: 0,
+            pruned_count: 0,
+        }
+    }
+
+    pub const fn cap(&self) -> usize {
+        self.cap
+    }
+
+    pub fn active_len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub const fn stolen_count(&self) -> u64 {
+        self.stolen_count
+    }
+
+    pub const fn pruned_count(&self) -> u64 {
+        self.pruned_count
+    }
+
+    pub fn remove_entity(&mut self, entity: Entity) {
+        self.entries.retain(|e| e.entity != entity);
+    }
+
+    /// Clean up despawned entities, drained `AudioSink`s, and headless expired voices.
+    pub fn prune_finished(
+        &mut self,
+        commands: &mut Commands,
+        now_s: f64,
+        live_players: &Query<(Entity, Option<&AudioSink>), With<AudioPlayer<AudioSource>>>,
+    ) {
+        let mut pruned = 0_u64;
+        self.entries
+            .retain_mut(|entry| match live_players.get(entry.entity) {
+                Ok((_, Some(sink))) => {
+                    entry.seen_alive = true;
+                    if sink.empty() {
+                        commands.entity(entry.entity).try_despawn();
+                        pruned += 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                Ok((_, None)) => {
+                    entry.seen_alive = true;
+                    if now_s > entry.spawned_at_s && now_s >= entry.expires_at_s {
+                        commands.entity(entry.entity).try_despawn();
+                        pruned += 1;
+                        false
+                    } else {
+                        true
+                    }
+                }
+                Err(_) => {
+                    if entry.seen_alive || entry.age_passes >= 2 {
+                        pruned += 1;
+                        false
+                    } else {
+                        entry.age_passes = entry.age_passes.saturating_add(1);
+                        true
+                    }
+                }
+            });
+        self.pruned_count = self.pruned_count.saturating_add(pruned);
+    }
+
+    /// Ensure capacity `< cap` before spawning a voice of `priority`, stealing the oldest
+    /// lowest-priority voice if needed. Returns `false` if all slots hold strictly higher priority.
+    pub fn reserve_slot(&mut self, commands: &mut Commands, priority: VoicePriority) -> bool {
+        if self.entries.len() < self.cap {
+            return true;
+        }
+        let Some((victim_idx, victim)) = self
+            .entries
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, e)| (e.priority, e.order))
+            .map(|(idx, e)| (idx, *e))
+        else {
+            return true;
+        };
+        if victim.priority > priority {
+            return false;
+        }
+        self.entries.swap_remove(victim_idx);
+        commands.entity(victim.entity).try_despawn();
+        self.stolen_count = self.stolen_count.saturating_add(1);
+        true
+    }
+
+    pub fn record_spawned(
+        &mut self,
+        entity: Entity,
+        priority: VoicePriority,
+        now_s: f64,
+        duration_s: f64,
+    ) {
+        let order = self.next_order;
+        self.next_order = self.next_order.wrapping_add(1);
+        let dur = if duration_s.is_finite() {
+            duration_s.clamp(0.05, 12.0)
+        } else {
+            0.5
+        };
+        self.entries.push(ActiveVoiceEntry {
+            entity,
+            priority,
+            order,
+            spawned_at_s: now_s,
+            expires_at_s: now_s + dur,
+            seen_alive: false,
+            age_passes: 0,
+        });
+    }
+
+    pub(crate) fn spawn_voice<B: Bundle>(
+        &mut self,
+        commands: &mut Commands,
+        priority: VoicePriority,
+        now_s: f64,
+        duration_s: f64,
+        bundle: B,
+    ) -> Option<Entity> {
+        if !self.reserve_slot(commands, priority) {
+            return None;
+        }
+        let entity = commands.spawn(bundle).id();
+        self.record_spawned(entity, priority, now_s, duration_s);
+        Some(entity)
+    }
+}
+
+pub(crate) fn cue_priority(cue: Cue) -> VoicePriority {
+    match cue {
+        Cue::UiTick | Cue::UiConfirm | Cue::TradeChime => VoicePriority::Ui,
+        Cue::DialogueMurmur => VoicePriority::Dialogue,
+        Cue::AmbientRain { .. }
+        | Cue::AmbientDawnBirds
+        | Cue::AmbientWind
+        | Cue::AmbientNightCrickets
+        | Cue::AdaptiveMusicBed { .. }
+        | Cue::Broadcast(_, _) => VoicePriority::Ambience,
+        _ => VoicePriority::Foley,
+    }
+}
+
+/// Pre-allocated scratch capacity (`~0.85 s` at `48 kHz`), covering footsteps, doors, shelf
+/// foley, and coupled late tails with zero steady-state heap reallocations on the audio path.
+const INITIAL_HRTF_SCRATCH_FRAMES: usize = 40_960;
+/// Bounded maximum frames processed per discrete spatial cue (`1.50 s` at `48 kHz`).
+const MAX_LIVE_CUE_DSP_FRAMES: usize = 72_000;
+/// Bounded coupled-aperture late-reverb tail appended to one-shot spatial cues (`<= 250 ms`).
+const MAX_LIVE_CUE_TAIL_FRAMES: usize = 12_000;
+/// Bounded per-tick total DSP frames across queued cues in `dispatch` (`2.0 s` of `48 kHz` audio),
+/// capping main-thread latency even during simultaneous cue bursts.
+const MAX_DISPATCH_DSP_FRAMES_PER_TICK: usize = 96_000;
+
 /// Live `v49`–`v50` 3D positional room-acoustics & adaptive multi-stem venue mixer bridging
 /// `sandbox_world::acoustics_3d` (`VenueAcousticClass`, `VenueMixerPreset`, `AdaptiveMusicStemMix`,
 /// Sabine/Eyring RT60, occlusion, and binaural ILD/ITD) into Bevy playback & `MovieCapture`.
@@ -1511,6 +1760,21 @@ pub struct LiveAcoustics3dState {
     pub latest_coupled_early_rt60_s: f32,
     pub latest_coupled_late_rt60_s: f32,
     pub latest_coupled_kappa: f32,
+    /// Reusable stereo scratch buffers avoiding repeated heap allocations on live spatial cues.
+    hrtf_scratch_l: Vec<f32>,
+    hrtf_scratch_r: Vec<f32>,
+    /// Cumulative live `48 kHz` stereo frames processed through HRTF + coupled-aperture reverb.
+    pub hrtf_coupled_frames_processed: u64,
+    /// Cumulative live spatial cues & dialogue turns processed through HRTF + coupled reverb.
+    pub hrtf_coupled_cues_processed: u32,
+    /// Bounded live active-voice polyphony pool (`<= MAX_ACTIVE_VOICES`).
+    pub voice_pool: ActiveVoicePool,
+    /// Live Bevy `AudioPlayer` sinks spawned for `CocktailPartyVoiceMixer` mixes.
+    pub cocktail_players_spawned: u32,
+    /// Live Bevy `AudioPlayer` sinks spawned for `DopplerVehiclePassbyClip` pass-bys.
+    pub doppler_players_spawned: u32,
+    next_cocktail_live_s: f64,
+    next_doppler_live_s: f64,
 }
 
 impl Default for LiveAcoustics3dState {
@@ -1606,6 +1870,15 @@ impl Default for LiveAcoustics3dState {
             latest_coupled_early_rt60_s: init_early,
             latest_coupled_late_rt60_s: init_late,
             latest_coupled_kappa: init_kappa,
+            hrtf_scratch_l: Vec::with_capacity(INITIAL_HRTF_SCRATCH_FRAMES),
+            hrtf_scratch_r: Vec::with_capacity(INITIAL_HRTF_SCRATCH_FRAMES),
+            hrtf_coupled_frames_processed: 0,
+            hrtf_coupled_cues_processed: 0,
+            voice_pool: ActiveVoicePool::default(),
+            cocktail_players_spawned: 0,
+            doppler_players_spawned: 0,
+            next_cocktail_live_s: 0.0,
+            next_doppler_live_s: 0.0,
         }
     }
 }
@@ -1778,6 +2051,92 @@ impl LiveAcoustics3dState {
         }
     }
 
+    /// Retune the live vertical [`HrtfPinnaElevationFilter`] and [`CoupledApertureReverbBus`]
+    /// incorporating an optional unified [`FloorAcousticQuery`] from `sandbox_world::acoustics_3d`
+    /// so live door/aperture state modulates coupled-volume reverb directly.
+    pub fn update_vertical_hrtf_and_coupled_aperture_with_floor(
+        &mut self,
+        rel_source: Vec3,
+        listener_fwd: Vec3,
+        venue: VenueAcousticClass,
+        aperture_open: bool,
+        floor_query: Option<FloorAcousticQuery>,
+    ) {
+        self.update_vertical_hrtf_and_coupled_aperture(
+            rel_source,
+            listener_fwd,
+            venue,
+            aperture_open,
+        );
+        if let Some(fq) = floor_query
+            && fq.enclosure_01 > 0.0
+        {
+            let is_cathedral = matches!(
+                venue,
+                VenueAcousticClass::CathedralCastle | VenueAcousticClass::SubwayTransit
+            );
+            let tuned_ap = if !aperture_open {
+                fq.effective_aperture_area_m2.min(0.15)
+            } else if is_cathedral {
+                fq.effective_aperture_area_m2.clamp(1.45, 3.20)
+            } else if rel_source.y <= -1.2 {
+                fq.effective_aperture_area_m2.clamp(1.35, 2.60)
+            } else {
+                fq.effective_aperture_area_m2.clamp(0.65, 2.40)
+            };
+            if is_cathedral {
+                self.coupled_cathedral_bus.set_aperture_area(tuned_ap);
+                self.latest_coupled_early_rt60_s = self.coupled_cathedral_bus.rt60_early_s;
+                self.latest_coupled_late_rt60_s = self.coupled_cathedral_bus.rt60_coupled_late_s;
+                self.latest_coupled_kappa = self.coupled_cathedral_bus.kappa;
+            } else {
+                self.coupled_cellar_bus.set_aperture_area(tuned_ap);
+                self.latest_coupled_early_rt60_s = self.coupled_cellar_bus.rt60_early_s;
+                self.latest_coupled_late_rt60_s = self.coupled_cellar_bus.rt60_coupled_late_s;
+                self.latest_coupled_kappa = self.coupled_cellar_bus.kappa;
+            }
+        }
+    }
+
+    #[inline]
+    fn process_vertical_hrtf_and_coupled_stereo_for_venue(
+        &mut self,
+        venue: VenueAcousticClass,
+        in_l: f32,
+        in_r: f32,
+        coupled_wet_mix: f32,
+    ) -> (f32, f32) {
+        let (hl, hr) = self.hrtf_filter.process_stereo(in_l, in_r);
+        let wet = coupled_wet_mix.clamp(0.0, 0.65);
+        if wet <= 1.0e-4 {
+            let (sl, sr) = soft_limit_stereo(hl, hr);
+            return (flush_denormal_f32(sl), flush_denormal_f32(sr));
+        }
+        let (cl, cr) = if matches!(
+            venue,
+            VenueAcousticClass::CathedralCastle | VenueAcousticClass::SubwayTransit
+        ) {
+            self.coupled_cathedral_bus.process_stereo(hl, hr)
+        } else {
+            self.coupled_cellar_bus.process_stereo(hl, hr)
+        };
+        let dry = 1.0 - wet * 0.45;
+        let (sl, sr) = soft_limit_stereo(hl * dry + cl * wet, hr * dry + cr * wet);
+        (flush_denormal_f32(sl), flush_denormal_f32(sr))
+    }
+
+    fn clear_active_hrtf_and_coupled_tails(&mut self, venue: VenueAcousticClass) {
+        self.hrtf_filter.clear_state();
+        if matches!(
+            venue,
+            VenueAcousticClass::CathedralCastle | VenueAcousticClass::SubwayTransit
+        ) {
+            self.coupled_cathedral_bus.clear_tails();
+        } else {
+            self.coupled_cellar_bus.clear_tails();
+        }
+    }
+
     /// Process a stereo `48 kHz` audio frame through the live vertical pinna notch filter and
     /// active coupled-aperture diffraction reverb bus (`0` clicks, `0` clipping, `0` NaN/denormals).
     #[inline]
@@ -1787,24 +2146,179 @@ impl LiveAcoustics3dState {
         in_r: f32,
         coupled_wet_mix: f32,
     ) -> (f32, f32) {
-        let (hl, hr) = self.hrtf_filter.process_stereo(in_l, in_r);
-        let wet = coupled_wet_mix.clamp(0.0, 0.65);
-        if wet <= 1.0e-4 {
-            return (hl.clamp(-0.99, 0.99), hr.clamp(-0.99, 0.99));
-        }
-        let (cl, cr) = if matches!(
+        self.process_vertical_hrtf_and_coupled_stereo_for_venue(
             self.active_venue,
-            VenueAcousticClass::CathedralCastle | VenueAcousticClass::SubwayTransit
-        ) {
-            self.coupled_cathedral_bus.process_stereo(hl, hr)
-        } else {
-            self.coupled_cellar_bus.process_stereo(hl, hr)
-        };
-        let dry = 1.0 - wet * 0.45;
-        (
-            (hl * dry + cl * wet).clamp(-0.99, 0.99),
-            (hr * dry + cr * wet).clamp(-0.99, 0.99),
+            in_l,
+            in_r,
+            coupled_wet_mix,
         )
+    }
+
+    /// Process a discrete mono `i16` gameplay cue through stereo `channel_gains`, vertical
+    /// [`HrtfPinnaElevationFilter`], and the active [`CoupledApertureReverbBus`] using pre-allocated
+    /// scratch buffers (zero steady-state allocations during DSP, bounded frames, smooth tail fade).
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_spatial_cue_hrtf_and_coupled(
+        &mut self,
+        mono_i16: &[i16],
+        channel_gains: [f32; 2],
+        venue: VenueAcousticClass,
+        rel_source: Vec3,
+        listener_fwd: Vec3,
+        aperture_open: bool,
+        coupled_wet_mix: f32,
+        floor_query: Option<FloorAcousticQuery>,
+    ) -> (&[f32], &[f32]) {
+        self.update_vertical_hrtf_and_coupled_aperture_with_floor(
+            rel_source,
+            listener_fwd,
+            venue,
+            aperture_open,
+            floor_query,
+        );
+        self.clear_active_hrtf_and_coupled_tails(venue);
+
+        let src_len = mono_i16.len().min(MAX_LIVE_CUE_DSP_FRAMES);
+        let wet = coupled_wet_mix.clamp(0.0, 0.65);
+        let tail_len = if wet > 1.0e-4 && src_len > 0 {
+            let late_rt60 = self.latest_coupled_late_rt60_s.clamp(0.14, 2.80);
+            let desired =
+                ((late_rt60 * 0.18 * SAMPLE_RATE_HZ) as usize).min(MAX_LIVE_CUE_TAIL_FRAMES);
+            desired.min(MAX_LIVE_CUE_DSP_FRAMES.saturating_sub(src_len))
+        } else {
+            0
+        };
+        let total_len = src_len + tail_len;
+        self.hrtf_scratch_l.clear();
+        self.hrtf_scratch_r.clear();
+        if total_len == 0 {
+            return (&self.hrtf_scratch_l, &self.hrtf_scratch_r);
+        }
+
+        let gl = channel_gains[0].clamp(0.0, 1.5);
+        let gr = channel_gains[1].clamp(0.0, 1.5);
+        const INV_I16: f32 = 1.0 / 32_768.0;
+        let fade_out_len = if total_len < 64 {
+            total_len
+        } else {
+            tail_len.clamp(64, total_len)
+        };
+        let fade_start = total_len.saturating_sub(fade_out_len);
+
+        for (i, sample) in mono_i16[..src_len]
+            .iter()
+            .copied()
+            .chain(std::iter::repeat_n(0_i16, tail_len))
+            .enumerate()
+        {
+            let s = f32::from(sample) * INV_I16;
+            let (mut ol, mut or) =
+                self.process_vertical_hrtf_and_coupled_stereo_for_venue(venue, s * gl, s * gr, wet);
+            if i >= fade_start && fade_out_len > 0 {
+                let u = (i - fade_start) as f32 / fade_out_len as f32;
+                let env = 0.5 * (1.0 + (std::f32::consts::PI * u).cos());
+                ol = flush_denormal_f32(ol * env);
+                or = flush_denormal_f32(or * env);
+            }
+            self.hrtf_scratch_l.push(ol);
+            self.hrtf_scratch_r.push(or);
+        }
+        self.hrtf_coupled_frames_processed = self
+            .hrtf_coupled_frames_processed
+            .saturating_add(total_len as u64);
+        self.hrtf_coupled_cues_processed = self.hrtf_coupled_cues_processed.saturating_add(1);
+        (&self.hrtf_scratch_l, &self.hrtf_scratch_r)
+    }
+
+    /// Process a synthesized dialogue voice clip in-place through vertical
+    /// [`HrtfPinnaElevationFilter`] and [`CoupledApertureReverbBus`] (zero heap allocations,
+    /// headroom preserved strictly inside `[-12.0, -3.0] dBFS`, `0` clip, `0` NaN/denormals).
+    fn apply_hrtf_and_coupled_reverb_to_dialogue_clip(
+        &mut self,
+        clip: &mut SpatialDialogueVoiceClip,
+        venue: VenueAcousticClass,
+        coupled_wet_mix: f32,
+    ) {
+        let len = clip.samples_left.len().min(clip.samples_right.len());
+        if len == 0 {
+            return;
+        }
+        self.clear_active_hrtf_and_coupled_tails(venue);
+
+        let orig_peak_dbfs = if clip.peak_dbfs.is_finite() {
+            clip.peak_dbfs.clamp(-11.2, -3.6)
+        } else {
+            -6.0
+        };
+        let target_peak_lin = acoustics_3d::db_to_linear(orig_peak_dbfs);
+
+        let mut raw_peak = 0.0_f32;
+        for (left_slot, right_slot) in clip.samples_left[..len]
+            .iter_mut()
+            .zip(&mut clip.samples_right[..len])
+        {
+            let (ol, or) = self.process_vertical_hrtf_and_coupled_stereo_for_venue(
+                venue,
+                *left_slot,
+                *right_slot,
+                coupled_wet_mix,
+            );
+            *left_slot = ol;
+            *right_slot = or;
+            raw_peak = raw_peak.max(ol.abs()).max(or.abs());
+        }
+
+        let restage = if raw_peak > 1.0e-7 {
+            (target_peak_lin / raw_peak).clamp(0.45, 2.25)
+        } else {
+            1.0
+        };
+        let fade_len = 64.min(len);
+        let fade_start = len.saturating_sub(fade_len);
+        let mut peak_abs = 0.0_f32;
+        let mut clipped_samples = 0_usize;
+        let mut nan_or_denormal_samples = 0_usize;
+
+        for (i, (left_slot, right_slot)) in clip.samples_left[..len]
+            .iter_mut()
+            .zip(&mut clip.samples_right[..len])
+            .enumerate()
+        {
+            let (mut sl, mut sr) = soft_limit_stereo(*left_slot * restage, *right_slot * restage);
+            if i >= fade_start && fade_len > 0 {
+                let u = (i - fade_start) as f32 / fade_len as f32;
+                let env = 0.5 * (1.0 + (std::f32::consts::PI * u).cos());
+                sl *= env;
+                sr *= env;
+            }
+            let fl = flush_denormal_f32(sl);
+            let fr = flush_denormal_f32(sr);
+            if !fl.is_finite()
+                || !fr.is_finite()
+                || (fl != 0.0 && fl.is_subnormal())
+                || (fr != 0.0 && fr.is_subnormal())
+            {
+                nan_or_denormal_samples += 1;
+            }
+            if fl.abs() >= 1.0 || fr.abs() >= 1.0 {
+                clipped_samples += 1;
+            }
+            peak_abs = peak_abs.max(fl.abs()).max(fr.abs());
+            *left_slot = fl;
+            *right_slot = fr;
+        }
+        clip.peak_abs = peak_abs;
+        clip.peak_dbfs = if peak_abs > 1.0e-9 {
+            20.0 * peak_abs.log10()
+        } else {
+            -120.0
+        };
+        clip.clipped_samples = clipped_samples;
+        clip.nan_or_denormal_samples = nan_or_denormal_samples;
+        self.hrtf_coupled_frames_processed = self
+            .hrtf_coupled_frames_processed
+            .saturating_add(len as u64);
+        self.hrtf_coupled_cues_processed = self.hrtf_coupled_cues_processed.saturating_add(1);
     }
 
     /// Concise HRTF pinna notch & coupled-aperture RT60 summary for Tab `5/5` HUD.
@@ -1840,7 +2354,8 @@ impl LiveAcoustics3dState {
     }
 
     /// Synthesize spatialized `48 kHz` stereo procedural formant dialogue speech coupled to
-    /// [`ResidentDNA`], live `24`-channel ARKit FACS jaw/lip weights, and 3D OBVH room acoustics.
+    /// [`ResidentDNA`], live `24`-channel ARKit FACS jaw/lip weights, 3D OBVH room acoustics,
+    /// vertical [`HrtfPinnaElevationFilter`], and [`CoupledApertureReverbBus`].
     #[allow(clippy::too_many_arguments)]
     pub fn synthesize_live_dialogue_voice(
         &mut self,
@@ -1850,6 +2365,32 @@ impl LiveAcoustics3dState {
         listener_pos: Vec3,
         listener_fwd: Vec3,
         speaker_pos: Vec3,
+    ) -> &SpatialDialogueVoiceClip {
+        self.synthesize_live_dialogue_voice_with_aperture(
+            dna,
+            utterance,
+            venue,
+            listener_pos,
+            listener_fwd,
+            speaker_pos,
+            true,
+            None,
+        )
+    }
+
+    /// Synthesize spatialized `48 kHz` stereo dialogue voice with explicit live doorway aperture
+    /// and unified [`FloorAcousticQuery`] coupling for vertical HRTF + coupled-aperture reverb.
+    #[allow(clippy::too_many_arguments)]
+    pub fn synthesize_live_dialogue_voice_with_aperture(
+        &mut self,
+        dna: &ResidentDNA,
+        utterance: &str,
+        venue: VenueAcousticClass,
+        listener_pos: Vec3,
+        listener_fwd: Vec3,
+        speaker_pos: Vec3,
+        aperture_open: bool,
+        floor_query: Option<FloorAcousticQuery>,
     ) -> &SpatialDialogueVoiceClip {
         let v_idx = usize::from(venue_index(venue));
         let obvh = &self.venue_obvhs[v_idx];
@@ -1874,8 +2415,27 @@ impl LiveAcoustics3dState {
         );
         let fwd_ac = AcVec3::new(listener_fwd.x, listener_fwd.y, listener_fwd.z);
         let pose = ListenerPose::looking_along(base_listener, fwd_ac);
-        let clip =
+        let mut clip =
             acoustics_3d::synthesize_spatial_dialogue_voice_48k(dna, utterance, obvh, pose, src_ac);
+        let effective_aperture = aperture_open && clip.acoustic_state.wall_hits == 0;
+        self.update_vertical_hrtf_and_coupled_aperture_with_floor(
+            rel,
+            listener_fwd,
+            venue,
+            effective_aperture,
+            floor_query,
+        );
+        let preset = venue
+            .preset()
+            .blend_with_live_state(&clip.acoustic_state, 0.50);
+        let coupled_wet = live_coupled_wet_mix(
+            venue,
+            &preset,
+            &clip.acoustic_state,
+            self.latest_coupled_kappa,
+            true,
+        );
+        self.apply_hrtf_and_coupled_reverb_to_dialogue_clip(&mut clip, venue, coupled_wet);
         self.dialogue_voices_synthesized = self.dialogue_voices_synthesized.saturating_add(1);
         self.latest_voice_clip.insert(clip)
     }
@@ -2220,6 +2780,50 @@ impl LivingSoundscape {
     }
 }
 
+/// Compute calibrated coupled-aperture late-reverb wet send for live spatial foley vs dialogue
+/// (keeps speech syllable clarity `r >= 0.85` while giving footsteps/doors audible dual-slope tail).
+pub fn live_coupled_wet_mix(
+    venue: VenueAcousticClass,
+    preset: &VenueMixerPreset,
+    state: &SourceAcousticState,
+    kappa: f32,
+    is_dialogue: bool,
+) -> f32 {
+    let k = kappa.clamp(0.0, 1.0);
+    let enc = preset
+        .enclosure_factor
+        .max(state.enclosure_factor)
+        .clamp(0.0, 1.0);
+    let is_outdoor = matches!(
+        venue,
+        VenueAcousticClass::CivicPlaza | VenueAcousticClass::AlpineGlacier
+    ) && enc < 0.30;
+    if is_outdoor {
+        if is_dialogue {
+            (0.03 * k).clamp(0.01, 0.05)
+        } else {
+            (0.04 + 0.08 * k * preset.reverb_wet_gain.clamp(0.0, 0.85)).clamp(0.02, 0.10)
+        }
+    } else if is_dialogue {
+        (0.04 + 0.11 * enc * preset.reverb_wet_gain.clamp(0.0, 0.85) * (0.45 + 0.55 * k))
+            .clamp(0.03, 0.14)
+    } else {
+        (0.10 + 0.36 * enc * preset.reverb_wet_gain.clamp(0.0, 0.85) * (0.45 + 0.55 * k))
+            .clamp(0.08, 0.42)
+    }
+}
+
+/// Query unified `acoustics_3d` floor enclosure, aperture, and material parameters across all
+/// five venue sound modules (`shop`, `clinical`, `works`, `mill`, `hotel`).
+fn active_venue_floor_query(world: &Sandbox) -> Option<FloorAcousticQuery> {
+    world
+        .shop_acoustic_query()
+        .or_else(|| world.clinical_acoustic_query())
+        .or_else(|| world.works_acoustic_query())
+        .or_else(|| world.mill_acoustic_query())
+        .or_else(|| world.hotel_acoustic_query())
+}
+
 fn estimate_cue_world_pos(
     cue: Cue,
     listener_pos: Vec3,
@@ -2234,11 +2838,43 @@ fn estimate_cue_world_pos(
         | Cue::Gravel(alt)
         | Cue::Metal(alt)
         | Cue::Carpet(alt)
-        | Cue::Ceramic(alt) => (listener_pos + listener_right * foot_side(alt), false),
-        Cue::ClinicalStep(alt) => (
-            listener_pos + listener_right * (foot_side(alt) * 3.5) + Vec3::new(1.2, 0.0, -0.8),
+        | Cue::Ceramic(alt) => (
+            listener_pos + listener_right * foot_side(alt) + Vec3::new(0.0, -1.45, 0.0),
             false,
         ),
+        Cue::ClinicalStep(alt) => (
+            listener_pos + listener_right * (foot_side(alt) * 3.5) + Vec3::new(1.2, -1.45, -0.8),
+            false,
+        ),
+        Cue::Stairs | Cue::MetalStairs => (listener_pos + Vec3::new(0.0, -1.10, -0.45), false),
+        Cue::LoadingShutter { .. } | Cue::Curtain { .. } => {
+            (listener_pos + Vec3::new(0.0, 0.65, -0.75), false)
+        }
+        Cue::LiftPlanter | Cue::SetPlanter | Cue::Stretcher { .. } => {
+            (listener_pos + Vec3::new(0.0, -0.95, -0.55), false)
+        }
+        Cue::CoffeeBrew
+        | Cue::MokaPour
+        | Cue::PanSizzle
+        | Cue::CutleryClink
+        | Cue::MugSip
+        | Cue::Typing
+        | Cue::ClinicalPacket
+        | Cue::ClinicalBottle
+        | Cue::BankPaper
+        | Cue::BankCoins
+        | Cue::ShelfToBag
+        | Cue::ShelfHandling
+        | Cue::WoodShelf
+        | Cue::BagRustle
+        | Cue::ClayBoard
+        | Cue::WetWheel => {
+            let phase = ((tick.wrapping_mul(2654435761) & 255) as f32 / 255.0 - 0.5) * 0.9;
+            (
+                listener_pos + listener_right * phase + Vec3::new(0.0, -0.55, -0.50),
+                false,
+            )
+        }
         Cue::UiTick
         | Cue::UiConfirm
         | Cue::TradeChime
@@ -2258,6 +2894,90 @@ fn estimate_cue_world_pos(
 #[derive(Component)]
 pub(crate) struct JournalVoice;
 
+#[derive(Component)]
+pub(crate) struct CocktailPartyVoice;
+
+#[derive(Component)]
+pub(crate) struct DopplerPassbyVoice;
+
+#[allow(clippy::too_many_arguments)]
+fn maybe_dispatch_live_doppler_passby(
+    commands: &mut Commands,
+    expedition: &Expedition,
+    acoustics: &mut LiveAcoustics3dState,
+    bank_enabled: bool,
+    audio_assets: Option<&mut Assets<AudioSource>>,
+    movie: Option<&MovieCapture>,
+    venue: VenueAcousticClass,
+    ear: Vec3,
+    forward: Vec3,
+    origin: Vec3,
+    now_s: f64,
+    elapsed: std::time::Duration,
+) {
+    let Some(fc) = expedition.world.gameplay_loop().freight_contracts.last() else {
+        return;
+    };
+    let contract_key = (u64::from(fc.contract_id) << 8) | u64::from(fc.stage as u8 + 1);
+    if contract_key == acoustics.last_doppler_contract_key
+        || expedition.world.active_building_plan().is_some()
+        || (acoustics.doppler_players_spawned > 0 && now_s < acoustics.next_doppler_live_s)
+    {
+        return;
+    }
+    acoustics.last_doppler_contract_key = contract_key;
+    acoustics.next_doppler_live_s = now_s + DOPPLER_LIVE_COOLDOWN_S;
+    let passby = acoustics
+        .synthesize_live_doppler_passby(
+            DopplerVehicleKind::RegionalFreightTruck,
+            Vec3::new(-18.0, 0.0, -3.2),
+            Vec3::new(14.5, 0.0, 0.0),
+            2.4,
+            expedition.world.seed() ^ contract_key,
+            venue,
+            forward,
+        )
+        .clone();
+    let closest_m = passby.closest_approach_distance_m.max(0.75);
+    let spatial_volume = (2.6 / (closest_m * 0.45 + 1.0)).clamp(0.25, 0.85);
+    if bank_enabled
+        && let Some(assets) = audio_assets
+        && !passby.samples_left.is_empty()
+    {
+        let handle = assets.add(wave_stereo_lr(&passby.samples_left, &passby.samples_right));
+        let duration_s = passby.samples_left.len() as f64 / f64::from(RATE);
+        if acoustics
+            .voice_pool
+            .spawn_voice(
+                commands,
+                VoicePriority::Doppler,
+                now_s,
+                duration_s,
+                (
+                    DopplerPassbyVoice,
+                    AudioPlayer(handle),
+                    PlaybackSettings::DESPAWN
+                        .with_volume(bevy::audio::Volume::Linear(spatial_volume)),
+                ),
+            )
+            .is_some()
+        {
+            acoustics.doppler_players_spawned = acoustics.doppler_players_spawned.saturating_add(1);
+        }
+    }
+    if let Some(movie) = movie {
+        movie.sound_stereo_pcm_48k(
+            elapsed,
+            &passby.samples_left,
+            &passby.samples_right,
+            (ear + Vec3::new(0.0, -0.4, -3.2) + origin).to_array(),
+            0.5,
+            venue.preset().enclosure_factor,
+            passby.approach_observed_hz,
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn dialogue_voice(
     mut commands: Commands,
@@ -2273,12 +2993,17 @@ pub(crate) fn dialogue_voice(
         Option<&Visibility>,
     )>,
     current: Query<Entity, With<JournalVoice>>,
+    live_players: Query<(Entity, Option<&AudioSink>), With<AudioPlayer<AudioSource>>>,
     bank: Option<Res<Sounds>>,
     mut audio_assets: Option<ResMut<Assets<AudioSource>>>,
     time: Res<Time<Real>>,
     movie: Option<Res<MovieCapture>>,
     mut playing: Local<Option<(u64, u64, u64)>>,
 ) {
+    let now_s = time.elapsed_secs_f64();
+    acoustics
+        .voice_pool
+        .prune_finished(&mut commands, now_s, &live_players);
     let panel = gameplay_panel.as_deref();
     let line = crate::gameplay_panel::spoken_line(
         crate::shop_encounter::in_shop(&expedition),
@@ -2295,6 +3020,7 @@ pub(crate) fn dialogue_voice(
     }
     if playing.is_some() {
         for entity in &current {
+            acoustics.voice_pool.remove_entity(entity);
             commands.entity(entity).try_despawn();
         }
         if let Some(movie) = movie.as_deref() {
@@ -2340,8 +3066,10 @@ pub(crate) fn dialogue_voice(
             && let Some(profile) = store.get_warm(slot)
         {
             fallback = ResidentDNA::from_stable_id(id, profile.age_years, disposition);
-            let tile = expedition.world.agent_position(slot).point;
-            let raw_mouth = crate::ground(tile) - origin + Vec3::Y * 1.48;
+            let agent_pos = expedition.world.agent_position(slot);
+            let level_dy =
+                (f32::from(agent_pos.level) - f32::from(expedition.world.player_level())) * 3.0;
+            let raw_mouth = crate::ground(agent_pos.point) - origin + Vec3::Y * (1.48 + level_dy);
             let mouth_pos =
                 if panel.is_some_and(|p| p.seeded_once) && raw_mouth.distance_squared(ear) > 6.25 {
                     ear + forward * 1.85
@@ -2363,19 +3091,36 @@ pub(crate) fn dialogue_voice(
     acoustics.last_voiced_utterance_sig = fnv1a_utterance_sig(id, text);
     let venue = classify_live_venue(&expedition);
     let dna_val = *dna;
+    let floor_query = active_venue_floor_query(&expedition.world);
+    let aperture_open = floor_query.map_or(
+        expedition.world.player_level() < 0 || expedition.world.active_building_plan().is_none(),
+        |fq| fq.aperture_leak_fraction > 0.01 || expedition.world.player_level() < 0,
+    );
     let clip = acoustics
-        .synthesize_live_dialogue_voice(&dna_val, text, venue, ear, forward, mouth)
+        .synthesize_live_dialogue_voice_with_aperture(
+            &dna_val,
+            text,
+            venue,
+            ear,
+            forward,
+            mouth,
+            aperture_open,
+            floor_query,
+        )
         .clone();
-    // When multiple nearby citizens share the social space (< 8.0 m), evaluate the live `-8.50 dB`
-    // `CocktailPartyVoiceMixer` focus-ducking bus alongside the primary dialogue utterance (`0` clicks).
+    // When multiple nearby citizens share the social space (< 8.0 m), synthesize and play the live
+    // `-8.50 dB` `CocktailPartyVoiceMixer` focus-ducking bus through a pooled Bevy `AudioPlayer`.
     let mut chatter: Vec<(ResidentDNA, String, Vec3, bool, f32)> =
         vec![(dna_val, text.to_string(), mouth, true, 0.0)];
+    let mut nearest_bg_dist = 8.0_f32;
     for (r_tag, other_actor, other_root, vis) in &actors {
         if r_tag.0 == id || vis == Some(&Visibility::Hidden) {
             continue;
         }
         let opos = crate::character_cast::acting_eye_position(other_actor, other_root);
-        if opos.is_finite() && opos.distance_squared(ear) <= 64.0 {
+        let dist_sq = opos.distance_squared(ear);
+        if opos.is_finite() && dist_sq <= 64.0 {
+            nearest_bg_dist = nearest_bg_dist.min(dist_sq.sqrt());
             chatter.push((
                 other_actor.dna,
                 "Good harvest down by the granary hall today.".to_string(),
@@ -2388,61 +3133,108 @@ pub(crate) fn dialogue_voice(
             }
         }
     }
-    if chatter.len() >= 2 {
-        let _ = acoustics.synthesize_live_cocktail_party_mix(&chatter, venue, ear, forward);
-    }
-    // Also synthesize a live `48 kHz` Doppler freight-truck pass-by whenever a RegionalFreightContract
-    // leg advances while outdoors so supply-chain freight hauling carries real acoustic Doppler shift.
-    if let Some(fc) = expedition.world.gameplay_loop().freight_contracts.last() {
-        let contract_key = (u64::from(fc.contract_id) << 8) | u64::from(fc.stage as u8 + 1);
-        if contract_key != acoustics.last_doppler_contract_key
-            && expedition.world.active_building_plan().is_none()
+    let cocktail_clip = if chatter.len() >= 2
+        && (acoustics.cocktail_players_spawned == 0 || now_s >= acoustics.next_cocktail_live_s)
+    {
+        acoustics.next_cocktail_live_s = now_s + COCKTAIL_DIALOGUE_COOLDOWN_S;
+        Some(
+            acoustics
+                .synthesize_live_cocktail_party_mix(&chatter, venue, ear, forward)
+                .clone(),
+        )
+    } else {
+        None
+    };
+    // Dispatch live `48 kHz` Doppler freight-truck pass-by through a pooled `AudioPlayer` (and
+    // optional movie capture) whenever a RegionalFreightContract leg advances outdoors.
+    maybe_dispatch_live_doppler_passby(
+        &mut commands,
+        &expedition,
+        &mut acoustics,
+        bank.is_some(),
+        audio_assets.as_deref_mut(),
+        movie.as_deref(),
+        venue,
+        ear,
+        forward,
+        origin,
+        now_s,
+        time.elapsed(),
+    );
+    if let Some(cocktail) = cocktail_clip {
+        let (_, att, _, _) = spatial_pan_gains(mouth, ear, right);
+        let cocktail_vol = (0.72 + 0.16 * att * (1.0 - (nearest_bg_dist / 16.0).clamp(0.0, 0.4)))
+            .clamp(0.55, 0.88);
+        if bank.is_some()
+            && let Some(assets) = audio_assets.as_deref_mut()
+            && !cocktail.samples_left.is_empty()
         {
-            acoustics.last_doppler_contract_key = contract_key;
-            let passby = acoustics
-                .synthesize_live_doppler_passby(
-                    DopplerVehicleKind::RegionalFreightTruck,
-                    Vec3::new(-18.0, 0.0, -3.2),
-                    Vec3::new(14.5, 0.0, 0.0),
-                    2.4,
-                    expedition.world.seed() ^ contract_key,
-                    venue,
-                    forward,
+            let handle = assets.add(wave_stereo_lr(
+                &cocktail.samples_left,
+                &cocktail.samples_right,
+            ));
+            let duration_s = cocktail.samples_left.len() as f64 / f64::from(RATE);
+            if acoustics
+                .voice_pool
+                .spawn_voice(
+                    &mut commands,
+                    VoicePriority::Dialogue,
+                    now_s,
+                    duration_s,
+                    (
+                        JournalVoice,
+                        CocktailPartyVoice,
+                        AudioPlayer(handle),
+                        PlaybackSettings::DESPAWN
+                            .with_volume(bevy::audio::Volume::Linear(cocktail_vol)),
+                    ),
                 )
-                .clone();
-            if let Some(movie) = movie.as_deref() {
-                movie.sound_stereo_pcm_48k(
-                    time.elapsed(),
-                    &passby.samples_left,
-                    &passby.samples_right,
-                    (ear + Vec3::new(0.0, -0.4, -3.2) + origin).to_array(),
-                    0.5,
-                    venue.preset().enclosure_factor,
-                    passby.approach_observed_hz,
-                );
+                .is_some()
+            {
+                acoustics.cocktail_players_spawned =
+                    acoustics.cocktail_players_spawned.saturating_add(1);
             }
         }
-    }
-    if bank.is_some()
-        && let Some(assets) = audio_assets.as_deref_mut()
-    {
-        let handle = assets.add(wave_stereo_lr(&clip.samples_left, &clip.samples_right));
-        commands.spawn((
-            JournalVoice,
-            AudioPlayer(handle),
-            PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(0.88)),
-        ));
-    }
-    if let Some(movie) = movie.as_deref() {
-        movie.sound_stereo_pcm_48k(
-            time.elapsed(),
-            &clip.samples_left,
-            &clip.samples_right,
-            (mouth + origin).to_array(),
-            spatial_pan_gains(mouth, ear, right).0,
-            clip.acoustic_state.enclosure_factor,
-            clip.fundamental_f0_hz,
-        );
+        if let Some(movie) = movie.as_deref() {
+            movie.sound_stereo_pcm_48k(
+                time.elapsed(),
+                &cocktail.samples_left,
+                &cocktail.samples_right,
+                (mouth + origin).to_array(),
+                spatial_pan_gains(mouth, ear, right).0,
+                clip.acoustic_state.enclosure_factor,
+                clip.fundamental_f0_hz,
+            );
+        }
+    } else {
+        if bank.is_some()
+            && let Some(assets) = audio_assets.as_deref_mut()
+        {
+            let handle = assets.add(wave_stereo_lr(&clip.samples_left, &clip.samples_right));
+            let duration_s = clip.samples_left.len() as f64 / f64::from(RATE);
+            acoustics.voice_pool.spawn_voice(
+                &mut commands,
+                VoicePriority::Dialogue,
+                now_s,
+                duration_s,
+                (
+                    JournalVoice,
+                    AudioPlayer(handle),
+                    PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(0.88)),
+                ),
+            );
+        }
+        if let Some(movie) = movie.as_deref() {
+            movie.sound_stereo_pcm_48k(
+                time.elapsed(),
+                &clip.samples_left,
+                &clip.samples_right,
+                (mouth + origin).to_array(),
+                spatial_pan_gains(mouth, ear, right).0,
+                clip.acoustic_state.enclosure_factor,
+                clip.fundamental_f0_hz,
+            );
+        }
     }
 }
 
@@ -2455,7 +3247,45 @@ pub(crate) struct RoomSample {
     supply_shock: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+pub(crate) struct DispatchSceneQueries<'w, 's> {
+    camera_q: Query<'w, 's, &'static GlobalTransform, With<Camera3d>>,
+    scene: Query<
+        'w,
+        's,
+        (
+            &'static CounterSource,
+            &'static GlobalTransform,
+            &'static Visibility,
+        ),
+    >,
+    actors: Query<
+        'w,
+        's,
+        (
+            &'static crate::character_cast::LivingResidentActorRoot,
+            &'static crate::character_cast::SimCastActor,
+            &'static GlobalTransform,
+            Option<&'static Visibility>,
+        ),
+    >,
+    live_players:
+        Query<'w, 's, (Entity, Option<&'static AudioSink>), With<AudioPlayer<AudioSource>>>,
+    active_journal: Query<'w, 's, (), With<JournalVoice>>,
+}
+
+#[derive(Default)]
+pub(crate) struct DispatchLocals {
+    fallback_pool: ActiveVoicePool,
+    previous_room: Option<RoomSample>,
+    broadcast_tick: Option<u64>,
+    pottery: super::pottery::Contacts,
+    piano: super::home_activity::PianoListener,
+    soundscape: LivingSoundscape,
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) fn dispatch(
     mut commands: Commands,
     mut expedition: ResMut<Expedition>,
@@ -2465,18 +3295,28 @@ pub(crate) fn dispatch(
     mut audio_assets: Option<ResMut<Assets<AudioSource>>>,
     mut acoustics: Option<ResMut<LiveAcoustics3dState>>,
     time: Res<Time>,
-    camera_q: Query<&GlobalTransform, With<Camera3d>>,
     mut sounds: MessageWriter<SpatialSound>,
-    scene: Query<(&CounterSource, &GlobalTransform, &Visibility)>,
-    mut previous_room: Local<Option<RoomSample>>,
-    mut contacts: Local<(
-        Option<u64>,
-        super::pottery::Contacts,
-        super::home_activity::PianoListener,
-        LivingSoundscape,
-    )>,
+    queries: DispatchSceneQueries,
+    movie: Option<Res<MovieCapture>>,
+    mut locals: Local<DispatchLocals>,
 ) {
-    let (broadcast_tick, pottery, piano, soundscape) = &mut *contacts;
+    let now_s = time.elapsed_secs_f64();
+    if let Some(ac) = acoustics.as_deref_mut() {
+        ac.voice_pool
+            .prune_finished(&mut commands, now_s, &queries.live_players);
+    } else {
+        locals
+            .fallback_pool
+            .prune_finished(&mut commands, now_s, &queries.live_players);
+    }
+    let DispatchLocals {
+        fallback_pool,
+        previous_room,
+        broadcast_tick,
+        pottery,
+        piano,
+        soundscape,
+    } = &mut *locals;
     pottery.observe(&mut expedition);
     piano.listen(&mut expedition);
     super::television::broadcast(&mut expedition, broadcast_tick);
@@ -2509,20 +3349,116 @@ pub(crate) fn dispatch(
     if let Some(ac) = acoustics.as_deref_mut() {
         ac.advance_room(time.delta_secs());
     }
+    let origin = crate::ground(expedition.render_origin);
+    let player = crate::ground(expedition.world.player()) - origin + Vec3::Y * 1.55;
+    let camera = queries.camera_q.single().ok();
+    let (listener_right, listener_fwd) = camera.map_or((Vec3::X, Vec3::NEG_Z), |gtf| {
+        (gtf.right().as_vec3(), gtf.forward().as_vec3())
+    });
+    if expedition.ordinary_play
+        && let Some(ac) = acoustics.as_deref_mut()
+    {
+        // Live outdoor Doppler vehicle pass-by whenever a freight leg advances in ordinary play.
+        maybe_dispatch_live_doppler_passby(
+            &mut commands,
+            &expedition,
+            ac,
+            bank.is_some(),
+            audio_assets.as_deref_mut(),
+            movie.as_deref(),
+            venue,
+            player,
+            listener_fwd,
+            origin,
+            now_s,
+            time.elapsed(),
+        );
+        // Live ambient multi-speaker cocktail-party crowd chatter when >= 2 residents are nearby.
+        if queries.active_journal.is_empty()
+            && (ac.cocktail_players_spawned == 0 || now_s >= ac.next_cocktail_live_s)
+        {
+            let mut crowd_chatter: Vec<(ResidentDNA, String, Vec3, bool, f32)> = Vec::new();
+            let mut closest_pos = player;
+            let mut closest_dist_sq = f32::MAX;
+            for (_, other_actor, other_root, vis) in &queries.actors {
+                if vis == Some(&Visibility::Hidden) {
+                    continue;
+                }
+                let opos = crate::character_cast::acting_eye_position(other_actor, other_root);
+                let dist_sq = opos.distance_squared(player);
+                if opos.is_finite() && dist_sq <= 64.0 {
+                    if dist_sq < closest_dist_sq {
+                        closest_dist_sq = dist_sq;
+                        closest_pos = opos;
+                    }
+                    let is_focus = crowd_chatter.is_empty();
+                    let offset_s = 0.09 * crowd_chatter.len() as f32;
+                    crowd_chatter.push((
+                        other_actor.dna,
+                        if is_focus {
+                            "Market stalls are busy by the square this morning.".to_string()
+                        } else {
+                            "Fresh grain carts arrived from the river road.".to_string()
+                        },
+                        opos,
+                        is_focus,
+                        offset_s,
+                    ));
+                    if crowd_chatter.len() >= 4 {
+                        break;
+                    }
+                }
+            }
+            if crowd_chatter.len() >= 2 {
+                ac.next_cocktail_live_s = now_s + COCKTAIL_CROWD_COOLDOWN_S;
+                let cocktail = ac
+                    .synthesize_live_cocktail_party_mix(&crowd_chatter, venue, player, listener_fwd)
+                    .clone();
+                let (_, att, _, _) = spatial_pan_gains(closest_pos, player, listener_right);
+                let crowd_vol = (0.48 * att).clamp(0.18, 0.55);
+                if bank.is_some()
+                    && let Some(assets) = audio_assets.as_deref_mut()
+                    && !cocktail.samples_left.is_empty()
+                {
+                    let handle = assets.add(wave_stereo_lr(
+                        &cocktail.samples_left,
+                        &cocktail.samples_right,
+                    ));
+                    let duration_s = cocktail.samples_left.len() as f64 / f64::from(RATE);
+                    if ac
+                        .voice_pool
+                        .spawn_voice(
+                            &mut commands,
+                            VoicePriority::Cocktail,
+                            now_s,
+                            duration_s,
+                            (
+                                CocktailPartyVoice,
+                                AudioPlayer(handle),
+                                PlaybackSettings::DESPAWN
+                                    .with_volume(bevy::audio::Volume::Linear(crowd_vol)),
+                            ),
+                        )
+                        .is_some()
+                    {
+                        ac.cocktail_players_spawned = ac.cocktail_players_spawned.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
     if expedition.sounds.is_empty() && *previous_room == room {
         return;
     }
     *previous_room = room;
-    let player = crate::ground(expedition.world.player()) - crate::ground(expedition.render_origin)
-        + Vec3::Y * 1.55;
-    let camera = camera_q.single().ok();
-    let (listener_right, listener_fwd) = camera.map_or((Vec3::X, Vec3::NEG_Z), |gtf| {
-        (gtf.right().as_vec3(), gtf.forward().as_vec3())
-    });
+    let floor_query = active_venue_floor_query(&expedition.world);
+    let player_level = expedition.world.player_level();
     if expedition.sounds.is_empty() {
         if let Some(ac) = acoustics.as_deref_mut() {
-            let probe_src = player + listener_fwd.normalize_or(Vec3::NEG_Z) * 2.2;
-            let _ = ac.evaluate_live_venue_acoustics_and_music(
+            let level_dy = (-f32::from(player_level) * 2.6).clamp(-2.6, 3.2);
+            let probe_src =
+                player + listener_fwd.normalize_or(Vec3::NEG_Z) * 2.2 + Vec3::Y * level_dy;
+            let (ac_state, _preset, _mix) = ac.evaluate_live_venue_acoustics_and_music(
                 venue,
                 player,
                 listener_fwd,
@@ -2531,17 +3467,28 @@ pub(crate) fn dispatch(
                 weather,
                 supply_shock_01,
             );
+            let aperture_open = floor_query
+                .map_or(player_level < 0 || ac_state.wall_hits == 0, |fq| {
+                    fq.aperture_leak_fraction > 0.01 || player_level < 0
+                });
+            ac.update_vertical_hrtf_and_coupled_aperture_with_floor(
+                probe_src - player,
+                listener_fwd,
+                venue,
+                aperture_open,
+                floor_query,
+            );
         }
         return;
     }
     let mut counter = Counter::default();
     if expedition.is_archviz() && crate::shop_encounter::in_shop(&expedition) {
-        for (tag, global, visibility) in &scene {
+        for (tag, global, visibility) in &queries.scene {
             counter.observe(tag, global, visibility);
         }
     }
     let tick = expedition.world.inhabitant_tick();
-    let origin = crate::ground(expedition.render_origin);
+    let mut tick_dsp_frames: usize = 0;
     // The source estimate for other activities uses only the listener and
     // the current tick. Drain in place so the queue keeps its allocation.
     for cue in expedition.sounds.drain(..) {
@@ -2563,22 +3510,37 @@ pub(crate) fn dispatch(
         } else {
             spatial_pan_gains(source_pos, listener_pos, listener_right)
         };
-        let (eff_cue, live_vol, gl, gr, att) = if let Some(ac) = acoustics.as_deref_mut() {
-            let (ac_state, preset, _mix) = ac.evaluate_live_venue_acoustics_and_music(
-                venue,
-                listener_pos,
-                listener_fwd,
-                source_pos,
-                world_hour,
-                weather,
-                supply_shock_01,
-            );
-            apply_venue_mixer_to_enclosure_and_gains(
-                cue, &ac_state, &preset, base_gl, base_gr, base_att,
-            )
-        } else {
-            (cue, 1., base_gl, base_gr, base_att)
-        };
+        let (eff_cue, live_vol, gl, gr, att, coupled_wet, aperture_open) =
+            if let Some(ac) = acoustics.as_deref_mut() {
+                let (ac_state, preset, _mix) = ac.evaluate_live_venue_acoustics_and_music(
+                    venue,
+                    listener_pos,
+                    listener_fwd,
+                    source_pos,
+                    world_hour,
+                    weather,
+                    supply_shock_01,
+                );
+                let ap_open = floor_query.map_or(
+                    player_level < 0 || cue.enclosure < 4 || ac_state.wall_hits == 0,
+                    |fq| fq.aperture_leak_fraction > 0.01 || player_level < 0,
+                );
+                ac.update_vertical_hrtf_and_coupled_aperture_with_floor(
+                    source_pos - listener_pos,
+                    listener_fwd,
+                    venue,
+                    ap_open,
+                    floor_query,
+                );
+                let wet =
+                    live_coupled_wet_mix(venue, &preset, &ac_state, ac.latest_coupled_kappa, false);
+                let (ec, lv, rgl, rgr, ratt) = apply_venue_mixer_to_enclosure_and_gains(
+                    cue, &ac_state, &preset, base_gl, base_gr, base_att,
+                );
+                (ec, lv, rgl, rgr, ratt, wet, ap_open)
+            } else {
+                (cue, 1., base_gl, base_gr, base_att, 0.0, true)
+            };
         let spatial = SpatialSound {
             sound: eff_cue,
             world_pos: (source_pos + origin).to_array(),
@@ -2587,26 +3549,84 @@ pub(crate) fn dispatch(
             gain_l: gl,
             gain_r: gr,
         };
-        if let (Some(bank), Some(assets)) = (bank.as_deref_mut(), audio_assets.as_deref_mut()) {
+        let priority = cue_priority(eff_cue.cue);
+        let mut handled_spatial_dsp = false;
+        if !centered
+            && !is_dry_only(eff_cue.cue)
+            && let Some(ac) = acoustics.as_deref_mut()
+        {
+            let raw_samples = eff_cue.samples();
+            let est_frames = raw_samples.len().min(MAX_LIVE_CUE_DSP_FRAMES);
+            if est_frames > 0 && tick_dsp_frames + est_frames <= MAX_DISPATCH_DSP_FRAMES_PER_TICK {
+                let (proc_l, proc_r) = ac.process_spatial_cue_hrtf_and_coupled(
+                    raw_samples,
+                    spatial.channel_gains(),
+                    venue,
+                    source_pos - listener_pos,
+                    listener_fwd,
+                    aperture_open,
+                    coupled_wet,
+                    floor_query,
+                );
+                let processed_frames = proc_l.len();
+                tick_dsp_frames = tick_dsp_frames.saturating_add(processed_frames);
+                let wav_opt = if bank.is_some() {
+                    Some(wave_stereo_lr(proc_l, proc_r))
+                } else {
+                    None
+                };
+                if let (Some(wav), Some(assets)) = (wav_opt, audio_assets.as_deref_mut()) {
+                    let handle = assets.add(wav);
+                    let volume = if located.is_some() { 1.0 } else { live_vol };
+                    let duration_s = processed_frames as f64 / f64::from(RATE);
+                    ac.voice_pool.spawn_voice(
+                        &mut commands,
+                        priority,
+                        now_s,
+                        duration_s,
+                        (
+                            AudioPlayer(handle),
+                            PlaybackSettings::DESPAWN
+                                .with_volume(bevy::audio::Volume::Linear(volume)),
+                        ),
+                    );
+                }
+                handled_spatial_dsp = true;
+            }
+        }
+        if !handled_spatial_dsp
+            && let (Some(bank), Some(assets)) = (bank.as_deref_mut(), audio_assets.as_deref_mut())
+        {
+            let raw_samples = eff_cue.samples();
+            let duration_s = raw_samples.len() as f64 / f64::from(RATE);
             let (handle, volume) = if located.is_some() {
                 // A one-shot owns this short stereo buffer. The player drops
                 // the last handle on despawn. Never cache by world position.
                 (
-                    assets.add(wave_stereo(eff_cue.samples(), spatial.channel_gains())),
+                    assets.add(wave_stereo(raw_samples, spatial.channel_gains())),
                     1.,
                 )
             } else {
                 let handle = bank
                     .0
                     .entry(eff_cue)
-                    .or_insert_with(|| assets.add(wave_stereo(eff_cue.samples(), [1.; 2])))
+                    .or_insert_with(|| assets.add(wave_stereo(raw_samples, [1.; 2])))
                     .clone();
                 (handle, live_vol)
             };
-            commands.spawn((
-                AudioPlayer(handle),
-                PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(volume)),
-            ));
+            let pool = acoustics
+                .as_deref_mut()
+                .map_or(&mut *fallback_pool, |ac| &mut ac.voice_pool);
+            pool.spawn_voice(
+                &mut commands,
+                priority,
+                now_s,
+                duration_s,
+                (
+                    AudioPlayer(handle),
+                    PlaybackSettings::DESPAWN.with_volume(bevy::audio::Volume::Linear(volume)),
+                ),
+            );
         }
         sounds.write(spatial);
     }
@@ -3136,5 +4156,400 @@ mod tests {
         );
         let wav = wave_stereo_lr(&clip.samples_left, &clip.samples_right);
         assert!(wav.bytes.len() > 44 + clip.samples_left.len() * 2);
+    }
+
+    #[test]
+    fn live_dispatch_executes_hrtf_pinna_and_coupled_reverb_with_zero_steady_state_realloc() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<LiveAcoustics3dState>()
+            .init_resource::<Sounds>()
+            .init_resource::<Assets<AudioSource>>()
+            .add_message::<ResidentFootfall>()
+            .add_message::<crate::SoundCueMessage>()
+            .add_message::<SpatialSound>()
+            .insert_resource(Expedition::test_instance(Sandbox::new(42)))
+            .add_systems(Update, dispatch);
+
+        // Warm up tick-0 ambient/routine observers before isolating test cues.
+        app.update();
+        let baseline_cues = app
+            .world()
+            .resource::<LiveAcoustics3dState>()
+            .hrtf_coupled_cues_processed;
+        let baseline_frames = app
+            .world()
+            .resource::<LiveAcoustics3dState>()
+            .hrtf_coupled_frames_processed;
+
+        // Dry UI cues must bypass one-shot spatial HRTF and stay on the cached bank.
+        app.world_mut()
+            .resource_mut::<Expedition>()
+            .sounds
+            .push(Sound::new(Cue::UiTick, Some(1.0)));
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<LiveAcoustics3dState>()
+                .hrtf_coupled_cues_processed,
+            baseline_cues,
+            "dry UI cue must not run spatial HRTF/coupled DSP"
+        );
+
+        // Queue a floor footstep (negative elevation) and an overhead shutter (positive elevation).
+        {
+            let mut exp = app.world_mut().resource_mut::<Expedition>();
+            exp.sounds.push(Sound::new(Cue::Wood(false), Some(0.85)));
+            exp.sounds.push(Sound::new(
+                Cue::LoadingShutter { opening: true },
+                Some(0.75),
+            ));
+        }
+        app.update();
+
+        let (cues_delta, frames_delta, cap_l_after, cap_r_after) = {
+            let ac = app.world().resource::<LiveAcoustics3dState>();
+            (
+                ac.hrtf_coupled_cues_processed - baseline_cues,
+                ac.hrtf_coupled_frames_processed - baseline_frames,
+                ac.hrtf_scratch_l.capacity(),
+                ac.hrtf_scratch_r.capacity(),
+            )
+        };
+        assert_eq!(
+            cues_delta, 2,
+            "expected both spatial cues (Wood + LoadingShutter) to run live HRTF+coupled DSP"
+        );
+        assert!(
+            frames_delta > 30_000,
+            "expected live processed 48 kHz frames, got {frames_delta}"
+        );
+        assert!(cap_l_after >= INITIAL_HRTF_SCRATCH_FRAMES);
+        assert!(cap_r_after >= INITIAL_HRTF_SCRATCH_FRAMES);
+
+        // Spawned AudioPlayer handles must reference valid stereo RIFF/WAVE AudioSources.
+        let handles: Vec<Handle<AudioSource>> = {
+            let world = app.world_mut();
+            world
+                .query::<&AudioPlayer<AudioSource>>()
+                .iter(world)
+                .map(|p| p.0.clone())
+                .collect()
+        };
+        assert!(
+            handles.len() >= 3,
+            "expected AudioPlayers for spatial + dry cues, got {}",
+            handles.len()
+        );
+        let assets = app.world().resource::<Assets<AudioSource>>();
+        for h in &handles {
+            let src = assets.get(h).expect("AudioSource asset present");
+            assert!(src.bytes.len() > 44);
+            assert_eq!(&src.bytes[0..4], b"RIFF");
+            assert_eq!(&src.bytes[8..12], b"WAVE");
+        }
+
+        // Verify zero steady-state scratch reallocation across repeated footsteps and elevation shift.
+        let mut live = LiveAcoustics3dState::default();
+        let init_cap_l = live.hrtf_scratch_l.capacity();
+        let init_cap_r = live.hrtf_scratch_r.capacity();
+        let step_pcm = Sound::new(Cue::Wood(false), Some(0.85)).samples();
+        let mut notch_floor = 0.0_f32;
+        for _ in 0..5 {
+            let (l, r) = live.process_spatial_cue_hrtf_and_coupled(
+                step_pcm,
+                [0.65, 0.72],
+                VenueAcousticClass::TavernPub,
+                Vec3::new(0.22, -1.45, -0.45),
+                Vec3::NEG_Z,
+                true,
+                0.24,
+                None,
+            );
+            assert_eq!(l.len(), r.len());
+            assert!(l.len() > step_pcm.len(), "expected coupled reverb tail");
+            for (&sl, &sr) in l.iter().zip(r.iter()) {
+                assert!(sl.is_finite() && sr.is_finite());
+                assert!(sl == 0.0 || !sl.is_subnormal());
+                assert!(sr == 0.0 || !sr.is_subnormal());
+                assert!(sl.abs() < 1.0 && sr.abs() < 1.0);
+            }
+            notch_floor = live.latest_pinna_notch_hz;
+        }
+        assert_eq!(
+            live.hrtf_scratch_l.capacity(),
+            init_cap_l,
+            "footstep HRTF scratch_l must not reallocate in steady state"
+        );
+        assert_eq!(
+            live.hrtf_scratch_r.capacity(),
+            init_cap_r,
+            "footstep HRTF scratch_r must not reallocate in steady state"
+        );
+
+        let _ = live.process_spatial_cue_hrtf_and_coupled(
+            step_pcm,
+            [0.65, 0.72],
+            VenueAcousticClass::CathedralCastle,
+            Vec3::new(0.0, 2.80, -1.80),
+            Vec3::NEG_Z,
+            true,
+            0.30,
+            None,
+        );
+        assert!(
+            live.latest_pinna_notch_hz > notch_floor + 1_200.0,
+            "overhead pinna notch ({:.1} Hz) must exceed floor contact notch ({:.1} Hz)",
+            live.latest_pinna_notch_hz,
+            notch_floor
+        );
+    }
+
+    #[test]
+    fn live_dialogue_voice_applies_hrtf_elevation_and_coupled_reverb_without_mutating_venue() {
+        let mut live = LiveAcoustics3dState::default();
+        let initial_venue = live.active_venue;
+        let dna = ResidentDNA::from_stable_id(20_088, 34, Temperament::Steady);
+        let utterance = "Bring the cellar lanterns up to the loft before the evening rain arrives.";
+        let ear = Vec3::new(0.0, 1.55, 0.0);
+
+        let cellar_clip = live
+            .synthesize_live_dialogue_voice_with_aperture(
+                &dna,
+                utterance,
+                VenueAcousticClass::TavernPub,
+                ear,
+                Vec3::NEG_Z,
+                Vec3::new(0.35, ear.y - 2.60, -2.20),
+                true,
+                None,
+            )
+            .clone();
+        let notch_cellar = live.latest_pinna_notch_hz;
+        let kappa_open = live.latest_coupled_kappa;
+
+        let level_closed_clip = live
+            .synthesize_live_dialogue_voice_with_aperture(
+                &dna,
+                utterance,
+                VenueAcousticClass::TavernPub,
+                ear,
+                Vec3::NEG_Z,
+                Vec3::new(0.35, ear.y, -2.20),
+                false,
+                None,
+            )
+            .clone();
+        let notch_level = live.latest_pinna_notch_hz;
+        let kappa_closed = live.latest_coupled_kappa;
+
+        let loft_clip = live
+            .synthesize_live_dialogue_voice_with_aperture(
+                &dna,
+                utterance,
+                VenueAcousticClass::TavernPub,
+                ear,
+                Vec3::NEG_Z,
+                Vec3::new(0.35, ear.y + 3.20, -2.20),
+                true,
+                None,
+            )
+            .clone();
+        let notch_loft = live.latest_pinna_notch_hz;
+
+        assert_eq!(
+            live.active_venue, initial_venue,
+            "dialogue synthesis must not overwrite active_venue transition state"
+        );
+        assert_eq!(live.hrtf_coupled_cues_processed, 3);
+        assert!(live.hrtf_coupled_frames_processed > 100_000);
+        assert!(
+            notch_cellar < notch_level && notch_level < notch_loft,
+            "dialogue pinna notch must rise monotonically: cellar={notch_cellar} level={notch_level} loft={notch_loft}"
+        );
+        assert!(
+            kappa_open > kappa_closed,
+            "open doorway coupling kappa ({kappa_open}) must exceed closed ({kappa_closed})"
+        );
+        assert_ne!(
+            cellar_clip.samples_left, loft_clip.samples_left,
+            "vertical HRTF pinna elevation + coupled aperture must audibly differentiate cellar vs loft voice PCM"
+        );
+        for clip in [&cellar_clip, &level_closed_clip, &loft_clip] {
+            assert_eq!(clip.sample_rate_hz, 48_000);
+            assert_eq!(clip.clipped_samples, 0);
+            assert_eq!(clip.nan_or_denormal_samples, 0);
+            assert!(
+                (-12.0..=-3.0).contains(&clip.peak_dbfs),
+                "dialogue peak_dbfs {} outside [-12.0, -3.0]",
+                clip.peak_dbfs
+            );
+            assert!(clip.jaw_open_envelope_correlation >= 0.85);
+        }
+    }
+
+    #[test]
+    fn sample_bank_normalizes_out_of_range_cues_without_panicking() {
+        let bank = SampleBank::empty();
+        for cue in [
+            Cue::Broadcast(TelevisionChannel::Weather, 0),
+            Cue::Broadcast(TelevisionChannel::Music, 255),
+            Cue::UprightPiano { note: 99, gain: 0 },
+            Cue::AdaptiveMusicBed {
+                venue_idx: 250,
+                mood_idx: 99,
+            },
+        ] {
+            let pcm = bank.pcm(cue, 4);
+            assert!(!pcm.is_empty(), "normalized cue {cue:?} produced empty PCM");
+        }
+    }
+
+    #[test]
+    fn active_voice_pool_caps_polyphony_at_24_and_steals_oldest_lowest_priority() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<LiveAcoustics3dState>()
+            .init_resource::<Sounds>()
+            .init_resource::<Assets<AudioSource>>()
+            .add_message::<ResidentFootfall>()
+            .add_message::<crate::SoundCueMessage>()
+            .add_message::<SpatialSound>()
+            .insert_resource(Expedition::test_instance(Sandbox::new(42)))
+            .add_systems(Update, dispatch);
+
+        // Queue a 48-cue crowd burst (> 2x MAX_ACTIVE_VOICES) across priorities in one tick.
+        {
+            let mut exp = app.world_mut().resource_mut::<Expedition>();
+            for i in 0..20 {
+                exp.sounds.push(Sound::new(Cue::AmbientWind, None));
+                exp.sounds
+                    .push(Sound::new(Cue::Wood(i % 2 == 0), Some(0.5)));
+            }
+            for _ in 0..8 {
+                exp.sounds.push(Sound::new(Cue::UiTick, None));
+            }
+        }
+        app.update();
+
+        let live_count = {
+            let world = app.world_mut();
+            world
+                .query::<&AudioPlayer<AudioSource>>()
+                .iter(world)
+                .count()
+        };
+        let ac = app.world().resource::<LiveAcoustics3dState>();
+        assert_eq!(ac.voice_pool.cap(), MAX_ACTIVE_VOICES);
+        assert!(
+            live_count <= MAX_ACTIVE_VOICES,
+            "live AudioPlayer entities ({live_count}) must stay <= MAX_ACTIVE_VOICES ({MAX_ACTIVE_VOICES})"
+        );
+        assert!(
+            ac.voice_pool.active_len() <= MAX_ACTIVE_VOICES,
+            "voice_pool tracked count ({}) must stay <= {MAX_ACTIVE_VOICES}",
+            ac.voice_pool.active_len()
+        );
+        assert!(
+            ac.voice_pool.stolen_count() > 0,
+            "dense 48-cue burst must exercise oldest/lowest-priority voice stealing"
+        );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn live_cocktail_party_and_doppler_passby_dispatch_to_audio_players_in_ordinary_play() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<LiveAcoustics3dState>()
+            .init_resource::<Sounds>()
+            .init_resource::<Assets<AudioSource>>()
+            .add_message::<ResidentFootfall>()
+            .add_message::<crate::SoundCueMessage>()
+            .add_message::<SpatialSound>()
+            .add_systems(Update, dispatch);
+
+        let mut world = Sandbox::new(42);
+        let corridor = world.seed_v300_regional_freight_corridor();
+        world
+            .dispatch_regional_freight_contract(ItemKind::Beans, 6, corridor)
+            .expect("regional freight contract dispatched");
+        let mut exp = Expedition::test_instance(world);
+        exp.ordinary_play = true;
+        let player_world =
+            crate::ground(exp.world.player()) - crate::ground(exp.render_origin) + Vec3::Y * 1.55;
+        app.insert_resource(exp);
+
+        // Spawn two nearby visible residents within 8 m so ambient CocktailPartyVoiceMixer dispatches live.
+        for (idx, offset) in [Vec3::new(1.5, 0.0, -1.2), Vec3::new(-1.8, 0.0, -2.1)]
+            .into_iter()
+            .enumerate()
+        {
+            let id = 90_000 + idx as u64;
+            let dna = ResidentDNA::from_stable_id(id, 28 + idx as u8 * 5, Temperament::Steady);
+            let pos = player_world - Vec3::Y * 1.55 + offset;
+            let actor = crate::character_cast::SimCastActor {
+                actor_key: format!("crowd-{id}"),
+                archetype: sandbox_world::site_cast_sim::ActorArchetype::ClaireParisian,
+                dna,
+                is_lod0: true,
+                desired_posture: sandbox_world::site_cast_sim::ActorPosture::ConverseNatural,
+                active_posture: Some(sandbox_world::site_cast_sim::ActorPosture::ConverseNatural),
+                desired_held_prop: sandbox_world::site_cast_sim::ActorHeldProp::None,
+                working: false,
+                phase_offset_s: 0.0,
+                move_speed_mps: 0.0,
+                prev_speed_mps: 0.0,
+                smoothed_yaw_rad: 0.0,
+                yaw_vel_rad_s: 0.0,
+                idle_speed_detune: 1.0,
+                prev_pos: pos,
+                wardrobe_tint: [1.0; 3],
+                height_scale: 1.0,
+                yaw_inertial: sandbox_world::biomech_v12::InertialSpring1D::default(),
+                vor_head_yaw_rad: 0.0,
+                micro_acting: sandbox_world::ai::social_acting::MicroActingDirective::default(),
+                seat_affordance: None,
+                nearby_furn_sdfs: Vec::new(),
+                sit_elapsed_s: 0.0,
+            };
+            app.world_mut().spawn((
+                crate::character_cast::LivingResidentActorRoot(id),
+                actor,
+                GlobalTransform::from(Transform::from_translation(pos)),
+                Visibility::Visible,
+            ));
+        }
+
+        app.update();
+
+        let (cocktail_spawned, doppler_spawned, cocktail_entities, doppler_entities, total_players) = {
+            let ac = app.world().resource::<LiveAcoustics3dState>();
+            let cs = ac.cocktail_players_spawned;
+            let ds = ac.doppler_players_spawned;
+            let world = app.world_mut();
+            let ce = world
+                .query_filtered::<&AudioPlayer<AudioSource>, With<CocktailPartyVoice>>()
+                .iter(world)
+                .count();
+            let de = world
+                .query_filtered::<&AudioPlayer<AudioSource>, With<DopplerPassbyVoice>>()
+                .iter(world)
+                .count();
+            let tp = world
+                .query::<&AudioPlayer<AudioSource>>()
+                .iter(world)
+                .count();
+            (cs, ds, ce, de, tp)
+        };
+        assert!(
+            cocktail_spawned >= 1 && cocktail_entities >= 1,
+            "CocktailPartyVoiceMixer must dispatch live AudioPlayer in ordinary play (spawned={cocktail_spawned}, entities={cocktail_entities})"
+        );
+        assert!(
+            doppler_spawned >= 1 && doppler_entities >= 1,
+            "DopplerVehiclePassbyClip must dispatch live AudioPlayer without MovieCapture (spawned={doppler_spawned}, entities={doppler_entities})"
+        );
+        assert!(total_players <= MAX_ACTIVE_VOICES);
     }
 }

@@ -242,8 +242,14 @@ impl<'a> FrontWalkSite<'a> {
             return None;
         }
         fit_route(lot.door, inward, sidewalk_depth, |route| {
-            let sidewalk = *route.last().unwrap();
-            let private = &route[1..route.len() - 1];
+            let Some(&sidewalk) = route.last() else {
+                return false;
+            };
+            let private = if route.len() >= 2 {
+                &route[1..route.len() - 1]
+            } else {
+                &[]
+            };
             private.iter().all(|&point| {
                 !cells.contains_key(&point)
                     && self.clear(

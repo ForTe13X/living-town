@@ -234,7 +234,9 @@ fn zones(
     let mut zones = BTreeMap::from([(entry, Circulation)]);
     let mut frontier = VecDeque::new();
     for f in fixtures {
-        let kind = fixture_zone(f.role).expect("sanitary fixture");
+        let Some(kind) = fixture_zone(f.role) else {
+            continue;
+        };
         for &tile in &f.footprint {
             zones.insert(tile, kind);
         }
@@ -302,10 +304,9 @@ fn decor(
     use BathDecorationKind::*;
     use BathDecorationSupport::*;
     use BathFinishTier::*;
-    let vanity = fixtures
-        .iter()
-        .find(|f| f.role == DomesticRole::Vanity)
-        .expect("bath vanity");
+    let Some(vanity) = fixtures.iter().find(|f| f.role == DomesticRole::Vanity) else {
+        return Vec::new();
+    };
     let mut works = Vec::new();
     let rim = BathDecoration {
         kind: SoapDish,

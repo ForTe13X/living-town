@@ -83,11 +83,7 @@ impl PostalAmenity {
 pub(super) fn dress(plan: &mut BuildingPlan, branch: &mut PostalBranch, seed: u64) {
     use PostalAmenityKind::*;
 
-    let Some(floor) = plan
-        .resolved_storeys
-        .as_mut()
-        .and_then(|s| s.floors.first_mut())
-    else {
+    let Some(floor) = plan.resolved_storeys.as_mut().and_then(|s| s.floor_mut(0)) else {
         return;
     };
     let lockers = branch
@@ -238,7 +234,7 @@ impl<'a> Fit<'a> {
         {
             return false;
         }
-        let front = DIRECTIONS[usize::from(candidate.facing)];
+        let front = DIRECTIONS[usize::from(candidate.facing) & 3];
         let wall = |at| self.floor.cell(at) == Some(FloorCellKind::Wall);
         if candidate.kind.role().is_some() {
             candidate

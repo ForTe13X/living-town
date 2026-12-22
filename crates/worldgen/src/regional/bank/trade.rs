@@ -34,8 +34,8 @@ impl ShopSite {
         )
         .plan();
         neighborhood_shop::refit(&mut plan, f.inward, seed, version);
-        let a = *self.public_walk.first().unwrap();
         let b = f.at(0, -1);
+        let a = self.public_walk.first().copied().unwrap_or(b);
         TractParcel {
             id: plan.id,
             kind: TractParcelKind::Service,
@@ -61,16 +61,23 @@ fn fit(w: &RegionalWorld, d: &SettlementTract, b: &BankBranch) -> Vec<TractParce
         BankProgram::TellerTerminal => &[(25, Groceries), (40, Clothing)],
         BankProgram::Compact => return Vec::new(),
     };
-    let parcel = d.parcels.iter().find(|p| p.id == b.entrance).unwrap();
-    let plan = parcel.plan_ref().unwrap();
+    let Some(parcel) = d.parcels.iter().find(|p| p.id == b.entrance) else {
+        return Vec::new();
+    };
+    let Some(plan) = parcel.plan_ref() else {
+        return Vec::new();
+    };
     let rooms: Vec<_> = plan
         .room_tiles
         .iter()
         .filter(|(_, k)| *k != RoomKind::Circulation)
         .map(|(p, _)| *p)
         .collect();
+    let Some(&street_door) = b.street_to_door.first() else {
+        return Vec::new();
+    };
     let base = Frame {
-        door: b.street_to_door[0],
+        door: street_door,
         inward: parcel.forward,
     };
     let mut free: HashSet<_> = d
@@ -182,7 +189,7 @@ fn fit(w: &RegionalWorld, d: &SettlementTract, b: &BankBranch) -> Vec<TractParce
                         u * u + v * v
                     })
                     .min()
-                    .unwrap();
+                    .unwrap_or(u32::MAX);
                 if gap > 50 * 50 {
                     continue;
                 }

@@ -371,10 +371,13 @@ fn join_fits_with(
     let distance = first.metres + second.metres;
     let mut a = first.poses();
     let mut b = second.poses();
-    let join = a
-        .next_back()
-        .zip(b.next())
-        .expect("measured paths have a pose");
+    let Some(join) = a.next_back().zip(b.next()) else {
+        return Err(RoadRejection {
+            at: Point::new(0, 0),
+            reason: RoadFailure::OutsideSurveyBounds,
+            candidate_metres: Some(distance),
+        });
+    };
     let reject = |reason| RoadRejection {
         at: tile_at(join.0.center),
         reason,
@@ -757,7 +760,11 @@ fn signed_route(
             Err(_) => {}
         }
     }
-    Err(rejection.expect("tried a bounded set of alignments"))
+    Err(rejection.unwrap_or(RoadRejection {
+        at: route.first().copied().unwrap_or(Point::new(0, 0)),
+        reason: RoadFailure::OutsideSurveyBounds,
+        candidate_metres: Some(route.len().saturating_sub(1) as u32),
+    }))
 }
 
 fn measure(
@@ -784,8 +791,12 @@ fn directed_route(
     let mut rejection = None;
     for tolerance in ALIGNMENT_TOLERANCES {
         let mut spine = simplify(route, tolerance);
-        spine[0] = lead;
-        *spine.last_mut().unwrap() = exit;
+        if let Some(first) = spine.first_mut() {
+            *first = lead;
+        }
+        if let Some(last) = spine.last_mut() {
+            *last = exit;
+        }
         spine.insert(0, start);
         spine.push(finish);
         match measure_spine(&spine, metres, &mut *surface) {
@@ -798,7 +809,11 @@ fn directed_route(
             Err(_) => {}
         }
     }
-    Err(rejection.expect("tried a bounded set of directed alignments"))
+    Err(rejection.unwrap_or(RoadRejection {
+        at: route.first().copied().unwrap_or(Point::new(0, 0)),
+        reason: RoadFailure::OutsideSurveyBounds,
+        candidate_metres: Some(metres),
+    }))
 }
 
 /// Check a proposed centreline against the same curve, body and grade limits as a public road.

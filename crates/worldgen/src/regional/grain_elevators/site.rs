@@ -461,7 +461,10 @@ fn truck_path(frame: Frame, lane: i32, back: i32, turn: i32, enter: i32, exit: i
 }
 
 fn append_line(path: &mut Vec<Point>, goal: Point) {
-    let mut point = *path.last().expect("start of signed route");
+    let Some(mut point) = path.last().copied() else {
+        path.push(goal);
+        return;
+    };
     let dy = (goal.y - point.y).signum();
     for _ in 0..point.y.abs_diff(goal.y) {
         point.y += dy;

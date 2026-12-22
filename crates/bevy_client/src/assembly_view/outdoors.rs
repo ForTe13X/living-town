@@ -130,10 +130,7 @@ fn load(
         .map(|species| (species, meshes.add(wildlife_models::animal_mesh(species))))
         .collect();
     let load_understory = |channel: &str, is_srgb: bool| {
-        let path = super::weathering::prefer_ktx2(
-            &format!("kits/vegetation/prairie-understory-{channel}.ktx2"),
-            "kits/models/prairie-understory.png",
-        );
+        let path = format!("kits/vegetation/prairie-understory-{channel}.ktx2");
         server
             .load_builder()
             .with_settings(move |s: &mut ImageLoaderSettings| {

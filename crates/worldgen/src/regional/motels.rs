@@ -665,7 +665,9 @@ impl MotelAtlas {
                 continue;
             }
             let lanes = LANES.into_iter().enumerate().all(|(i, x)| {
-                let mut h = w.atlas.sample(at(x, shoulders[i])).unwrap().elevation_m;
+                let Some(mut h) = w.atlas.sample(at(x, shoulders[i])).map(|s| s.elevation_m) else {
+                    return false;
+                };
                 (shoulders[i] + 1..=apron_depth).all(|z| {
                     let Some(n) = vacant(w, at(x, z), allowed, true) else {
                         return false;

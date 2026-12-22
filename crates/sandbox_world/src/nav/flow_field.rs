@@ -131,6 +131,31 @@ impl FlowFieldCache {
         self.fields.is_empty()
     }
 
+    pub fn clear(&mut self) {
+        self.fields.clear();
+    }
+
+    /// Read-only cache lookup for `goal` matching `nav_epoch` (safe for parallel Tier-1 workers).
+    #[inline]
+    pub fn peek(&self, goal: StoreyPosition, nav_epoch: u64) -> Option<&FlowField> {
+        self.fields
+            .peek(&goal)
+            .filter(|field| field.nav_epoch == nav_epoch)
+    }
+
+    /// Touch-and-fetch a valid flow field for `goal` matching `nav_epoch` without rebuilding.
+    #[inline]
+    pub fn get(&mut self, goal: StoreyPosition, nav_epoch: u64) -> Option<&FlowField> {
+        let valid = self
+            .fields
+            .peek(&goal)
+            .is_some_and(|field| field.nav_epoch == nav_epoch);
+        if !valid {
+            return None;
+        }
+        self.fields.get(&goal)
+    }
+
     pub fn get_or_build(
         &mut self,
         goal: StoreyPosition,

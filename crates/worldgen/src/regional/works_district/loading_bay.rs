@@ -82,13 +82,13 @@ impl WorksAtlas {
                 };
                 address.install_loading_bay(bay);
                 for leaf in bay.leaves {
-                    self.chunks
+                    if let Some(cell) = self
+                        .chunks
                         .get_mut(&leaf.chunk())
-                        .unwrap()
-                        .floors
-                        .get_mut(&leaf)
-                        .unwrap()
-                        .2 = FloorCellKind::Door;
+                        .and_then(|chunk| chunk.floors.get_mut(&leaf))
+                    {
+                        cell.2 = FloorCellKind::Door;
+                    }
                 }
                 reserved.extend(bay.staging);
             }
@@ -143,13 +143,17 @@ impl WorksAddress {
 }
 
 pub(super) fn open_aperture(building: &mut crate::BuildingPlan, leaves: [Point; 3]) {
-    let floor = &mut building.resolved_storeys.as_mut().unwrap().floors[0];
+    let Some(floor) = building
+        .resolved_storeys
+        .as_mut()
+        .and_then(|storeys| storeys.floor_mut(0))
+    else {
+        return;
+    };
     for leaf in leaves {
-        let index = floor
-            .cells
-            .binary_search_by_key(&leaf, |cell| cell.point)
-            .unwrap();
-        if floor.cells[index].kind == FloorCellKind::Wall {
+        if let Ok(index) = floor.cells.binary_search_by_key(&leaf, |cell| cell.point)
+            && floor.cells[index].kind == FloorCellKind::Wall
+        {
             floor.cells[index].kind = FloorCellKind::Door;
             building.room_tiles.push((leaf, RoomKind::Circulation));
         }
@@ -333,5 +337,32 @@ mod tests {
                 Some(Feature::Wall)
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use crate::{BuildingKind, BuildingPlan};
+
+    #[test]
+    fn open_aperture_is_noop_when_storeys_are_missing() {
+        let p = Point::new(10, 20);
+        let mut plan = BuildingPlan {
+            id: p,
+            kind: BuildingKind::Workshop,
+            storeys: 1,
+            door: p,
+            supply: p,
+            tiles: vec![p],
+            room_tiles: Vec::new(),
+            props: Vec::new(),
+            resolved_storeys: None,
+            dwellings: Vec::new(),
+            detached_family: None,
+            storefront: None,
+        };
+        open_aperture(&mut plan, [p, p, p]);
+        assert!(plan.room_tiles.is_empty());
     }
 }

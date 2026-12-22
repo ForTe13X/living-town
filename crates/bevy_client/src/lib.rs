@@ -12,7 +12,7 @@ pub mod assembly_view;
 pub mod audio;
 pub mod bank_service;
 pub mod bc7_codec;
-mod camera_lens;
+pub mod camera_lens;
 pub mod character_cast;
 mod character_gaze;
 pub mod cinema_scope;
@@ -119,6 +119,11 @@ pub(crate) use assembly_view::{
     surface_rail, transit,
 };
 pub use audio::{AudioPlugin, SoundCueMessage};
+pub use camera_lens::{
+    ARCHVIZ_CAMERA_CLEARANCE_RADIUS, ARCHVIZ_CAMERA_MIN_ARM, ARCHVIZ_SMOOTH_SHARPNESS,
+    CameraTrauma, IsoCameraFeelState, archviz_smooth_factor, exp_smooth_factor, ortho_near_far,
+    resolve_archviz_arm_clearance,
+};
 #[cfg(feature = "demos")]
 pub use demos::enabled::{Demo, DemoStage, DemosPlugin};
 pub use demos::{DemoHarness, missing_demos_feature_message, requested_demo_flag};
@@ -157,7 +162,8 @@ use bevy::{
 use sandbox_world::{ActionResult, OutdoorSite, STREAM_RADIUS, Sandbox};
 use scene_kit::{FixtureTier, Kit};
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, VecDeque},
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
@@ -353,6 +359,12 @@ pub fn ensure_headless_primitives(app: &mut App) {
     }
     if !app
         .world()
+        .contains_resource::<Assets<city_block_indirect::GpuIndirectFacadeMaterial>>()
+    {
+        app.init_asset::<city_block_indirect::GpuIndirectFacadeMaterial>();
+    }
+    if !app
+        .world()
         .contains_resource::<Assets<assembly_view::inhabited::CharacterPaletteMaterial>>()
     {
         app.init_asset::<assembly_view::inhabited::CharacterPaletteMaterial>();
@@ -439,7 +451,7 @@ impl Plugin for ClientPlugins {
                 assembly_view::cloth_sim::ClothSimPlugin,
             ))
             .add_plugins((
-                city_block_indirect::CityBlockIndirectPlugin::default(),
+                city_block_indirect::CityBlockIndirectPlugin::live(),
                 HudPlugin {
                     hidden: self.hide_hud,
                 },
@@ -2087,12 +2099,6 @@ impl StartSite {
         venues_v2: bool,
         non_grid_towns: bool,
     ) -> Option<Sandbox> {
-        let weather_mode = match self {
-            Self::WinterSnow => assembly_view::non_grid::WEATHER_SHOWCASE_WINTER_SNOW,
-            Self::WetPuddles => assembly_view::non_grid::WEATHER_SHOWCASE_WET_PUDDLES,
-            _ => assembly_view::non_grid::WEATHER_SHOWCASE_AUTO,
-        };
-        assembly_view::non_grid::set_weather_showcase_override(weather_mode);
         let trip = VisitRegion::new(seed, pcg_v2, venues_v2, non_grid_towns);
         match self {
             Self::R2Venue(_) | Self::CivicVenue(_) => {
@@ -2973,34 +2979,47 @@ impl StartSite {
                 },
             ),
             Self::WinterSnow => {
-                // Frame exterior pitched roofs with snow-caps, windward eave snow-drifts & cleared `1.20 m` stone footpath trench (> 36 m from center so full gable roof renders, or right at compound approach!).
-                VisitRegion::new(seed, true, venues_v2, true).enter(VisitMap::Ordinary, |region| {
-                    let start = region.spawn();
-                    let target = region
-                        .outer_rural_village_atlas()
-                        .rural_interiors()
-                        .iter()
-                        .filter(|p| p.archetype == worldgen::OuterRuralArchetype::FarmlandHomestead)
-                        .min_by_key(|p| {
-                            let cx_i = p.frame.obb.center[0].round() as i32;
-                            let cz_i = p.frame.obb.center[1].round() as i32;
-                            (cx_i.abs_diff(start.x) + cz_i.abs_diff(start.y), p.id)
-                        })
-                        .map(|p| {
-                            let approach = p
-                                .frame
-                                .local_to_world([0.0, -(p.frame.obb.half_extents[1] + 5.0)]);
-                            Point::new(approach[0].round() as i32, approach[1].round() as i32)
-                        })?;
-                    Sandbox::from_region_near_outdoor(region, target, 8)
-                })
+                // Frame exterior pitched roofs with snow-caps, windward eave snow-drifts & cleared `1.20 m` stone footpath trench.
+                let mut world = VisitRegion::new(seed, true, venues_v2, true).enter(
+                    VisitMap::Ordinary,
+                    |region| {
+                        let start = region.spawn();
+                        let target = region
+                            .outer_rural_village_atlas()
+                            .rural_interiors()
+                            .iter()
+                            .filter(|p| {
+                                p.archetype == worldgen::OuterRuralArchetype::FarmlandHomestead
+                            })
+                            .min_by_key(|p| {
+                                let cx_i = p.frame.obb.center[0].round() as i32;
+                                let cz_i = p.frame.obb.center[1].round() as i32;
+                                (cx_i.abs_diff(start.x) + cz_i.abs_diff(start.y), p.id)
+                            })
+                            .map(|p| {
+                                let approach = p
+                                    .frame
+                                    .local_to_world([0.0, -(p.frame.obb.half_extents[1] + 5.0)]);
+                                Point::new(approach[0].round() as i32, approach[1].round() as i32)
+                            })?;
+                        Sandbox::from_region_near_outdoor(region, target, 8)
+                    },
+                )?;
+                world.set_season_day(25);
+                world.set_weather_override(Some(sandbox_world::WeatherKind::ColdSnap));
+                Some(world)
             }
-            Self::WetPuddles => trip.enter(VisitMap::ThirdPlaces, |region| {
-                let spawn_pt = region
-                    .first_third_place(worldgen::regional::ThirdPlaceKind::CivicPlaza)?
-                    .spawn_point;
-                Sandbox::from_region_at(region, spawn_pt)
-            }),
+            Self::WetPuddles => {
+                let mut world = trip.enter(VisitMap::ThirdPlaces, |region| {
+                    let spawn_pt = region
+                        .first_third_place(worldgen::regional::ThirdPlaceKind::CivicPlaza)?
+                        .spawn_point;
+                    Sandbox::from_region_at(region, spawn_pt)
+                })?;
+                world.set_season_day(196);
+                world.set_weather_override(Some(sandbox_world::WeatherKind::Rain));
+                Some(world)
+            }
         }
     }
 }
@@ -4355,7 +4374,9 @@ fn build_ordinary_expedition(options: &Options) -> Result<Expedition, String> {
         let minute = (hour.rem_euclid(24.0) * 60.0).round() as u16 % 1_440;
         world.set_clock_minute_of_day(minute);
     }
-    assembly_view::non_grid::set_crop_day_of_year_override(options.start_day_of_year);
+    if let Some(day) = options.start_day_of_year {
+        world.set_season_day(day);
+    }
     let status = ordinary_status(options);
     let zoom = options.camera_zoom.unwrap_or_else(|| {
         if options.overview {
@@ -5422,6 +5443,15 @@ pub fn setup(
     let player = vehicle_rider_position(&expedition.world, expedition.render_origin)
         .unwrap_or_else(|| explorer_position(&expedition.world) - render_offset);
     commands.insert_resource(ViewAssets::new(&kit.0, &mut materials, &asset_server));
+    let init_pose = if expedition.is_archviz() {
+        archviz_camera_pose(&expedition, player)
+    } else {
+        camera_pose(
+            camera_subject(&expedition, player),
+            expedition.world.player_level(),
+            expedition.view_offset(),
+        )
+    };
     let init_projection = if expedition.is_archviz() {
         Projection::Perspective(PerspectiveProjection {
             fov: expedition.archviz_fov_deg.clamp(20.0, 90.0).to_radians(),
@@ -5434,28 +5464,22 @@ pub fn setup(
             expedition.world.worldgen(),
             sandbox_world::WorldSource::Region(r) if r.features().geology_v3
         );
+        let init_scale = if studio_camera || expedition.zoom > 3.0 {
+            expedition.zoom
+        } else {
+            STANDARD_ZOOM
+        };
+        let init_dist = (init_pose.translation - camera_subject(&expedition, player)).length();
+        let (near, far) = ortho_near_far(geo_ortho, init_dist, init_scale);
         Projection::Orthographic(OrthographicProjection {
             scaling_mode: ScalingMode::FixedVertical {
                 viewport_height: VIEW_HEIGHT,
             },
-            scale: if studio_camera || expedition.zoom > 3.0 {
-                expedition.zoom
-            } else {
-                STANDARD_ZOOM
-            },
-            near: if geo_ortho { 0.10 } else { -1000.0 },
-            far: if geo_ortho { 12_000.0 } else { 2400.0 },
+            scale: init_scale,
+            near,
+            far,
             ..OrthographicProjection::default_3d()
         })
-    };
-    let init_pose = if expedition.is_archviz() {
-        archviz_camera_pose(&expedition, player)
-    } else {
-        camera_pose(
-            camera_subject(&expedition, player),
-            expedition.world.player_level(),
-            expedition.view_offset(),
-        )
     };
     let camera = commands
         .spawn((
@@ -5605,6 +5629,454 @@ pub fn target(world: &Sandbox) -> Point {
     }
 }
 
+/// Duration (seconds) that buffered interact, stair, or transfer presses remain valid.
+pub const INPUT_BUFFER_WINDOW_SECS: f64 = 0.12;
+
+/// World and inventory actions eligible for 0.12 s input buffering across brief step or
+/// animation locks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BufferedAction {
+    Interact,
+    StairUp,
+    StairDown,
+    BagTake,
+    BagStore,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BufferedInputEntry {
+    pub action: BufferedAction,
+    pub pressed_at_secs: f64,
+}
+
+/// Timestamped 0.12 s input buffer so interact (`E`), stair traversal (`PgUp`/`PgDn`), and
+/// transfer/door presses right before a step or pickup finishes execute crisply instead of dropping.
+#[derive(Resource, Clone, Debug)]
+pub struct InputBuffer {
+    window_secs: f64,
+    entries: Vec<BufferedInputEntry>,
+}
+
+impl Default for InputBuffer {
+    fn default() -> Self {
+        Self::new(INPUT_BUFFER_WINDOW_SECS)
+    }
+}
+
+impl InputBuffer {
+    pub fn new(window_secs: f64) -> Self {
+        Self {
+            window_secs: if window_secs.is_finite() {
+                window_secs.max(0.0)
+            } else {
+                INPUT_BUFFER_WINDOW_SECS
+            },
+            entries: Vec::with_capacity(8),
+        }
+    }
+
+    pub const fn window_secs(&self) -> f64 {
+        self.window_secs
+    }
+
+    /// Record or refresh `action` at `now_secs`.
+    pub fn push(&mut self, action: BufferedAction, now_secs: f64) {
+        self.prune(now_secs);
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.action == action) {
+            existing.pressed_at_secs = now_secs;
+        } else {
+            self.entries.push(BufferedInputEntry {
+                action,
+                pressed_at_secs: now_secs,
+            });
+        }
+    }
+
+    /// Drop entries older than `window_secs` (or from a future timestamp after a clock reset).
+    pub fn prune(&mut self, now_secs: f64) {
+        let window = self.window_secs;
+        self.entries.retain(|e| {
+            let age = now_secs - e.pressed_at_secs;
+            (0.0..=window).contains(&age)
+        });
+    }
+
+    /// Consume `action` if present and unexpired at `now_secs`.
+    pub fn consume(&mut self, action: BufferedAction, now_secs: f64) -> bool {
+        self.prune(now_secs);
+        if let Some(idx) = self.entries.iter().position(|e| e.action == action) {
+            self.entries.remove(idx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Peek whether `action` is currently buffered and unexpired at `now_secs`.
+    pub fn has_pending(&self, action: BufferedAction, now_secs: f64) -> bool {
+        let window = self.window_secs;
+        self.entries.iter().any(|e| {
+            if e.action != action {
+                return false;
+            }
+            let age = now_secs - e.pressed_at_secs;
+            (0.0..=window).contains(&age)
+        })
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+/// Active conveyance/transit control mode when the explorer is riding a vehicle or lift.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TransitControlMode {
+    Flight,
+    AirportLinkOrCoach,
+    Bus,
+    Train,
+    HotelEscalator,
+    SubwayLift,
+    HospitalLift,
+}
+
+/// Unified client input & locomotion control FSM replacing duplicated modal/vehicle/lock guard
+/// piles across `input()`, `move_explorer()`, and `gameplay::controls()`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ClientControlState {
+    DemoPlayback,
+    DeskEditor,
+    RegionMapModal,
+    ShopDialogue,
+    DoorTransfer,
+    StairTraversal,
+    ActionLock,
+    InTransit(TransitControlMode),
+    StretcherDrive,
+    FreeRoam,
+}
+
+impl ClientControlState {
+    /// Evaluate the authoritative client control state from current world and modal state.
+    pub fn evaluate(expedition: &Expedition, demo_active: bool, region_map_open: bool) -> Self {
+        if demo_active {
+            return Self::DemoPlayback;
+        }
+        if expedition.desk_draft.is_some() {
+            return Self::DeskEditor;
+        }
+        if region_map_open {
+            return Self::RegionMapModal;
+        }
+        if expedition.visit.open() {
+            return Self::ShopDialogue;
+        }
+        if expedition.door_transfer.is_some() {
+            return Self::DoorTransfer;
+        }
+        if expedition.world.flying() {
+            return Self::InTransit(TransitControlMode::Flight);
+        }
+        if expedition.world.riding_airport_link().is_some()
+            || expedition.world.riding_airport_coach().is_some()
+        {
+            return Self::InTransit(TransitControlMode::AirportLinkOrCoach);
+        }
+        if expedition.world.riding_bus().is_some() {
+            return Self::InTransit(TransitControlMode::Bus);
+        }
+        if expedition.world.riding_train().is_some() {
+            return Self::InTransit(TransitControlMode::Train);
+        }
+        if expedition.world.riding_hotel_escalator() {
+            return Self::InTransit(TransitControlMode::HotelEscalator);
+        }
+        if expedition.world.subway_lift_rider().is_some() {
+            return Self::InTransit(TransitControlMode::SubwayLift);
+        }
+        if expedition.world.hospital_lift_rider().is_some() {
+            return Self::InTransit(TransitControlMode::HospitalLift);
+        }
+        if expedition.stair_motion.is_some() {
+            return Self::StairTraversal;
+        }
+        if expedition.bread.beat.is_some()
+            || expedition.wall_transfer.is_some()
+            || expedition
+                .shelf_reach
+                .as_ref()
+                .is_some_and(|r| r.pickup(&expedition.world).is_some())
+        {
+            return Self::ActionLock;
+        }
+        if expedition.world.held_stretcher().is_some() {
+            return Self::StretcherDrive;
+        }
+        Self::FreeRoam
+    }
+
+    pub const fn allows_manual_movement(self) -> bool {
+        matches!(
+            self,
+            Self::FreeRoam | Self::ActionLock | Self::StairTraversal
+        )
+    }
+
+    pub const fn allows_path_movement(self) -> bool {
+        matches!(
+            self,
+            Self::DemoPlayback | Self::FreeRoam | Self::ActionLock | Self::StairTraversal
+        )
+    }
+
+    pub const fn allows_inventory_toggle(self) -> bool {
+        matches!(
+            self,
+            Self::FreeRoam | Self::StretcherDrive | Self::StairTraversal | Self::ActionLock
+        )
+    }
+
+    pub const fn allows_inventory_transfer(self) -> bool {
+        matches!(
+            self,
+            Self::FreeRoam | Self::StretcherDrive | Self::StairTraversal
+        )
+    }
+
+    pub const fn allows_world_interact(self) -> bool {
+        matches!(self, Self::FreeRoam | Self::StretcherDrive)
+    }
+
+    pub const fn should_buffer_world_action(self) -> bool {
+        matches!(
+            self,
+            Self::DoorTransfer | Self::StairTraversal | Self::ActionLock
+        )
+    }
+}
+
+/// Smooth exponential directional acceleration/deceleration and remainder-preserving tile cadence.
+#[derive(Resource, Clone, Copy, Debug)]
+pub struct ExplorerLocomotion {
+    pub velocity: Vec2,
+    pub distance_accum: f32,
+    pub total_distance: f32,
+    pub diagonal_prefer_x: bool,
+    pub accel_sharpness: f32,
+    pub decel_sharpness: f32,
+    pub moving: bool,
+}
+
+impl Default for ExplorerLocomotion {
+    fn default() -> Self {
+        Self {
+            velocity: Vec2::ZERO,
+            distance_accum: 0.0,
+            total_distance: 0.0,
+            diagonal_prefer_x: true,
+            accel_sharpness: 18.0,
+            decel_sharpness: 22.0,
+            moving: false,
+        }
+    }
+}
+
+impl ExplorerLocomotion {
+    pub fn reset(&mut self) {
+        self.velocity = Vec2::ZERO;
+        self.distance_accum = 0.0;
+        self.moving = false;
+    }
+
+    /// Advance exponential directional acceleration/deceleration and trapezoidal tile-step
+    /// distance accumulator by `dt` seconds. Returns incremental tile distance accumulated.
+    pub fn advance(&mut self, intent: IVec2, dt: f32, step_seconds: f32) -> f32 {
+        if !dt.is_finite() || dt <= 0.0 || !step_seconds.is_finite() || step_seconds <= 0.0 {
+            return 0.0;
+        }
+        let dt = dt.min(0.25);
+        let target = if intent == IVec2::ZERO {
+            Vec2::ZERO
+        } else {
+            Vec2::new(intent.x as f32, intent.y as f32).normalize()
+        };
+        let prev_speed = self.velocity.length();
+        let sharpness = if target != Vec2::ZERO {
+            self.accel_sharpness
+        } else {
+            self.decel_sharpness
+        };
+        let alpha = exp_smooth_factor(sharpness, dt);
+        self.velocity = self.velocity.lerp(target, alpha);
+        if target == Vec2::ZERO && self.velocity.length_squared() < 1e-4 {
+            self.velocity = Vec2::ZERO;
+        }
+        let next_speed = self.velocity.length();
+        let delta_tiles = if target != Vec2::ZERO {
+            0.5 * (prev_speed + next_speed) * (dt / step_seconds)
+        } else {
+            0.0
+        };
+        if target != Vec2::ZERO {
+            self.total_distance += delta_tiles;
+            self.distance_accum = (self.distance_accum + delta_tiles).min(3.0);
+        } else {
+            self.distance_accum = 0.0;
+        }
+        self.moving = target != Vec2::ZERO;
+        delta_tiles
+    }
+
+    /// Consume one tile step of `step_cost`, preserving the exact fractional remainder.
+    pub fn consume_step(&mut self, step_cost: f32) -> bool {
+        if step_cost.is_finite() && step_cost > 0.0 && self.distance_accum >= step_cost {
+            self.distance_accum -= step_cost;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Convert simultaneous WASD holds into a signed cardinal/diagonal intent vector (`-Y = North`).
+pub fn wasd_intent(w: bool, s: bool, a: bool, d: bool) -> IVec2 {
+    IVec2::new(i32::from(d) - i32::from(a), i32::from(s) - i32::from(w))
+}
+
+/// Resolve a cardinal or diagonal WASD intent into a legal 4-connected cardinal tile step while
+/// preserving corner sliding around obstacles and balanced diagonal alternation on open floors.
+///
+/// Returns `Some(((dx, dy), is_diagonal_substep, next_prefer_x))`.
+pub fn resolve_diagonal_step(
+    player: Point,
+    intent: IVec2,
+    prefer_x: bool,
+    can_step: impl Fn(Point, Point) -> bool,
+) -> Option<((i32, i32), bool, bool)> {
+    if intent == IVec2::ZERO {
+        return None;
+    }
+    if intent.x == 0 {
+        return Some(((0, intent.y.signum()), false, prefer_x));
+    }
+    if intent.y == 0 {
+        return Some(((intent.x.signum(), 0), false, prefer_x));
+    }
+    let sx = intent.x.signum();
+    let sy = intent.y.signum();
+    let nx = offset(player, sx, 0);
+    let ny = offset(player, 0, sy);
+    let diag = offset(player, sx, sy);
+    let x_open = can_step(player, nx);
+    let y_open = can_step(player, ny);
+    match (x_open, y_open) {
+        (true, false) => Some(((sx, 0), false, false)),
+        (false, true) => Some(((0, sy), false, true)),
+        (false, false) => None,
+        (true, true) => {
+            let x_leads_diag = can_step(nx, diag);
+            let y_leads_diag = can_step(ny, diag);
+            let choose_x = match (x_leads_diag, y_leads_diag) {
+                (true, false) => true,
+                (false, true) => false,
+                _ => prefer_x,
+            };
+            if choose_x {
+                Some(((sx, 0), true, false))
+            } else {
+                Some(((0, sy), true, true))
+            }
+        }
+    }
+}
+
+/// Sweeps a horizontal clearance sphere along the ArchViz camera arm from the player's eye
+/// toward `desired_eye`, pulling the lens forward before it can clip behind walls or partitions.
+pub(crate) fn archviz_camera_occlusion_clear(
+    expedition: &Expedition,
+    cam_anchor: Vec3,
+    desired_eye: Vec3,
+) -> Vec3 {
+    let eye_h = expedition.archviz_eye_height_m.clamp(0.6, 3.2);
+    let subject = Vec3::new(cam_anchor.x, cam_anchor.y + eye_h, cam_anchor.z);
+    let level = expedition.world.player_level();
+    if let Some(storeys) = expedition.world.active_interior()
+        && let Some(floor) = storeys.floor(level)
+    {
+        use worldgen::storeys::{FloorCellKind, FloorEdgeKind, StoreyPosition};
+        return resolve_archviz_arm_clearance(
+            subject,
+            desired_eye,
+            ARCHVIZ_CAMERA_CLEARANCE_RADIUS,
+            ARCHVIZ_CAMERA_MIN_ARM,
+            expedition.render_origin,
+            |pt| match floor.cell(pt) {
+                Some(FloorCellKind::Room(_) | FloorCellKind::Opening) => true,
+                Some(FloorCellKind::Door) => {
+                    pt == expedition.world.player()
+                        || expedition
+                            .world
+                            .door_open_at(StoreyPosition { point: pt, level })
+                }
+                _ => false,
+            },
+            |a, b| match floor.edge_between(a, b).map(|e| e.kind) {
+                Some(FloorEdgeKind::Wall | FloorEdgeKind::Window) => false,
+                Some(FloorEdgeKind::Door { anchor }) => {
+                    expedition.world.door_open_at(StoreyPosition {
+                        point: anchor,
+                        level,
+                    })
+                }
+                None => true,
+            },
+        );
+    }
+    let is_outdoor_open = |pt: Point| -> bool {
+        if pt == expedition.world.player() {
+            return true;
+        }
+        let tile = expedition.world.tile(pt);
+        if tile.feature == Some(Feature::Wall)
+            || tile.terrain == worldgen::Terrain::Rock
+            || (tile.feature == Some(Feature::Door) && !expedition.world.door_open(pt))
+        {
+            return false;
+        }
+        if let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
+            && region.building_id_at(pt).is_some()
+        {
+            return false;
+        }
+        true
+    };
+    resolve_archviz_arm_clearance(
+        subject,
+        desired_eye,
+        ARCHVIZ_CAMERA_CLEARANCE_RADIUS,
+        ARCHVIZ_CAMERA_MIN_ARM,
+        expedition.render_origin,
+        is_outdoor_open,
+        |a, b| is_outdoor_open(a) && is_outdoor_open(b),
+    )
+}
+
+#[derive(SystemParam)]
+pub struct CameraFeelParams<'w> {
+    accessibility: Option<Res<'w, crate::hud::AccessibilitySettings>>,
+    trauma: Option<ResMut<'w, CameraTrauma>>,
+    iso_feel: Option<ResMut<'w, IsoCameraFeelState>>,
+}
+
 #[derive(SystemParam)]
 pub struct InputContext<'w, 's> {
     hud: Option<Res<'w, HudVisibility>>,
@@ -5647,31 +6119,171 @@ fn switch_view(expedition: &mut Expedition) {
     };
 }
 
+fn record_buffered_world_actions(
+    keys: &ButtonInput<KeyCode>,
+    buffer: Option<&mut InputBuffer>,
+    now_secs: f64,
+) {
+    let Some(buffer) = buffer else {
+        return;
+    };
+    if keys.just_pressed(KeyCode::KeyE) {
+        buffer.push(BufferedAction::Interact, now_secs);
+    }
+    if keys.just_pressed(KeyCode::PageUp) {
+        buffer.push(BufferedAction::StairUp, now_secs);
+    }
+    if keys.just_pressed(KeyCode::PageDown) {
+        buffer.push(BufferedAction::StairDown, now_secs);
+    }
+}
+
+fn try_world_interact(
+    expedition: &mut Expedition,
+    mut camera_trauma: Option<&mut CameraTrauma>,
+) -> bool {
+    if airport_link::interact(expedition).is_some()
+        || airport::interact(expedition).is_some()
+        || transit::interact(expedition).is_some()
+        || rail::interact(expedition).is_some()
+        || subway::interact(expedition)
+        || interact_hospital_lift(expedition)
+        || board_hotel_escalator(expedition)
+        || hotel_reception::interact(expedition).is_some()
+        || bank_service::interact(expedition).is_some()
+        || pottery::interact(expedition).is_some()
+        || postal::interact(expedition).is_some()
+        || oilseed::interact(expedition).is_some()
+        || construction::interact(expedition).is_some()
+        || preserves_market::interact(expedition).is_some()
+        || corrugated::interact(expedition).is_some()
+        || laundry::interact(expedition).is_some()
+        || library_print::interact(expedition).is_some()
+    {
+        if let Some(trauma) = camera_trauma.as_deref_mut() {
+            trauma.add_interaction_recoil(Vec3::new(0.0, -0.014, 0.0), 0.12);
+        }
+        return true;
+    }
+    let player = expedition.world.player();
+    let objective = target(&expedition.world);
+    let target_pt = if expedition.world.player_level() == 0 && manhattan(player, objective) <= 1 {
+        Some(objective)
+    } else {
+        expedition
+            .world
+            .works_loading_control_in_reach()
+            .or_else(|| hotel_reception::locked_suite(&expedition.world).map(|at| at.point))
+            .or_else(|| {
+                [
+                    player,
+                    offset(player, 1, 0),
+                    offset(player, -1, 0),
+                    offset(player, 0, 1),
+                    offset(player, 0, -1),
+                ]
+                .into_iter()
+                .find(|point| {
+                    matches!(
+                        expedition.world.interaction_feature(*point),
+                        Some(Feature::Door | Feature::Supply | Feature::Relay)
+                    )
+                })
+            })
+    };
+    if let Some(point) = target_pt {
+        let result = interact(expedition, point);
+        if let Some(trauma) = camera_trauma {
+            match result {
+                ActionResult::DoorOpened | ActionResult::DoorClosed => {
+                    trauma.add_interaction_recoil(Vec3::new(0.0, 0.0, -0.018), 0.14);
+                }
+                ActionResult::SupplyCollected | ActionResult::RelayActivated => {
+                    trauma.add_interaction_recoil(Vec3::new(0.0, -0.024, 0.0), 0.24);
+                }
+                ActionResult::DoorLocked | ActionResult::DoorOccupied => {
+                    trauma.add_interaction_recoil(Vec3::new(0.022, 0.0, 0.0), 0.20);
+                }
+                _ => {}
+            }
+        }
+        true
+    } else {
+        false
+    }
+}
+
+fn try_flush_buffered_world_actions(
+    expedition: &mut Expedition,
+    input_buffer: Option<&mut InputBuffer>,
+    mut camera_trauma: Option<&mut CameraTrauma>,
+    now_secs: f64,
+) {
+    let Some(buffer) = input_buffer else {
+        return;
+    };
+    buffer.prune(now_secs);
+    if expedition.world.atlas().is_some() && expedition.stair_motion.is_none() {
+        if buffer.has_pending(BufferedAction::StairUp, now_secs) && begin_stair(expedition, true) {
+            buffer.consume(BufferedAction::StairUp, now_secs);
+            if let Some(trauma) = camera_trauma.as_deref_mut() {
+                trauma.add_interaction_recoil(Vec3::new(0.0, 0.018, 0.0), 0.12);
+            }
+            return;
+        }
+        if buffer.has_pending(BufferedAction::StairDown, now_secs) && begin_stair(expedition, false)
+        {
+            buffer.consume(BufferedAction::StairDown, now_secs);
+            if let Some(trauma) = camera_trauma.as_deref_mut() {
+                trauma.add_interaction_recoil(Vec3::new(0.0, -0.018, 0.0), 0.12);
+            }
+            return;
+        }
+    }
+    if buffer.has_pending(BufferedAction::Interact, now_secs)
+        && try_world_interact(expedition, camera_trauma)
+    {
+        buffer.consume(BufferedAction::Interact, now_secs);
+    }
+}
+
 pub(crate) fn input(
     mut commands: Commands,
     mut context: InputContext,
+    time: Option<Res<Time>>,
     visuals: Option<Res<LaunchVisuals>>,
     observer: Option<Res<site_observation::Observation>>,
     mut streaming: Option<ResMut<StreamingState>>,
     mut region_map: Option<ResMut<region_map_ui::RegionMapState>>,
+    mut input_buffer: Option<ResMut<InputBuffer>>,
+    mut camera_trauma: Option<ResMut<CameraTrauma>>,
     mut expedition: ResMut<Expedition>,
 ) {
     expedition.visit.step = None;
     expedition.visit.consumed = false;
     expedition.visit.bag = None;
-    if visuals.is_some_and(|v| v.demo_active) {
+    let now_secs = time.as_deref().map_or(0.0, Time::elapsed_secs_f64);
+    let demo_active = visuals.is_some_and(|v| v.demo_active);
+    if demo_active {
         return;
     }
     if household_desk::handle(&mut expedition, &context.keys, &mut context.text) {
+        if let Some(buf) = input_buffer.as_deref_mut() {
+            buf.clear();
+        }
         return;
     }
     let keys = &context.keys;
     if keys.just_pressed(KeyCode::KeyM) {
         shop_menu::cancel(&mut expedition);
+        if let Some(buf) = input_buffer.as_deref_mut() {
+            buf.clear();
+        }
         region_map_ui::handle_m_key(keys, &mut expedition, region_map.as_deref_mut());
         return;
     }
-    if region_map_ui::is_open(region_map.as_deref()) {
+    let map_open = region_map_ui::is_open(region_map.as_deref());
+    if map_open {
         return;
     }
     // Capture the visible card without advancing it. The panel and HUD
@@ -5705,6 +6317,9 @@ pub(crate) fn input(
             return;
         }
         Some(Shortcut::Load) => {
+            if let Some(buf) = input_buffer.as_deref_mut() {
+                buf.clear();
+            }
             restore_with_streaming(&mut commands, &mut expedition, streaming.as_deref_mut());
             return;
         }
@@ -5735,93 +6350,135 @@ pub(crate) fn input(
     if keys.just_pressed(KeyCode::KeyV) {
         switch_view(&mut expedition);
     }
-    if expedition.door_transfer.is_some() {
-        return;
-    }
-    if expedition.world.flying() {
-        if keys.just_pressed(KeyCode::KeyE) {
-            airport::interact(&mut expedition);
+    let control_state = ClientControlState::evaluate(&expedition, demo_active, map_open);
+    match control_state {
+        ClientControlState::DemoPlayback
+        | ClientControlState::DeskEditor
+        | ClientControlState::RegionMapModal
+        | ClientControlState::ShopDialogue => return,
+        ClientControlState::DoorTransfer
+        | ClientControlState::StairTraversal
+        | ClientControlState::ActionLock => {
+            record_buffered_world_actions(keys, input_buffer.as_deref_mut(), now_secs);
+            return;
         }
-        return;
-    }
-    if expedition.world.riding_airport_link().is_some()
-        || expedition.world.riding_airport_coach().is_some()
-    {
-        if keys.just_pressed(KeyCode::KeyE) {
-            airport_link::interact(&mut expedition);
+        ClientControlState::InTransit(mode) => {
+            match mode {
+                TransitControlMode::Flight => {
+                    if keys.just_pressed(KeyCode::KeyE) {
+                        airport::interact(&mut expedition);
+                    }
+                }
+                TransitControlMode::AirportLinkOrCoach => {
+                    if keys.just_pressed(KeyCode::KeyE) {
+                        airport_link::interact(&mut expedition);
+                    }
+                }
+                TransitControlMode::Bus => {
+                    if keys.just_pressed(KeyCode::KeyE) {
+                        transit::interact(&mut expedition);
+                    }
+                }
+                TransitControlMode::Train => {
+                    if keys.just_pressed(KeyCode::KeyE) {
+                        rail::interact(&mut expedition);
+                    }
+                }
+                TransitControlMode::HotelEscalator => {}
+                TransitControlMode::SubwayLift => {
+                    use sandbox_world::subway_lift::LiftAction;
+                    let level = expedition.world.player_level();
+                    if let Some(floor) = [
+                        (KeyCode::Digit0, 0),
+                        (KeyCode::Digit1, -1),
+                        (KeyCode::Digit2, -2),
+                    ]
+                    .into_iter()
+                    .find_map(|(key, floor)| keys.just_pressed(key).then_some(floor))
+                    {
+                        subway::operate(&mut expedition, LiftAction::Select(floor));
+                    } else if keys.just_pressed(KeyCode::PageUp) {
+                        subway::operate(
+                            &mut expedition,
+                            LiftAction::Select(level.saturating_add(1)),
+                        );
+                    } else if keys.just_pressed(KeyCode::PageDown) {
+                        subway::operate(
+                            &mut expedition,
+                            LiftAction::Select(level.saturating_sub(1)),
+                        );
+                    } else if keys.just_pressed(KeyCode::KeyE) {
+                        subway::operate(&mut expedition, LiftAction::Exit);
+                    }
+                }
+                TransitControlMode::HospitalLift => {
+                    use sandbox_world::hospital_lift::LiftAction;
+                    let level = expedition.world.player_level();
+                    let selected = [
+                        KeyCode::Digit0,
+                        KeyCode::Digit1,
+                        KeyCode::Digit2,
+                        KeyCode::Digit3,
+                        KeyCode::Digit4,
+                        KeyCode::Digit5,
+                        KeyCode::Digit6,
+                        KeyCode::Digit7,
+                        KeyCode::Digit8,
+                        KeyCode::Digit9,
+                    ]
+                    .into_iter()
+                    .position(|digit| keys.just_pressed(digit))
+                    .map(|digit| digit as i8);
+                    if let Some(floor) = selected {
+                        operate_hospital_lift(&mut expedition, LiftAction::Select(floor));
+                    } else if keys.just_pressed(KeyCode::PageUp) {
+                        operate_hospital_lift(
+                            &mut expedition,
+                            LiftAction::Select(level.saturating_add(1)),
+                        );
+                    } else if keys.just_pressed(KeyCode::PageDown) {
+                        operate_hospital_lift(
+                            &mut expedition,
+                            LiftAction::Select(level.saturating_sub(1)),
+                        );
+                    } else if keys.just_pressed(KeyCode::KeyE) {
+                        operate_hospital_lift(&mut expedition, LiftAction::Exit);
+                    }
+                }
+            }
+            return;
         }
-        return;
+        ClientControlState::FreeRoam | ClientControlState::StretcherDrive => {}
     }
-    if expedition.world.riding_bus().is_some() {
-        if keys.just_pressed(KeyCode::KeyE) {
-            transit::interact(&mut expedition);
-        }
-        return;
-    }
-    if expedition.world.riding_train().is_some() {
-        if keys.just_pressed(KeyCode::KeyE) {
-            rail::interact(&mut expedition);
-        }
-        return;
-    }
-    if expedition.world.riding_hotel_escalator() {
-        return;
-    }
-    if expedition.world.subway_lift_rider().is_some() {
-        use sandbox_world::subway_lift::LiftAction;
-        let level = expedition.world.player_level();
-        if let Some(floor) = [
-            (KeyCode::Digit0, 0),
-            (KeyCode::Digit1, -1),
-            (KeyCode::Digit2, -2),
-        ]
-        .into_iter()
-        .find_map(|(key, floor)| keys.just_pressed(key).then_some(floor))
-        {
-            subway::operate(&mut expedition, LiftAction::Select(floor));
-        } else if keys.just_pressed(KeyCode::PageUp) {
-            subway::operate(&mut expedition, LiftAction::Select(level.saturating_add(1)));
-        } else if keys.just_pressed(KeyCode::PageDown) {
-            subway::operate(&mut expedition, LiftAction::Select(level.saturating_sub(1)));
-        } else if keys.just_pressed(KeyCode::KeyE) {
-            subway::operate(&mut expedition, LiftAction::Exit);
-        }
-        return;
-    }
-    if expedition.world.hospital_lift_rider().is_some() {
-        use sandbox_world::hospital_lift::LiftAction;
-        let level = expedition.world.player_level();
-        let selected = [
-            KeyCode::Digit0,
-            KeyCode::Digit1,
-            KeyCode::Digit2,
-            KeyCode::Digit3,
-            KeyCode::Digit4,
-            KeyCode::Digit5,
-            KeyCode::Digit6,
-            KeyCode::Digit7,
-            KeyCode::Digit8,
-            KeyCode::Digit9,
-        ]
-        .into_iter()
-        .position(|digit| keys.just_pressed(digit))
-        .map(|digit| digit as i8);
-        if let Some(floor) = selected {
-            operate_hospital_lift(&mut expedition, LiftAction::Select(floor));
-        } else if keys.just_pressed(KeyCode::PageUp) {
-            operate_hospital_lift(&mut expedition, LiftAction::Select(level.saturating_add(1)));
-        } else if keys.just_pressed(KeyCode::PageDown) {
-            operate_hospital_lift(&mut expedition, LiftAction::Select(level.saturating_sub(1)));
-        } else if keys.just_pressed(KeyCode::KeyE) {
-            operate_hospital_lift(&mut expedition, LiftAction::Exit);
-        }
-        return;
-    }
+
+    try_flush_buffered_world_actions(
+        &mut expedition,
+        input_buffer.as_deref_mut(),
+        camera_trauma.as_deref_mut(),
+        now_secs,
+    );
+
     if expedition.world.atlas().is_some()
         && (keys.just_pressed(KeyCode::PageUp) || keys.just_pressed(KeyCode::PageDown))
     {
         let ascending = keys.just_pressed(KeyCode::PageUp);
-        if !begin_stair(&mut expedition, ascending) {
+        if begin_stair(&mut expedition, ascending) {
+            if let Some(trauma) = camera_trauma.as_deref_mut() {
+                let dy = if ascending { 0.018 } else { -0.018 };
+                trauma.add_interaction_recoil(Vec3::new(0.0, dy, 0.0), 0.12);
+            }
+        } else if (expedition.step_cooldown > 0.0 || !expedition.path.is_empty())
+            && let Some(buf) = input_buffer.as_deref_mut()
+        {
+            buf.push(
+                if ascending {
+                    BufferedAction::StairUp
+                } else {
+                    BufferedAction::StairDown
+                },
+                now_secs,
+            );
+        } else {
             expedition.status = "Stand on a stair landing to change floors.".into();
         }
     }
@@ -5873,53 +6530,12 @@ pub(crate) fn input(
         stretcher::toggle_grip(&mut expedition);
     }
     if keys.just_pressed(KeyCode::KeyE)
-        && airport_link::interact(&mut expedition).is_none()
-        && airport::interact(&mut expedition).is_none()
-        && transit::interact(&mut expedition).is_none()
-        && rail::interact(&mut expedition).is_none()
-        && !subway::interact(&mut expedition)
-        && !interact_hospital_lift(&mut expedition)
-        && !board_hotel_escalator(&mut expedition)
-        && hotel_reception::interact(&mut expedition).is_none()
-        && bank_service::interact(&mut expedition).is_none()
-        && pottery::interact(&mut expedition).is_none()
-        && postal::interact(&mut expedition).is_none()
-        && oilseed::interact(&mut expedition).is_none()
-        && construction::interact(&mut expedition).is_none()
-        && preserves_market::interact(&mut expedition).is_none()
-        && corrugated::interact(&mut expedition).is_none()
-        && laundry::interact(&mut expedition).is_none()
-        && library_print::interact(&mut expedition).is_none()
+        && !try_world_interact(&mut expedition, camera_trauma.as_deref_mut())
     {
-        let player = expedition.world.player();
-        let objective = target(&expedition.world);
-        let target_pt = if expedition.world.player_level() == 0 && manhattan(player, objective) <= 1
+        if (expedition.step_cooldown > 0.0 || !expedition.path.is_empty())
+            && let Some(buf) = input_buffer.as_deref_mut()
         {
-            Some(objective)
-        } else {
-            expedition
-                .world
-                .works_loading_control_in_reach()
-                .or_else(|| hotel_reception::locked_suite(&expedition.world).map(|at| at.point))
-                .or_else(|| {
-                    [
-                        player,
-                        offset(player, 1, 0),
-                        offset(player, -1, 0),
-                        offset(player, 0, 1),
-                        offset(player, 0, -1),
-                    ]
-                    .into_iter()
-                    .find(|point| {
-                        matches!(
-                            expedition.world.interaction_feature(*point),
-                            Some(Feature::Door | Feature::Supply | Feature::Relay)
-                        )
-                    })
-                })
-        };
-        if let Some(point) = target_pt {
-            interact(&mut expedition, point);
+            buf.push(BufferedAction::Interact, now_secs);
         } else {
             expedition.status = "Move beside a door, cache, or relay to interact.".into();
         }
@@ -6350,45 +6966,333 @@ pub fn manhattan(a: Point, b: Point) -> u32 {
     a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y))
 }
 
-pub fn route(world: &Sandbox, to: Point, adjacent: bool) -> Option<VecDeque<Point>> {
-    if let Some(path) = civic_walk(world, to, adjacent) {
-        return Some(path);
+const MAX_ASTAR_EXPANSIONS: usize = 16_384;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AStarNode {
+    f: u32,
+    h: u32,
+    turns: u32,
+    g: u32,
+    dir: u8,
+    point: Point,
+}
+
+impl Ord for AStarNode {
+    fn cmp(&self, other: &Self) -> Ordering {
+        other
+            .f
+            .cmp(&self.f)
+            .then_with(|| other.h.cmp(&self.h))
+            .then_with(|| other.turns.cmp(&self.turns))
+            .then_with(|| other.point.y.cmp(&self.point.y))
+            .then_with(|| other.point.x.cmp(&self.point.x))
+            .then_with(|| other.dir.cmp(&self.dir))
     }
-    let start = world.player();
-    let goal = |p: Point| {
+}
+
+impl PartialOrd for AStarNode {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn try_l_segment(
+    a: Point,
+    b: Point,
+    horiz_first: bool,
+    passable: &mut impl FnMut(Point, Point) -> bool,
+) -> Option<Vec<Point>> {
+    let dist = manhattan(a, b) as usize;
+    let mut seg = Vec::with_capacity(dist);
+    let mut cur = a;
+    let step_x = (b.x - a.x).signum();
+    let step_y = (b.y - a.y).signum();
+    if horiz_first {
+        while cur.x != b.x {
+            let next = Point::new(cur.x + step_x, cur.y);
+            if !passable(cur, next) {
+                return None;
+            }
+            seg.push(next);
+            cur = next;
+        }
+        while cur.y != b.y {
+            let next = Point::new(cur.x, cur.y + step_y);
+            if !passable(cur, next) {
+                return None;
+            }
+            seg.push(next);
+            cur = next;
+        }
+    } else {
+        while cur.y != b.y {
+            let next = Point::new(cur.x, cur.y + step_y);
+            if !passable(cur, next) {
+                return None;
+            }
+            seg.push(next);
+            cur = next;
+        }
+        while cur.x != b.x {
+            let next = Point::new(cur.x + step_x, cur.y);
+            if !passable(cur, next) {
+                return None;
+            }
+            seg.push(next);
+            cur = next;
+        }
+    }
+    Some(seg)
+}
+
+fn count_grid_turns(slice: &[Point]) -> usize {
+    if slice.len() < 3 {
+        return 0;
+    }
+    let mut turns = 0;
+    let mut prev_dir = (slice[1].x - slice[0].x, slice[1].y - slice[0].y);
+    for w in slice.windows(2).skip(1) {
+        let dir = (w[1].x - w[0].x, w[1].y - w[0].y);
+        if dir != prev_dir {
+            turns += 1;
+            prev_dir = dir;
+        }
+    }
+    turns
+}
+
+/// Smooths a 4-connected grid route by collapsing redundant U-bends and staircase zig-zags into
+/// axis-aligned or single-turn L-segments whenever every intermediate edge satisfies `passable`,
+/// preserving 4-connectivity (`manhattan == 1`) and exact optimality.
+fn smooth_grid_route(
+    from: Point,
+    path: VecDeque<Point>,
+    passable: &mut impl FnMut(Point, Point) -> bool,
+) -> VecDeque<Point> {
+    if path.len() <= 2 {
+        return path;
+    }
+    let mut pts = Vec::with_capacity(path.len() + 1);
+    pts.push(from);
+    pts.extend(path);
+
+    let mut out = Vec::with_capacity(pts.len());
+    let mut i = 0;
+    while i + 1 < pts.len() {
+        let max_j = (i + 16).min(pts.len() - 1);
+        let mut best: Option<(usize, Vec<Point>)> = None;
+        for j in ((i + 2)..=max_j).rev() {
+            let orig = &pts[i..=j];
+            let orig_len = j - i;
+            let orig_turns = count_grid_turns(orig);
+            let dist = manhattan(pts[i], pts[j]) as usize;
+            if dist > orig_len {
+                continue;
+            }
+            let candidate_turns = usize::from(pts[i].x != pts[j].x && pts[i].y != pts[j].y);
+            if dist == orig_len && candidate_turns >= orig_turns {
+                continue;
+            }
+            if let Some(seg) = try_l_segment(pts[i], pts[j], true, passable)
+                .or_else(|| try_l_segment(pts[i], pts[j], false, passable))
+            {
+                best = Some((j, seg));
+                break;
+            }
+        }
+        if let Some((j, seg)) = best {
+            out.extend(seg);
+            i = j;
+        } else {
+            out.push(pts[i + 1]);
+            i += 1;
+        }
+    }
+    VecDeque::from(out)
+}
+
+/// Tests supercover grid line-of-sight from `a` to `b` by verifying all 4-connected transitions
+/// along the line segment are passable.
+fn grid_line_of_sight(a: Point, b: Point, passable: &mut impl FnMut(Point, Point) -> bool) -> bool {
+    if a == b {
+        return true;
+    }
+    let dx = (b.x - a.x).abs();
+    let dy = (b.y - a.y).abs();
+    let sx = (b.x - a.x).signum();
+    let sy = (b.y - a.y).signum();
+    let mut cur = a;
+    let mut err = dx - dy;
+    while cur != b {
+        let e2 = err * 2;
+        let step_x = e2 > -dy;
+        let step_y = e2 < dx;
+        if step_x && step_y {
+            let nx = Point::new(cur.x + sx, cur.y);
+            let ny = Point::new(cur.x, cur.y + sy);
+            let diag = Point::new(cur.x + sx, cur.y + sy);
+            let ok =
+                passable(cur, nx) && passable(cur, ny) && passable(nx, diag) && passable(ny, diag);
+            if !ok {
+                return false;
+            }
+            cur = diag;
+            err -= dy;
+            err += dx;
+        } else if step_x {
+            let next = Point::new(cur.x + sx, cur.y);
+            if !passable(cur, next) {
+                return false;
+            }
+            cur = next;
+            err -= dy;
+        } else {
+            let next = Point::new(cur.x, cur.y + sy);
+            if !passable(cur, next) {
+                return false;
+            }
+            cur = next;
+            err += dx;
+        }
+    }
+    true
+}
+
+/// String-pulls a 4-connected route into minimal unobstructed line-of-sight waypoints.
+pub fn simplify_route_waypoints(
+    from: Point,
+    path: &VecDeque<Point>,
+    mut passable: impl FnMut(Point, Point) -> bool,
+) -> Vec<Point> {
+    if path.is_empty() {
+        return Vec::new();
+    }
+    let pts: Vec<Point> = path.iter().copied().collect();
+    let mut out = Vec::new();
+    let mut anchor = from;
+    let mut i = 0;
+    while i < pts.len() {
+        let mut furthest = i;
+        for j in (i + 1..pts.len()).rev() {
+            if grid_line_of_sight(anchor, pts[j], &mut passable) {
+                furthest = j;
+                break;
+            }
+        }
+        anchor = pts[furthest];
+        out.push(anchor);
+        i = furthest + 1;
+    }
+    out
+}
+
+/// Deterministic A* grid router (`BinaryHeap` + admissible Manhattan heuristic + turn-minimizing
+/// tie-breaking + redundant-turn L-smoothing).
+fn astar_grid_route(
+    from: Point,
+    to: Point,
+    adjacent: bool,
+    require_goal_edge: bool,
+    bounds: Option<[i32; 4]>,
+    max_expansions: usize,
+    mut edge_passable: impl FnMut(Point, Point) -> bool,
+) -> Option<VecDeque<Point>> {
+    let heuristic = |p: Point| -> u32 {
+        let d = manhattan(p, to);
+        if adjacent { d.saturating_sub(1) } else { d }
+    };
+    let is_goal = |p: Point, pass: &mut dyn FnMut(Point, Point) -> bool| -> bool {
         if adjacent {
-            manhattan(p, to) == 1 && world.can_step_between(p, to)
+            manhattan(p, to) == 1 && (!require_goal_edge || pass(p, to))
         } else {
             p == to
         }
     };
-    if goal(start) {
+    if is_goal(from, &mut edge_passable) {
         return Some(VecDeque::new());
     }
-    let mut queue = VecDeque::from([start]);
-    let mut came_from = std::collections::HashMap::from([(start, start)]);
-    while let Some(current) = queue.pop_front() {
-        if goal(current) {
+    let h0 = heuristic(from);
+    let mut heap = BinaryHeap::new();
+    heap.push(AStarNode {
+        f: h0,
+        h: h0,
+        turns: 0,
+        g: 0,
+        dir: 4,
+        point: from,
+    });
+    let mut best_cost: HashMap<Point, (u32, u32)> = HashMap::from([(from, (0, 0))]);
+    let mut came_from: HashMap<Point, Point> = HashMap::from([(from, from)]);
+    let mut expanded = 0usize;
+    let dirs = [(0, -1), (0, 1), (-1, 0), (1, 0)];
+
+    while let Some(current) = heap.pop() {
+        if best_cost
+            .get(&current.point)
+            .is_some_and(|&best| (current.g, current.turns) > best)
+        {
+            continue;
+        }
+        if is_goal(current.point, &mut edge_passable) {
             let mut path = VecDeque::new();
-            let mut step = current;
-            while step != start {
+            let mut step = current.point;
+            while step != from {
                 path.push_front(step);
                 step = came_from[&step];
             }
-            return Some(path);
+            return Some(smooth_grid_route(from, path, &mut edge_passable));
         }
-        if came_from.len() >= 16_384 {
-            continue;
+        expanded += 1;
+        if expanded > max_expansions {
+            break;
         }
-        for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
-            let next = offset(current, dx, dy);
-            if !came_from.contains_key(&next) && world.can_step_between(current, next) {
-                came_from.insert(next, current);
-                queue.push_back(next);
+        for (dir_idx, &(dx, dy)) in dirs.iter().enumerate() {
+            let next = offset(current.point, dx, dy);
+            if let Some([min_x, max_x, min_y, max_y]) = bounds
+                && (next.x < min_x || next.x > max_x || next.y < min_y || next.y > max_y)
+            {
+                continue;
             }
+            let next_g = current.g.saturating_add(1);
+            let dir_u8 = dir_idx as u8;
+            let next_turns = if current.dir == 4 || current.dir == dir_u8 {
+                current.turns
+            } else {
+                current.turns.saturating_add(1)
+            };
+            if best_cost
+                .get(&next)
+                .is_some_and(|&prev| (next_g, next_turns) >= prev)
+            {
+                continue;
+            }
+            if !edge_passable(current.point, next) {
+                continue;
+            }
+            best_cost.insert(next, (next_g, next_turns));
+            came_from.insert(next, current.point);
+            let h = heuristic(next);
+            heap.push(AStarNode {
+                f: next_g.saturating_add(h),
+                h,
+                turns: next_turns,
+                g: next_g,
+                dir: dir_u8,
+                point: next,
+            });
         }
     }
     None
+}
+
+pub fn route(world: &Sandbox, to: Point, adjacent: bool) -> Option<VecDeque<Point>> {
+    if let Some(path) = civic_walk(world, to, adjacent) {
+        return Some(path);
+    }
+    route_crossings(world.player(), to, adjacent, |a, b| {
+        world.can_step_between(a, b)
+    })
 }
 
 pub fn civic_walk(world: &Sandbox, to: Point, adjacent: bool) -> Option<VecDeque<Point>> {
@@ -6450,82 +7354,32 @@ pub fn route_between(
     adjacent: bool,
     mut passable: impl FnMut(Point) -> bool,
 ) -> Option<VecDeque<Point>> {
-    let at_goal = |p: Point| {
-        if adjacent {
-            manhattan(p, to) == 1
-        } else {
-            p == to
-        }
-    };
-    if at_goal(from) {
-        return Some(VecDeque::new());
-    }
-    let mut queue = VecDeque::from([from]);
-    let mut came_from = std::collections::HashMap::from([(from, from)]);
-    while let Some(current) = queue.pop_front() {
-        if at_goal(current) {
-            let mut path = VecDeque::new();
-            let mut step = current;
-            while step != from {
-                path.push_front(step);
-                step = came_from[&step];
-            }
-            return Some(path);
-        }
-        if came_from.len() >= 16_384 {
-            continue;
-        }
-        for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
-            let next = offset(current, dx, dy);
-            if !came_from.contains_key(&next) && passable(next) {
-                came_from.insert(next, current);
-                queue.push_back(next);
-            }
-        }
-    }
-    None
+    astar_grid_route(
+        from,
+        to,
+        adjacent,
+        false,
+        None,
+        MAX_ASTAR_EXPANSIONS,
+        |_, next| passable(next),
+    )
 }
 
 pub fn route_crossings(
     from: Point,
     to: Point,
     adjacent: bool,
-    mut passable: impl FnMut(Point, Point) -> bool,
+    passable: impl FnMut(Point, Point) -> bool,
 ) -> Option<VecDeque<Point>> {
-    let at_goal = |p: Point, pass: &mut dyn FnMut(Point, Point) -> bool| {
-        if adjacent {
-            manhattan(p, to) == 1 && pass(p, to)
-        } else {
-            p == to
-        }
-    };
-    if at_goal(from, &mut passable) {
-        return Some(VecDeque::new());
-    }
-    let mut queue = VecDeque::from([from]);
-    let mut came_from = std::collections::HashMap::from([(from, from)]);
-    while let Some(current) = queue.pop_front() {
-        if at_goal(current, &mut passable) {
-            let mut path = VecDeque::new();
-            let mut step = current;
-            while step != from {
-                path.push_front(step);
-                step = came_from[&step];
-            }
-            return Some(path);
-        }
-        if came_from.len() >= 16_384 {
-            continue;
-        }
-        for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
-            let next = offset(current, dx, dy);
-            if !came_from.contains_key(&next) && passable(current, next) {
-                came_from.insert(next, current);
-                queue.push_back(next);
-            }
-        }
-    }
-    None
+    astar_grid_route(
+        from,
+        to,
+        adjacent,
+        true,
+        None,
+        MAX_ASTAR_EXPANSIONS,
+        passable,
+    )
 }
 
 fn route_civic_crossing(
@@ -6559,34 +7413,15 @@ fn civic_route_in_rectangle(
     to: Point,
     padding: i32,
 ) -> Option<VecDeque<Point>> {
-    let min_x = from.x.min(to.x) - padding;
-    let max_x = from.x.max(to.x) + padding;
-    let min_y = from.y.min(to.y) - padding;
-    let max_y = from.y.max(to.y) + padding;
-    let mut queue = VecDeque::from([from]);
-    let mut came_from = std::collections::HashMap::from([(from, from)]);
-    while let Some(current) = queue.pop_front() {
-        if current == to {
-            let mut path = VecDeque::new();
-            let mut step = to;
-            while step != from {
-                path.push_front(step);
-                step = came_from[&step];
-            }
-            return Some(path);
-        }
-        for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
-            let next = Point::new(current.x + dx, current.y + dy);
-            if next.x < min_x || next.x > max_x || next.y < min_y || next.y > max_y {
-                continue;
-            }
-            if !came_from.contains_key(&next) && world.can_step_between(current, next) {
-                came_from.insert(next, current);
-                queue.push_back(next);
-            }
-        }
-    }
-    None
+    let bounds = [
+        from.x.min(to.x) - padding,
+        from.x.max(to.x) + padding,
+        from.y.min(to.y) - padding,
+        from.y.max(to.y) + padding,
+    ];
+    astar_grid_route(from, to, false, false, Some(bounds), usize::MAX, |a, b| {
+        world.can_step_between(a, b)
+    })
 }
 
 pub fn route_in_rectangle(
@@ -6594,43 +7429,17 @@ pub fn route_in_rectangle(
     to: Point,
     adjacent: bool,
     bounds: [i32; 4],
-    mut passable: impl FnMut(Point, Point) -> bool,
+    passable: impl FnMut(Point, Point) -> bool,
 ) -> Option<VecDeque<Point>> {
-    let [min_x, max_x, min_y, max_y] = bounds;
-    let at_goal = |p: Point| {
-        if adjacent {
-            manhattan(p, to) == 1
-        } else {
-            p == to
-        }
-    };
-    if at_goal(from) {
-        return Some(VecDeque::new());
-    }
-    let mut queue = VecDeque::from([from]);
-    let mut came_from = std::collections::HashMap::from([(from, from)]);
-    while let Some(current) = queue.pop_front() {
-        if at_goal(current) {
-            let mut path = VecDeque::new();
-            let mut step = current;
-            while step != from {
-                path.push_front(step);
-                step = came_from[&step];
-            }
-            return Some(path);
-        }
-        for (dx, dy) in [(0, -1), (0, 1), (-1, 0), (1, 0)] {
-            let next = offset(current, dx, dy);
-            if next.x < min_x || next.x > max_x || next.y < min_y || next.y > max_y {
-                continue;
-            }
-            if !came_from.contains_key(&next) && passable(current, next) {
-                came_from.insert(next, current);
-                queue.push_back(next);
-            }
-        }
-    }
-    None
+    astar_grid_route(
+        from,
+        to,
+        adjacent,
+        false,
+        Some(bounds),
+        usize::MAX,
+        passable,
+    )
 }
 
 pub fn set_route(expedition: &mut Expedition, to: Point, adjacent: bool) -> bool {
@@ -6722,54 +7531,166 @@ pub fn interact(expedition: &mut Expedition, point: Point) -> ActionResult {
     result
 }
 
+fn perform_explorer_step(expedition: &mut Expedition, dx: i32, dy: i32, demo_active: bool) -> bool {
+    if expedition.world.step(dx, dy) {
+        let point = expedition.world.player();
+        let alternate = (point.x ^ point.y) & 1 != 0;
+        let cue = footfall_audio::Cue::step(
+            expedition.world.tile(point).terrain,
+            expedition.world.player_level(),
+            alternate,
+        )
+        .on_surface(
+            expedition
+                .world
+                .on_service_roof()
+                .then_some("Concrete")
+                .or_else(|| expedition.world.pottery_step_surface())
+                .or_else(|| expedition.world.rear_shop_surface())
+                .or_else(|| expedition.world.clinical_step_surface())
+                .or_else(|| expedition.world.cinema_step_surface())
+                .or_else(|| expedition.world.works_step_surface())
+                .or_else(|| expedition.world.mill_step_surface())
+                .or_else(|| subway::step_surface(&expedition.world))
+                .or_else(|| expedition.world.gallery_motel_step_surface()),
+            alternate,
+        );
+        sound(expedition, cue);
+        expedition.visited.insert(point.chunk());
+        if demo_active {
+            expedition.distance_walked += 1;
+        }
+        true
+    } else {
+        false
+    }
+}
+
 pub(crate) fn move_explorer(
     time: Res<Time>,
     keys: Res<ButtonInput<KeyCode>>,
     visuals: Option<Res<LaunchVisuals>>,
+    region_map: Option<Res<region_map_ui::RegionMapState>>,
+    mut locomotion: Option<ResMut<ExplorerLocomotion>>,
+    mut input_buffer: Option<ResMut<InputBuffer>>,
+    mut camera_trauma: Option<ResMut<CameraTrauma>>,
     mut expedition: ResMut<Expedition>,
 ) {
+    let dt = time.delta_secs().clamp(0.0, 0.25);
+    let now_secs = time.elapsed_secs_f64();
     let demo_active = visuals.is_some_and(|v| v.demo_active);
-    if expedition.desk_draft.is_some()
-        || expedition.visit.open()
-        || expedition.world.riding_hotel_escalator()
-        || expedition.world.riding_bus().is_some()
-        || expedition.world.riding_airport_link().is_some()
-        || expedition.world.riding_airport_coach().is_some()
-        || expedition.world.riding_train().is_some()
-        || expedition.world.flying()
-        || expedition.world.subway_lift_rider().is_some()
-        || expedition.door_transfer.is_some()
+    let map_open = region_map_ui::is_open(region_map.as_deref());
+    let control_state = ClientControlState::evaluate(&expedition, demo_active, map_open);
+    if !control_state.allows_path_movement() && control_state != ClientControlState::StretcherDrive
     {
+        if let Some(loco) = locomotion.as_deref_mut() {
+            loco.reset();
+        }
         return;
     }
-    expedition.step_cooldown -= time.delta_secs();
+
+    expedition.step_cooldown -= dt;
+    if control_state == ClientControlState::StretcherDrive {
+        if let Some(loco) = locomotion.as_deref_mut() {
+            loco.reset();
+        }
+        if expedition.step_cooldown > 0.0 {
+            return;
+        }
+        expedition.step_cooldown = 0.0;
+        if keys.pressed(KeyCode::KeyW) {
+            stretcher::drive(&mut expedition, true);
+        } else if keys.pressed(KeyCode::KeyS) {
+            stretcher::drive(&mut expedition, false);
+        }
+        return;
+    }
+
+    let intent = if control_state.allows_manual_movement() {
+        wasd_intent(
+            keys.pressed(KeyCode::KeyW),
+            keys.pressed(KeyCode::KeyS),
+            keys.pressed(KeyCode::KeyA),
+            keys.pressed(KeyCode::KeyD),
+        )
+    } else {
+        IVec2::ZERO
+    };
+
+    let (was_moving, prev_speed) = locomotion
+        .as_deref()
+        .map_or((false, 0.0), |l| (l.moving, l.velocity.length()));
+    if let Some(loco) = locomotion.as_deref_mut() {
+        loco.advance(intent, dt, STEP_SECONDS);
+    }
+
+    // Honor longer external cooldowns (stretcher push, demo pause).
+    if expedition.step_cooldown > STEP_SECONDS + 0.01 {
+        if let Some(loco) = locomotion.as_deref_mut() {
+            loco.distance_accum = loco.distance_accum.min(0.95);
+        }
+        return;
+    }
+
+    let player = expedition.world.player();
+    if intent != IVec2::ZERO {
+        expedition.path.clear();
+        let prefer_x = locomotion.as_deref().is_none_or(|l| l.diagonal_prefer_x);
+        let resolved = resolve_diagonal_step(player, intent, prefer_x, |a, b| {
+            expedition.world.can_step_between(a, b)
+        });
+        let Some(((dx, dy), is_diag, next_prefer_x)) = resolved else {
+            if let Some(loco) = locomotion.as_deref_mut() {
+                loco.distance_accum = loco.distance_accum.min(0.95);
+            }
+            expedition.step_cooldown = expedition.step_cooldown.max(0.0);
+            return;
+        };
+        let step_cost = if is_diag {
+            std::f32::consts::FRAC_1_SQRT_2
+        } else {
+            1.0
+        };
+        let should_step = if let Some(loco) = locomotion.as_deref_mut() {
+            if !was_moving && prev_speed < 0.05 && expedition.step_cooldown <= 0.0 {
+                loco.distance_accum += step_cost;
+            }
+            if loco.consume_step(step_cost) {
+                loco.diagonal_prefer_x = next_prefer_x;
+                expedition.step_cooldown = ((step_cost - loco.distance_accum).max(0.0)
+                    * STEP_SECONDS)
+                    .clamp(0.001, STEP_SECONDS);
+                true
+            } else {
+                expedition.step_cooldown = expedition.step_cooldown.max(0.0);
+                false
+            }
+        } else if expedition.step_cooldown <= 0.0 {
+            let step_dur = STEP_SECONDS * step_cost;
+            let remainder = expedition.step_cooldown.max(-step_dur * 0.5);
+            expedition.step_cooldown = (remainder + step_dur).max(0.0);
+            true
+        } else {
+            false
+        };
+        if should_step
+            && perform_explorer_step(&mut expedition, dx, dy, demo_active)
+            && control_state.allows_world_interact()
+        {
+            try_flush_buffered_world_actions(
+                &mut expedition,
+                input_buffer.as_deref_mut(),
+                camera_trauma.as_deref_mut(),
+                now_secs,
+            );
+        }
+        return;
+    }
+
     if expedition.step_cooldown > 0.0 {
         return;
     }
-    if !demo_active && expedition.world.held_stretcher().is_some() {
-        if keys.pressed(KeyCode::KeyW) {
-            stretcher::drive(&mut expedition, true);
-            return;
-        }
-        if keys.pressed(KeyCode::KeyS) {
-            stretcher::drive(&mut expedition, false);
-            return;
-        }
-    }
-    let player = expedition.world.player();
-    let manual = [
-        (KeyCode::KeyW, 0, -1),
-        (KeyCode::KeyS, 0, 1),
-        (KeyCode::KeyA, -1, 0),
-        (KeyCode::KeyD, 1, 0),
-    ];
-    let movement = if let Some((_, dx, dy)) = manual
-        .into_iter()
-        .find(|(key, _, _)| !demo_active && keys.pressed(*key))
-    {
-        expedition.path.clear();
-        Some((dx, dy))
-    } else if let Some(step) = expedition.visit.step.take() {
+    let movement = if let Some(step) = expedition.visit.step.take() {
         expedition.path.clear();
         Some(step)
     } else {
@@ -6779,39 +7700,23 @@ pub(crate) fn move_explorer(
             .map(|next| (next.x - player.x, next.y - player.y))
     };
     if let Some((dx, dy)) = movement {
-        expedition.step_cooldown = STEP_SECONDS;
-        if expedition.world.step(dx, dy) {
-            let point = expedition.world.player();
-            let alternate = (point.x ^ point.y) & 1 != 0;
-            let cue = footfall_audio::Cue::step(
-                expedition.world.tile(point).terrain,
-                expedition.world.player_level(),
-                alternate,
-            )
-            .on_surface(
-                expedition
-                    .world
-                    .on_service_roof()
-                    .then_some("Concrete")
-                    .or_else(|| expedition.world.pottery_step_surface())
-                    .or_else(|| expedition.world.rear_shop_surface())
-                    .or_else(|| expedition.world.clinical_step_surface())
-                    .or_else(|| expedition.world.cinema_step_surface())
-                    .or_else(|| expedition.world.works_step_surface())
-                    .or_else(|| expedition.world.mill_step_surface())
-                    .or_else(|| subway::step_surface(&expedition.world))
-                    .or_else(|| expedition.world.gallery_motel_step_surface()),
-                alternate,
-            );
-            sound(&mut expedition, cue);
-            expedition.visited.insert(point.chunk());
-            if demo_active {
-                expedition.distance_walked += 1;
+        let remainder = expedition.step_cooldown.max(-STEP_SECONDS * 0.5);
+        expedition.step_cooldown = (remainder + STEP_SECONDS).max(0.0);
+        if perform_explorer_step(&mut expedition, dx, dy, demo_active) {
+            if control_state.allows_world_interact() {
+                try_flush_buffered_world_actions(
+                    &mut expedition,
+                    input_buffer.as_deref_mut(),
+                    camera_trauma.as_deref_mut(),
+                    now_secs,
+                );
             }
         } else if !expedition.path.is_empty() {
             expedition.path.clear();
             expedition.status = "The route is blocked.".into();
         }
+    } else {
+        expedition.step_cooldown = 0.0;
     }
 }
 
@@ -6844,6 +7749,7 @@ pub fn follow_explorer(
     window: Query<&Window, With<PrimaryWindow>>,
     visuals: Option<Res<LaunchVisuals>>,
     motion_override: Option<Res<ExplorerMotionOverride>>,
+    mut feel: CameraFeelParams,
     mut player: Query<(&mut Transform, Option<&mut Visibility>), ExplorerOnly>,
     mut camera: Query<(&mut Transform, &mut Projection), CameraOnly>,
     mut shadow_cascades: Query<&mut CascadeShadowConfig, With<DirectionalLight>>,
@@ -6859,6 +7765,7 @@ pub fn follow_explorer(
     mut parts: Query<(&IndustryActor, &mut Visibility), IndustryParts>,
     mut prev_origin: Local<Option<Point>>,
     mut shop_view: Local<shop_encounter::walk::Cache>,
+    mut prev_shake: Local<(Vec3, f32)>,
 ) {
     let visuals = visuals.as_deref().copied().unwrap_or_default();
     let offset = ground(expedition.render_origin);
@@ -7054,6 +7961,26 @@ pub fn follow_explorer(
         {
             expedition.camera_orbit_elapsed += time.delta_secs();
         }
+        let reduce_motion = feel
+            .accessibility
+            .as_deref()
+            .is_some_and(|a| a.reduce_motion);
+        let (shake_local_offset, shake_roll) = if let Some(trauma) = feel.trauma.as_deref_mut() {
+            trauma.step(time.delta_secs());
+            if fixed_photo || orbiting {
+                (Vec3::ZERO, 0.0)
+            } else {
+                trauma.sample_with_accessibility(feel.accessibility.as_deref())
+            }
+        } else {
+            (Vec3::ZERO, 0.0)
+        };
+        let base_translation = transform.translation - prev_shake.0 + origin_shift;
+        let base_rotation = if prev_shake.1.abs() > 1e-6 {
+            transform.rotation * Quat::from_rotation_z(-prev_shake.1)
+        } else {
+            transform.rotation
+        };
         if !expedition.is_archviz() || !walking {
             *shop_view = None;
         }
@@ -7063,24 +7990,50 @@ pub fn follow_explorer(
             } else {
                 None
             };
-            let pose = aisle.unwrap_or_else(|| archviz_camera_pose(&expedition, cam_anchor));
-            let archviz_smooth = (time.delta_secs() * 4.0).clamp(0.02, 0.30);
-            // Under deterministic `--capture-fixed` or smooth orbit, apply the exact smoothstep
-            // camera pose directly so orbit motion has zero lag jitter or variable-dt wobble.
-            // The aisle view already follows a smoothed actor. Interpolating
-            // from a reverse angle could carry it through a shelf or a face.
-            let direct_pose = fixed_photo || expedition.camera_snap || orbiting || aisle.is_some();
-            transform.translation = if direct_pose {
+            let mut pose = aisle.unwrap_or_else(|| archviz_camera_pose(&expedition, cam_anchor));
+            // Pull ArchViz lens forward along camera arm before clipping behind walls/partitions.
+            if !fixed_photo
+                && aisle.is_none()
+                && !expedition.force_exterior
+                && expedition.proc_interior.is_none()
+                && expedition.castle_focus.is_none()
+            {
+                pose.translation =
+                    archviz_camera_occlusion_clear(&expedition, cam_anchor, pose.translation);
+            }
+            let archviz_smooth = if reduce_motion {
+                1.0
+            } else {
+                archviz_smooth_factor(time.delta_secs())
+            };
+            // Under deterministic `--capture-fixed`, smooth orbit, aisle view, or `reduce_motion`,
+            // apply the exact pose directly so orbit motion has zero lag jitter and reduce-motion cuts cleanly.
+            let direct_pose = fixed_photo
+                || expedition.camera_snap
+                || orbiting
+                || aisle.is_some()
+                || reduce_motion;
+            let next_pos = if direct_pose {
                 pose.translation
             } else {
-                (transform.translation + origin_shift).lerp(pose.translation, archviz_smooth)
+                base_translation.lerp(pose.translation, archviz_smooth)
             };
-            transform.rotation =
-                if direct_pose || transform.rotation.dot(pose.rotation).abs() >= 0.999999 {
-                    pose.rotation
-                } else {
-                    transform.rotation.slerp(pose.rotation, archviz_smooth)
-                };
+            let next_rot = if direct_pose || base_rotation.dot(pose.rotation).abs() >= 0.999999 {
+                pose.rotation
+            } else {
+                base_rotation.slerp(pose.rotation, archviz_smooth)
+            };
+            let shake_world = next_rot * shake_local_offset;
+            transform.translation = next_pos + shake_world;
+            transform.rotation = if shake_roll.abs() > 1e-6 {
+                next_rot * Quat::from_rotation_z(shake_roll)
+            } else {
+                next_rot
+            };
+            *prev_shake = (shake_world, shake_roll);
+            if let Some(iso) = feel.iso_feel.as_deref_mut() {
+                iso.snap(cam_anchor.xz());
+            }
             let desired_fov = expedition.archviz_fov_deg.clamp(20.0, 90.0).to_radians();
             match &mut *projection {
                 Projection::Perspective(persp) => {
@@ -7128,41 +8081,73 @@ pub fn follow_explorer(
             {
                 pvis.set_if_neq(Visibility::Hidden);
             }
+            let geo_ortho = matches!(
+                expedition.world.worldgen(),
+                sandbox_world::WorldSource::Region(r) if r.features().geology_v3
+            );
+            let subject = camera_subject(&expedition, cam_anchor);
+            let view_offset = expedition.view_offset();
+            let base_pose = camera_pose(subject, expedition.world.player_level(), view_offset);
             if !matches!(*projection, Projection::Orthographic(_)) {
-                let geo_ortho = matches!(
-                    expedition.world.worldgen(),
-                    sandbox_world::WorldSource::Region(r) if r.features().geology_v3
-                );
+                let cam_dist = (base_pose.translation - subject).length();
+                let (near, far) = ortho_near_far(geo_ortho, cam_dist, expedition.zoom);
                 *projection = Projection::Orthographic(OrthographicProjection {
                     scaling_mode: ScalingMode::FixedVertical {
                         viewport_height: VIEW_HEIGHT,
                     },
                     scale: expedition.zoom,
-                    near: if geo_ortho { 0.10 } else { -1000.0 },
-                    far: if geo_ortho { 12_000.0 } else { 2400.0 },
+                    near,
+                    far,
                     ..OrthographicProjection::default_3d()
                 });
             }
-            let focus = camera_subject(&expedition, cam_anchor);
-            let pose = camera_pose(
-                focus,
-                expedition.world.player_level(),
-                expedition.view_offset(),
-            );
-            transform.translation = if fixed_photo || orbiting {
+            let focus = if let Some(iso) = feel.iso_feel.as_deref_mut() {
+                iso.rebase(origin_shift.xz());
+                let live_iso_follow = walking
+                    && !fixed_photo
+                    && !orbiting
+                    && !expedition.camera_snap
+                    && expedition.camera_focus.is_none()
+                    && expedition.studio_camera_offset.is_none();
+                if live_iso_follow {
+                    iso.step(
+                        subject,
+                        base_pose.right().xz(),
+                        base_pose.up().xz(),
+                        expedition.camera_scale,
+                        time.delta_secs(),
+                        reduce_motion,
+                    )
+                } else {
+                    iso.snap(subject.xz());
+                    subject
+                }
+            } else {
+                subject
+            };
+            let pose = camera_pose(focus, expedition.world.player_level(), view_offset);
+            let direct_iso = fixed_photo || orbiting || reduce_motion;
+            let next_pos = if direct_iso {
                 pose.translation
             } else {
-                (transform.translation + origin_shift).lerp(pose.translation, cam_amount)
+                base_translation.lerp(pose.translation, cam_amount)
             };
-            transform.rotation = if fixed_photo
-                || orbiting
+            let next_rot = if direct_iso
                 || expedition.camera_snap
-                || transform.rotation.dot(pose.rotation).abs() >= 0.999999
+                || base_rotation.dot(pose.rotation).abs() >= 0.999999
             {
                 pose.rotation
             } else {
-                transform.rotation.slerp(pose.rotation, cam_amount)
+                base_rotation.slerp(pose.rotation, cam_amount)
             };
+            let shake_world = next_rot * shake_local_offset;
+            transform.translation = next_pos + shake_world;
+            transform.rotation = if shake_roll.abs() > 1e-6 {
+                next_rot * Quat::from_rotation_z(shake_roll)
+            } else {
+                next_rot
+            };
+            *prev_shake = (shake_world, shake_roll);
             if let Projection::Orthographic(ortho) = &mut *projection {
                 let aspect = window
                     .single()
@@ -7180,14 +8165,17 @@ pub fn follow_explorer(
                     (STREAM_RADIUS * CHUNK_SIZE - 7) as f32
                 };
                 let desired_scale = expedition.zoom.min(radius / half_diagonal);
-                if fixed_photo {
+                if fixed_photo || reduce_motion {
                     expedition.camera_scale = desired_scale;
                 } else {
                     expedition.camera_scale +=
                         (desired_scale - expedition.camera_scale) * cam_amount;
                 }
                 ortho.scale = expedition.camera_scale.min(radius / half_diagonal);
-                ortho.near = -1000.0;
+                let cam_distance = (pose.translation - focus).length();
+                let (near, far) = ortho_near_far(geo_ortho, cam_distance, ortho.scale);
+                ortho.near = near;
+                ortho.far = far;
                 let next_cascades = shadow_cascade_config(ortho.scale);
                 for mut cascades in &mut shadow_cascades {
                     if cascades.bounds != next_cascades.bounds
@@ -7633,5 +8621,266 @@ mod tests {
             Some("http://127.0.0.1:8080/v1/chat/completions")
         );
         assert_eq!(opts.crowd, Some(1200));
+    }
+
+    #[test]
+    fn input_buffer_honors_120ms_window_expiry_and_consumption() {
+        let mut buf = InputBuffer::default();
+        assert!((buf.window_secs() - 0.12).abs() < 1e-9);
+        assert!(buf.is_empty());
+
+        buf.push(BufferedAction::Interact, 1.00);
+        buf.push(BufferedAction::StairUp, 1.02);
+        assert_eq!(buf.len(), 2);
+        assert!(buf.has_pending(BufferedAction::Interact, 1.11));
+        assert!(buf.consume(BufferedAction::Interact, 1.11));
+        assert!(!buf.consume(BufferedAction::Interact, 1.11));
+
+        // StairUp pressed at 1.02 expires cleanly past 1.14.
+        assert!(buf.has_pending(BufferedAction::StairUp, 1.139));
+        assert!(!buf.has_pending(BufferedAction::StairUp, 1.15));
+        assert!(!buf.consume(BufferedAction::StairUp, 1.15));
+        assert!(buf.is_empty());
+
+        // Clock reset / backward jump drops stale future timestamps safely.
+        buf.push(BufferedAction::BagTake, 5.00);
+        buf.prune(0.05);
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn client_control_state_fsm_unifies_modal_demo_and_stair_locks() {
+        let world = Sandbox::new(42);
+        let mut exp = Expedition::test_instance(world);
+
+        assert_eq!(
+            ClientControlState::evaluate(&exp, false, false),
+            ClientControlState::FreeRoam
+        );
+        assert!(ClientControlState::FreeRoam.allows_manual_movement());
+        assert!(ClientControlState::FreeRoam.allows_world_interact());
+        assert!(ClientControlState::FreeRoam.allows_inventory_transfer());
+
+        let demo = ClientControlState::evaluate(&exp, true, false);
+        assert_eq!(demo, ClientControlState::DemoPlayback);
+        assert!(!demo.allows_manual_movement());
+        assert!(demo.allows_path_movement());
+        assert!(!demo.allows_inventory_toggle());
+
+        let map = ClientControlState::evaluate(&exp, false, true);
+        assert_eq!(map, ClientControlState::RegionMapModal);
+        assert!(!map.allows_manual_movement());
+        assert!(!map.allows_path_movement());
+        assert!(!map.allows_inventory_toggle());
+
+        exp.stair_motion = Some(StairMotion {
+            start: Vec3::ZERO,
+            end: Vec3::Y * 3.0,
+            progress: 0.25,
+            profiled_flight: false,
+            subway_flight: false,
+            frame_at_half: false,
+        });
+        let stair = ClientControlState::evaluate(&exp, false, false);
+        assert_eq!(stair, ClientControlState::StairTraversal);
+        assert!(stair.should_buffer_world_action());
+        assert!(!stair.allows_world_interact());
+    }
+
+    #[test]
+    fn explorer_locomotion_is_frame_rate_invariant_and_supports_diagonal_corner_sliding() {
+        let run_cardinal = |hz: usize| -> (usize, f32) {
+            let dt = 1.0 / hz as f32;
+            let mut loco = ExplorerLocomotion::default();
+            let mut steps = 0usize;
+            for _ in 0..(hz * 2) {
+                loco.advance(IVec2::new(1, 0), dt, STEP_SECONDS);
+                while loco.consume_step(1.0) {
+                    steps += 1;
+                }
+            }
+            (steps, loco.total_distance)
+        };
+        let (s30, d30) = run_cardinal(30);
+        let (s60, d60) = run_cardinal(60);
+        let (s144, d144) = run_cardinal(144);
+        assert_eq!(s30, s60);
+        assert_eq!(s60, s144);
+        assert!(
+            (d30 - d144).abs() / d144 < 0.015,
+            "30Hz vs 144Hz distance diverged: d30={d30}, d144={d144}"
+        );
+        assert!(
+            (d60 - d144).abs() / d144 < 0.015,
+            "60Hz vs 144Hz distance diverged: d60={d60}, d144={d144}"
+        );
+
+        // Deceleration decays velocity smoothly back to zero when keys are released.
+        let mut decel = ExplorerLocomotion::default();
+        for _ in 0..30 {
+            decel.advance(IVec2::new(1, 0), 1.0 / 60.0, STEP_SECONDS);
+        }
+        assert!(decel.velocity.x > 0.95);
+        for _ in 0..60 {
+            decel.advance(IVec2::ZERO, 1.0 / 60.0, STEP_SECONDS);
+        }
+        assert_eq!(decel.velocity, Vec2::ZERO);
+
+        // Diagonal intent + corner sliding on 4-connected grid.
+        let diag = wasd_intent(true, false, false, true);
+        assert_eq!(diag, IVec2::new(1, -1));
+        assert_eq!(wasd_intent(true, true, true, true), IVec2::ZERO);
+
+        // Open floor alternates X and Y cleanly across consecutive diagonal substeps.
+        let origin = Point::new(0, 0);
+        let ((dx1, dy1), is_diag1, pref1) =
+            resolve_diagonal_step(origin, diag, true, |_, _| true).unwrap();
+        assert_eq!((dx1, dy1), (1, 0));
+        assert!(is_diag1);
+        let ((dx2, dy2), is_diag2, _) =
+            resolve_diagonal_step(Point::new(1, 0), diag, pref1, |_, _| true).unwrap();
+        assert_eq!((dx2, dy2), (0, -1));
+        assert!(is_diag2);
+
+        // North blocked -> diagonal W+D slides cleanly East along wall.
+        let ((sx, sy), slide_diag, _) =
+            resolve_diagonal_step(origin, diag, false, |_, to| to.y >= 0).unwrap();
+        assert_eq!((sx, sy), (1, 0));
+        assert!(!slide_diag);
+
+        // Pillar blocking (0, -1) -> (1, -1) while (1, 0) -> (1, -1) is open chooses East first.
+        let ((cx, cy), _, _) = resolve_diagonal_step(origin, diag, false, |from, to| {
+            !(from == Point::new(0, -1) && to == Point::new(1, -1))
+        })
+        .unwrap();
+        assert_eq!((cx, cy), (1, 0));
+    }
+
+    #[test]
+    fn astar_routing_finds_optimal_low_turn_paths_with_fewer_expansions_and_los_waypoints() {
+        let from = Point::new(0, 0);
+        let to = Point::new(20, 12);
+
+        // 1. Open plaza: A* finds exact Manhattan length (32), stays 4-connected, and avoids staircases (<= 1 turn).
+        let mut open_evals = 0usize;
+        let open_path = route_between(from, to, false, |_| {
+            open_evals += 1;
+            true
+        })
+        .expect("open A* route");
+        assert_eq!(open_path.len(), 32);
+        assert_eq!(open_path.back().copied(), Some(to));
+        let mut prev = from;
+        for &pt in &open_path {
+            assert_eq!(manhattan(prev, pt), 1, "A* path must stay 4-connected");
+            prev = pt;
+        }
+        let mut full = vec![from];
+        full.extend(open_path.iter().copied());
+        assert!(
+            count_grid_turns(&full) <= 1,
+            "expected <= 1 turn across open grid, got {}",
+            count_grid_turns(&full)
+        );
+        assert!(
+            open_evals < 400,
+            "A* should focus expansions toward goal (not BFS wave), got {open_evals} evals"
+        );
+        // Line-of-sight waypoint simplification collapses open diagonal to 1 waypoint (`to`).
+        let waypoints = simplify_route_waypoints(from, &open_path, |_, _| true);
+        assert_eq!(waypoints, vec![to]);
+
+        // 2. Concave U-wall barrier at x = 5, y in -4..=4 blocking straight path from (0,0) to (10,0).
+        let is_clear = |p: Point| {
+            let wall = (p.x == 5 && (-4..=4).contains(&p.y))
+                || (p.y == 4 && (2..=5).contains(&p.x))
+                || (p.y == -4 && (2..=5).contains(&p.x));
+            !wall
+        };
+        let detour_a = route_between(Point::new(0, 0), Point::new(10, 0), false, is_clear)
+            .expect("detour around concave wall");
+        let detour_b = route_between(Point::new(0, 0), Point::new(10, 0), false, is_clear)
+            .expect("deterministic repeat");
+        assert_eq!(detour_a, detour_b, "A* tie-breaking must be deterministic");
+        // Optimal detour: go up/down 5 tiles to y=+-5, across 10 tiles, back 5 tiles = 20 steps.
+        assert_eq!(detour_a.len(), 20);
+        assert!(detour_a.iter().all(|&p| is_clear(p)));
+
+        // 3. Adjacent targeting on impassable door/fixture cell.
+        let door = Point::new(4, 0);
+        let adj = route_between(Point::new(0, 0), door, true, |p| p != door)
+            .expect("adjacent route to closed door");
+        assert_eq!(adj.len(), 3);
+        assert_eq!(adj.back().copied(), Some(Point::new(3, 0)));
+
+        // 4. route_crossings respects directed/edge barriers when adjacent = true.
+        let crossing = route_crossings(Point::new(0, 0), Point::new(2, 0), true, |a, b| {
+            !(a == Point::new(1, 0) && b == Point::new(2, 0))
+        })
+        .expect("route around blocked front edge to open side of target");
+        assert_eq!(manhattan(*crossing.back().unwrap(), Point::new(2, 0)), 1);
+        assert_ne!(crossing.back().copied(), Some(Point::new(1, 0)));
+    }
+
+    #[test]
+    fn follow_explorer_preserves_geo_ortho_near_plane_across_frames() {
+        use bevy::app::ScheduleRunnerPlugin;
+        use bevy::ecs::system::RunSystemOnce;
+
+        let world = VisitRegion::new(42, true, false, false)
+            .enter(VisitMap::Geology, |region| {
+                let start = region.spawn();
+                Sandbox::from_region_at(region, start)
+            })
+            .expect("regional world with geology_v3");
+        let mut exp = Expedition::test_instance(world);
+        exp.camera_snap = false;
+        let origin = exp.render_origin;
+        let player_pt = exp.world.player();
+        let local_player = ground(player_pt) - ground(origin);
+
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins.set(ScheduleRunnerPlugin::run_once()));
+        ensure_headless_primitives(&mut app);
+        app.insert_resource(exp);
+        app.world_mut().spawn((
+            ExplorerView,
+            Transform::from_translation(local_player),
+            Visibility::Inherited,
+        ));
+        let cam = app
+            .world_mut()
+            .spawn((
+                Camera3d::default(),
+                Transform::from_translation(local_player + CAMERA_OFFSET * 4.5)
+                    .looking_at(local_player, Vec3::Y),
+                Projection::Orthographic(OrthographicProjection {
+                    scaling_mode: ScalingMode::FixedVertical {
+                        viewport_height: VIEW_HEIGHT,
+                    },
+                    scale: STANDARD_ZOOM,
+                    near: 0.10,
+                    far: 12_000.0,
+                    ..OrthographicProjection::default_3d()
+                }),
+            ))
+            .id();
+
+        app.world_mut()
+            .run_system_once(follow_explorer)
+            .expect("follow_explorer runs");
+
+        let proj = app.world().get::<Projection>(cam).unwrap();
+        match proj {
+            Projection::Orthographic(ortho) => {
+                assert!(
+                    (ortho.near - 0.10).abs() < 1e-4,
+                    "geo_ortho near plane must stay 0.10, got {}",
+                    ortho.near
+                );
+                assert_eq!(ortho.far, 12_000.0);
+            }
+            other => panic!("expected Orthographic projection, got {other:?}"),
+        }
     }
 }

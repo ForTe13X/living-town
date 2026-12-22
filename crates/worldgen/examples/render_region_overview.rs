@@ -1,6 +1,7 @@
 //! Google-Maps-style multi-zoom cartographic overview exporter + macro spatial-layout metrics.
 //! Shares `worldgen::regional::overview_map` with Bevy's live in-game `[M]` slippy atlas.
-//! Run: `cargo run --locked --release -p worldgen --example render_region_overview -- <out_dir>`
+//! Run: `cargo run --locked --release -p worldgen --example render_region_overview -- [out_dir]`
+//! Output directory resolves in order: CLI arg 1, `SURVIVAL_LAB_OVERVIEW_OUT_DIR`, or `local/captures/region-overview`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -161,7 +162,10 @@ fn analyze_seed(seed: u64, atlas: &RegionAtlas, plan: &UrbanPlanAtlas, label: &s
         .iter()
         .filter(|b| b.kind != WaterBodyKind::Wetland)
         .count();
-    let metro = s.iter().find(|x| x.kind == SettlementKind::Metro).unwrap();
+    let Some(metro) = s.iter().find(|x| x.kind == SettlementKind::Metro) else {
+        eprintln!("MAP_STATS seed={seed} mode={label}: skipped (no metro settlement)");
+        return;
+    };
     let pct = |k: &str| (*counts.get(k).unwrap_or(&0) as f64 / total.max(1) as f64) * 100.0;
     println!(
         "MAP_STATS seed={seed} mode={label} area_km2={REGION_AREA_KM2} V={n} metro_km=({:.0},{:.0}) CE_R={ce_r:.3} nn_km={:.1} near_river={near_river} ({:.1}%) near_edge={near_edge} reg_edge={reg_near_edge} roads_base={e0} beta0={beta0:.3} loops0={mu0} comp0={c0} roads_v8a={e1} beta1={beta1:.3} loops1={mu1} comp1={c1} chord_lake_hits={chord_water_hits}/{} chord_avg_pts={avg_chord_pts:.1} lakes={}+{inland_lakes} rivers={} max_strahler={} elev_m={min_e}..{max_e} lu_pct=(crop:{:.1} past:{:.1} wood:{:.1} wet:{:.1} water:{:.1} urb:{:.1})",
@@ -183,10 +187,12 @@ fn analyze_seed(seed: u64, atlas: &RegionAtlas, plan: &UrbanPlanAtlas, label: &s
 }
 
 fn main() {
-    let out_dir =
-        PathBuf::from(std::env::args().nth(1).unwrap_or_else(|| {
-            r"E:\Dev\Bevy\survival-lab-audit\captures\region-overview-v8e".into()
-        }));
+    let out_dir = std::env::args()
+        .nth(1)
+        .or_else(|| std::env::var("SURVIVAL_LAB_OVERVIEW_OUT_DIR").ok())
+        .filter(|path| !path.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("local/captures/region-overview"));
     fs::create_dir_all(&out_dir).expect("mkdir out_dir");
     let specs = WorldgenSpecs::load_embedded().expect("specs");
     let x0 = f64::from(REGION_MIN_X);
@@ -226,12 +232,12 @@ fn main() {
         render_region_bbox(&a, Some(&p), x0, y0, x1, y1, 480, 1200, base_layers, &[])
             .write_ppm(&out_dir.join(format!("s{seed}_z1_v8f_macro.ppm")))
             .expect("write z1");
-        if seed == 42 {
-            let metro = *a
+        if seed == 42
+            && let Some(&metro) = a
                 .settlements()
                 .iter()
                 .find(|s| s.kind == SettlementKind::Metro)
-                .unwrap();
+        {
             let mx = f64::from(metro.center.x);
             let my = f64::from(metro.center.y);
             let town = NonGridTownPlan::build_planned(42, &a, metro, &[], true);

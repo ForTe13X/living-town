@@ -379,12 +379,11 @@ pub(in crate::furnishing) fn aperture(
     floor.cell(wall) == Some(Cell::Wall)
         && floor.cell(step(wall, outward)).is_none()
         && (building.domestic_window_side(seed, floor, wall) == Some(outward)
-            || compact_window_bay(
-                floor,
-                wall,
-                CARDINALS.iter().position(|&side| side == outward).unwrap(),
-            )
-            .is_some())
+            || CARDINALS
+                .iter()
+                .position(|&side| side == outward)
+                .and_then(|dir| compact_window_bay(floor, wall, dir))
+                .is_some())
 }
 
 pub(in crate::furnishing) fn reachable(

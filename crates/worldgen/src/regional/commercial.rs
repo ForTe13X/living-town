@@ -189,7 +189,7 @@ impl CommercialBlocks {
                     let cross = [block.rect.min.x, block.rect.max.x]
                         .into_iter()
                         .min_by_key(|&x| from.x.abs_diff(x) + to.x.abs_diff(x))
-                        .unwrap();
+                        .unwrap_or(block.rect.min.x);
                     let road_route = if from.y == to.y {
                         [from, from, to, to]
                     } else {

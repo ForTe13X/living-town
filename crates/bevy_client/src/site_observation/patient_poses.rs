@@ -9,7 +9,7 @@ pub(super) fn record(
         &Transform,
         &Visibility,
     )>,
-    camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>,
+    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
     mut frames: Local<Vec<Value>>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -39,7 +39,13 @@ pub(super) fn record(
             "faceUp": (body.rotation * Vec3::Z).y, "bodyAxis": (body.rotation * Vec3::Y).to_array(),
         }));
     }
-    let (view, transform) = *camera;
+    let Some((view, transform)) = cameras
+        .iter()
+        .find(|(cam, _)| cam.is_active)
+        .or_else(|| cameras.iter().next())
+    else {
+        return;
+    };
     let screen = |p| {
         view.world_to_viewport(transform, p)
             .ok()

@@ -223,6 +223,19 @@ impl CachedPath {
         self.blocked_ticks = 0;
     }
 
+    /// Sync cursor forward if the agent has already stepped onto the current waypoint
+    /// (or the following waypoint via lateral crowd steering).
+    #[inline]
+    pub fn sync_to_position(&mut self, pos: Point) {
+        let cur = usize::from(self.cursor);
+        if self.waypoints.get(cur) == Some(&pos) {
+            self.advance_step();
+        } else if self.waypoints.get(cur.saturating_add(1)) == Some(&pos) {
+            self.cursor = self.cursor.saturating_add(2);
+            self.blocked_ticks = 0;
+        }
+    }
+
     #[inline]
     pub fn record_blocked(&mut self) -> bool {
         self.blocked_ticks = self.blocked_ticks.saturating_add(1);
@@ -340,6 +353,119 @@ pub fn local_astar(
         expansions += 1;
         if expansions > max_expansions {
             return None;
+        }
+        for (dx, dy, _) in DIRS {
+            let next = Point::new(pt.x + dx, pt.y + dy);
+            if !next.in_bounds() || !passable(pt, next) {
+                continue;
+            }
+            let tent_g = g.saturating_add(1);
+            if tent_g < g_score.get(&next).copied().unwrap_or(u32::MAX) {
+                g_score.insert(next, tent_g);
+                came_from.insert(next, pt);
+                open.push(Reverse(OpenNode {
+                    f: tent_g.saturating_add(manhattan(next, goal)),
+                    g: tent_g,
+                    pt: next,
+                }));
+            }
+        }
+    }
+    None
+}
+
+/// Bounded local A* pathfinder that falls back to the best frontier waypoint making progress
+/// toward `goal` when `max_expansions` is reached (for long-distance goals behind local walls),
+/// while still returning `None` when the search space is completely enclosed / unreachable.
+pub fn local_astar_toward(
+    start: Point,
+    goal: Point,
+    max_expansions: usize,
+    budget: Option<&mut AStarBudget>,
+    mut passable: impl FnMut(Point, Point) -> bool,
+) -> Option<SmallVec<[Point; 16]>> {
+    if start == goal {
+        return Some(SmallVec::new());
+    }
+    if let Some(b) = budget
+        && !b.try_consume()
+    {
+        return None;
+    }
+
+    #[derive(Copy, Clone, Eq, PartialEq)]
+    struct OpenNode {
+        f: u32,
+        g: u32,
+        pt: Point,
+    }
+    impl Ord for OpenNode {
+        fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+            self.f
+                .cmp(&other.f)
+                .then_with(|| self.g.cmp(&other.g))
+                .then_with(|| self.pt.x.cmp(&other.pt.x))
+                .then_with(|| self.pt.y.cmp(&other.pt.y))
+        }
+    }
+    impl PartialOrd for OpenNode {
+        fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+            Some(self.cmp(other))
+        }
+    }
+
+    let manhattan =
+        |a: Point, b: Point| -> u32 { a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y)) };
+
+    let start_h = manhattan(start, goal);
+    let mut open = BinaryHeap::new();
+    let mut came_from: FxHashMap<Point, Point> = FxHashMap::default();
+    let mut g_score: FxHashMap<Point, u32> = FxHashMap::default();
+
+    g_score.insert(start, 0);
+    open.push(Reverse(OpenNode {
+        f: start_h,
+        g: 0,
+        pt: start,
+    }));
+
+    let mut best_node = start;
+    let mut best_h = start_h;
+    let mut best_g = 0u32;
+    let mut expansions = 0usize;
+
+    let reconstruct =
+        |target: Point, came_from: &FxHashMap<Point, Point>| -> Option<SmallVec<[Point; 16]>> {
+            let mut path = SmallVec::<[Point; 16]>::new();
+            let mut cur = target;
+            while cur != start {
+                path.push(cur);
+                cur = *came_from.get(&cur)?;
+            }
+            path.reverse();
+            Some(path)
+        };
+
+    while let Some(Reverse(OpenNode { g, pt, .. })) = open.pop() {
+        if pt == goal {
+            return reconstruct(goal, &came_from);
+        }
+        if g > g_score.get(&pt).copied().unwrap_or(u32::MAX) {
+            continue;
+        }
+        if pt != start {
+            let h = manhattan(pt, goal);
+            if (h, g, pt.x, pt.y) < (best_h, best_g, best_node.x, best_node.y) {
+                best_node = pt;
+                best_h = h;
+                best_g = g;
+            }
+        }
+        expansions += 1;
+        if expansions > max_expansions {
+            return (best_node != start && best_h < start_h)
+                .then(|| reconstruct(best_node, &came_from))
+                .flatten();
         }
         for (dx, dy, _) in DIRS {
             let next = Point::new(pt.x + dx, pt.y + dy);

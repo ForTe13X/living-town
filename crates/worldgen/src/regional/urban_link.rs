@@ -137,25 +137,19 @@ impl UrbanAtlas {
         parcel: TractParcel,
         paving: &[Point],
     ) {
-        let site = self
-            .sites
-            .iter_mut()
-            .find(|site| site.id == district)
-            .expect("service parcel belongs to an existing urban district");
-        site.parcels.push(parcel);
-        site.infill_paths.extend(paving);
+        if let Some(site) = self.sites.iter_mut().find(|site| site.id == district) {
+            site.parcels.push(parcel);
+            site.infill_paths.extend(paving);
+        }
     }
     pub(super) fn pave_postal_route(
         &mut self,
         district: Point,
         paving: impl IntoIterator<Item = Point>,
     ) {
-        let site = self
-            .sites
-            .iter_mut()
-            .find(|site| site.id == district)
-            .expect("postal collection belongs to an existing urban district");
-        site.infill_paths.extend(paving);
+        if let Some(site) = self.sites.iter_mut().find(|site| site.id == district) {
+            site.infill_paths.extend(paving);
+        }
     }
     pub(super) fn fit_parks(&mut self, seed: u64, version: u32) {
         use rayon::prelude::*;
@@ -403,7 +397,7 @@ impl UrbanAtlas {
         if path.first() != Some(&anchor.center) {
             return Err(RoadMouth);
         }
-        let last = *endpoints.iter().max().unwrap();
+        let last = endpoints.iter().copied().max().unwrap_or(0);
         while *verified <= last {
             if !matches!(
                 world.tile(path[*verified]).terrain,
@@ -741,7 +735,7 @@ fn grade_grid(
     if endpoints[0].abs_diff(endpoints[1]) < 2 * half_width as usize {
         return Err(RoadMouth);
     }
-    grid.front = grid.shoulders.into_iter().flatten().max().unwrap() + 10;
+    grid.front = grid.shoulders.into_iter().flatten().max().unwrap_or(0) + 10;
     Ok((grid, endpoints))
 }
 

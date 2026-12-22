@@ -122,7 +122,8 @@ impl Plugin for AlpineHudPlugin {
                 (handle_alpine_hud_keys, refresh_alpine_hud)
                     .chain()
                     .in_set(SimSet::Hud)
-                    .after(crate::region_map_ui::RegionMapHudSet),
+                    .after(crate::region_map_ui::RegionMapHudSet)
+                    .after(crate::hud::toggle_hud),
             );
     }
 }
@@ -138,6 +139,7 @@ fn hud_text(s: &str, size: f32, color: Color) -> impl Bundle {
 fn setup_alpine_hud(
     mut commands: Commands,
     launch: Option<Res<AlpineHudLaunch>>,
+    hud: Option<Res<crate::HudVisibility>>,
     mut state: ResMut<AlpineHudState>,
 ) {
     if let Some(cfg) = launch
@@ -147,7 +149,8 @@ fn setup_alpine_hud(
         state.stage_idx = cfg.initial_stage.min(STAGE_SEGMENTS - 1);
         state.dirty = true;
     }
-    let vis = if state.visible {
+    let hud_hidden = hud.as_deref().is_some_and(|h| h.0 == Visibility::Hidden);
+    let vis = if state.visible && !hud_hidden {
         Visibility::Inherited
     } else {
         Visibility::Hidden
@@ -185,6 +188,7 @@ fn setup_alpine_hud(
                 bottom: PANEL_BORDER,
             },
             BoxShadow::new(PANEL_SHADOW, px(0), px(10), px(0), px(22)),
+            GlobalZIndex(crate::hud::layers::Z_ALPINE_HUD),
             AlpineHudRoot,
             vis,
         ))
@@ -308,28 +312,45 @@ fn handle_alpine_hud_keys(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn refresh_alpine_hud(
     mut state: ResMut<AlpineHudState>,
-    mut root_vis: Query<&mut Visibility, With<AlpineHudRoot>>,
+    hud: Option<Res<crate::HudVisibility>>,
+    expedition: Option<Res<crate::Expedition>>,
+    hud_layout: Option<Res<crate::hud::HudLayout>>,
+    mut root_q: Query<(&mut Visibility, &mut Node), With<AlpineHudRoot>>,
     mut texts: Query<(&AlpineHudText, &mut Text)>,
     mut stage_cells: Query<(&AlpineStageCell, &mut BackgroundColor), Without<AlpineAmsCell>>,
     mut ams_cells: Query<(&AlpineAmsCell, &mut BackgroundColor), Without<AlpineStageCell>>,
 ) {
-    if !state.dirty {
+    let hud_hidden = hud.as_deref().is_some_and(|h| h.0 == Visibility::Hidden)
+        || expedition
+            .as_deref()
+            .is_some_and(crate::shop_encounter::quiet_hud);
+    let desired_vis = if state.visible && !hud_hidden {
+        Visibility::Inherited
+    } else {
+        Visibility::Hidden
+    };
+    for (mut vis, mut node) in &mut root_q {
+        vis.set_if_neq(desired_vis);
+        if let Some(layout) = hud_layout.as_deref() {
+            let safe_x = layout.safe_column_ui[0];
+            let safe_w = layout.safe_column_ui[2];
+            let desired_left = px(safe_x + 18.0);
+            let desired_width = px(406.0_f32.min((safe_w - 36.0).max(300.0)));
+            if node.left != desired_left {
+                node.left = desired_left;
+            }
+            if node.width != desired_width {
+                node.width = desired_width;
+            }
+        }
+    }
+    if desired_vis == Visibility::Hidden || !state.dirty {
         return;
     }
     state.dirty = false;
-
-    for mut vis in &mut root_vis {
-        *vis = if state.visible {
-            Visibility::Inherited
-        } else {
-            Visibility::Hidden
-        };
-    }
-    if !state.visible {
-        return;
-    }
 
     let Some(log) = state.report.stages.get(state.stage_idx) else {
         return;
@@ -447,5 +468,46 @@ mod tests {
             squall_wc < calm_wc - 8.0,
             "Whiteout squall must sharply lower couloir wind-chill ({squall_wc:.1} vs {calm_wc:.1})"
         );
+    }
+
+    #[test]
+    fn alpine_hud_honors_f2_visibility_and_has_explicit_z_layer() {
+        let mut app = App::new();
+        app.insert_resource(AlpineHudState::new(true, 4))
+            .insert_resource(crate::HudVisibility(Visibility::Inherited))
+            .init_resource::<crate::hud::HudLayout>()
+            .add_systems(Startup, setup_alpine_hud)
+            .add_systems(Update, refresh_alpine_hud);
+        app.update();
+
+        let (vis, z) = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<(&Visibility, &GlobalZIndex), With<AlpineHudRoot>>();
+            let (v, z) = q.single(world).expect("AlpineHudRoot spawned");
+            (*v, z.0)
+        };
+        assert_eq!(vis, Visibility::Inherited);
+        assert_eq!(z, crate::hud::layers::Z_ALPINE_HUD);
+        assert!(!app.world().resource::<AlpineHudState>().dirty);
+
+        // Hiding HUD via F2 must hide AlpineHudRoot immediately even when state.dirty is false.
+        app.world_mut().resource_mut::<crate::HudVisibility>().0 = Visibility::Hidden;
+        app.update();
+        let hidden_vis = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<&Visibility, With<AlpineHudRoot>>();
+            *q.single(world).expect("AlpineHudRoot")
+        };
+        assert_eq!(hidden_vis, Visibility::Hidden);
+
+        // Restoring HUD via F2 must restore AlpineHudRoot immediately.
+        app.world_mut().resource_mut::<crate::HudVisibility>().0 = Visibility::Inherited;
+        app.update();
+        let restored_vis = {
+            let world = app.world_mut();
+            let mut q = world.query_filtered::<&Visibility, With<AlpineHudRoot>>();
+            *q.single(world).expect("AlpineHudRoot")
+        };
+        assert_eq!(restored_vis, Visibility::Inherited);
     }
 }

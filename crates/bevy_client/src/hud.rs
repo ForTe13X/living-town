@@ -6,7 +6,7 @@ pub(crate) mod guide;
 pub mod interact;
 pub(crate) mod print;
 
-use bevy::prelude::*;
+use bevy::{prelude::*, window::PrimaryWindow};
 
 use crate::{
     ActiveKit, Expedition, PANEL_BORDER, PANEL_SHADOW, SimSet, airport, airport_coach,
@@ -16,8 +16,271 @@ use crate::{
     regional_exploration, subway, subway_transfer, target, television, transit,
 };
 
+/// Authoritative `GlobalZIndex` layering hierarchy across all HUD and overlay modules.
+///
+/// Non-owned sibling layers kept as fixed invariants in this ordering:
+/// - `0`: `hud/interact.rs` clock, daily-life card, and toast banner; `loading.rs` overlay
+/// - `4`: `gameplay.rs` inventory bag (`Ledger`)
+/// - `22`: `shop_encounter.rs` spoken reply subtitle (`ReplyCaption`)
+pub mod layers {
+    /// Top viewport vignette shade behind HUD headings (`hud.rs`).
+    pub const Z_HUD_TOP_SHADE: i32 = -3;
+    /// Bottom viewport vignette shade and status/controls strip (`hud.rs`).
+    pub const Z_HUD_BOTTOM_SHADE: i32 = -2;
+    /// Primary top-left location/objective HUD header (`hud.rs`).
+    pub const Z_HUD_BASE: i32 = 0;
+    /// Household document terminal editor (`household_desk.rs`).
+    pub const Z_HOUSEHOLD_DESK: i32 = 8;
+    /// Worldview compass mini-HUD (`region_map_ui.rs`).
+    pub const Z_COMPASS_MINI: i32 = 12;
+    /// `[F12]` Town journal & inter-town treaty/embargo console (`gameplay_panel.rs`).
+    pub const Z_GAMEPLAY_PANEL: i32 = 14;
+    /// `[F7]` Editorial life-sim & resident anatomy HUD (`life_sim_hud.rs`).
+    pub const Z_LIFE_SIM_HUD: i32 = 16;
+    /// `[F6]` Alpine mountaineering ordeal & limnology HUD (`alpine_hud.rs`).
+    pub const Z_ALPINE_HUD: i32 = 18;
+    /// `[F1]` Trajectory observatory & VS1 telemetry HUD (`trajectory_hud.rs`).
+    pub const Z_TRAJECTORY_HUD: i32 = 20;
+    /// Diegetic in-world speaker prompt tag (`shop_menu_ui.rs`).
+    pub const Z_SHOP_PROMPT: i32 = 24;
+    /// Active shop conversation & hands-on interaction card (`shop_menu_ui.rs`).
+    pub const Z_SHOP_MENU: i32 = 26;
+    /// `[M]` Full-screen modal regional atlas (`region_map_ui.rs`) — strictly above HUDs & shop cards.
+    pub const Z_REGION_MAP: i32 = 40;
+    /// `[F4]` 2.39:1 CinemaScope theatrical letterbox mattes (`cinema_scope.rs`).
+    pub const Z_CINEMA_SCOPE: i32 = 90;
+}
+
+/// Minimum WCAG / Apple HIG / Material interactive hit target size in logical pixels.
+pub const MIN_TOUCH_TARGET_PX: f32 = 44.0;
+/// Subtle UI panel fade/slide duration (seconds, strictly `<= 0.22 s`).
+pub const PANEL_TRANSITION_SECS: f32 = 0.20;
+/// Maximum line length for wrapped bottom controls bar lines.
+pub const MAX_CONTROLS_LINE_CHARS: usize = 80;
+/// High-contrast keyboard focus ring color on dark HUD surfaces (`> 10:1` vs `PANEL`).
+pub const FOCUS_RING_COLOR: Color = Color::srgb(0.99, 0.86, 0.44);
+/// High-contrast keyboard focus ring color on light cartographic cards (`> 9:1` vs white).
+pub const FOCUS_RING_LIGHT_SURFACE_COLOR: Color = Color::srgb(0.05, 0.24, 0.62);
+
+/// Wrapped regional-atlas controls bar (`<= 80` chars per line, preserving every keybind label).
+pub const ATLAS_CONTROLS_BAR: &str = "WASD  Move     E  Use     I  Bag     K  Talk     J  Rest\n\
+M  Map     F12  Journal     V  View     F5 / F9  Save & load";
+/// Wrapped compact controls bar (`<= 80` chars per line, preserving every keybind label).
+pub const SIMPLE_CONTROLS_BAR: &str = "WASD  Move     E  Use     I  Bag     M  Overview\n\
+Wheel  Zoom     F5 / F9  Save & load";
+
+/// Global accessibility preferences shared across HUD, panels, and camera feel (`Alt+F2` toggles
+/// `reduce_motion`).
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct AccessibilitySettings {
+    /// When true, camera shake is disabled and UI panel transitions snap instantaneously.
+    pub reduce_motion: bool,
+    /// Scalar multiplier in `[0.0, 1.0]` applied to camera shake/recoil (`0.0` when `reduce_motion` is true).
+    pub screen_shake_scale: f32,
+    /// Optional explicit UI scale override (`Some(scale)` clamped to `0.625..=2.25`).
+    pub ui_scale_override: Option<f32>,
+}
+
+impl Default for AccessibilitySettings {
+    fn default() -> Self {
+        Self {
+            reduce_motion: false,
+            screen_shake_scale: 1.0,
+            ui_scale_override: None,
+        }
+    }
+}
+
+impl AccessibilitySettings {
+    /// Effective camera shake multiplier: strictly `0.0` when `reduce_motion` is enabled.
+    pub fn effective_shake_scale(&self) -> f32 {
+        if self.reduce_motion || !self.screen_shake_scale.is_finite() {
+            0.0
+        } else {
+            self.screen_shake_scale.clamp(0.0, 1.0)
+        }
+    }
+
+    /// Toggle `reduce_motion` and return its new state.
+    pub fn toggle_reduce_motion(&mut self) -> bool {
+        self.reduce_motion = !self.reduce_motion;
+        self.reduce_motion
+    }
+
+    /// Validated UI scale override clamped to the safe legibility range `[0.625, 2.25]`.
+    pub fn clamped_ui_scale_override(&self) -> Option<f32> {
+        self.ui_scale_override
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .map(|s| s.clamp(0.625, 2.25))
+    }
+}
+
+/// Build a zero-layout-shift keyboard focus ring [`Outline`] with custom contrast color.
+pub fn focus_ring_with_color(focused: bool, color: Color) -> Outline {
+    if focused {
+        Outline::new(px(2), px(2), color)
+    } else {
+        Outline::new(px(0), px(0), Color::NONE)
+    }
+}
+
+/// Build a visible keyboard focus ring [`Outline`] for dark HUD surfaces.
+pub fn focus_ring(focused: bool) -> Outline {
+    focus_ring_with_color(focused, FOCUS_RING_COLOR)
+}
+
+/// Advance normalized `[0.0, 1.0]` UI panel transition progress over [`PANEL_TRANSITION_SECS`]
+/// (`<= 0.22 s`). Snaps instantaneously when `reduce_motion` is enabled or `dt_secs <= 0.0`.
+pub fn panel_transition_alpha(
+    current: f32,
+    visible: bool,
+    dt_secs: f32,
+    reduce_motion: bool,
+) -> f32 {
+    let target = if visible { 1.0 } else { 0.0 };
+    if reduce_motion || !dt_secs.is_finite() || dt_secs <= 0.0 {
+        return target;
+    }
+    let cur = if current.is_finite() {
+        current.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let step = (dt_secs / PANEL_TRANSITION_SECS).clamp(0.0, 1.0);
+    if visible {
+        (cur + step).min(1.0)
+    } else {
+        (cur - step).max(0.0)
+    }
+}
+
+/// Cubic ease-out on open (`1 - (1 - t)^3`) and cubic ease-in on close (`t^3`).
+pub fn panel_eased_factor(progress: f32, opening: bool) -> f32 {
+    let t = progress.clamp(0.0, 1.0);
+    if opening {
+        1.0 - (1.0 - t).powi(3)
+    } else {
+        t * t * t
+    }
+}
+
+/// Per-panel fade/slide transition state honoring [`AccessibilitySettings::reduce_motion`].
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct PanelTransition {
+    pub progress: f32,
+}
+
+impl PanelTransition {
+    pub const fn new(visible: bool) -> Self {
+        Self {
+            progress: if visible { 1.0 } else { 0.0 },
+        }
+    }
+
+    /// Advance linear transition progress and return the cubic eased visibility factor `[0.0, 1.0]`.
+    pub fn advance(&mut self, visible: bool, dt_secs: f32, reduce_motion: bool) -> f32 {
+        self.progress = panel_transition_alpha(self.progress, visible, dt_secs, reduce_motion);
+        panel_eased_factor(self.progress, visible)
+    }
+}
+
+/// Wrap a multi-item controls bar (`"     "` separated keybind tokens) so every line stays
+/// `<= max_chars` characters while preserving exact keybind labels verbatim.
+pub fn wrap_controls_bar(controls: &str, max_chars: usize) -> String {
+    let limit = max_chars.max(1);
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for token in controls
+        .split("     ")
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        let token_len = token.chars().count();
+        if current.is_empty() {
+            current.push_str(token);
+        } else if current.chars().count() + 5 + token_len <= limit {
+            current.push_str("     ");
+            current.push_str(token);
+        } else {
+            lines.push(std::mem::take(&mut current));
+            current.push_str(token);
+        }
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    lines.join("\n")
+}
+
+/// Authoritative multi-aspect HiDPI layout shared across all HUD panels and overlays.
+///
+/// Evaluated once per viewport/DPI change via [`sandbox_world::evaluate_multi_aspect_hidpi_layout`]
+/// and kept synchronized with [`UiScale`] so every HUD and overlay agrees on the centered
+/// `<= 16:9` safe column, edge margins, and active UI scaling without conflicting `UiScale` writes.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct HudLayout {
+    /// Authoritative `v53` HiDPI layout evaluated in unscaled logical pixels.
+    pub spec: sandbox_world::HiDpiPanelLayout,
+    /// Active `UiScale` multiplier currently governing Bevy UI coordinates.
+    pub ui_scale: f32,
+    /// Centered `<= 16:9` safe column `[x, y, w, h]` in effective UI px (`logical / ui_scale`).
+    pub safe_column_ui: [f32; 4],
+    /// Effective viewport dimensions `[w, h]` in UI px (`logical / ui_scale`).
+    pub viewport_ui: [f32; 2],
+    /// Base edge margin in effective UI px.
+    pub edge_margin_ui: f32,
+    managed_ui_scale: f32,
+    user_override: bool,
+}
+
+impl Default for HudLayout {
+    fn default() -> Self {
+        Self::from_window(1_440, 900, 1.0, 1.0)
+    }
+}
+
+impl HudLayout {
+    pub fn from_window(physical_w: u32, physical_h: u32, scale_factor: f32, ui_scale: f32) -> Self {
+        let spec =
+            sandbox_world::evaluate_multi_aspect_hidpi_layout(physical_w, physical_h, scale_factor);
+        Self::from_spec(spec, ui_scale)
+    }
+
+    pub fn from_spec(spec: sandbox_world::HiDpiPanelLayout, ui_scale: f32) -> Self {
+        let effective_scale = if ui_scale.is_finite() && ui_scale > 0.0 {
+            ui_scale
+        } else {
+            1.0
+        };
+        let inv = 1.0 / effective_scale;
+        let safe_column_ui = [
+            spec.safe_column[0] * inv,
+            spec.safe_column[1] * inv,
+            spec.safe_column[2] * inv,
+            spec.safe_column[3] * inv,
+        ];
+        let viewport_ui = [spec.logical_px[0] * inv, spec.logical_px[1] * inv];
+        let edge_margin_ui = (24.0 * spec.hud_scale * inv).clamp(16.0, 32.0);
+        Self {
+            spec,
+            ui_scale: effective_scale,
+            safe_column_ui,
+            viewport_ui,
+            edge_margin_ui,
+            managed_ui_scale: 1.0,
+            user_override: false,
+        }
+    }
+}
+
 #[derive(Component)]
 pub struct HudPanel;
+
+#[derive(Component)]
+pub(crate) struct HudHeaderRoot;
+
+#[derive(Component)]
+pub(crate) struct HudFooterRoot;
 
 #[derive(Resource)]
 pub struct HudVisibility(pub Visibility);
@@ -51,6 +314,11 @@ pub struct HudPlugin {
 impl Plugin for HudPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<print::Print>()
+            .init_resource::<AccessibilitySettings>()
+            .allow_ambiguous_component::<PanelTransition>()
+            .allow_ambiguous_component::<UiTransform>()
+            .allow_ambiguous_component::<Outline>()
+            .init_resource::<HudLayout>()
             .insert_resource(HudVisibility(if self.hidden {
                 Visibility::Hidden
             } else {
@@ -58,6 +326,10 @@ impl Plugin for HudPlugin {
             }))
             .init_resource::<TourHudOverride>()
             .add_systems(Startup, setup_hud.run_if(resource_exists::<Expedition>))
+            .add_systems(
+                Update,
+                sync_hud_layout.in_set(SimSet::Hud).before(toggle_hud),
+            )
             .add_systems(
                 Update,
                 (toggle_hud, update_hud)
@@ -79,8 +351,7 @@ impl Plugin for HudPlugin {
             PostUpdate,
             fit_hud
                 .after(bevy::camera::CameraUpdateSystems)
-                .before(bevy::ui::UiSystems::Prepare)
-                .run_if(resource_exists::<UiScale>),
+                .before(bevy::ui::UiSystems::Prepare),
         );
         app.add_systems(Startup, crate::shop_encounter::caption);
         interact::install(app);
@@ -135,12 +406,14 @@ pub(crate) fn setup_hud(
             ..default()
         },
         print::shade(true),
-        GlobalZIndex(-3),
+        GlobalZIndex(layers::Z_HUD_TOP_SHADE),
     ));
     commands
         .spawn((
             HudPanel,
+            HudHeaderRoot,
             visibility.0,
+            GlobalZIndex(layers::Z_HUD_BASE),
             Node {
                 position_type: PositionType::Absolute,
                 left: px(24),
@@ -199,96 +472,248 @@ pub(crate) fn setup_hud(
             });
         });
     let studio_walk = expedition.studio_camera_offset.is_some();
-    commands.spawn((
-        HudPanel,visibility.0,GlobalZIndex(-2),
-        Node{
-            position_type:PositionType::Absolute,left:px(0),right:px(0),bottom:px(0),
-            min_height:px(112),flex_direction:FlexDirection::Column,justify_content:JustifyContent::FlexEnd,
-            align_items:if studio_walk{AlignItems::FlexEnd}else{AlignItems::Center},
-            padding:UiRect{left:px(26),right:px(26),bottom:px(18),top:px(28)},row_gap:px(10),
-            ..default()
-        },print::shade(false)
-    )).with_children(|panel|{
-        panel.spawn((ink.label("",15.,print::IVORY), print::shadow(),TextLayout::justify(Justify::Center),HudField::Status));
-        if !is_tour&&!studio_walk{
-            let controls = if expedition.world.atlas().is_some() {
-                "WASD  Move     E  Use     I  Bag     K  Talk     J  Rest     M  Map     V  View     F5 / F9  Save & load"
-            }else{
-                "WASD  Move     E  Use     I  Bag     M  Overview     Wheel  Zoom     F5 / F9  Save & load"
-            };
-            panel.spawn((ink.label(controls,13.,print::HAZE),print::shadow(),TextLayout::justify(Justify::Center),HudField::Controls(controls)));
-            guide::legend(panel,&ink,guide::Legend::Walk);
-        }
-    });
+    commands
+        .spawn((
+            HudPanel,
+            HudFooterRoot,
+            visibility.0,
+            GlobalZIndex(layers::Z_HUD_BOTTOM_SHADE),
+            Node {
+                position_type: PositionType::Absolute,
+                left: px(0),
+                right: px(0),
+                bottom: px(0),
+                min_height: px(112),
+                flex_direction: FlexDirection::Column,
+                justify_content: JustifyContent::FlexEnd,
+                align_items: if studio_walk {
+                    AlignItems::FlexEnd
+                } else {
+                    AlignItems::Center
+                },
+                padding: UiRect {
+                    left: px(26),
+                    right: px(26),
+                    bottom: px(18),
+                    top: px(28),
+                },
+                row_gap: px(10),
+                ..default()
+            },
+            print::shade(false),
+        ))
+        .with_children(|panel| {
+            panel.spawn((
+                ink.label("", 15., print::IVORY),
+                print::shadow(),
+                TextLayout::justify(Justify::Center),
+                HudField::Status,
+            ));
+            if !is_tour && !studio_walk {
+                let controls = if expedition.world.atlas().is_some() {
+                    ATLAS_CONTROLS_BAR
+                } else {
+                    SIMPLE_CONTROLS_BAR
+                };
+                panel.spawn((
+                    ink.label(controls, 13., print::HAZE),
+                    print::shadow(),
+                    TextLayout::justify(Justify::Center),
+                    HudField::Controls(controls),
+                ));
+                guide::legend(panel, &ink, guide::Legend::Walk);
+            }
+        });
 }
 
-// Work in logical pixels so OS scaling, the camera and projected labels
-// agree. Small resizes must not keep re-rasterizing every font in the UI.
-fn reading_scale(size: Vec2) -> f32 {
-    if !size.is_finite() || size.min_element() <= 0. {
-        return 1.;
+/// Derive a cohesive global `UiScale` directly from the authoritative `v53` HiDPI layout spec.
+///
+/// - Quantizes to `1/8` steps so small window resizes do not churn font atlas glyphs.
+/// - Preserves `1.0` across standard desktop logical viewports (`720p`..`1080p`, including
+///   `1440x900@1x` and `3840x2160@2x`) so `12px` HUD copy stays legible without double-scaling.
+/// - Scales down smoothly below `1200x675` logical px so compact capture windows never clip.
+/// - Scales up smoothly with `spec.hud_scale` (bounded by safe-column width for `4:3`) above
+///   `1080` logical px height (e.g. `1440p@1x`, `21:9`/`32:9@1x`, `4K@1x`).
+pub fn hidpi_ui_scale(spec: &sandbox_world::HiDpiPanelLayout) -> f32 {
+    let safe_w = spec.safe_column[2];
+    let safe_h = spec.safe_column[3];
+    if !safe_w.is_finite() || !safe_h.is_finite() || safe_w <= 0.0 || safe_h <= 0.0 {
+        return 1.0;
     }
-    let fit = (size.x / 1248.).min(size.y / 702.);
-    ((fit * 8.).round() / 8.).clamp(0.625, 3.)
-}
-
-pub(crate) fn fit_hud(
-    exp: Option<Res<Expedition>>,
-    map: Option<Res<crate::region_map_ui::RegionMapState>>,
-    cameras: Query<&Camera, (With<IsDefaultUiCamera>, With<Camera3d>)>,
-    mut scale: ResMut<UiScale>,
-    mut last: Local<Option<f32>>,
-) {
-    // A custom user scale takes precedence. Return the default scale when
-    // leaving the venue or switching to a map with its own pointer mapping.
-    if scale.0 != last.unwrap_or(1.) {
-        *last = None;
-        return;
-    }
-    let shop = exp.as_deref().is_some_and(crate::shop_encounter::in_shop)
-        && !crate::region_map_ui::is_open(map.as_deref());
-    let next = if shop {
-        cameras
-            .single()
-            .ok()
-            .and_then(Camera::logical_target_size)
-            .map(reading_scale)
-            .unwrap_or(1.)
+    let raw = if safe_w < 1_200.0 || safe_h < 675.0 {
+        (safe_w / 1_280.0).min(safe_h / 720.0).clamp(0.625, 1.0)
+    } else if spec.hud_scale > 1.0 {
+        spec.hud_scale.min(safe_w / 1_280.0).clamp(1.0, 1.6)
     } else {
-        1.
+        1.0
     };
-    if scale.0 != next {
-        scale.0 = next;
-    }
-    *last = Some(next);
+    ((raw * 8.0).round() / 8.0).clamp(0.625, 1.625)
 }
 
-#[test]
-fn equal_framing_across_small_hd_and_uhd_displays() {
-    for (w, h) in [
-        (800., 450.),
-        (1152., 648.),
-        (1280., 720.),
-        (1536., 864.),
-        (1920., 1080.),
-        (3840., 2160.),
-    ] {
-        let logical = Vec2::new(w, h) / reading_scale(Vec2::new(w, h));
-        assert!((1170.0..=1320.).contains(&logical.x));
-        assert!(logical.y > 650.);
+#[allow(clippy::type_complexity)]
+fn resolve_viewport_metrics(
+    windows: &Query<&Window, With<PrimaryWindow>>,
+    cameras: &Query<&Camera, (With<IsDefaultUiCamera>, With<Camera3d>)>,
+) -> Option<(u32, u32, f32)> {
+    if let Ok(win) = windows.single()
+        && win.physical_width() > 0
+        && win.physical_height() > 0
+    {
+        return Some((
+            win.physical_width(),
+            win.physical_height(),
+            win.scale_factor(),
+        ));
     }
-    assert_eq!(reading_scale(Vec2::new(2560., 1080.)), 1.5);
-    assert_eq!(reading_scale(Vec2::new(0., 0.)), 1.);
-    assert_eq!(reading_scale(Vec2::NAN), 1.);
+    cameras
+        .single()
+        .ok()
+        .and_then(Camera::logical_target_size)
+        .filter(|s| s.is_finite() && s.min_element() > 0.0)
+        .map(|s| {
+            (
+                s.x.round().max(1.0) as u32,
+                s.y.round().max(1.0) as u32,
+                1.0,
+            )
+        })
+}
+
+#[allow(clippy::type_complexity)]
+fn apply_hud_layout(
+    viewport: Option<(u32, u32, f32)>,
+    map_open: bool,
+    accessibility: Option<&AccessibilitySettings>,
+    hud_layout: &mut HudLayout,
+    scale: Option<&mut UiScale>,
+    headers: &mut Query<&mut Node, (With<HudHeaderRoot>, Without<HudFooterRoot>)>,
+    footers: &mut Query<&mut Node, (With<HudFooterRoot>, Without<HudHeaderRoot>)>,
+) {
+    let (pw, ph, dpi) = viewport.unwrap_or((
+        hud_layout.spec.physical_px[0],
+        hud_layout.spec.physical_px[1],
+        hud_layout.spec.scale_factor,
+    ));
+    let spec = sandbox_world::evaluate_multi_aspect_hidpi_layout(pw, ph, dpi);
+    let a11y_override = accessibility.and_then(AccessibilitySettings::clamped_ui_scale_override);
+    // AccessibilitySettings::ui_scale_override takes precedence over automatic HiDPI scaling
+    // (while still keeping [M] map raster tiles at 1.0 for exact pointer-to-world mapping).
+    // External direct UiScale edits remain respected when no accessibility override is set.
+    let (active_ui_scale, next_managed, next_override) = if let Some(scale) = scale {
+        if let Some(ov) = a11y_override {
+            let target = if map_open { 1.0 } else { ov };
+            if (scale.0 - target).abs() > 1e-4 {
+                scale.0 = target;
+            }
+            (target, target, false)
+        } else if hud_layout.user_override || (scale.0 - hud_layout.managed_ui_scale).abs() > 1e-4 {
+            (scale.0, hud_layout.managed_ui_scale, true)
+        } else {
+            let target = if map_open { 1.0 } else { hidpi_ui_scale(&spec) };
+            if (scale.0 - target).abs() > 1e-4 {
+                scale.0 = target;
+            }
+            (target, target, false)
+        }
+    } else {
+        let fallback = if map_open {
+            1.0
+        } else {
+            a11y_override.unwrap_or(1.0)
+        };
+        (
+            fallback,
+            hud_layout.managed_ui_scale,
+            hud_layout.user_override,
+        )
+    };
+
+    let mut next = HudLayout::from_spec(spec, active_ui_scale);
+    next.managed_ui_scale = next_managed;
+    next.user_override = next_override;
+    if *hud_layout != next {
+        *hud_layout = next;
+    }
+
+    let safe_x = hud_layout.safe_column_ui[0];
+    let desired_left = px(safe_x + 24.0);
+    for mut node in headers.iter_mut() {
+        if node.left != desired_left {
+            node.left = desired_left;
+        }
+    }
+    let desired_pad = px(safe_x + 26.0);
+    for mut node in footers.iter_mut() {
+        if node.padding.left != desired_pad {
+            node.padding.left = desired_pad;
+        }
+        if node.padding.right != desired_pad {
+            node.padding.right = desired_pad;
+        }
+    }
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn sync_hud_layout(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    cameras: Query<&Camera, (With<IsDefaultUiCamera>, With<Camera3d>)>,
+    map: Option<Res<crate::region_map_ui::RegionMapState>>,
+    accessibility: Option<Res<AccessibilitySettings>>,
+    mut hud_layout: ResMut<HudLayout>,
+    mut scale: Option<ResMut<UiScale>>,
+    mut headers: Query<&mut Node, (With<HudHeaderRoot>, Without<HudFooterRoot>)>,
+    mut footers: Query<&mut Node, (With<HudFooterRoot>, Without<HudHeaderRoot>)>,
+) {
+    let viewport = resolve_viewport_metrics(&windows, &cameras);
+    let map_open = crate::region_map_ui::is_open(map.as_deref());
+    apply_hud_layout(
+        viewport,
+        map_open,
+        accessibility.as_deref(),
+        &mut hud_layout,
+        scale.as_deref_mut(),
+        &mut headers,
+        &mut footers,
+    );
+}
+
+#[allow(clippy::type_complexity)]
+pub(crate) fn fit_hud(
+    windows: Query<&Window, With<PrimaryWindow>>,
+    cameras: Query<&Camera, (With<IsDefaultUiCamera>, With<Camera3d>)>,
+    map: Option<Res<crate::region_map_ui::RegionMapState>>,
+    accessibility: Option<Res<AccessibilitySettings>>,
+    mut hud_layout: ResMut<HudLayout>,
+    mut scale: Option<ResMut<UiScale>>,
+    mut headers: Query<&mut Node, (With<HudHeaderRoot>, Without<HudFooterRoot>)>,
+    mut footers: Query<&mut Node, (With<HudFooterRoot>, Without<HudHeaderRoot>)>,
+) {
+    let viewport = resolve_viewport_metrics(&windows, &cameras);
+    let map_open = crate::region_map_ui::is_open(map.as_deref());
+    apply_hud_layout(
+        viewport,
+        map_open,
+        accessibility.as_deref(),
+        &mut hud_layout,
+        scale.as_deref_mut(),
+        &mut headers,
+        &mut footers,
+    );
 }
 
 pub fn toggle_hud(
     keys: Res<ButtonInput<KeyCode>>,
     mut setting: ResMut<HudVisibility>,
+    mut accessibility: Option<ResMut<AccessibilitySettings>>,
     expedition: Option<Res<Expedition>>,
     mut panels: Query<(&mut Visibility, Has<interact::InteractHudPanel>), With<HudPanel>>,
 ) {
-    if crate::shortcut(&keys) == Some(crate::Shortcut::Hud) {
+    let alt_held = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    if alt_held && keys.just_pressed(KeyCode::F2) {
+        if let Some(a11y) = accessibility.as_deref_mut() {
+            a11y.toggle_reduce_motion();
+        }
+    } else if crate::shortcut(&keys) == Some(crate::Shortcut::Hud) {
         setting.0 = if setting.0 == Visibility::Hidden {
             Visibility::Inherited
         } else {
@@ -815,6 +1240,225 @@ mod tests {
                 .get::<Visibility>(bottom)
                 .expect("bottom hud panel visibility"),
             Visibility::Inherited
+        );
+    }
+
+    #[test]
+    fn hud_z_index_hierarchy_is_strictly_ordered_and_collision_free() {
+        use layers::*;
+        // Includes non-owned fixed layers (4 = gameplay bag, 22 = shop_encounter caption).
+        let ordered = [
+            Z_HUD_TOP_SHADE,
+            Z_HUD_BOTTOM_SHADE,
+            Z_HUD_BASE,
+            4,
+            Z_HOUSEHOLD_DESK,
+            Z_COMPASS_MINI,
+            Z_GAMEPLAY_PANEL,
+            Z_LIFE_SIM_HUD,
+            Z_ALPINE_HUD,
+            Z_TRAJECTORY_HUD,
+            22,
+            Z_SHOP_PROMPT,
+            Z_SHOP_MENU,
+            Z_REGION_MAP,
+            Z_CINEMA_SCOPE,
+        ];
+        for pair in ordered.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "HUD GlobalZIndex hierarchy must be strictly monotonic: {} < {}",
+                pair[0],
+                pair[1]
+            );
+        }
+        const {
+            assert!(Z_REGION_MAP != Z_SHOP_PROMPT);
+            assert!(Z_REGION_MAP > Z_SHOP_MENU);
+        }
+    }
+
+    #[test]
+    fn unified_hidpi_layout_scales_cohesively_across_all_aspects_and_preserves_overrides() {
+        let matrix = sandbox_world::multi_aspect_hidpi_layout_matrix();
+        assert_eq!(matrix.len(), 40);
+        for spec in &matrix {
+            let s = hidpi_ui_scale(spec);
+            assert!(
+                (0.625..=1.625).contains(&s),
+                "unexpected UiScale {s} for {spec:?}"
+            );
+            let layout = HudLayout::from_spec(*spec, s);
+            assert!(layout.safe_column_ui[0] >= 0.0);
+            assert!(layout.safe_column_ui[2] <= layout.viewport_ui[0] + 0.01);
+            assert!(layout.safe_column_ui[2] <= layout.viewport_ui[1] * 16.0 / 9.0 + 0.05);
+        }
+        // 1440x900@1x and 3840x2160@2x stay at 1.0 (no double-scaling or reference drift).
+        let ref_1440 = sandbox_world::evaluate_multi_aspect_hidpi_layout(1_440, 900, 1.0);
+        assert_eq!(hidpi_ui_scale(&ref_1440), 1.0);
+        let uhd_2x = sandbox_world::evaluate_multi_aspect_hidpi_layout(3_840, 2_160, 2.0);
+        assert_eq!(hidpi_ui_scale(&uhd_2x), 1.0);
+        // 21:9 ultrawide pillarboxes cleanly inside a centered 16:9 safe column.
+        let uw = sandbox_world::evaluate_multi_aspect_hidpi_layout(3_440, 1_440, 1.0);
+        let uw_layout = HudLayout::from_spec(uw, hidpi_ui_scale(&uw));
+        assert!(uw_layout.safe_column_ui[0] > 0.0);
+        // Compact 800x450 capture window scales down to avoid panel clipping.
+        let small = sandbox_world::evaluate_multi_aspect_hidpi_layout(800, 450, 1.0);
+        assert_eq!(hidpi_ui_scale(&small), 0.625);
+
+        // Verify fit_hud + sync_hud_layout cooperate without fighting user overrides or [M] map.
+        let mut app = App::new();
+        app.init_resource::<HudLayout>()
+            .insert_resource(UiScale(1.0))
+            .init_resource::<crate::region_map_ui::RegionMapState>()
+            .add_systems(Update, sync_hud_layout)
+            .add_systems(PostUpdate, fit_hud);
+        app.world_mut().spawn((
+            Window {
+                resolution: bevy::window::WindowResolution::new(3_440, 1_440),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        app.update();
+        let expected_uw_scale = hidpi_ui_scale(&uw);
+        assert!((app.world().resource::<UiScale>().0 - expected_uw_scale).abs() < 1e-4);
+        assert!(app.world().resource::<HudLayout>().safe_column_ui[0] > 0.0);
+
+        // Opening [M] map resets UiScale to 1.0 for exact pointer-to-world mapping.
+        app.world_mut()
+            .resource_mut::<crate::region_map_ui::RegionMapState>()
+            .open = true;
+        app.update();
+        assert!((app.world().resource::<UiScale>().0 - 1.0).abs() < 1e-4);
+
+        // Closing [M] restores unified HiDPI UiScale.
+        app.world_mut()
+            .resource_mut::<crate::region_map_ui::RegionMapState>()
+            .open = false;
+        app.update();
+        assert!((app.world().resource::<UiScale>().0 - expected_uw_scale).abs() < 1e-4);
+
+        // An explicit custom user UiScale is respected and never overwritten.
+        app.world_mut().resource_mut::<UiScale>().0 = 2.25;
+        app.update();
+        assert!((app.world().resource::<UiScale>().0 - 2.25).abs() < 1e-4);
+        assert!((app.world().resource::<HudLayout>().ui_scale - 2.25).abs() < 1e-4);
+    }
+
+    #[test]
+    fn accessibility_settings_defaults_shortcut_ui_scale_override_and_transitions() {
+        let mut settings = AccessibilitySettings::default();
+        assert!(!settings.reduce_motion);
+        assert_eq!(settings.screen_shake_scale, 1.0);
+        assert_eq!(settings.ui_scale_override, None);
+        assert_eq!(settings.effective_shake_scale(), 1.0);
+
+        settings.screen_shake_scale = 0.5;
+        assert_eq!(settings.effective_shake_scale(), 0.5);
+        assert!(settings.toggle_reduce_motion());
+        assert_eq!(settings.effective_shake_scale(), 0.0);
+
+        // Panel transition completes within <= 0.22s normally and snaps instantly under reduce_motion.
+        const { assert!(PANEL_TRANSITION_SECS <= 0.22) };
+        let mid = panel_transition_alpha(0.0, true, 0.05, false);
+        assert!(
+            mid > 0.0 && mid < 1.0,
+            "expected gradual ease progress, got {mid}"
+        );
+        assert_eq!(panel_transition_alpha(0.0, true, 0.22, false), 1.0);
+        assert_eq!(panel_transition_alpha(0.0, true, 0.016, true), 1.0);
+        assert_eq!(panel_transition_alpha(1.0, false, 0.016, true), 0.0);
+
+        let focused = focus_ring(true);
+        let unfocused = focus_ring(false);
+        assert_eq!(focused.width, px(2));
+        assert_eq!(focused.color, FOCUS_RING_COLOR);
+        assert_eq!(unfocused.color, Color::NONE);
+
+        // Verify Alt+F2 toggles reduce_motion without hiding HUD and ui_scale_override updates UiScale.
+        let mut app = App::new();
+        app.init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<HudVisibility>()
+            .init_resource::<AccessibilitySettings>()
+            .init_resource::<HudLayout>()
+            .insert_resource(UiScale(1.0))
+            .add_systems(Update, (sync_hud_layout, toggle_hud).chain())
+            .add_systems(PostUpdate, fit_hud);
+        app.world_mut().spawn((
+            Window {
+                resolution: bevy::window::WindowResolution::new(1_440, 900),
+                ..default()
+            },
+            PrimaryWindow,
+        ));
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::AltLeft);
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::F2);
+        app.update();
+        assert!(
+            app.world()
+                .resource::<AccessibilitySettings>()
+                .reduce_motion
+        );
+        assert_eq!(
+            app.world().resource::<HudVisibility>().0,
+            Visibility::Inherited
+        );
+
+        app.world_mut()
+            .resource_mut::<AccessibilitySettings>()
+            .ui_scale_override = Some(1.375);
+        app.update();
+        assert!((app.world().resource::<UiScale>().0 - 1.375).abs() < 1e-4);
+        assert!((app.world().resource::<HudLayout>().ui_scale - 1.375).abs() < 1e-4);
+
+        app.world_mut()
+            .resource_mut::<AccessibilitySettings>()
+            .ui_scale_override = None;
+        app.update();
+        assert!((app.world().resource::<UiScale>().0 - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn controls_bars_wrap_to_80_chars_per_line_preserving_all_keybind_labels() {
+        for bar in [ATLAS_CONTROLS_BAR, SIMPLE_CONTROLS_BAR] {
+            for line in bar.lines() {
+                assert!(
+                    line.chars().count() <= MAX_CONTROLS_LINE_CHARS,
+                    "controls bar line exceeded 80 chars ({}): {line}",
+                    line.chars().count()
+                );
+            }
+        }
+        for label in [
+            "WASD  Move",
+            "E  Use",
+            "I  Bag",
+            "K  Talk",
+            "J  Rest",
+            "M  Map",
+            "F12  Journal",
+            "V  View",
+            "F5 / F9  Save & load",
+        ] {
+            assert!(
+                ATLAS_CONTROLS_BAR.contains(label),
+                "ATLAS_CONTROLS_BAR missing keybind label {label}"
+            );
+        }
+        let wrapped = wrap_controls_bar(
+            "WASD  Move     E  Use     I  Bag     K  Talk     J  Rest     M  Map     F12  Journal     V  View     F5 / F9  Save & load",
+            MAX_CONTROLS_LINE_CHARS,
+        );
+        assert!(wrapped.lines().count() >= 2);
+        assert!(
+            wrapped
+                .lines()
+                .all(|l| l.chars().count() <= MAX_CONTROLS_LINE_CHARS)
         );
     }
 }

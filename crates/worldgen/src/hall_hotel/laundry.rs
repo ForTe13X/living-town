@@ -212,7 +212,7 @@ fn layout(
             .iter()
             .map(|slot| (slot.facing != bay.facing, distance(slot.point, bay.at)))
             .min()
-            .expect("existing laundry fixtures establish a utility wall");
+            .unwrap_or((true, u32::MAX));
         (
             nearest,
             sample(seed, FIT, bay.at.x, bay.at.y),

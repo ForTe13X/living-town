@@ -221,13 +221,13 @@ impl IndustrialSite {
         }
         self.workcell_supports = Some(fit.map(|pair| {
             pair.map(|support| {
-                support.map(|s| {
+                support.and_then(|s| {
                     let (x, y) = self.local(s.point);
-                    SupportCell {
-                        x: i8::try_from(x).expect("factory column"),
-                        row: i8::try_from(y - self.front).expect("factory row"),
+                    Some(SupportCell {
+                        x: i8::try_from(x).ok()?,
+                        row: i8::try_from(y - self.front).ok()?,
                         facing: s.facing,
-                    }
+                    })
                 })
             })
         }));

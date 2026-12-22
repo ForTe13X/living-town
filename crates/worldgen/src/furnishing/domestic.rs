@@ -126,11 +126,9 @@ pub(crate) fn fit(seed: u64, version: u32, building: &mut BuildingPlan) {
             (!rooms.is_empty()).then_some((floor.level, rooms))
         })
         .collect();
-    building
-        .resolved_storeys
-        .as_deref_mut()
-        .unwrap()
-        .domestic_rooms = room_fits;
+    if let Some(storeys) = building.resolved_storeys.as_deref_mut() {
+        storeys.domestic_rooms = room_fits;
+    }
 }
 
 /// Augment the rest rooms of a completed plan after its structural and stock fits.
@@ -228,7 +226,7 @@ fn fit_floor(
         let result = match kind {
             RoomKind::Bath => bath::fit(&room),
             RoomKind::Rest => bedroom::fit(&room),
-            _ => unreachable!(),
+            _ => None,
         };
         if let Some((variant, fixtures)) = result {
             let bath = if kind == RoomKind::Bath

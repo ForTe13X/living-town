@@ -73,7 +73,7 @@ impl Frame {
 
     fn fixture(self, kind: PostalFixtureKind, x: i32, y: i32, side: [i32; 2]) -> PostalFixture {
         let at = self.at(x, y);
-        let facing = CARDINAL.iter().position(|&step| step == side).unwrap() as u8;
+        let facing = crate::geom::facing_from_delta(side[0], side[1]).unwrap_or(0);
         PostalFixture {
             at,
             approach: offset(at, side, 1),

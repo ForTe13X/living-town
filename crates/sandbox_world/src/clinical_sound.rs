@@ -1,4 +1,10 @@
-use crate::{Sandbox, WorldSource};
+use crate::{
+    Sandbox, WorldSource,
+    acoustics_3d::{
+        AcousticMaterial, FloorAcousticQuery, VenueAcousticClass, evaluate_floor_acoustics,
+        material_from_step_surface, sample_floor_plan_enclosure,
+    },
+};
 use worldgen::{
     BuildingKind, RoomKind,
     regional::COMMERCIAL_BLOCK_REGION_GENERATOR_VERSION,
@@ -47,6 +53,33 @@ impl Sandbox {
         })
     }
 
+    /// Unified `acoustics_3d` floor enclosure, aperture, transmission, and RT60 query for
+    /// the active hospital floor at the player's position.
+    pub fn clinical_acoustic_query(&self) -> Option<FloorAcousticQuery> {
+        self.clinical_acoustic_query_at(StoreyPosition {
+            point: self.player(),
+            level: self.player_level(),
+        })
+    }
+
+    pub(crate) fn clinical_acoustic_query_at(
+        &self,
+        pos: StoreyPosition,
+    ) -> Option<FloorAcousticQuery> {
+        let enclosure = self.clinical_enclosure_at(pos)?;
+        let surface = if pos.point == self.player() && pos.level == self.player_level() {
+            self.clinical_step_surface()
+        } else {
+            None
+        };
+        let material = material_from_step_surface(surface, AcousticMaterial::Stone);
+        Some(evaluate_floor_acoustics(
+            enclosure,
+            VenueAcousticClass::MarketHall,
+            material,
+        ))
+    }
+
     pub(crate) fn clinical_enclosure_at(&self, pos: StoreyPosition) -> Option<f32> {
         let floor = if pos.level == self.player_level() && pos.point == self.player() {
             self.clinical_floor()?
@@ -63,10 +96,10 @@ impl Sandbox {
                 .collect::<Vec<_>>(),
             _ => Vec::new(),
         };
-        Some(crate::hotel_sound::floor_enclosure_at(
-            self,
+        Some(sample_floor_plan_enclosure(
             pos.point,
             floor,
+            |door_pos| self.door_open_at(door_pos),
             |point| floor.cell(point).is_some(),
             |a, b| screens.contains(&[a.min(b), a.max(b)]),
         ))

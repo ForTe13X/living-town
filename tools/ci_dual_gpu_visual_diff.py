@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""Deterministic Dual-GPU (DX12 vs Vulkan) Perceptual Visual-Diff & Stereo WAV Parity CI Gate (Q-015 / Q-019 / Q-022).
+"""Deterministic Dual-GPU (DX12 vs Vulkan) Perceptual Visual-Diff, CIE Lab b* Color-Cast,
+Frame-Budget (p95/p99 <= 16.7 ms) & Stereo WAV Parity CI Gate (Q-015 / Q-019 / Q-022 / G7).
 
-Zero paid dependencies (Python stdlib + Pillow + NumPy). Evaluates cross-vendor rendering & spatial-audio parity
-between AMD Radeon 8060S (DX12) and NVIDIA RTX 4090 (Vulkan) captures:
+Zero paid dependencies (Python stdlib + Pillow + NumPy). Evaluates cross-vendor rendering,
+color-cast neutrality, live frame budgets, and spatial-audio parity between AMD Radeon 8060S
+(DX12) and NVIDIA RTX 4090 (Vulkan) captures:
 
   1. Structural / Perceptual Similarity:
      - 16x16 block Wang-SSIM >= 0.85 (configurable via `--min-ssim`) across cross-vendor sky/tonemap differences.
@@ -12,7 +14,13 @@ between AMD Radeon 8060S (DX12) and NVIDIA RTX 4090 (Vulkan) captures:
   3. NaN / Missing-Shader Magenta / Dead Black-Tile Detector:
      - Scans 32x32 tiles across both captures and enforces `0` corrupt tiles (NaN/Inf, magenta R&B>215 & G<30,
        or dead zero-variance black dropout tiles max_rgb <= 1).
-  4. Stereo 48 kHz WAV Parity:
+  4. G7 CIE 1976 L*a*b* (D65) Per-Biome Color-Cast Guard:
+     - Computes mean L*, a*, b* on full frame and central gameplay viewport to catch unintended yellow (+b*)
+       or blue (-b*) color-wash drifts per biome envelope and across DX12 vs Vulkan.
+  5. G7 Optional Frame-Budget Parser & Gate:
+     - Parses frame-time telemetry JSON/CSV (`frame_times_ms` or pre-aggregated `p95_ms`/`p99_ms`) and
+       enforces `p95 <= 16.7 ms` and `p99 <= 16.7 ms` (configurable).
+  6. Stereo 48 kHz WAV Parity:
      - Verifies stereo channels == 2, matching sample rate, `peak_dbfs` within [-15.0, -1.0],
        cross-GPU peak & RMS delta <= 3.0 dB, and `0` clipped full-scale samples.
 """
@@ -31,6 +39,231 @@ import wave
 
 import numpy as np
 from PIL import Image
+
+DEFAULT_FRAME_BUDGET_MS: float = 16.7
+
+# Per-biome CIE 1976 L*a*b* (D65) mean b* color-cast envelopes [min_b, max_b].
+# Positive b* shifts toward yellow/amber wash; negative b* shifts toward blue/cyan wash.
+BIOME_LAB_B_RANGES: dict[str, tuple[float, float]] = {
+    "default": (-18.0, 24.0),
+    "temperate": (-18.0, 24.0),
+    "urban": (-16.0, 24.0),
+    "paris": (-16.0, 24.0),
+    "alpine": (-26.0, 16.0),
+    "snow": (-26.0, 16.0),
+    "glacial": (-28.0, 14.0),
+    "arid": (-6.0, 34.0),
+    "desert": (-6.0, 34.0),
+    "golden_hour": (-10.0, 32.0),
+    "nocturnal": (-28.0, 14.0),
+    "night": (-28.0, 14.0),
+    "interior": (-16.0, 28.0),
+}
+
+
+def resolve_biome_lab_b_range(
+    biome: str = "default",
+    lab_b_min: float | None = None,
+    lab_b_max: float | None = None,
+) -> tuple[float, float]:
+    """Resolve the acceptable CIE Lab mean b* envelope for `biome`, applying explicit overrides."""
+    key = biome.strip().lower()
+    if key not in BIOME_LAB_B_RANGES:
+        valid = ", ".join(sorted(BIOME_LAB_B_RANGES))
+        raise ValueError(f"Unknown biome '{biome}'; expected one of: {valid}")
+    base_min, base_max = BIOME_LAB_B_RANGES[key]
+    lo = base_min if lab_b_min is None else float(lab_b_min)
+    hi = base_max if lab_b_max is None else float(lab_b_max)
+    if not (math.isfinite(lo) and math.isfinite(hi)) or lo >= hi:
+        raise ValueError(f"Invalid Lab b* range [{lo}, {hi}]")
+    return (lo, hi)
+
+
+def _srgb_to_cie_lab(rgb_255: np.ndarray) -> np.ndarray:
+    """Convert HxWx3 sRGB [0..255] float64 image to CIE 1976 L*a*b* (D65 illuminant)."""
+    c = np.clip(rgb_255 / 255.0, 0.0, 1.0)
+    lin = np.where(c <= 0.04045, c / 12.92, np.power((c + 0.055) / 1.055, 2.4))
+    r = lin[:, :, 0]
+    g = lin[:, :, 1]
+    b = lin[:, :, 2]
+
+    # IEC 61966-2-1 sRGB -> CIE XYZ normalized by D65 reference white (0.95047, 1.00000, 1.08883).
+    x = (0.4124564 * r + 0.3575761 * g + 0.1804375 * b) / 0.95047
+    y = (0.2126729 * r + 0.7151522 * g + 0.0721750 * b) / 1.00000
+    z = (0.0193339 * r + 0.1191920 * g + 0.9503041 * b) / 1.08883
+
+    delta = 6.0 / 29.0
+    delta3 = delta * delta * delta
+    inv_3delta2 = 1.0 / (3.0 * delta * delta)
+    offset = 4.0 / 29.0
+
+    fx = np.where(x > delta3, np.cbrt(x), x * inv_3delta2 + offset)
+    fy = np.where(y > delta3, np.cbrt(y), y * inv_3delta2 + offset)
+    fz = np.where(z > delta3, np.cbrt(z), z * inv_3delta2 + offset)
+
+    l_star = 116.0 * fy - 16.0
+    a_star = 500.0 * (fx - fy)
+    b_star = 200.0 * (fy - fz)
+    return np.stack((l_star, a_star, b_star), axis=-1)
+
+
+def compute_cie_lab_stats(rgb_255: np.ndarray) -> tuple[dict[str, float], np.ndarray]:
+    """Compute full-frame and central-viewport CIE L*a*b* summary metrics for color-cast gating."""
+    lab = _srgb_to_cie_lab(rgb_255)
+    h, w, _ = lab.shape
+    vy0, vy1 = int(h * 0.14), max(int(h * 0.86), int(h * 0.14) + 1)
+    vx0, vx1 = int(w * 0.24), max(int(w * 0.76), int(w * 0.24) + 1)
+    vp_lab = lab[vy0:vy1, vx0:vx1]
+
+    b_chan = lab[:, :, 2]
+    vp_b_chan = vp_lab[:, :, 2]
+    metrics = {
+        "lab_mean_l": round(float(lab[:, :, 0].mean()), 3),
+        "lab_mean_a": round(float(lab[:, :, 1].mean()), 3),
+        "lab_mean_b": round(float(b_chan.mean()), 3),
+        "lab_std_b": round(float(b_chan.std()), 3),
+        "lab_p10_b": round(float(np.percentile(b_chan, 10.0)), 3),
+        "lab_p90_b": round(float(np.percentile(b_chan, 90.0)), 3),
+        "viewport_lab_mean_l": round(float(vp_lab[:, :, 0].mean()), 3),
+        "viewport_lab_mean_a": round(float(vp_lab[:, :, 1].mean()), 3),
+        "viewport_lab_mean_b": round(float(vp_b_chan.mean()), 3),
+        "viewport_lab_std_b": round(float(vp_b_chan.std()), 3),
+    }
+    return metrics, lab
+
+
+def evaluate_single_frame_color_cast(
+    png_path: Path,
+    *,
+    biome: str = "default",
+    lab_b_min: float | None = None,
+    lab_b_max: float | None = None,
+) -> dict[str, Any]:
+    """Evaluate G7 CIE Lab b* biome color-cast neutrality for a single capture frame."""
+    lo, hi = resolve_biome_lab_b_range(biome, lab_b_min, lab_b_max)
+    rgb = _load_rgb_f64(png_path)
+    lab_stats, _ = compute_cie_lab_stats(rgb)
+    failures: list[str] = []
+    if not (lo <= lab_stats["lab_mean_b"] <= hi):
+        failures.append(
+            f"CIE Lab mean b*={lab_stats['lab_mean_b']:.3f} outside biome '{biome}' range [{lo:.1f}, {hi:.1f}]"
+        )
+    if not (lo <= lab_stats["viewport_lab_mean_b"] <= hi):
+        failures.append(
+            f"CIE Lab viewport mean b*={lab_stats['viewport_lab_mean_b']:.3f} outside biome '{biome}' range [{lo:.1f}, {hi:.1f}]"
+        )
+    return {
+        "ok": len(failures) == 0,
+        "source": str(png_path),
+        "biome": biome.strip().lower(),
+        "lab_b_range": [lo, hi],
+        "metrics": lab_stats,
+        "failures": failures,
+    }
+
+
+def _parse_frame_times_samples(path: Path) -> tuple[list[float] | None, dict[str, Any] | None]:
+    """Parse frame-time telemetry from JSON (array, `{frame_times_ms}`, or pre-aggregated `{p95_ms,p99_ms}`) or CSV/TXT."""
+    if not path.is_file():
+        raise FileNotFoundError(f"Missing frame-budget telemetry file: {path}")
+    raw = path.read_text(encoding="utf-8").strip()
+    if not raw:
+        raise ValueError(f"Empty frame-budget telemetry file: {path}")
+
+    if path.suffix.lower() == ".json":
+        doc = json.loads(raw)
+        if isinstance(doc, list):
+            return [float(v) for v in doc], None
+        if isinstance(doc, dict):
+            for key in ("frame_times_ms", "samples_ms", "frames_ms"):
+                if key in doc and isinstance(doc[key], list):
+                    return [float(v) for v in doc[key]], doc
+            if "p95_ms" in doc and "p99_ms" in doc:
+                return None, doc
+            raise ValueError(
+                f"JSON frame-budget file {path} must contain 'frame_times_ms'/'samples_ms'/'frames_ms' or 'p95_ms'+'p99_ms'"
+            )
+        raise ValueError(f"Unsupported JSON root type in {path}: {type(doc).__name__}")
+
+    samples: list[float] = []
+    for line in raw.splitlines():
+        cleaned = line.split("#", 1)[0].strip()
+        if not cleaned:
+            continue
+        for token in cleaned.replace(";", ",").split(","):
+            tok = token.strip()
+            if not tok:
+                continue
+            try:
+                samples.append(float(tok))
+            except ValueError:
+                continue
+    if not samples:
+        raise ValueError(f"No numeric frame-time samples parsed from {path}")
+    return samples, None
+
+
+def evaluate_frame_budget_gate(
+    frame_times_path: Path,
+    *,
+    max_p95_ms: float = DEFAULT_FRAME_BUDGET_MS,
+    max_p99_ms: float = DEFAULT_FRAME_BUDGET_MS,
+) -> tuple[dict[str, Any], list[str]]:
+    """Parse live frame-time telemetry and enforce G7 p95/p99 <= 16.7 ms frame-budget targets."""
+    if not (math.isfinite(max_p95_ms) and max_p95_ms > 0.0 and math.isfinite(max_p99_ms) and max_p99_ms > 0.0):
+        raise ValueError(f"Invalid frame budget thresholds: p95={max_p95_ms}, p99={max_p99_ms}")
+
+    samples, meta = _parse_frame_times_samples(frame_times_path)
+    failures: list[str] = []
+
+    if samples is not None:
+        if not samples:
+            raise ValueError(f"Empty frame-time sample list in {frame_times_path}")
+        arr = np.asarray(samples, dtype=np.float64)
+        if not np.all(np.isfinite(arr)) or bool(np.any(arr <= 0.0)):
+            raise ValueError(f"Non-finite or non-positive frame times detected in {frame_times_path}")
+        count = int(arr.size)
+        mean_ms = float(np.mean(arr))
+        p50_ms = float(np.percentile(arr, 50.0))
+        p95_ms = float(np.percentile(arr, 95.0))
+        p99_ms = float(np.percentile(arr, 99.0))
+        max_ms = float(np.max(arr))
+        spikes = int(np.sum(arr > max_p99_ms))
+    else:
+        assert meta is not None
+        p95_ms = float(meta["p95_ms"])
+        p99_ms = float(meta["p99_ms"])
+        p50_ms = float(meta.get("p50_ms", p95_ms))
+        mean_ms = float(meta.get("mean_ms", p50_ms))
+        max_ms = float(meta.get("max_ms", p99_ms))
+        count = int(meta.get("count", meta.get("sample_count", 1)))
+        spikes = int(meta.get("spikes_over_budget", 0))
+        for label, val in (("p50_ms", p50_ms), ("p95_ms", p95_ms), ("p99_ms", p99_ms), ("mean_ms", mean_ms), ("max_ms", max_ms)):
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"Invalid {label}={val} in {frame_times_path}")
+
+    if p95_ms > max_p95_ms:
+        failures.append(f"G7 frame_budget p95_ms={p95_ms:.3f} > max_p95_ms={max_p95_ms:.2f}")
+    if p99_ms > max_p99_ms:
+        failures.append(f"G7 frame_budget p99_ms={p99_ms:.3f} > max_p99_ms={max_p99_ms:.2f}")
+
+    report = {
+        "source": str(frame_times_path),
+        "sample_count": count,
+        "mean_ms": round(mean_ms, 3),
+        "p50_ms": round(p50_ms, 3),
+        "p95_ms": round(p95_ms, 3),
+        "p99_ms": round(p99_ms, 3),
+        "max_ms": round(max_ms, 3),
+        "spikes_over_budget": spikes,
+        "offender_tag": (meta.get("offender_tag") if isinstance(meta, dict) else None),
+        "thresholds": {
+            "max_p95_ms": max_p95_ms,
+            "max_p99_ms": max_p99_ms,
+        },
+        "within_budget": len(failures) == 0,
+    }
+    return report, failures
 
 
 def _load_rgb_f64(path: Path) -> np.ndarray:
@@ -124,14 +357,15 @@ def _detect_corrupt_tiles(rgb: np.ndarray, luma: np.ndarray, tile: int = 32) -> 
     }
 
 
-def _analyze_frame_stats(rgb: np.ndarray, luma: np.ndarray) -> dict[str, Any]:
+def _analyze_frame_stats(rgb: np.ndarray, luma: np.ndarray) -> tuple[dict[str, Any], np.ndarray]:
     h, w = luma.shape
     # Central gameplay viewport (excludes corner HUD cards to directly guard exterior soil & skinned characters)
-    vy0, vy1 = int(h * 0.14), int(h * 0.86)
-    vx0, vx1 = int(w * 0.24), int(w * 0.76)
+    vy0, vy1 = int(h * 0.14), max(int(h * 0.86), int(h * 0.14) + 1)
+    vx0, vx1 = int(w * 0.24), max(int(w * 0.76), int(w * 0.24) + 1)
     vp_luma = luma[vy0:vy1, vx0:vx1]
+    lab_metrics, lab_img = compute_cie_lab_stats(rgb)
 
-    return {
+    stats = {
         "width": w,
         "height": h,
         "mean_luma": round(float(luma.mean()), 3),
@@ -141,8 +375,10 @@ def _analyze_frame_stats(rgb: np.ndarray, luma: np.ndarray) -> dict[str, Any]:
         "p90_luma": round(float(np.percentile(luma, 90.0)), 3),
         "viewport_p10_luma": round(float(np.percentile(vp_luma, 10.0)), 3),
         "viewport_mean_luma": round(float(vp_luma.mean()), 3),
+        **lab_metrics,
         "corrupt_scan": _detect_corrupt_tiles(rgb, luma, tile=32),
     }
+    return stats, lab_img
 
 
 def _read_pcm_wav_metrics(path: Path) -> dict[str, Any]:
@@ -242,6 +478,13 @@ def evaluate_dual_gpu_parity(
     *,
     dx12_wav: Path | None = None,
     vulkan_wav: Path | None = None,
+    frame_times_path: Path | None = None,
+    biome: str = "default",
+    lab_b_min: float | None = None,
+    lab_b_max: float | None = None,
+    max_lab_b_delta: float = 8.0,
+    max_frame_p95_ms: float = DEFAULT_FRAME_BUDGET_MS,
+    max_frame_p99_ms: float = DEFAULT_FRAME_BUDGET_MS,
     strict: bool = False,
     min_ssim: float = 0.85,
     luma_ratio_min: float = 0.85,
@@ -253,6 +496,7 @@ def evaluate_dual_gpu_parity(
 ) -> dict[str, Any]:
     failures: list[str] = []
     warnings: list[str] = []
+    b_lo, b_hi = resolve_biome_lab_b_range(biome, lab_b_min, lab_b_max)
 
     rgb_dx = _load_rgb_f64(dx12_png)
     rgb_vk = _load_rgb_f64(vulkan_png)
@@ -273,8 +517,12 @@ def evaluate_dual_gpu_parity(
     luma_dx = _rec709_luma(rgb_dx)
     luma_vk = _rec709_luma(rgb_vk)
 
-    dx_stats = _analyze_frame_stats(rgb_dx, luma_dx)
-    vk_stats = _analyze_frame_stats(rgb_vk, luma_vk)
+    dx_stats, lab_dx = _analyze_frame_stats(rgb_dx, luma_dx)
+    vk_stats, lab_vk = _analyze_frame_stats(rgb_vk, luma_vk)
+
+    lab_mean_b_delta = abs(dx_stats["lab_mean_b"] - vk_stats["lab_mean_b"])
+    viewport_lab_b_delta = abs(dx_stats["viewport_lab_mean_b"] - vk_stats["viewport_lab_mean_b"])
+    lab_mean_delta_e76 = float(np.mean(np.sqrt(np.sum((lab_dx - lab_vk) ** 2, axis=-1))))
 
     mean_ssim, p10_ssim, min_blk_ssim = _compute_block_ssim(luma_dx, luma_vk, block=16)
     # Also compute 2x-downsampled structural SSIM (insensitive to 1px subpixel AA jitter across GPU vendors)
@@ -309,6 +557,27 @@ def evaluate_dual_gpu_parity(
         failures.append(f"DX12 corrupt_tiles={dx_stats['corrupt_scan']['corrupt_tiles']} ({dx_stats['corrupt_scan']['samples']})")
     if vk_stats["corrupt_scan"]["corrupt_tiles"] > 0:
         failures.append(f"Vulkan corrupt_tiles={vk_stats['corrupt_scan']['corrupt_tiles']} ({vk_stats['corrupt_scan']['samples']})")
+    if not (b_lo <= dx_stats["viewport_lab_mean_b"] <= b_hi):
+        failures.append(
+            f"G7 DX12 viewport CIE Lab mean b*={dx_stats['viewport_lab_mean_b']:.3f} outside biome '{biome}' range [{b_lo:.1f}, {b_hi:.1f}]"
+        )
+    if not (b_lo <= vk_stats["viewport_lab_mean_b"] <= b_hi):
+        failures.append(
+            f"G7 Vulkan viewport CIE Lab mean b*={vk_stats['viewport_lab_mean_b']:.3f} outside biome '{biome}' range [{b_lo:.1f}, {b_hi:.1f}]"
+        )
+    if viewport_lab_b_delta > max_lab_b_delta:
+        failures.append(
+            f"G7 cross-GPU CIE Lab viewport b* drift={viewport_lab_b_delta:.3f} > max_lab_b_delta={max_lab_b_delta:.2f}"
+        )
+
+    frame_budget_report: dict[str, Any] | None = None
+    if frame_times_path is not None:
+        frame_budget_report, fb_failures = evaluate_frame_budget_gate(
+            frame_times_path,
+            max_p95_ms=max_frame_p95_ms,
+            max_p99_ms=max_frame_p99_ms,
+        )
+        failures.extend(fb_failures)
 
     audio_report: dict[str, Any] | None = None
     if strict and (dx12_wav is None or vulkan_wav is None):
@@ -355,10 +624,11 @@ def evaluate_dual_gpu_parity(
     report: dict[str, Any] = {
         "ok": len(failures) == 0,
         "strict": strict,
-        "quests_guarded": ["Q-015", "Q-019", "Q-022"],
+        "quests_guarded": ["Q-015", "Q-019", "Q-022", "G7"],
         "visual": {
             "dx12_png": str(dx12_png),
             "vulkan_png": str(vulkan_png),
+            "biome": biome.strip().lower(),
             "resolution_matched": shape_matched,
             "block_ssim_16x16": round(mean_ssim, 5),
             "block_ssim_p10": round(p10_ssim, 5),
@@ -368,6 +638,9 @@ def evaluate_dual_gpu_parity(
             "mae_luma": round(mae_luma, 3),
             "luma_ratio_dx12_over_vulkan": round(luma_ratio, 5),
             "raw_srgb_luma_ratio": round(raw_luma_ratio, 5),
+            "lab_mean_b_delta": round(lab_mean_b_delta, 4),
+            "viewport_lab_mean_b_delta": round(viewport_lab_b_delta, 4),
+            "lab_mean_delta_e76": round(lab_mean_delta_e76, 4),
             "dx12": dx_stats,
             "vulkan": vk_stats,
             "thresholds": {
@@ -375,8 +648,11 @@ def evaluate_dual_gpu_parity(
                 "luma_ratio_range": [luma_ratio_min, luma_ratio_max],
                 "min_p10_luma_q019": min_p10_luma,
                 "max_corrupt_tiles": 0,
+                "biome_lab_b_range": [b_lo, b_hi],
+                "max_lab_b_delta": max_lab_b_delta,
             },
         },
+        "frame_budget": frame_budget_report,
         "audio": audio_report,
         "warnings": warnings,
         "failures": failures,
@@ -384,14 +660,110 @@ def evaluate_dual_gpu_parity(
     return report
 
 
+def run_self_test() -> None:
+    """Deterministic unit & smoke self-test for G7 CIE Lab b* color-cast & frame-budget gates."""
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
+
+        def save_solid(name: str, rgb: tuple[int, int, int]) -> Path:
+            # Add subtle deterministic 1-step texture ripple so block SSIM variance is well-conditioned.
+            arr = np.zeros((128, 128, 3), dtype=np.uint8)
+            arr[:, :, 0] = rgb[0]
+            arr[:, :, 1] = rgb[1]
+            arr[:, :, 2] = rgb[2]
+            checker = ((np.indices((128, 128)).sum(axis=0)) & 1).astype(np.int16) * 2 - 1
+            arr = np.clip(arr.astype(np.int16) + checker[:, :, None], 0, 255).astype(np.uint8)
+            p = tmp / name
+            Image.fromarray(arr, mode="RGB").save(p)
+            return p
+
+        # 1. Neutral mid-gray: b* ~ 0.0 passes default biome.
+        gray_a = save_solid("gray_a.png", (128, 128, 128))
+        gray_b = save_solid("gray_b.png", (130, 129, 128))
+        rep_ok = evaluate_dual_gpu_parity(gray_a, gray_b, biome="default", strict=True)
+        assert rep_ok["ok"], f"expected neutral gray PASS, got {rep_ok['failures']}"
+        assert abs(rep_ok["visual"]["dx12"]["lab_mean_b"]) < 0.8
+        assert abs(rep_ok["visual"]["dx12"]["viewport_lab_mean_b"]) < 0.8
+
+        # 2. Strong yellow wash (+b* >> 24) fails default biome color-cast guard.
+        yellow_a = save_solid("yellow_a.png", (235, 220, 45))
+        yellow_b = save_solid("yellow_b.png", (235, 220, 45))
+        rep_yellow = evaluate_dual_gpu_parity(yellow_a, yellow_b, biome="default")
+        assert not rep_yellow["ok"], "strong yellow wash must fail Lab b* gate"
+        assert rep_yellow["visual"]["dx12"]["viewport_lab_mean_b"] > 60.0
+        assert any("CIE Lab mean b*" in f for f in rep_yellow["failures"])
+
+        # 3. Strong blue wash (-b* << -18) fails default biome, while cool alpine snow (-21) passes alpine & fails arid.
+        blue_a = save_solid("blue_a.png", (60, 110, 235))
+        rep_blue = evaluate_single_frame_color_cast(blue_a, biome="default")
+        assert not rep_blue["ok"] and rep_blue["metrics"]["lab_mean_b"] < -40.0
+
+        alpine_cool = save_solid("alpine_cool.png", (150, 178, 214))
+        rep_alp = evaluate_single_frame_color_cast(alpine_cool, biome="alpine")
+        rep_arid = evaluate_single_frame_color_cast(alpine_cool, biome="arid")
+        assert rep_alp["ok"], f"cool alpine tone should pass alpine biome: {rep_alp}"
+        assert not rep_arid["ok"], f"cool alpine tone should fail arid biome: {rep_arid}"
+
+        # 4. Cross-GPU white-balance drift fails max_lab_b_delta even if both frames are inside biome range.
+        cool_side = save_solid("cool_side.png", (125, 134, 152))
+        warm_side = save_solid("warm_side.png", (150, 138, 112))
+        rep_drift = evaluate_dual_gpu_parity(cool_side, warm_side, biome="default", max_lab_b_delta=8.0)
+        assert not rep_drift["ok"]
+        assert any("cross-GPU CIE Lab viewport b* drift" in f for f in rep_drift["failures"])
+
+        # 5. Frame-budget parser & gate (raw JSON array, JSON object, CSV, and spike rejection).
+        good_fb = tmp / "good_frames.json"
+        good_fb.write_text(
+            json.dumps({"frame_times_ms": [8.4, 9.1, 10.2, 11.5, 12.8, 13.4, 14.9, 15.6, 16.1, 16.4]}),
+            encoding="utf-8",
+        )
+        fb_ok, fb_errs = evaluate_frame_budget_gate(good_fb)
+        assert fb_ok["within_budget"] and not fb_errs
+        assert fb_ok["p95_ms"] <= 16.7 and fb_ok["p99_ms"] <= 16.7
+
+        bad_fb = tmp / "bad_frames.json"
+        bad_fb.write_text(
+            json.dumps({"p50_ms": 11.2, "p95_ms": 17.9, "p99_ms": 23.4, "sample_count": 120, "offender_tag": "Render"}),
+            encoding="utf-8",
+        )
+        fb_bad, fb_bad_errs = evaluate_frame_budget_gate(bad_fb)
+        assert not fb_bad["within_budget"] and len(fb_bad_errs) == 2
+
+        rep_with_fb = evaluate_dual_gpu_parity(gray_a, gray_b, frame_times_path=good_fb, biome="urban", strict=True)
+        assert rep_with_fb["ok"] and rep_with_fb["frame_budget"]["within_budget"]
+
+        rep_with_bad_fb = evaluate_dual_gpu_parity(gray_a, gray_b, frame_times_path=bad_fb, biome="urban")
+        assert not rep_with_bad_fb["ok"] and any("frame_budget" in f for f in rep_with_bad_fb["failures"])
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--dx12-png", type=Path, required=True, help="Path to DX12 capture PNG (e.g. Radeon 8060S)")
-    ap.add_argument("--vulkan-png", type=Path, required=True, help="Path to Vulkan capture PNG (e.g. RTX 4090)")
+    ap.add_argument("--dx12-png", type=Path, default=None, help="Path to DX12 capture PNG (e.g. Radeon 8060S)")
+    ap.add_argument("--vulkan-png", type=Path, default=None, help="Path to Vulkan capture PNG (e.g. RTX 4090)")
     ap.add_argument("--dx12-wav", type=Path, default=None, help="Optional path to DX12 stereo WAV (or lossless MP4)")
     ap.add_argument("--vulkan-wav", type=Path, default=None, help="Optional path to Vulkan stereo WAV (or lossless MP4)")
+    ap.add_argument(
+        "--frame-times-json",
+        "--frame-times",
+        dest="frame_times_path",
+        type=Path,
+        default=None,
+        help="Optional path to frame-time JSON/CSV for G7 p95/p99 <= 16.7 ms budget gate",
+    )
+    ap.add_argument(
+        "--biome",
+        type=str,
+        default="default",
+        help=f"Biome preset for G7 CIE Lab b* color-cast range ({', '.join(sorted(BIOME_LAB_B_RANGES))})",
+    )
+    ap.add_argument("--lab-b-min", type=float, default=None, help="Override minimum CIE Lab mean b* threshold")
+    ap.add_argument("--lab-b-max", type=float, default=None, help="Override maximum CIE Lab mean b* threshold")
+    ap.add_argument("--max-lab-b-delta", type=float, default=8.0, help="Max cross-GPU CIE Lab b* drift (default: 8.0)")
+    ap.add_argument("--max-frame-p95-ms", type=float, default=DEFAULT_FRAME_BUDGET_MS, help="Max p95 frame time ms (default: 16.7)")
+    ap.add_argument("--max-frame-p99-ms", type=float, default=DEFAULT_FRAME_BUDGET_MS, help="Max p99 frame time ms (default: 16.7)")
     ap.add_argument("--out-json", type=Path, default=None, help="Optional path to write full JSON parity receipt")
     ap.add_argument("--strict", action="store_true", help="Enforce strict CI failure exit on any warning or mismatch")
+    ap.add_argument("--self-test", action="store_true", help="Run built-in deterministic G7 Lab b* & frame-budget self-tests")
     ap.add_argument("--min-ssim", type=float, default=0.85, help="Minimum 16x16 block SSIM threshold (default: 0.85)")
     ap.add_argument("--luma-ratio-min", type=float, default=0.85, help="Minimum DX12/Vulkan mean luminance ratio")
     ap.add_argument("--luma-ratio-max", type=float, default=1.18, help="Maximum DX12/Vulkan mean luminance ratio")
@@ -403,12 +775,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_arg_parser().parse_args(argv)
+    ap = build_arg_parser()
+    args = ap.parse_args(argv)
+    if args.self_test:
+        run_self_test()
+        print("DUAL_GPU_CI_DIFF self_test=PASS (G7 CIE Lab b* + frame_budget)")
+        return 0
+    if args.dx12_png is None or args.vulkan_png is None:
+        ap.error("--dx12-png and --vulkan-png are required unless --self-test is passed")
     report = evaluate_dual_gpu_parity(
         args.dx12_png,
         args.vulkan_png,
         dx12_wav=args.dx12_wav,
         vulkan_wav=args.vulkan_wav,
+        frame_times_path=args.frame_times_path,
+        biome=args.biome,
+        lab_b_min=args.lab_b_min,
+        lab_b_max=args.lab_b_max,
+        max_lab_b_delta=args.max_lab_b_delta,
+        max_frame_p95_ms=args.max_frame_p95_ms,
+        max_frame_p99_ms=args.max_frame_p99_ms,
         strict=args.strict,
         min_ssim=args.min_ssim,
         luma_ratio_min=args.luma_ratio_min,
@@ -428,19 +814,26 @@ def main(argv: list[str] | None = None) -> int:
 
     vis = report["visual"]
     aud = report["audio"]
+    fb = report["frame_budget"]
     aud_str = (
         f"wav_peak_dbfs=({aud['dx12']['peak_dbfs']:.2f},{aud['vulkan']['peak_dbfs']:.2f}) "
         f"delta_db={aud['peak_delta_db']:.3f} clipped=({aud['dx12']['clipped_samples']},{aud['vulkan']['clipped_samples']})"
         if aud is not None
         else "wav=skipped"
     )
+    fb_str = (
+        f"frame_ms(p95={fb['p95_ms']:.2f},p99={fb['p99_ms']:.2f})"
+        if fb is not None
+        else "frame_ms=skipped"
+    )
     print(
         f"DUAL_GPU_CI_DIFF ok={report['ok']} ssim={vis['block_ssim_16x16']:.4f} "
         f"ds_ssim={vis['downsampled_2x_ssim']:.4f} psnr_db={vis['psnr_db']:.2f} "
         f"luma_ratio={vis['luma_ratio_dx12_over_vulkan']:.4f} "
         f"p10_luma=({vis['dx12']['p10_luma']:.2f},{vis['vulkan']['p10_luma']:.2f}) "
+        f"lab_b=({vis['dx12']['viewport_lab_mean_b']:.2f},{vis['vulkan']['viewport_lab_mean_b']:.2f},d={vis['viewport_lab_mean_b_delta']:.2f}) "
         f"corrupt_tiles=({vis['dx12']['corrupt_scan']['corrupt_tiles']},{vis['vulkan']['corrupt_scan']['corrupt_tiles']}) "
-        f"{aud_str}"
+        f"{fb_str} {aud_str}"
     )
     for f in report["failures"]:
         print(f"  FAIL: {f}", file=sys.stderr)

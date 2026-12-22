@@ -30,10 +30,12 @@ impl Motion {
             ))
             .id();
         if let Some(station) = metalworking::Station::for_kind(machine.kind) {
-            let live = assets.live.as_ref().expect("working hall materials");
-            let parts = live
-                .metalworking
-                .spawn(station, machine, root, commands, meshes, assets);
+            let parts = if let Some(live) = assets.live.as_ref() {
+                live.metalworking
+                    .spawn(station, machine, root, commands, meshes, assets)
+            } else {
+                Vec::new()
+            };
             return Self {
                 root,
                 machine,
@@ -44,15 +46,18 @@ impl Motion {
         }
         let wood = matches!(machine.kind, HeadSaw | Planer);
         if wood {
-            let live = assets.live.as_ref().expect("working hall materials");
-            woodworks::attach(
-                commands,
-                meshes,
-                &assets.material,
-                root,
-                live.woodworks.shell(machine),
-                industry::machine_fallback(machine),
-            );
+            if let Some(live) = assets.live.as_ref() {
+                woodworks::attach(
+                    commands,
+                    meshes,
+                    &assets.material,
+                    root,
+                    live.woodworks.shell(machine),
+                    industry::machine_fallback(machine),
+                );
+            } else {
+                let _ = industry::machine_fallback(machine).spawn(commands, meshes, assets, root);
+            }
         }
         let mut parts = Vec::new();
         let count = match machine.kind {
@@ -74,7 +79,9 @@ impl Motion {
                     ))
                     .id()
             } else if machine.kind == Kettle {
-                let live = assets.live.as_ref().expect("working floor assets");
+                let Some(live) = assets.live.as_ref() else {
+                    continue;
+                };
                 commands
                     .spawn((
                         Mesh3d(live.steam_sprite.clone()),
@@ -120,7 +127,7 @@ impl Motion {
                         block([0., 0.125, 0.], [0.12, 0.025, 0.12], [0.78, 0.76, 0.63]);
                         block([0., 0.01, 0.088], [0.16, 0.12, 0.008], [0.86, 0.80, 0.61]);
                     }
-                    Kettle | MetalCutoff | TurningCenter | InspectionBench => unreachable!(),
+                    Kettle | MetalCutoff | TurningCenter | InspectionBench => continue,
                 }
                 if wood {
                     let pivot = commands
@@ -130,15 +137,18 @@ impl Motion {
                             ChildOf(root),
                         ))
                         .id();
-                    let live = assets.live.as_ref().expect("working hall materials");
-                    woodworks::attach(
-                        commands,
-                        meshes,
-                        &assets.material,
-                        pivot,
-                        live.woodworks.stock(machine),
-                        mesh,
-                    );
+                    if let Some(live) = assets.live.as_ref() {
+                        woodworks::attach(
+                            commands,
+                            meshes,
+                            &assets.material,
+                            pivot,
+                            live.woodworks.stock(machine),
+                            mesh,
+                        );
+                    } else {
+                        let _ = mesh.spawn(commands, meshes, assets, pivot);
+                    }
                     pivot
                 } else {
                     commands
@@ -221,8 +231,7 @@ fn part_pose(machine: FactoryMachine, index: usize, time: f32) -> Transform {
         HeadSaw | Planer => woodworks::pose(machine, index, time),
         MetalCutoff | TurningCenter | InspectionBench => {
             metalworking::Station::for_kind(machine.kind)
-                .expect("metal machine has a station")
-                .pose(index, time)
+                .map_or(Transform::IDENTITY, |station| station.pose(index, time))
         }
         FillingLine => Transform::from_xyz(
             -0.29 + 0.58 * i,

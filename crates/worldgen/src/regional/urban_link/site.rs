@@ -96,7 +96,7 @@ impl Grid {
     }
 
     pub(super) fn bounds(self) -> (Point, Point) {
-        let bottom = self.shoulders.into_iter().flatten().min().unwrap() + 1;
+        let bottom = self.shoulders.into_iter().flatten().min().unwrap_or(0) + 1;
         self.rect(
             -self.half_width - WALK_EDGE,
             bottom,
@@ -130,7 +130,7 @@ impl Grid {
             .into_iter()
             .map(|row| (row - y).abs())
             .min()
-            .unwrap()
+            .unwrap_or(0)
             .max(outside);
         side.min(across)
     }
@@ -268,7 +268,7 @@ impl UrbanDistrict {
         });
         let right = grid.half_width;
         let lower = grid.front + grid.block_depth * 3 / 2;
-        let park_edge = positions.last().unwrap() + 11;
+        let park_edge = positions.last().copied().unwrap_or(0) + 11;
         let (plot_min, plot_max) = grid.rect(park_edge, lower - 10, right - 6, lower + 9);
         let plaza = grid.at(park_edge + 1, lower);
         parcels.push(TractParcel {
@@ -426,7 +426,7 @@ impl UrbanDistrict {
                 (-grid.half_width..=grid.half_width)
                     .map(|x| grid.at(x, grid.front + grid.block_depth)),
             )
-            .chain((0..2).flat_map(|i| self.road_connection(i).unwrap()))
+            .chain((0..2).filter_map(|i| self.road_connection(i)).flatten())
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect()

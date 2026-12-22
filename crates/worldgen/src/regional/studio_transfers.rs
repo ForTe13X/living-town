@@ -482,7 +482,9 @@ impl Ward {
             let mut n = units;
             let mut moved = vec![];
             while n > 0 {
-                let (prev, i) = dp[n].unwrap();
+                let Some((prev, i)) = dp[n] else {
+                    break;
+                };
                 let d = options[i].clone();
                 donors.insert(d.door);
                 moved.push(d);

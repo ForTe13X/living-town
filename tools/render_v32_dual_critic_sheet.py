@@ -19,7 +19,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 OUT_DIR = Path(r"E:\Dev\Bevy\survival-lab-audit\captures\v32-master-reel")
 SLIDE_OUT = Path(
-    r"%USERPROFILE%\.gemini\antigravity\brain\d0dbfbff-09d8-439f-b52b-61566df55eb8\v6b_v7_slides"
+    r"C:\Users\yp\.gemini\antigravity\brain\d0dbfbff-09d8-439f-b52b-61566df55eb8\v6b_v7_slides"
     r"\132_v32_hardened_dual_critic_anti_clay_and_bitrate_dashboard.jpg"
 )
 

@@ -108,7 +108,7 @@ impl Frame {
         let facing = DIRECTIONS
             .iter()
             .position(|&axis| axis == [toward.x - point.x, toward.y - point.y])
-            .expect("cardinal cinema fixture") as u8;
+            .unwrap_or(0) as u8;
         PropSlot {
             point,
             role,

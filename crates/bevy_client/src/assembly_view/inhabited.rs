@@ -83,10 +83,7 @@ pub(crate) fn enable(
             ..default()
         }),
         steam: materials.add(StandardMaterial {
-            base_color_texture: Some(server.load(weathering::prefer_ktx2(
-                "kits/surfaces/kettle-vapour-Diffuse.ktx2",
-                "kits/surfaces/kettle-vapour.png",
-            ))),
+            base_color_texture: Some(server.load("kits/surfaces/kettle-vapour-Diffuse.ktx2")),
             alpha_mode: AlphaMode::Blend,
             cull_mode: None,
             unlit: true,

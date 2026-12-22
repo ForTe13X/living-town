@@ -81,7 +81,7 @@ impl StudioSite {
         // candidates. Both capacities use exactly the same acceptance criteria.
         let fit = Fit::new(0);
         self.fit_branches(&fit, &fit.zones(false), 0)
-            .expect("verified branching gallery fallback")
+            .unwrap_or_else(|| self.fallback_plan())
     }
 
     fn fit_branches(&self, fit: &Fit, zones: &[u8; AREA], draw: u64) -> Option<BuildingPlan> {
@@ -156,37 +156,35 @@ impl Fit {
         for (index, (width, height, owner)) in
             [(2, 3, 1), (2, 3, 2), (2, 2, 3)].into_iter().enumerate()
         {
-            let (slot, bounds) = corners
-                .iter()
-                .enumerate()
-                .find_map(|(i, &corner)| {
-                    let row = corner / 2;
-                    let spine = spines[match row {
-                        0 => 0,
-                        3 => 2,
-                        _ => 1,
-                    }];
-                    let y = match row {
-                        0 => first - height,
-                        1 => first + 2,
-                        2 => second - height,
-                        _ => second + 2,
-                    };
-                    let room = Rect {
-                        origin: Point::new(
-                            if corner % 2 == 0 {
-                                spine - width
-                            } else {
-                                spine + 2
-                            },
-                            y,
-                        ),
-                        width,
-                        height,
-                    };
-                    (!room.points().any(|p| bypass.contains(p))).then_some((i, room))
-                })
-                .expect("four outer corners always clear the middle stair");
+            let Some((slot, bounds)) = corners.iter().enumerate().find_map(|(i, &corner)| {
+                let row = corner / 2;
+                let spine = spines[match row {
+                    0 => 0,
+                    3 => 2,
+                    _ => 1,
+                }];
+                let y = match row {
+                    0 => first - height,
+                    1 => first + 2,
+                    2 => second - height,
+                    _ => second + 2,
+                };
+                let room = Rect {
+                    origin: Point::new(
+                        if corner % 2 == 0 {
+                            spine - width
+                        } else {
+                            spine + 2
+                        },
+                        y,
+                    ),
+                    width,
+                    height,
+                };
+                (!room.points().any(|p| bypass.contains(p))).then_some((i, room))
+            }) else {
+                continue;
+            };
             corners.remove(slot);
             pockets[index] = Pocket { bounds, owner };
         }
@@ -283,10 +281,9 @@ impl Fit {
 
     fn opening(&self, deck: &mut Deck) {
         for y in self.stair + 1..=self.stair + 3 {
-            deck.spaces
-                .get_mut(&Point::new(self.spines[1], y))
-                .unwrap()
-                .kind = FloorCellKind::Opening;
+            if let Some(space) = deck.spaces.get_mut(&Point::new(self.spines[1], y)) {
+                space.kind = FloorCellKind::Opening;
+            }
         }
     }
 
@@ -469,8 +466,7 @@ fn grade_rooms(groups: &BTreeMap<u8, BTreeSet<Point>>) -> Vec<u8> {
             }
         }
     }
-    best.unwrap()
-        .1
+    best.map_or([0, 1, 7, 8], |(_, four)| four)
         .into_iter()
         .map(|n| FIRST_SUITE + n as u8)
         .collect()
@@ -549,10 +545,12 @@ fn apartment(
             if wash.len() < 2 || food.len() < 2 {
                 continue;
             }
-            let &(anchor, landing) = wash
+            let Some(&(anchor, landing)) = wash
                 .iter()
                 .min_by_key(|&&(a, b)| sample(draw, ROOMS, a.x * 31 + b.x, a.y * 31 + b.y))
-                .unwrap();
+            else {
+                continue;
+            };
             deck.door(anchor, landing);
             // Leave the longest kitchen face open toward the living room. Short
             // returns and the closed bathroom still give each space a distinct use.
@@ -563,7 +561,9 @@ fn apartment(
                     .or_default()
                     .push((a, b));
             }
-            let best = by_face.values().max_by_key(|side| side.len()).unwrap();
+            let Some(best) = by_face.values().max_by_key(|side| side.len()) else {
+                continue;
+            };
             for &(a, b) in best {
                 deck.passages.insert(pair(a, b), None);
             }

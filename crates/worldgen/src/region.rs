@@ -35,6 +35,14 @@ pub use geology::{
 pub use hydrology::RiverReachV2;
 pub use lakes::{InlandWaterBody, Lake, ShoreSite, WaterBodyKind};
 
+fn read_array<const N: usize>(cur: &mut &[u8], context: &str) -> Result<[u8; N], String> {
+    let (chunk, rest) = cur
+        .split_first_chunk::<N>()
+        .ok_or_else(|| format!("unexpected EOF in {context}"))?;
+    *cur = rest;
+    Ok(*chunk)
+}
+
 const ATLAS_CACHE_MAGIC: &[u8; 8] = b"SLATLAS1";
 const ATLAS_CACHE_FORMAT_VERSION: u32 = 2;
 const MAX_ATLAS_CACHE_BYTES: u64 = 64 * 1024 * 1024;
@@ -541,24 +549,26 @@ impl RegionAtlas {
         if raw.len() < HEADER_LEN {
             return Err("truncated cache header".into());
         }
-        if &raw[0..8] != ATLAS_CACHE_MAGIC {
+        let mut hdr = raw.as_slice();
+        let magic = read_array::<8>(&mut hdr, "cache header")?;
+        if &magic != ATLAS_CACHE_MAGIC {
             return Err("bad cache magic".into());
         }
-        let format_ver = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        let format_ver = u32::from_le_bytes(read_array::<4>(&mut hdr, "cache header")?);
         if format_ver != ATLAS_CACHE_FORMAT_VERSION {
             return Err(format!("unsupported cache format {format_ver}"));
         }
-        let seed = u64::from_le_bytes(raw[12..20].try_into().unwrap());
-        let version = u32::from_le_bytes(raw[20..24].try_into().unwrap());
-        let mode_tag = raw[24];
+        let seed = u64::from_le_bytes(read_array::<8>(&mut hdr, "cache header")?);
+        let version = u32::from_le_bytes(read_array::<4>(&mut hdr, "cache header")?);
+        let mode_tag = read_array::<1>(&mut hdr, "cache header")?[0];
         if seed != expected_seed || version != expected_version || mode_tag != expected_mode {
             return Err(format!(
                 "header mismatch (got seed={seed} version={version} mode={mode_tag})"
             ));
         }
-        let payload_len = u64::from_le_bytes(raw[25..33].try_into().unwrap());
-        let expected_hash: [u8; 32] = raw[33..65].try_into().unwrap();
-        let compressed = &raw[65..];
+        let payload_len = u64::from_le_bytes(read_array::<8>(&mut hdr, "cache header")?);
+        let expected_hash = read_array::<32>(&mut hdr, "cache header")?;
+        let compressed = hdr;
         if compressed.len() as u64 != payload_len {
             return Err("truncated or trailing cache payload".into());
         }
@@ -727,29 +737,23 @@ impl RegionAtlas {
         geology_v3: bool,
     ) -> Result<Self, String> {
         let mut cur = data;
-        fn read_bytes<'a>(cur: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
-            if cur.len() < n {
-                return Err("unexpected EOF in atlas payload".into());
-            }
-            let (head, tail) = cur.split_at(n);
-            *cur = tail;
-            Ok(head)
-        }
-        let read_u8 = |cur: &mut &[u8]| -> Result<u8, String> { Ok(read_bytes(cur, 1)?[0]) };
+        let read_u8 = |cur: &mut &[u8]| -> Result<u8, String> {
+            Ok(read_array::<1>(cur, "atlas payload")?[0])
+        };
         let read_u16 = |cur: &mut &[u8]| -> Result<u16, String> {
-            Ok(u16::from_le_bytes(read_bytes(cur, 2)?.try_into().unwrap()))
+            Ok(u16::from_le_bytes(read_array::<2>(cur, "atlas payload")?))
         };
         let read_u32 = |cur: &mut &[u8]| -> Result<u32, String> {
-            Ok(u32::from_le_bytes(read_bytes(cur, 4)?.try_into().unwrap()))
+            Ok(u32::from_le_bytes(read_array::<4>(cur, "atlas payload")?))
         };
         let read_i32 = |cur: &mut &[u8]| -> Result<i32, String> {
-            Ok(i32::from_le_bytes(read_bytes(cur, 4)?.try_into().unwrap()))
+            Ok(i32::from_le_bytes(read_array::<4>(cur, "atlas payload")?))
         };
         let read_u64 = |cur: &mut &[u8]| -> Result<u64, String> {
-            Ok(u64::from_le_bytes(read_bytes(cur, 8)?.try_into().unwrap()))
+            Ok(u64::from_le_bytes(read_array::<8>(cur, "atlas payload")?))
         };
         let read_f32 = |cur: &mut &[u8]| -> Result<f32, String> {
-            Ok(f32::from_le_bytes(read_bytes(cur, 4)?.try_into().unwrap()))
+            Ok(f32::from_le_bytes(read_array::<4>(cur, "atlas payload")?))
         };
         let read_pt = |cur: &mut &[u8]| -> Result<Point, String> {
             Ok(Point::new(read_i32(cur)?, read_i32(cur)?))
@@ -2004,4 +2008,22 @@ fn bin_y(y: i32) -> i32 {
 
 fn bin_number(x: i32, y: i32) -> usize {
     (y * INDEX_COLUMNS + x) as usize
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_array_and_decode_binary_reject_truncated_inputs_without_panicking() {
+        let mut short: &[u8] = &[1, 2];
+        assert!(read_array::<4>(&mut short, "test").is_err());
+
+        let mut buf: &[u8] = &[1, 2, 3, 4, 5];
+        assert_eq!(read_array::<4>(&mut buf, "test"), Ok([1, 2, 3, 4]));
+        assert_eq!(buf, &[5]);
+
+        assert!(RegionAtlas::decode_binary(&[], 42, false, false).is_err());
+        assert!(RegionAtlas::decode_binary(&[1, 0, 0, 0], 42, false, false).is_err());
+    }
 }

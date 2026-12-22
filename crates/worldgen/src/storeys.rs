@@ -319,7 +319,7 @@ impl FloorPlan {
                 normalized
             })
             .min()
-            .unwrap()
+            .unwrap_or_default()
     }
 }
 
@@ -387,6 +387,10 @@ impl BuildingStoreys {
         self.floors.iter().find(|floor| floor.level == level)
     }
 
+    pub fn floor_mut(&mut self, level: i8) -> Option<&mut FloorPlan> {
+        self.floors.iter_mut().find(|floor| floor.level == level)
+    }
+
     /// Accessible plates starting at grade, including signed open roof decks.
     pub fn above_ground_floors(&self) -> usize {
         self.floors.iter().filter(|floor| floor.level >= 0).count()
@@ -448,7 +452,10 @@ impl BuildingStoreys {
         }
         let min_level = self.floors.iter().map(|f| f.level).min().unwrap_or(0);
         let max_level = self.floors.iter().map(|f| f.level).max().unwrap_or(0);
-        let mut shared_points: Vec<Point> = self.floors[0]
+        let Some(base_floor) = self.floor(0).or_else(|| self.floors.first()) else {
+            return Vec::new();
+        };
+        let mut shared_points: Vec<Point> = base_floor
             .cells
             .iter()
             .filter(|c| c.kind != FloorCellKind::Opening)
@@ -720,4 +727,60 @@ fn connected(cells: &[FloorCell], start: Point, occupied: &[Point]) -> bool {
 
 fn distance(a: Point, b: Point) -> u32 {
     a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn floor_mut_and_riser_cores_locate_grade_even_with_cellar_first() {
+        let pt = Point::new(4, 4);
+        let cellar = FloorPlan {
+            level: -1,
+            cells: vec![FloorCell {
+                point: pt,
+                kind: FloorCellKind::Room(RoomKind::Storage),
+            }],
+            edges: Vec::new(),
+            props: Vec::new(),
+        };
+        let grade = FloorPlan {
+            level: 0,
+            cells: vec![FloorCell {
+                point: pt,
+                kind: FloorCellKind::Room(RoomKind::Bath),
+            }],
+            edges: Vec::new(),
+            props: Vec::new(),
+        };
+        let mut storeys = BuildingStoreys {
+            upper_home: Default::default(),
+            lodging: Default::default(),
+            kitchen_runs: Default::default(),
+            domestic_rooms: Default::default(),
+            seating: Default::default(),
+            id: pt,
+            floors: vec![cellar, grade],
+            stairs: Vec::new(),
+        };
+        assert_eq!(storeys.floor(0).map(|f| f.level), Some(0));
+        assert_eq!(storeys.floor_mut(0).map(|f| f.level), Some(0));
+        assert!(storeys.floor_mut(2).is_none());
+        let risers = storeys.riser_cores();
+        assert_eq!(risers.len(), 3);
+        assert!(
+            risers
+                .iter()
+                .all(|r| r.point == pt && r.min_level == -1 && r.max_level == 0)
+        );
+
+        let empty_floor = FloorPlan {
+            level: 0,
+            cells: Vec::new(),
+            edges: Vec::new(),
+            props: Vec::new(),
+        };
+        assert!(empty_floor.canonical_cells(true).is_empty());
+    }
 }

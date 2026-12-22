@@ -293,8 +293,12 @@ pub(crate) fn fit_row(seed: u64, version: u32, b: &mut BuildingPlan) {
         frontage: None,
         walls: Vec::new(),
     };
-    let floors = b.resolved_storeys.as_mut().unwrap();
-    let f = floors.floors.iter_mut().find(|f| f.level == 1).unwrap();
+    let Some(floors) = b.resolved_storeys.as_mut() else {
+        return;
+    };
+    let Some(f) = floors.floors.iter_mut().find(|f| f.level == 1) else {
+        return;
+    };
     f.props = no_case.props;
     for c in &mut f.cells {
         if picked.contains(&c.point) {
@@ -454,7 +458,9 @@ pub(super) fn finish_shop(seed: u64, version: u32, b: &mut BuildingPlan) {
     }
     if let Some(s) = b.resolved_storeys.as_mut() {
         for (z, i, shelves) in fitted {
-            s.upper_home.get_mut(&z).unwrap()[i].shelves = shelves;
+            if let Some(room) = s.upper_home.get_mut(&z).and_then(|rooms| rooms.get_mut(i)) {
+                room.shelves = shelves;
+            }
         }
     }
 }

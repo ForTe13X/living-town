@@ -472,8 +472,56 @@ impl Sandbox {
             .filter(|t| t.active)
     }
 
+    pub fn intertown_treaties(&self) -> &[InterTownTradeTreaty] {
+        &self.gameplay_loop.intertown_treaties
+    }
+
     pub fn rival_guild_embargoes(&self) -> &[RivalGuildEmbargoState] {
         &self.gameplay_loop.guild_embargoes
+    }
+
+    pub fn active_rival_guild_embargoes(&self) -> impl Iterator<Item = &RivalGuildEmbargoState> {
+        self.gameplay_loop
+            .guild_embargoes
+            .iter()
+            .filter(|e| !e.settled)
+    }
+
+    pub fn total_intertown_escrow_cents(&self) -> i64 {
+        let treaty_escrow: i64 = self
+            .gameplay_loop
+            .intertown_treaties
+            .iter()
+            .filter(|t| t.active && !t.bond_refunded)
+            .map(|t| t.escrow_bond_cents)
+            .sum();
+        let embargo_escrow: i64 = self
+            .gameplay_loop
+            .guild_embargoes
+            .iter()
+            .filter(|e| !e.settled)
+            .map(|e| e.escrowed_penalty_cents)
+            .sum();
+        treaty_escrow.saturating_add(embargo_escrow)
+    }
+
+    pub fn latest_intertown_diplomacy_utterance(&self) -> Option<InterTownDiplomacyUtterance> {
+        let day = self.gameplay_loop.days_elapsed;
+        let latest_embargo = self
+            .gameplay_loop
+            .guild_embargoes
+            .iter()
+            .rev()
+            .find(|e| !e.settled)
+            .or_else(|| self.gameplay_loop.guild_embargoes.last());
+        let latest_treaty = self
+            .gameplay_loop
+            .intertown_treaties
+            .iter()
+            .rev()
+            .find(|t| t.active)
+            .or_else(|| self.gameplay_loop.intertown_treaties.last());
+        compose_intertown_diplomacy_utterance(latest_treaty, latest_embargo, day)
     }
 }
 

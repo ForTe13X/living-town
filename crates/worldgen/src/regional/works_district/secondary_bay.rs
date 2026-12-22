@@ -126,8 +126,13 @@ impl WorksAtlas {
                     open_aperture(&mut building, receiving.bay.leaves);
                     building.props.push(receiving.rack);
                     building.props.sort_unstable_by_key(|slot| slot.point);
-                    building.resolved_storeys.as_mut().unwrap().floors[0].props =
-                        building.props.clone();
+                    if let Some(floor) = building
+                        .resolved_storeys
+                        .as_mut()
+                        .and_then(|storeys| storeys.floor_mut(0))
+                    {
+                        floor.props = building.props.clone();
+                    }
                     claimed.extend(extension());
                     reserved.extend(apron_reserve(&receiving.bay));
                     reserved.extend(
@@ -153,12 +158,19 @@ impl WorksAtlas {
 
     pub(super) fn add_secondary_bays(&mut self, proposals: Vec<Proposal>) {
         for p in proposals {
-            for cell in &p.building.resolved_storeys.as_ref().unwrap().floors[0].cells {
-                let chunk = self.chunks.entry(cell.point.chunk()).or_default();
-                chunk
-                    .floors
-                    .insert(cell.point, (p.district, p.address, cell.kind));
-                chunk.addresses.insert((p.district, p.address));
+            if let Some(floor) = p
+                .building
+                .resolved_storeys
+                .as_ref()
+                .and_then(|storeys| storeys.floor(0))
+            {
+                for cell in &floor.cells {
+                    let chunk = self.chunks.entry(cell.point.chunk()).or_default();
+                    chunk
+                        .floors
+                        .insert(cell.point, (p.district, p.address, cell.kind));
+                    chunk.addresses.insert((p.district, p.address));
+                }
             }
             let address = &mut self.districts[p.district].tenants[p.address];
             address.tenant = p.tenant;

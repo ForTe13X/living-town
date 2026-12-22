@@ -128,6 +128,7 @@ pub enum GameplayPanelAction {
     TallyMunicipalElection,
     ToggleDiplomacySubpage,
     CycleTreatyKind,
+    CyclePartnerTown,
     SignOrDissolveInterTownTreaty,
     DeclareOrCounterRivalEmbargo,
     ArbitrateRivalEmbargo,
@@ -226,6 +227,8 @@ pub struct GameplayPanelSnapshot {
     // v53 Inter-Town Trade Treaties & Rival Guild Embargoes
     pub diplomacy_subpage: bool,
     pub selected_treaty_kind: InterTownTradeTreatyKind,
+    pub selected_partner_town: u32,
+    pub selected_treaty_active_id: Option<u32>,
     pub active_treaties_count: usize,
     pub treaty_escrow_total_usd: f64,
     pub latest_treaty_summary: String,
@@ -235,6 +238,7 @@ pub struct GameplayPanelSnapshot {
     pub active_embargo_counter_bps: Option<u32>,
     pub active_embargo_guild: &'static str,
     pub embargoes_settled_count: usize,
+    pub diplomacy_speaker: Option<String>,
     pub diplomacy_utterance: Option<String>,
     pub diplomacy_provenance: Option<String>,
 }
@@ -320,6 +324,8 @@ impl Default for GameplayPanelSnapshot {
             coop_election_brief: None,
             diplomacy_subpage: false,
             selected_treaty_kind: InterTownTradeTreatyKind::MutualGrainCorridor,
+            selected_partner_town: 1,
+            selected_treaty_active_id: None,
             active_treaties_count: 0,
             treaty_escrow_total_usd: 0.0,
             latest_treaty_summary: "No active inter-town treaties signed yet".to_string(),
@@ -329,6 +335,7 @@ impl Default for GameplayPanelSnapshot {
             active_embargo_counter_bps: None,
             active_embargo_guild: "None",
             embargoes_settled_count: 0,
+            diplomacy_speaker: None,
             diplomacy_utterance: None,
             diplomacy_provenance: None,
         }
@@ -344,6 +351,7 @@ pub struct GameplayPanelState {
     pub selected_quest_idx: usize,
     pub selected_guild_idx: usize,
     pub selected_treaty_idx: usize,
+    pub selected_partner_town: Option<u32>,
     pub hidpi_layout: HiDpiPanelLayout,
     pub active_dialogue: Option<MultiTurnDialogueSession>,
     pub dialogue_turn_elapsed_s: f32,
@@ -354,6 +362,7 @@ pub struct GameplayPanelState {
     /// A journal reply is audible only while this journal owns the view.
     pub(crate) speaking: bool,
     pub(crate) turn_id: u64,
+    pub focused_action_slot: Option<usize>,
     pub dirty: bool,
     pub snap: GameplayPanelSnapshot,
 }
@@ -368,6 +377,7 @@ impl GameplayPanelState {
             selected_quest_idx: 0,
             selected_guild_idx: 0,
             selected_treaty_idx: 0,
+            selected_partner_town: None,
             hidpi_layout: evaluate_multi_aspect_hidpi_layout(1_440, 900, 1.0),
             active_dialogue: None,
             dialogue_turn_elapsed_s: 0.0,
@@ -377,9 +387,20 @@ impl GameplayPanelState {
             seeded_once: false,
             speaking: false,
             turn_id: 0,
+            focused_action_slot: None,
             dirty: true,
             snap: GameplayPanelSnapshot::default(),
         }
+    }
+
+    /// Resolve the active partner town (`1..=23`) for bilateral inter-town diplomacy.
+    pub fn resolved_partner_town(&self) -> u32 {
+        let max_partner = (sandbox_world::intertown_v53::INTERTOWN_TOWN_COUNT as u32)
+            .saturating_sub(1)
+            .max(1);
+        self.selected_partner_town
+            .map(|t| t.clamp(1, max_partner))
+            .unwrap_or_else(|| (self.selected_treaty_idx as u32 % max_partner) + 1)
     }
 
     /// Expose active NPC utterance & elapsed turn time for live 24-channel ARKit FACS lip-sync.
@@ -936,17 +957,31 @@ pub fn execute_gameplay_panel_action(
             state.selected_treaty_idx =
                 (state.selected_treaty_idx + 1) % InterTownTradeTreatyKind::ALL.len();
             let k = InterTownTradeTreatyKind::ALL[state.selected_treaty_idx];
+            let partner_town = state.resolved_partner_town();
             format!(
-                "Selected {} (-{:.1}% tariff, ${:.0} bond).",
+                "Selected {} (Towns 0<->{partner_town}, -{:.1}% tariff, ${:.0} bond).",
                 k.label(),
                 f64::from(k.tariff_relief_bps()) / 100.0,
                 k.escrow_bond_cents() as f64 / 100.0
             )
         }
+        GameplayPanelAction::CyclePartnerTown => {
+            let max_partner = (sandbox_world::intertown_v53::INTERTOWN_TOWN_COUNT as u32)
+                .saturating_sub(1)
+                .max(1);
+            let next = (state.resolved_partner_town() % max_partner) + 1;
+            state.selected_partner_town = Some(next);
+            let k = InterTownTradeTreatyKind::ALL
+                [state.selected_treaty_idx % InterTownTradeTreatyKind::ALL.len()];
+            format!(
+                "Selected partner Town #{next} for {} (Towns 0<->{next}).",
+                k.label()
+            )
+        }
         GameplayPanelAction::SignOrDissolveInterTownTreaty => {
             let k = InterTownTradeTreatyKind::ALL
                 [state.selected_treaty_idx % InterTownTradeTreatyKind::ALL.len()];
-            let partner_town = (state.selected_treaty_idx as u32 % 23) + 1;
+            let partner_town = state.resolved_partner_town();
             let existing_id = world
                 .gameplay_loop()
                 .intertown_treaties
@@ -1787,8 +1822,15 @@ pub fn snapshot_gameplay_panel(
 
     let selected_treaty_kind = InterTownTradeTreatyKind::ALL
         [state.selected_treaty_idx % InterTownTradeTreatyKind::ALL.len()];
+    let selected_partner_town = state.resolved_partner_town();
     let active_treaties: Vec<_> = world.active_intertown_treaties().collect();
     let active_treaties_count = active_treaties.len();
+    let selected_treaty_active_id = active_treaties
+        .iter()
+        .find(|t| {
+            t.kind == selected_treaty_kind && t.town_a == 0 && t.town_b == selected_partner_town
+        })
+        .map(|t| t.treaty_id);
     let treaty_escrow_total_usd = active_treaties
         .iter()
         .map(|t| t.escrow_bond_cents)
@@ -1847,6 +1889,7 @@ pub fn snapshot_gameplay_panel(
     let embargoes_settled_count = gl.guild_embargoes.iter().filter(|e| e.settled).count();
     let dip_utt =
         compose_intertown_diplomacy_utterance(latest_treaty, current_embargo, gl.days_elapsed);
+    let diplomacy_speaker = dip_utt.as_ref().map(|u| u.speaker_role.clone());
     let diplomacy_utterance = dip_utt.as_ref().map(|u| ascii_clean(&u.text, 86));
     let diplomacy_provenance = dip_utt.map(|u| u.provenance);
 
@@ -1935,6 +1978,8 @@ pub fn snapshot_gameplay_panel(
         coop_election_brief,
         diplomacy_subpage: state.diplomacy_subpage,
         selected_treaty_kind,
+        selected_partner_town,
+        selected_treaty_active_id,
         active_treaties_count,
         treaty_escrow_total_usd,
         latest_treaty_summary,
@@ -1944,6 +1989,7 @@ pub fn snapshot_gameplay_panel(
         active_embargo_counter_bps,
         active_embargo_guild,
         embargoes_settled_count,
+        diplomacy_speaker,
         diplomacy_utterance,
         diplomacy_provenance,
     };
@@ -2067,10 +2113,14 @@ fn button_action_for_slot(
             ),
             1 => (
                 GameplayPanelAction::SignOrDissolveInterTownTreaty,
-                format!(
-                    "Sign ${:.0}",
-                    snap.selected_treaty_kind.escrow_bond_cents() as f64 / 100.0
-                ),
+                if let Some(tid) = snap.selected_treaty_active_id {
+                    format!("Dissolve #{tid}")
+                } else {
+                    format!(
+                        "Sign ${:.0}",
+                        snap.selected_treaty_kind.escrow_bond_cents() as f64 / 100.0
+                    )
+                },
             ),
             2 => (
                 GameplayPanelAction::DeclareOrCounterRivalEmbargo,
@@ -2213,6 +2263,26 @@ fn current_terms(
                     (c.ballots_open && !c.tallied_and_settled) == snap.election_ballots_open
                 })
         }
+        SignOrDissolveInterTownTreaty => {
+            let existing_id = world
+                .active_intertown_treaties()
+                .find(|t| {
+                    t.kind == snap.selected_treaty_kind
+                        && t.town_a == 0
+                        && t.town_b == snap.selected_partner_town
+                })
+                .map(|t| t.treaty_id);
+            existing_id == snap.selected_treaty_active_id
+        }
+        DeclareOrCounterRivalEmbargo => {
+            let open_id = world
+                .rival_guild_embargoes()
+                .iter()
+                .rev()
+                .find(|e| !e.settled)
+                .map(|e| e.embargo_id);
+            open_id == snap.active_embargo_id
+        }
         ArbitrateRivalEmbargo => {
             let open_id = world
                 .gameplay_loop()
@@ -2333,6 +2403,7 @@ fn handle_gameplay_panel_input(
             if pending_action.is_none() {
                 for (node, tf, chip) in &tab_q {
                     if node.size().min_element() > 1.0 && node.contains_point(*tf, pt) {
+                        state.focused_action_slot = None;
                         pending_action = Some(GameplayPanelAction::SelectSection(chip.0));
                         break;
                     }
@@ -2341,6 +2412,7 @@ fn handle_gameplay_panel_input(
             if pending_action.is_none() {
                 for (node, tf, btn) in &btn_q {
                     if node.size().min_element() > 1.0 && node.contains_point(*tf, pt) {
+                        state.focused_action_slot = Some(btn.0);
                         let (act, _) = button_action_for_slot(state.section, btn.0, &state.snap);
                         pending_action = Some(act);
                         break;
@@ -2357,31 +2429,47 @@ fn handle_gameplay_panel_input(
             if keys.just_pressed(KeyCode::Escape) {
                 pending_action = Some(GameplayPanelAction::ClosePanel);
             } else if alt_held && keys.just_pressed(KeyCode::Digit1) {
+                state.focused_action_slot = None;
                 pending_action = Some(GameplayPanelAction::SelectSection(GameplaySection::Housing));
             } else if alt_held && keys.just_pressed(KeyCode::Digit2) {
+                state.focused_action_slot = None;
                 pending_action = Some(GameplayPanelAction::SelectSection(GameplaySection::Career));
             } else if alt_held && keys.just_pressed(KeyCode::Digit3) {
+                state.focused_action_slot = None;
                 pending_action = Some(GameplayPanelAction::SelectSection(GameplaySection::Quests));
             } else if alt_held && keys.just_pressed(KeyCode::Digit4) {
+                state.focused_action_slot = None;
                 pending_action = Some(GameplayPanelAction::SelectSection(
                     GameplaySection::Dialogue,
                 ));
             } else if alt_held && keys.just_pressed(KeyCode::Digit5) {
+                state.focused_action_slot = None;
                 pending_action = Some(GameplayPanelAction::SelectSection(
                     GameplaySection::CoOpCouncil,
                 ));
             } else if alt_held && keys.just_pressed(KeyCode::Digit6) {
+                state.focused_action_slot = Some(0);
                 pending_action = Some(button_action_for_slot(state.section, 0, &state.snap).0);
             } else if alt_held && keys.just_pressed(KeyCode::Digit7) {
+                state.focused_action_slot = Some(1);
                 pending_action = Some(button_action_for_slot(state.section, 1, &state.snap).0);
             } else if alt_held && keys.just_pressed(KeyCode::Digit8) {
+                state.focused_action_slot = Some(2);
                 pending_action = Some(button_action_for_slot(state.section, 2, &state.snap).0);
             } else if alt_held && keys.just_pressed(KeyCode::Digit9) {
+                state.focused_action_slot = Some(3);
                 pending_action = Some(button_action_for_slot(state.section, 3, &state.snap).0);
             } else if alt_held && keys.just_pressed(KeyCode::KeyD) {
                 pending_action = Some(GameplayPanelAction::CycleQuestDomain);
             } else if alt_held && keys.just_pressed(KeyCode::KeyT) {
+                state.focused_action_slot = None;
                 pending_action = Some(GameplayPanelAction::ToggleDiplomacySubpage);
+            } else if alt_held
+                && state.section == GameplaySection::CoOpCouncil
+                && state.diplomacy_subpage
+                && keys.just_pressed(KeyCode::KeyP)
+            {
+                pending_action = Some(GameplayPanelAction::CyclePartnerTown);
             }
         }
 
@@ -2428,6 +2516,7 @@ fn setup_gameplay_panel(
     mut commands: Commands,
     ink: Res<print::Print>,
     launch: Option<Res<GameplayPanelLaunch>>,
+    hud: Option<Res<crate::HudVisibility>>,
     mut state: ResMut<GameplayPanelState>,
 ) {
     if let Some(cfg) = launch
@@ -2438,7 +2527,8 @@ fn setup_gameplay_panel(
         state.diplomacy_subpage = cfg.open_diplomacy_subpage;
         state.dirty = true;
     }
-    let vis = if state.visible {
+    let hud_hidden = hud.as_deref().is_some_and(|h| h.0 == Visibility::Hidden);
+    let vis = if state.visible && !hud_hidden {
         Visibility::Inherited
     } else {
         Visibility::Hidden
@@ -2477,7 +2567,8 @@ fn setup_gameplay_panel(
                 bottom: PANEL_DIVIDER,
             },
             BoxShadow::new(PANEL_SHADOW, px(0), px(12), px(0), px(26)),
-            GlobalZIndex(14),
+            GlobalZIndex(crate::hud::layers::Z_GAMEPLAY_PANEL),
+            crate::hud::PanelTransition::new(state.visible && !hud_hidden),
             GameplayPanelRoot,
             vis,
         ))
@@ -2504,13 +2595,18 @@ fn setup_gameplay_panel(
                     chips
                         .spawn((
                             Node {
-                                padding: UiRect::axes(px(8), px(3)),
+                                min_width: px(crate::hud::MIN_TOUCH_TARGET_PX),
+                                min_height: px(crate::hud::MIN_TOUCH_TARGET_PX),
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                padding: UiRect::axes(px(10), px(8)),
                                 border: UiRect::all(px(1)),
                                 border_radius: BorderRadius::all(px(6)),
                                 ..default()
                             },
                             BackgroundColor(Color::srgba(0.14, 0.24, 0.20, 0.94)),
                             BorderColor::all(PANEL_DIVIDER),
+                            crate::hud::focus_ring(state.diplomacy_subpage),
                             PanelDiplomacyButton,
                         ))
                         .with_children(|c| {
@@ -2522,13 +2618,18 @@ fn setup_gameplay_panel(
                     chips
                         .spawn((
                             Node {
-                                padding: UiRect::axes(px(8), px(3)),
+                                min_width: px(crate::hud::MIN_TOUCH_TARGET_PX),
+                                min_height: px(crate::hud::MIN_TOUCH_TARGET_PX),
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                padding: UiRect::axes(px(10), px(8)),
                                 border: UiRect::all(px(1)),
                                 border_radius: BorderRadius::all(px(6)),
                                 ..default()
                             },
                             BackgroundColor(Color::srgba(0.14, 0.20, 0.18, 0.92)),
                             BorderColor::all(PANEL_DIVIDER),
+                            crate::hud::focus_ring(false),
                             PanelCloseButton,
                         ))
                         .with_children(|c| {
@@ -2537,7 +2638,7 @@ fn setup_gameplay_panel(
                 });
             });
 
-            // 4 clickable section tabs (Housing, Career, Quests, Dialogue)
+            // 5 clickable section tabs (Housing, Career, Quests, Dialogue, Co-op)
             root.spawn(Node {
                 width: percent(100),
                 flex_direction: FlexDirection::Row,
@@ -2549,8 +2650,10 @@ fn setup_gameplay_panel(
                     let active = sec == state.section;
                     row.spawn((
                         Node {
+                            min_width: px(crate::hud::MIN_TOUCH_TARGET_PX),
+                            min_height: px(crate::hud::MIN_TOUCH_TARGET_PX),
                             flex_grow: 1.0,
-                            padding: UiRect::axes(px(8), px(5)),
+                            padding: UiRect::axes(px(8), px(8)),
                             border: UiRect::all(px(1)),
                             border_radius: BorderRadius::all(px(7)),
                             justify_content: JustifyContent::Center,
@@ -2567,6 +2670,7 @@ fn setup_gameplay_panel(
                         } else {
                             PANEL_DIVIDER
                         }),
+                        crate::hud::focus_ring(active),
                         PanelTabChip(sec),
                     ))
                     .with_children(|chip| {
@@ -2622,7 +2726,7 @@ fn setup_gameplay_panel(
                 });
             });
 
-            // 4 interactive action buttons (mouse-clickable in live UI)
+            // 4 interactive action buttons (mouse-clickable in live UI, >= 44x44 logical px)
             root.spawn(Node {
                 width: percent(100),
                 flex_direction: FlexDirection::Row,
@@ -2633,8 +2737,10 @@ fn setup_gameplay_panel(
                 for slot in 0..4usize {
                     row.spawn((
                         Node {
+                            min_width: px(crate::hud::MIN_TOUCH_TARGET_PX),
+                            min_height: px(crate::hud::MIN_TOUCH_TARGET_PX),
                             flex_grow: 1.0,
-                            padding: UiRect::axes(px(7), px(6)),
+                            padding: UiRect::axes(px(8), px(8)),
                             border: UiRect::all(px(1)),
                             border_radius: BorderRadius::all(px(7)),
                             justify_content: JustifyContent::Center,
@@ -2643,6 +2749,7 @@ fn setup_gameplay_panel(
                         },
                         BackgroundColor(Color::srgba(0.14, 0.22, 0.19, 0.96)),
                         BorderColor::all(PANEL_DIVIDER),
+                        crate::hud::focus_ring(false),
                         PanelActionButton(slot),
                     ))
                     .with_children(|btn| {
@@ -2658,38 +2765,58 @@ fn setup_gameplay_panel(
 
 fn sync_gameplay_panel_hidpi_layout(
     windows: Query<&Window, With<PrimaryWindow>>,
+    hud_layout: Option<Res<crate::hud::HudLayout>>,
     mut state: ResMut<GameplayPanelState>,
     mut root_q: Query<&mut Node, With<GameplayPanelRoot>>,
 ) {
-    let Ok(win) = windows.single() else {
+    let resolved = if let Some(hl) = hud_layout.as_deref() {
+        *hl
+    } else if let Ok(win) = windows.single() {
+        crate::hud::HudLayout::from_window(
+            win.physical_width(),
+            win.physical_height(),
+            win.scale_factor(),
+            1.0,
+        )
+    } else {
         return;
     };
-    let pw = win.physical_width();
-    let ph = win.physical_height();
-    let scale = win.scale_factor();
-    let layout = evaluate_multi_aspect_hidpi_layout(pw, ph, scale);
-    if state.hidpi_layout == layout {
-        return;
+    let layout = resolved.spec;
+    if state.hidpi_layout != layout {
+        state.hidpi_layout = layout;
+        state.dirty = true;
     }
-    state.hidpi_layout = layout;
-    state.dirty = true;
+    let pw = layout.physical_px[0];
+    let ph = layout.physical_px[1];
+    let scale = layout.scale_factor;
+    let ui_scale = resolved.ui_scale;
     for mut node in &mut root_q {
         // Preserve exact 1440x900 @ 1.0x reference placement; responsively pillarbox inside
-        // safe_column across 16:9, 16:10, 21:9, 32:9, and 4K 2.0x with 0 HUD overlap.
-        if pw == 1_440 && ph == 900 && (scale - 1.0).abs() < 0.02 {
-            node.left = px(368.0);
-            node.bottom = px(124.0);
-            node.width = px(568.0);
+        // safe_column_ui across 16:9, 16:10, 21:9, 32:9, 4:3, and 4K HiDPI with 0 HUD overlap.
+        let (desired_left, desired_bottom, desired_width) = if pw == 1_440
+            && ph == 900
+            && (scale - 1.0).abs() < 0.02
+            && (ui_scale - 1.0).abs() < 0.02
+        {
+            (px(368.0), px(124.0), px(568.0))
         } else {
-            let safe_x = layout.safe_column[0];
-            let safe_w = layout.safe_column[2];
-            let margin = (24.0 * layout.hud_scale).max(16.0);
+            let safe_x = resolved.safe_column_ui[0];
+            let safe_w = resolved.safe_column_ui[2];
+            let safe_h = resolved.safe_column_ui[3];
+            let margin = resolved.edge_margin_ui;
             let panel_w = 568.0_f32.min((safe_w - 2.0 * margin).max(320.0));
             let panel_left = safe_x + ((safe_w - panel_w) * 0.42).max(margin);
-            let panel_bottom = (96.0 * layout.hud_scale).clamp(48.0, 164.0);
-            node.left = px(panel_left);
-            node.bottom = px(panel_bottom);
-            node.width = px(panel_w);
+            let panel_bottom = (96.0 * (safe_h / 1_080.0)).clamp(48.0, 164.0);
+            (px(panel_left), px(panel_bottom), px(panel_w))
+        };
+        if node.left != desired_left {
+            node.left = desired_left;
+        }
+        if node.bottom != desired_bottom {
+            node.bottom = desired_bottom;
+        }
+        if node.width != desired_width {
+            node.width = desired_width;
         }
     }
 }
@@ -2697,12 +2824,56 @@ fn sync_gameplay_panel_hidpi_layout(
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn refresh_gameplay_panel(
     mut state: ResMut<GameplayPanelState>,
+    time: Option<Res<Time>>,
+    accessibility: Option<Res<crate::hud::AccessibilitySettings>>,
     expedition: Option<Res<Expedition>>,
     layers: JournalLayers,
-    mut root_q: Query<(&mut Visibility, &mut BorderColor), With<GameplayPanelRoot>>,
+    mut root_q: Query<
+        (
+            &mut Visibility,
+            &mut BorderColor,
+            &mut crate::hud::PanelTransition,
+            &mut UiTransform,
+        ),
+        (
+            With<GameplayPanelRoot>,
+            Without<PanelTabChip>,
+            Without<PanelDiplomacyButton>,
+            Without<PanelActionButton>,
+        ),
+    >,
     mut tab_q: Query<
-        (&PanelTabChip, &mut BackgroundColor, &mut BorderColor),
-        Without<GameplayPanelRoot>,
+        (
+            &PanelTabChip,
+            &mut BackgroundColor,
+            &mut BorderColor,
+            &mut Outline,
+        ),
+        (
+            Without<GameplayPanelRoot>,
+            Without<PanelDiplomacyButton>,
+            Without<PanelActionButton>,
+            Without<PanelMeterCell>,
+        ),
+    >,
+    mut dip_btn_q: Query<
+        (&mut BackgroundColor, &mut BorderColor, &mut Outline),
+        (
+            With<PanelDiplomacyButton>,
+            Without<GameplayPanelRoot>,
+            Without<PanelTabChip>,
+            Without<PanelActionButton>,
+            Without<PanelMeterCell>,
+        ),
+    >,
+    mut act_btn_q: Query<
+        (&PanelActionButton, &mut BorderColor, &mut Outline),
+        (
+            Without<GameplayPanelRoot>,
+            Without<PanelTabChip>,
+            Without<PanelDiplomacyButton>,
+            Without<PanelMeterCell>,
+        ),
     >,
     mut dip_lbl_q: Query<
         &mut Text,
@@ -2712,25 +2883,50 @@ fn refresh_gameplay_panel(
             Without<PanelActionButtonLabel>,
         ),
     >,
-    mut text_q: Query<(&PanelTextSlot, &mut Text), Without<PanelActionButtonLabel>>,
-    mut btn_lbl_q: Query<(&PanelActionButtonLabel, &mut Text), Without<PanelTextSlot>>,
-    mut cell_q: Query<(&PanelMeterCell, &mut BackgroundColor), Without<PanelTabChip>>,
+    mut text_q: Query<
+        (&PanelTextSlot, &mut Text),
+        (
+            Without<PanelActionButtonLabel>,
+            Without<PanelDiplomacyButtonLabel>,
+        ),
+    >,
+    mut btn_lbl_q: Query<
+        (&PanelActionButtonLabel, &mut Text),
+        (Without<PanelTextSlot>, Without<PanelDiplomacyButtonLabel>),
+    >,
+    mut cell_q: Query<
+        (&PanelMeterCell, &mut BackgroundColor),
+        (
+            Without<PanelTabChip>,
+            Without<PanelDiplomacyButton>,
+            Without<PanelActionButton>,
+        ),
+    >,
 ) {
-    let target_vis = if state.visible
+    let visible = state.visible
         && expedition
             .as_deref()
-            .is_some_and(|exp| layers.available(exp))
-    {
+            .is_some_and(|exp| layers.available(exp));
+    let target_vis = if visible {
         Visibility::Inherited
     } else {
         Visibility::Hidden
     };
+    let dt = time.as_deref().map_or(0.0, Time::delta_secs);
+    let reduce_motion = accessibility.as_deref().is_some_and(|a| a.reduce_motion);
     let accent = state.section.accent_color();
-    for (mut vis, mut border) in &mut root_q {
+    for (mut vis, mut border, mut transition, mut tf) in &mut root_q {
         vis.set_if_neq(target_vis);
         if border.left != accent {
             border.left = accent;
         }
+        let eased = transition.advance(visible, dt, reduce_motion);
+        let slide_y = if reduce_motion {
+            0.0
+        } else {
+            (1.0 - eased) * 6.0
+        };
+        tf.set_if_neq(UiTransform::from_translation(Val2::new(px(0), px(slide_y))));
     }
 
     if !state.dirty || target_vis == Visibility::Hidden {
@@ -2738,7 +2934,7 @@ fn refresh_gameplay_panel(
     }
     state.dirty = false;
 
-    for (chip, mut bg, mut border) in &mut tab_q {
+    for (chip, mut bg, mut border, mut outline) in &mut tab_q {
         let active = chip.0 == state.section;
         bg.0 = if active {
             Color::srgba(0.24, 0.34, 0.30, 0.98)
@@ -2750,6 +2946,7 @@ fn refresh_gameplay_panel(
         } else {
             PANEL_DIVIDER
         });
+        outline.set_if_neq(crate::hud::focus_ring(active));
     }
 
     let s = &state.snap;
@@ -2927,10 +3124,27 @@ fn refresh_gameplay_panel(
                     s.active_embargo_status, s.embargoes_settled_count
                 )
             };
+            let sel_status = if let Some(tid) = s.selected_treaty_active_id {
+                format!("ACTIVE #{tid}")
+            } else {
+                format!(
+                    "-{:.1}%, ${:.0} bond",
+                    f64::from(s.selected_treaty_kind.tariff_relief_bps()) / 100.0,
+                    s.selected_treaty_kind.escrow_bond_cents() as f64 / 100.0
+                )
+            };
             let dip_quote = s
                 .diplomacy_utterance
                 .as_deref()
                 .unwrap_or("Bilateral escrow treaties cut cross-town freight tariffs.");
+            let speaker_prefix = s
+                .diplomacy_speaker
+                .as_deref()
+                .map_or_else(String::new, |role| format!("{role}: "));
+            let prov_suffix = s
+                .diplomacy_provenance
+                .as_deref()
+                .map_or_else(String::new, |p| format!(" [{p}]"));
             let fill = ((s.active_treaties_count as f32 * 0.28)
                 + (s.embargoes_settled_count as f32 * 0.30)
                 + if s.active_embargo_id.is_some() {
@@ -2941,12 +3155,15 @@ fn refresh_gameplay_panel(
             .clamp(0.18, 1.0);
             (
                 format!(
-                    "Treaties: {} Active (${:.2} Escrow) · {}",
-                    s.active_treaties_count, s.treaty_escrow_total_usd, s.latest_treaty_summary
+                    "Treaties: {} Active (${:.2} Escrow) · Sel: {} (T0<->T{}, {sel_status})",
+                    s.active_treaties_count,
+                    s.treaty_escrow_total_usd,
+                    s.selected_treaty_kind.label(),
+                    s.selected_partner_town,
                 ),
-                format!("{emb_line}\n\"{dip_quote}\""),
+                format!("{emb_line}\n{speaker_prefix}\"{dip_quote}\"{prov_suffix}"),
                 format!(
-                    "24-Town Diplomacy · {} Treaties · {} Embargoes Arbitrated · Alt+T Guilds",
+                    "24-Town Diplomacy · {} Treaties · {} Embargoes Arbitrated · Alt+P Town · Alt+T Guilds",
                     s.active_treaties_count, s.embargoes_settled_count
                 ),
                 fill,
@@ -3004,12 +3221,31 @@ fn refresh_gameplay_panel(
         }
     };
 
-    let section_title = if state.section == GameplaySection::CoOpCouncil && s.diplomacy_subpage {
+    let diplomacy_active = state.section == GameplaySection::CoOpCouncil && s.diplomacy_subpage;
+    for (mut bg, mut border, mut outline) in &mut dip_btn_q {
+        bg.0 = if diplomacy_active {
+            Color::srgba(0.28, 0.36, 0.24, 0.98)
+        } else {
+            Color::srgba(0.14, 0.24, 0.20, 0.94)
+        };
+        *border = BorderColor::all(if diplomacy_active {
+            ACCENT_WARM
+        } else {
+            PANEL_DIVIDER
+        });
+        outline.set_if_neq(crate::hud::focus_ring(diplomacy_active));
+    }
+    for (btn, mut border, mut outline) in &mut act_btn_q {
+        let focused = state.focused_action_slot == Some(btn.0);
+        *border = BorderColor::all(if focused { accent } else { PANEL_DIVIDER });
+        outline.set_if_neq(crate::hud::focus_ring(focused));
+    }
+    let section_title = if diplomacy_active {
         "Inter-town treaties & embargoes".to_string()
     } else {
         state.section.title().to_string()
     };
-    let dip_chip_caption = if state.section == GameplaySection::CoOpCouncil && s.diplomacy_subpage {
+    let dip_chip_caption = if diplomacy_active {
         "Alt+T Guilds"
     } else {
         "Alt+T Treaties"
@@ -3326,5 +3562,153 @@ mod tests {
             assert!(sec.title().is_ascii());
             assert!(sec.short_label().is_ascii());
         }
+    }
+
+    #[test]
+    fn v53_diplomacy_subpage_cycles_partner_town_updates_dissolve_label_and_guards_stale_terms() {
+        let mut world = Sandbox::new(42);
+        world.populate_regional_living_world(24);
+        let mut panel = GameplayPanelState::new(true, GameplaySection::CoOpCouncil.index());
+        execute_gameplay_panel_action(
+            &mut world,
+            &mut panel,
+            None,
+            GameplayPanelAction::ToggleDiplomacySubpage,
+        );
+        assert!(panel.diplomacy_subpage);
+        snapshot_gameplay_panel(&world, "ISO (PZ)", &mut panel);
+        assert_eq!(panel.snap.selected_partner_town, 1);
+        assert_eq!(panel.snap.selected_treaty_active_id, None);
+        assert!(
+            button_action_for_slot(GameplaySection::CoOpCouncil, 1, &panel.snap)
+                .1
+                .starts_with("Sign $")
+        );
+
+        // Cycle partner town via Alt+P action -> Town #2.
+        execute_gameplay_panel_action(
+            &mut world,
+            &mut panel,
+            None,
+            GameplayPanelAction::CyclePartnerTown,
+        );
+        snapshot_gameplay_panel(&world, "ISO (PZ)", &mut panel);
+        assert_eq!(panel.snap.selected_partner_town, 2);
+
+        // Sign MutualGrainCorridor with Town #2 -> slot 1 button must switch to Dissolve #1.
+        let sign_msg = execute_gameplay_panel_action(
+            &mut world,
+            &mut panel,
+            None,
+            GameplayPanelAction::SignOrDissolveInterTownTreaty,
+        );
+        assert!(sign_msg.contains("Towns 0<->2"), "{sign_msg}");
+        snapshot_gameplay_panel(&world, "ISO (PZ)", &mut panel);
+        assert_eq!(panel.snap.selected_treaty_active_id, Some(1));
+        assert_eq!(
+            button_action_for_slot(GameplaySection::CoOpCouncil, 1, &panel.snap).1,
+            "Dissolve #1"
+        );
+        assert!(panel.snap.diplomacy_speaker.is_some());
+        assert!(current_terms(
+            &world,
+            &panel.snap,
+            GameplayPanelAction::SignOrDissolveInterTownTreaty
+        ));
+
+        // Stale snapshot guard: dissolve out-of-band and verify current_terms rejects stale click.
+        let _ = world.dissolve_intertown_trade_treaty(1);
+        assert!(!current_terms(
+            &world,
+            &panel.snap,
+            GameplayPanelAction::SignOrDissolveInterTownTreaty
+        ));
+        snapshot_gameplay_panel(&world, "ISO (PZ)", &mut panel);
+        assert_eq!(panel.snap.selected_treaty_active_id, None);
+
+        // Embargo declare -> counter-offer -> arbitrate preserves exact cent conservation.
+        execute_gameplay_panel_action(
+            &mut world,
+            &mut panel,
+            None,
+            GameplayPanelAction::DeclareOrCounterRivalEmbargo,
+        );
+        snapshot_gameplay_panel(&world, "ISO (PZ)", &mut panel);
+        assert_eq!(panel.snap.active_embargo_id, Some(1));
+        assert!(current_terms(
+            &world,
+            &panel.snap,
+            GameplayPanelAction::DeclareOrCounterRivalEmbargo
+        ));
+        execute_gameplay_panel_action(
+            &mut world,
+            &mut panel,
+            None,
+            GameplayPanelAction::DeclareOrCounterRivalEmbargo,
+        );
+        snapshot_gameplay_panel(&world, "ISO (PZ)", &mut panel);
+        assert_eq!(panel.snap.active_embargo_status, "Counter Tabled");
+        execute_gameplay_panel_action(
+            &mut world,
+            &mut panel,
+            None,
+            GameplayPanelAction::ArbitrateRivalEmbargo,
+        );
+        snapshot_gameplay_panel(&world, "ISO (PZ)", &mut panel);
+        assert_eq!(panel.snap.embargoes_settled_count, 1);
+        assert_eq!(
+            world.economy().accounts.sum_all_balances(),
+            world.economy().accounts.total_cents_issued
+        );
+    }
+
+    #[test]
+    fn gameplay_panel_interactive_buttons_meet_44px_hit_targets_and_focus_rings() {
+        let mut app = App::new();
+        app.init_resource::<print::Print>()
+            .insert_resource(GameplayPanelState::new(true, 0))
+            .add_systems(Startup, setup_gameplay_panel);
+        app.update();
+
+        let val_px = |v: Val| match v {
+            Val::Px(p) => p,
+            _ => 0.0,
+        };
+        let world = app.world_mut();
+        let mut tabs = 0;
+        for (node, _outline) in world
+            .query_filtered::<(&Node, &Outline), With<PanelTabChip>>()
+            .iter(world)
+        {
+            assert!(val_px(node.min_width) >= crate::hud::MIN_TOUCH_TARGET_PX);
+            assert!(val_px(node.min_height) >= crate::hud::MIN_TOUCH_TARGET_PX);
+            tabs += 1;
+        }
+        assert_eq!(tabs, SECTION_COUNT);
+
+        let mut actions = 0;
+        for (node, _outline) in world
+            .query_filtered::<(&Node, &Outline), With<PanelActionButton>>()
+            .iter(world)
+        {
+            assert!(val_px(node.min_width) >= crate::hud::MIN_TOUCH_TARGET_PX);
+            assert!(val_px(node.min_height) >= crate::hud::MIN_TOUCH_TARGET_PX);
+            actions += 1;
+        }
+        assert_eq!(actions, 4);
+
+        let (dip_node, _dip_outline) = world
+            .query_filtered::<(&Node, &Outline), With<PanelDiplomacyButton>>()
+            .single(world)
+            .expect("PanelDiplomacyButton");
+        assert!(val_px(dip_node.min_width) >= crate::hud::MIN_TOUCH_TARGET_PX);
+        assert!(val_px(dip_node.min_height) >= crate::hud::MIN_TOUCH_TARGET_PX);
+
+        let (close_node, _close_outline) = world
+            .query_filtered::<(&Node, &Outline), With<PanelCloseButton>>()
+            .single(world)
+            .expect("PanelCloseButton");
+        assert!(val_px(close_node.min_width) >= crate::hud::MIN_TOUCH_TARGET_PX);
+        assert!(val_px(close_node.min_height) >= crate::hud::MIN_TOUCH_TARGET_PX);
     }
 }

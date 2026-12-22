@@ -65,7 +65,7 @@ impl<'a> Halo<'a> {
             .map(|p| p.x * dx + p.y * dy)
             .into_iter()
             .max()
-            .unwrap();
+            .unwrap_or(i32::MIN);
         Self {
             site,
             seed: sample(seed, COHORT, site.id.x, site.id.y),
@@ -170,7 +170,7 @@ impl RegionalWorld {
                 .entry(p.chunk())
                 .or_insert_with(|| self.chunk(p.chunk()))
                 .tile(p)
-                .unwrap()
+                .unwrap_or_else(|| self.tile(p))
         };
         let mut cover = HighStreetCover::default();
         // Point ordering is x, then y. Both vectors retain that order.

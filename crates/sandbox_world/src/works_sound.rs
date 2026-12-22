@@ -1,5 +1,15 @@
-use crate::{Sandbox, WorldSource};
-use worldgen::{RoomKind, regional::WorksTenantKind, storeys::FloorCellKind};
+use crate::{
+    Sandbox, WorldSource,
+    acoustics_3d::{
+        AcousticMaterial, FloorAcousticQuery, VenueAcousticClass, evaluate_floor_acoustics,
+        material_from_step_surface, sample_floor_plan_enclosure,
+    },
+};
+use worldgen::{
+    RoomKind,
+    regional::WorksTenantKind,
+    storeys::{FloorCellKind, StoreyPosition},
+};
 
 impl Sandbox {
     /// Sample the fitted finish beneath the player, including the showroom's stockroom door.
@@ -37,14 +47,42 @@ impl Sandbox {
             _ => "Concrete",
         })
     }
+
     pub fn works_inside_fraction(&self) -> Option<f32> {
-        self.works_enclosure_at(worldgen::storeys::StoreyPosition {
+        self.works_enclosure_at(StoreyPosition {
             point: self.player(),
             level: self.player_level(),
         })
     }
 
-    pub(crate) fn works_enclosure_at(&self, pos: worldgen::storeys::StoreyPosition) -> Option<f32> {
+    /// Unified `acoustics_3d` floor enclosure, aperture, transmission, and RT60 query for
+    /// an active industrial works tenant or yard surface at the player's position.
+    pub fn works_acoustic_query(&self) -> Option<FloorAcousticQuery> {
+        self.works_acoustic_query_at(StoreyPosition {
+            point: self.player(),
+            level: self.player_level(),
+        })
+    }
+
+    pub(crate) fn works_acoustic_query_at(
+        &self,
+        pos: StoreyPosition,
+    ) -> Option<FloorAcousticQuery> {
+        let enclosure = self.works_enclosure_at(pos)?;
+        let surface = if pos.point == self.player() && pos.level == self.player_level() {
+            self.works_step_surface()
+        } else {
+            None
+        };
+        let material = material_from_step_surface(surface, AcousticMaterial::Stone);
+        Some(evaluate_floor_acoustics(
+            enclosure,
+            VenueAcousticClass::Atelier,
+            material,
+        ))
+    }
+
+    pub(crate) fn works_enclosure_at(&self, pos: StoreyPosition) -> Option<f32> {
         let WorldSource::Region(region) = self.worldgen() else {
             return None;
         };
@@ -69,10 +107,10 @@ impl Sandbox {
                     Some(_) => true,
                     None => false,
                 };
-            return Some(crate::hotel_sound::floor_enclosure_at(
-                self,
+            return Some(sample_floor_plan_enclosure(
                 p,
                 floor,
+                |door_pos| self.door_open_at(door_pos),
                 indoors,
                 |a, b| mesh.binary_search(&[a.min(b), a.max(b)]).is_ok(),
             ));

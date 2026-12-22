@@ -50,7 +50,7 @@ pub(crate) fn update(
     expedition: Res<crate::Expedition>,
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Res<ViewAssets>,
-    camera: Single<&Transform, With<Camera3d>>,
+    cameras: Query<(&Transform, Option<&Camera>), With<Camera3d>>,
     mut curtains: Local<Curtains>,
     mut lights: Query<&mut PointLight>,
 ) {
@@ -132,19 +132,21 @@ pub(crate) fn update(
                 let mut fabric_mesh = |gathered| {
                     let mut batch = Batch::default();
                     cloth(&mut batch, gathered, fabric);
-                    let entity = batch
-                        .spawn(&mut commands, &mut meshes, &assets, frame)
-                        .unwrap();
+                    let entity = batch.spawn(&mut commands, &mut meshes, &assets, frame)?;
                     commands.entity(entity).insert(bevy::light::NotShadowCaster);
-                    entity
+                    Some(entity)
                 };
-                let gathered = fabric_mesh(true);
-                let drawn = fabric_mesh(false);
+                let Some(gathered) = fabric_mesh(true) else {
+                    continue;
+                };
+                let Some(drawn) = fabric_mesh(false) else {
+                    continue;
+                };
                 let mut shade = Batch::default();
                 shade.box_at(Vec3::new(0., 1.59, 0.), Vec3::new(1., 1.30, 0.05), [1.; 4]);
-                let caster = shade
-                    .spawn(&mut commands, &mut meshes, &assets, frame)
-                    .unwrap();
+                let Some(caster) = shade.spawn(&mut commands, &mut meshes, &assets, frame) else {
+                    continue;
+                };
                 commands
                     .entity(caster)
                     .insert(interior_light::caster_layer());
@@ -172,6 +174,13 @@ pub(crate) fn update(
             }
         }
     }
+    let Some((camera, _)) = cameras
+        .iter()
+        .find(|(_, cam)| cam.is_none_or(|c| c.is_active))
+        .or_else(|| cameras.iter().next())
+    else {
+        return;
+    };
     for (outward, entity, was) in &mut curtains.walls {
         let show = outward.dot(camera.forward().as_vec3()) > 0.09;
         if show != *was {

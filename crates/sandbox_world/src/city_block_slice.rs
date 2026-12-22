@@ -3,6 +3,8 @@
 //! <-> `L3` Verifiable Interior LRU Cache, live `RegionalSupplyEngine` Konbini SKU shelf bridge,
 //! HACCP/NFPA-130/ISO-3382 block verifiers, and 64-byte POD GPU-Driven Indirect Batch Compiler!
 
+#![warn(clippy::unwrap_used)]
+
 use crate::supply_network::RegionalSupplyEngine;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -349,10 +351,11 @@ impl InteriorLruCache {
             if let Some(item) = self.order.remove(pos) {
                 self.order.push_back(item);
             }
-            return self.order.back().expect("just pushed");
+            return &self.order[self.order.len() - 1];
         }
 
-        while self.order.len() >= self.profile.max_l3_interiors() {
+        let cap = self.profile.max_l3_interiors().max(1);
+        while self.order.len() >= cap {
             self.order.pop_front();
             self.evictions += 1;
         }
@@ -392,7 +395,7 @@ impl InteriorLruCache {
                 _ => 115.0,
             },
         });
-        self.order.back().expect("just pushed")
+        &self.order[self.order.len() - 1]
     }
 }
 
@@ -431,25 +434,102 @@ pub struct RealCityBlockSlice {
 impl RealCityBlockSlice {
     /// Construct the canonical Vertical Slice 1 Parisian/Neo-Tokyo Real City Block (`Rue de Seine / Line 2`).
     pub fn canonical_rue_de_seine() -> Self {
+        // Validate canonical constant genome & SKU packs at compile time (zero runtime panics).
+        const _: () = {
+            assert!(
+                BuildingGenomeId::try_pack(
+                    1,
+                    4,
+                    CulturalStyle::HaussmannParisian as u8,
+                    5,
+                    4,
+                    2,
+                    7,
+                    6
+                )
+                .is_some()
+            );
+            assert!(
+                BuildingGenomeId::try_pack(
+                    6,
+                    2,
+                    CulturalStyle::HaussmannParisian as u8,
+                    4,
+                    2,
+                    3,
+                    12,
+                    6
+                )
+                .is_some()
+            );
+            assert!(
+                BuildingGenomeId::try_pack(
+                    11,
+                    3,
+                    CulturalStyle::HaussmannParisian as u8,
+                    5,
+                    2,
+                    2,
+                    9,
+                    11
+                )
+                .is_some()
+            );
+            assert!(
+                BuildingGenomeId::try_pack(
+                    10,
+                    3,
+                    CulturalStyle::HaussmannParisian as u8,
+                    5,
+                    2,
+                    2,
+                    4,
+                    10
+                )
+                .is_some()
+            );
+            assert!(
+                BuildingGenomeId::try_pack(
+                    26,
+                    5,
+                    CulturalStyle::BrutalistCivic as u8,
+                    4,
+                    8,
+                    1,
+                    3,
+                    0
+                )
+                .is_some()
+            );
+            assert!(
+                BuildingGenomeId::try_pack(
+                    25,
+                    3,
+                    CulturalStyle::HeavyIndustrialSteel as u8,
+                    3,
+                    5,
+                    0,
+                    1,
+                    0
+                )
+                .is_some()
+            );
+            assert!(ItemSkuId::try_pack(9, 1, 5, 6, 2, 4).is_some());
+            assert!(ItemSkuId::try_pack(10, 6, 4, 5, 2, 3).is_some());
+            assert!(ItemSkuId::try_pack(5, 5, 7, 5, 1, 5).is_some());
+            assert!(ItemSkuId::try_pack(8, 7, 0, 4, 3, 6).is_some());
+            assert!(ItemSkuId::try_pack(3, 2, 0, 4, 4, 6).is_some());
+        };
+
         let haussmann_res =
-            BuildingGenomeId::try_pack(1, 4, CulturalStyle::HaussmannParisian as u8, 5, 4, 2, 7, 6)
-                .expect("haussmann")
+            BuildingGenomeId::pack(1, 4, CulturalStyle::HaussmannParisian as u8, 5, 4, 2, 7, 6)
                 .with_instance_id(1001);
 
-        let konbini_24h = BuildingGenomeId::try_pack(
-            6,
-            2,
-            CulturalStyle::HaussmannParisian as u8,
-            4,
-            2,
-            3,
-            12,
-            6,
-        )
-        .expect("konbini")
-        .with_instance_id(1002);
+        let konbini_24h =
+            BuildingGenomeId::pack(6, 2, CulturalStyle::HaussmannParisian as u8, 4, 2, 3, 12, 6)
+                .with_instance_id(1002);
 
-        let arthouse_cinema = BuildingGenomeId::try_pack(
+        let arthouse_cinema = BuildingGenomeId::pack(
             11,
             3,
             CulturalStyle::HaussmannParisian as u8,
@@ -459,10 +539,9 @@ impl RealCityBlockSlice {
             9,
             11,
         )
-        .expect("cinema")
         .with_instance_id(1003);
 
-        let haccp_bistro = BuildingGenomeId::try_pack(
+        let haccp_bistro = BuildingGenomeId::pack(
             10,
             3,
             CulturalStyle::HaussmannParisian as u8,
@@ -472,15 +551,13 @@ impl RealCityBlockSlice {
             4,
             10,
         )
-        .expect("bistro")
         .with_instance_id(1004);
 
         let deep_bore_metro =
-            BuildingGenomeId::try_pack(26, 5, CulturalStyle::BrutalistCivic as u8, 4, 8, 1, 3, 0)
-                .expect("metro")
+            BuildingGenomeId::pack(26, 5, CulturalStyle::BrutalistCivic as u8, 4, 8, 1, 3, 0)
                 .with_instance_id(1005);
 
-        let district_substation = BuildingGenomeId::try_pack(
+        let district_substation = BuildingGenomeId::pack(
             25,
             3,
             CulturalStyle::HeavyIndustrialSteel as u8,
@@ -490,15 +567,14 @@ impl RealCityBlockSlice {
             1,
             0,
         )
-        .expect("substation")
         .with_instance_id(1006);
 
         let hero_3d_skus = vec![
-            ItemSkuId::try_pack(9, 1, 5, 6, 2, 4).expect("barolo wine"),
-            ItemSkuId::try_pack(10, 6, 4, 5, 2, 3).expect("islay whisky"),
-            ItemSkuId::try_pack(5, 5, 7, 5, 1, 5).expect("ethiopia arabica tin"),
-            ItemSkuId::try_pack(8, 7, 0, 4, 3, 6).expect("artisan brioche"),
-            ItemSkuId::try_pack(3, 2, 0, 4, 4, 6).expect("orchard apples"),
+            ItemSkuId::pack(9, 1, 5, 6, 2, 4),
+            ItemSkuId::pack(10, 6, 4, 5, 2, 3),
+            ItemSkuId::pack(5, 5, 7, 5, 1, 5),
+            ItemSkuId::pack(8, 7, 0, 4, 3, 6),
+            ItemSkuId::pack(3, 2, 0, 4, 4, 6),
         ];
 
         Self {

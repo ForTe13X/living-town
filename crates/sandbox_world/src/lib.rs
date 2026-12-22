@@ -103,9 +103,9 @@ pub mod corrugated;
 pub mod county_shards;
 pub use county_shards::{
     CompactShardResidentProfile, CountyAgentShard, CountyParallelTickStats, CountyShardId,
-    CountyShardedAgentStore, CountyStepAndSaveMetrics, DEFAULT_COUNTY_SHARD_COUNT,
-    DEFAULT_SOAK_RESIDENTS, MAX_COHORT_BYTES_PER_RESIDENT, SHARDED_MANIFEST_MAGIC,
-    ShardManifestEntry, ShardedSlsave01Bundle, ShardedSlsave01Manifest,
+    CountyShardedAgentStore, CountyShardsSnapshot, CountyStepAndSaveMetrics,
+    DEFAULT_COUNTY_SHARD_COUNT, DEFAULT_SOAK_RESIDENTS, MAX_COHORT_BYTES_PER_RESIDENT,
+    SHARDED_MANIFEST_MAGIC, ShardManifestEntry, ShardedSlsave01Bundle, ShardedSlsave01Manifest,
 };
 pub mod coupled_life_cohort;
 pub mod crowd_evac_3d;
@@ -155,7 +155,7 @@ pub mod subway_lift;
 pub mod subway_transfer;
 pub use sku_custody_v52::{
     CustodyAxiomError, CustodyConsumptionReceipt, CustodyCycleAuditReport, CustodyNodeKey,
-    CustodyTransferReceipt, FourTierSkuCustodyLedger,
+    CustodyTransferReceipt, FourTierSkuCustodyLedger, SkuCustodySnapshot,
 };
 pub mod supply_network;
 pub mod television;
@@ -206,7 +206,11 @@ use worldgen::{
 };
 
 pub const STREAM_RADIUS: i32 = 2;
+/// Hysteresis retention radius: already-loaded chunks stay resident until they exit
+/// `UNLOAD_RADIUS`, while new chunks only load inside `STREAM_RADIUS` (+ forward lead).
+pub const UNLOAD_RADIUS: i32 = STREAM_RADIUS + 1;
 pub const MAX_RESIDENT_CHUNKS: usize = ((2 * STREAM_RADIUS + 1) * (2 * STREAM_RADIUS + 1)) as usize;
+pub const MAX_RETAINED_CHUNKS: usize = ((2 * UNLOAD_RADIUS + 1) * (2 * UNLOAD_RADIUS + 1)) as usize;
 pub const MAX_DRIVE_CHUNKS: usize = MAX_RESIDENT_CHUNKS + 6;
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -379,6 +383,9 @@ pub struct Sandbox {
     pub(crate) pinned_legacy_building: Option<Point>,
     pub(crate) ontology: ontology::OntologyState,
     pub(crate) gameplay_loop: gameplay_loop::GameplayLoopState,
+    pub(crate) sku_custody: Option<sku_custody_v52::FourTierSkuCustodyLedger>,
+    pub(crate) dining_ledger: dining_v53::DiningServiceLedger,
+    pub(crate) county_shards: Option<county_shards::CountyShardedAgentStore>,
 }
 
 pub enum WorldSource {
@@ -528,6 +535,7 @@ impl Sandbox {
         view.closed_curtains.clone_from(&self.closed_curtains);
         view.emptied_caches.clone_from(&self.emptied_caches);
         view.relay_active = self.relay_active;
+        view.sku_custody.clone_from(&self.sku_custody);
         std::sync::Arc::new(view)
     }
 
@@ -547,6 +555,7 @@ impl Sandbox {
             || self.closed_curtains != previous.closed_curtains
             || self.emptied_caches != previous.emptied_caches
             || self.relay_active != previous.relay_active
+            || self.sku_custody != previous.sku_custody
             || !previous.has_resident_chunk(self.player.chunk())
         {
             return false;
@@ -782,6 +791,9 @@ impl Sandbox {
             pinned_legacy_building: None,
             ontology: ontology::OntologyState::default(),
             gameplay_loop: gameplay_loop::GameplayLoopState::default(),
+            sku_custody: None,
+            dining_ledger: dining_v53::DiningServiceLedger::default(),
+            county_shards: None,
         }
     }
 
@@ -1590,8 +1602,11 @@ impl Sandbox {
 
     pub fn supplies(&self) -> u32 {
         // Each looted cache contributes one supply. Activating the relay spends one.
-        u32::try_from(self.emptied_caches.len() - usize::from(self.relay_active))
-            .expect("the playable world contains fewer than u32::MAX supply caches")
+        let available = self
+            .emptied_caches
+            .len()
+            .saturating_sub(usize::from(self.relay_active));
+        u32::try_from(available).unwrap_or(u32::MAX)
     }
 
     pub fn relay_active(&self) -> bool {
@@ -2226,7 +2241,7 @@ impl Sandbox {
         });
         let mut delta = StreamDelta::default();
         self.resident.retain(|coord, _| {
-            let keep = stream_range(coord.x - center.x, coord.y - center.y, lead).is_some();
+            let keep = chunk_retained_for_stream(*coord, center, lead);
             if !keep {
                 delta.removals.push(*coord);
             }
@@ -2382,6 +2397,19 @@ impl Sandbox {
             .collect();
         let mut tiers = std::mem::take(&mut self.tiers);
         let mut agents = std::mem::take(&mut self.agents);
+        tiers.set_nav_epoch(self.nav_grid.nav_epoch());
+        if tiers.hpa_graph.is_none()
+            && agents.kinematics().iter().any(|k| {
+                (k.flags & agents::FLAG_ALIVE) != 0
+                    && k.pos_x
+                        .abs_diff(k.goal_x)
+                        .saturating_add(k.pos_y.abs_diff(k.goal_y))
+                        > tiers::LOCAL_ASTAR_DIRECT_RANGE
+            })
+            && let WorldSource::Region(region) = self.worldgen()
+        {
+            tiers.set_hpa_graph(nav::HpaGraph::build_from_region(region));
+        }
         let can_step_t1 = |from: Point, level: i8, dir_idx: usize| -> bool {
             let Some(chunk) = self.nav_grid.peek_chunk(from.chunk(), level) else {
                 if level == 0
@@ -2925,11 +2953,35 @@ impl Sandbox {
             }
         }
         self.step_perception_tick();
+        if let Some(store) = self.county_shards.as_mut() {
+            store.step_parallel_tick(self.player);
+        }
     }
 }
 
 fn cardinal_neighbors(a: Point, b: Point) -> bool {
     a.in_bounds() && b.in_bounds() && a.x.abs_diff(b.x).saturating_add(a.y.abs_diff(b.y)) == 1
+}
+
+/// Returns `true` when an already-resident chunk at `coord` should remain retained
+/// around `center` given route prefetch `lead` (`UNLOAD_RADIUS = STREAM_RADIUS + 1` hysteresis).
+pub fn chunk_retained_for_stream(
+    coord: ChunkCoord,
+    center: ChunkCoord,
+    (forward_x, forward_y): (i32, i32),
+) -> bool {
+    let dx = coord.x - center.x;
+    let dy = coord.y - center.y;
+    let range = dx.abs().max(dy.abs());
+    if range <= UNLOAD_RADIUS {
+        return true;
+    }
+    if forward_x == 0 && forward_y == 0 {
+        return false;
+    }
+    let forward = dx * forward_x + dy * forward_y;
+    let lateral = dx * forward_y - dy * forward_x;
+    forward > UNLOAD_RADIUS && forward <= STREAM_RADIUS + 2 && lateral.abs() <= 1
 }
 
 fn stream_range(dx: i32, dy: i32, (forward_x, forward_y): (i32, i32)) -> Option<i32> {
@@ -2980,5 +3032,74 @@ mod resident_stream_tests {
         // Deterministic None deadline still loads synchronously as before.
         let loaded = world.update_stream_ahead(2, None, None);
         assert_eq!(loaded.loaded.len(), 2);
+    }
+
+    #[test]
+    fn chunk_stream_hysteresis_zero_evictions_or_reloads_on_10x_seam_oscillation() {
+        let mut world = Sandbox::new(731);
+        assert_eq!(UNLOAD_RADIUS, STREAM_RADIUS + 1);
+
+        // Deterministic initial chunk set equals exactly `MAX_RESIDENT_CHUNKS` around chunk (0, 0).
+        world.player = Point::new(CHUNK_SIZE - 1, 0);
+        let init = world.update_stream(usize::MAX);
+        assert_eq!(init.loaded.len(), MAX_RESIDENT_CHUNKS);
+        assert!(init.removals.is_empty());
+        assert_eq!(world.resident().len(), MAX_RESIDENT_CHUNKS);
+
+        // First crossing across the actual chunk seam (`x = 23 -> 24`, chunk `0 -> 1`):
+        // loads only the new leading column and evicts 0 chunks thanks to `UNLOAD_RADIUS`.
+        world.player = Point::new(CHUNK_SIZE, 0);
+        let first_cross = world.update_stream(usize::MAX);
+        assert!(first_cross.removals.is_empty());
+        assert_eq!(first_cross.loaded.len(), (2 * STREAM_RADIUS + 1) as usize);
+        assert!(world.resident().len() <= MAX_RETAINED_CHUNKS);
+
+        // 10x back-and-forth oscillation across the chunk boundary (`23 <-> 24`):
+        // strictly 0 evictions and 0 reloads.
+        for _ in 0..10 {
+            world.player = Point::new(CHUNK_SIZE - 1, 0);
+            let back = world.update_stream(usize::MAX);
+            assert!(back.removals.is_empty(), "evicted on return step");
+            assert!(back.loaded.is_empty(), "reloaded on return step");
+
+            world.player = Point::new(CHUNK_SIZE, 0);
+            let fwd = world.update_stream(usize::MAX);
+            assert!(fwd.removals.is_empty(), "evicted on forward step");
+            assert!(fwd.loaded.is_empty(), "reloaded on forward step");
+        }
+
+        // 10x oscillation across `x = 15 <-> 16` also causes 0 evictions / 0 reloads.
+        for _ in 0..10 {
+            world.player = Point::new(15, 0);
+            let a = world.update_stream(usize::MAX);
+            assert!(a.removals.is_empty());
+            assert!(a.loaded.is_empty());
+
+            world.player = Point::new(16, 0);
+            let b = world.update_stream(usize::MAX);
+            assert!(b.removals.is_empty());
+            assert!(b.loaded.is_empty());
+        }
+
+        // 10x oscillation across the negative chunk boundary (`-1 <-> 0`):
+        world.player = Point::new(-1, 0);
+        let _ = world.update_stream(usize::MAX);
+        for _ in 0..10 {
+            world.player = Point::new(0, 0);
+            let a = world.update_stream(usize::MAX);
+            assert!(a.removals.is_empty());
+            assert!(a.loaded.is_empty());
+
+            world.player = Point::new(-1, 0);
+            let b = world.update_stream(usize::MAX);
+            assert!(b.removals.is_empty());
+            assert!(b.loaded.is_empty());
+        }
+
+        // Walking far past `UNLOAD_RADIUS` prompts eviction and preserves memory caps.
+        world.player = Point::new(6 * CHUNK_SIZE, 0);
+        let far = world.update_stream(usize::MAX);
+        assert!(!far.removals.is_empty());
+        assert!(world.resident().len() <= MAX_RETAINED_CHUNKS);
     }
 }

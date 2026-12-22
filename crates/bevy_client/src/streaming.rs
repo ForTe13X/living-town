@@ -29,6 +29,21 @@ pub const MAX_INFLIGHT_MESH_TASKS: usize = 8;
 pub const MAX_MAIN_COMMITS_PER_FRAME: usize = 4;
 pub const MAIN_COMMIT_BUDGET: Duration = Duration::from_micros(500);
 pub const MAX_VISITED_CHUNKS: usize = 4_096;
+pub const CLIENT_STREAM_RADIUS: i32 = sandbox_world::STREAM_RADIUS;
+/// Hysteresis retention radius for client chunk views (`STREAM_RADIUS + 1`).
+pub const CLIENT_UNLOAD_RADIUS: i32 = sandbox_world::UNLOAD_RADIUS;
+
+/// Returns `true` while an already-loaded chunk `coord` stays within the client unload
+/// hysteresis radius (`CLIENT_UNLOAD_RADIUS = CLIENT_STREAM_RADIUS + 1`) around `center`.
+#[inline]
+pub const fn chunk_within_unload_hysteresis(coord: ChunkCoord, center: ChunkCoord) -> bool {
+    let dx = coord.x.saturating_sub(center.x);
+    let dy = coord.y.saturating_sub(center.y);
+    let rx = if dx < 0 { dx.saturating_neg() } else { dx };
+    let ry = if dy < 0 { dy.saturating_neg() } else { dy };
+    let range = if rx > ry { rx } else { ry };
+    range <= CLIENT_UNLOAD_RADIUS
+}
 
 /// Used only before the plugin group exists, e.g. in standalone tests.
 pub(crate) fn fallback_async_pool() -> bevy::tasks::TaskPool {
@@ -531,16 +546,22 @@ impl StreamingState {
     }
 
     fn poll_resident_chunks(&mut self, world: &mut Sandbox) -> usize {
+        let center = world.player().chunk();
         let mut ready = Vec::new();
         for (&coord, task) in &mut self.inflight_resident_chunks {
             if let Some(chunk) = block_on(future::poll_once(task)) {
                 ready.push((coord, chunk));
             }
         }
-        let committed = ready.len();
+        let mut committed = 0usize;
         for (coord, chunk) in ready {
             self.inflight_resident_chunks.remove(&coord);
-            world.insert_resident_chunk(coord, chunk);
+            if chunk_within_unload_hysteresis(coord, center) {
+                world.insert_resident_chunk(coord, chunk);
+                committed += 1;
+            } else {
+                self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(1);
+            }
         }
         committed
     }
@@ -847,7 +868,7 @@ pub(crate) fn stream_view(
     let delta = expedition
         .world
         .update_stream_ahead(stream_budget, ahead, stream_limit);
-    let resident_radius = sandbox_world::STREAM_RADIUS;
+    let resident_radius = CLIENT_STREAM_RADIUS;
     streaming.spawn_missing_resident_chunks(&expedition.world, resident_radius);
     let loaded = !delta.loaded.is_empty();
     for coord in delta.removals {
@@ -1169,5 +1190,52 @@ mod tests {
         // Epoch reset (F9 restore) clears session edit markers cleanly.
         state.advance_epoch(1);
         assert!(!state.is_chunk_edited(coord));
+    }
+
+    #[test]
+    fn chunk_stream_hysteresis_and_lod_zero_thrash_across_seam_oscillation() {
+        assert_eq!(CLIENT_UNLOAD_RADIUS, CLIENT_STREAM_RADIUS + 1);
+        let c0 = ChunkCoord::new(0, 0);
+        let c1 = ChunkCoord::new(1, 0);
+
+        // Every chunk loaded around chunk (0, 0) remains inside unload hysteresis when stepping to (1, 0).
+        for dy in -CLIENT_STREAM_RADIUS..=CLIENT_STREAM_RADIUS {
+            for dx in -CLIENT_STREAM_RADIUS..=CLIENT_STREAM_RADIUS {
+                let coord = ChunkCoord::new(dx, dy);
+                assert!(chunk_within_unload_hysteresis(coord, c0));
+                assert!(chunk_within_unload_hysteresis(coord, c1));
+            }
+        }
+        // Moving past `CLIENT_UNLOAD_RADIUS` promptly allows eviction.
+        assert!(!chunk_within_unload_hysteresis(
+            ChunkCoord::new(-CLIENT_STREAM_RADIUS, 0),
+            ChunkCoord::new(2, 0),
+        ));
+
+        // 10x 1-metre oscillations across `x = 15 <-> 16`, `x = 23 <-> 24`, and the Near/Mid
+        // threshold (`11 <-> 12` against chunk (1, 0)) produce 0 LOD flickers.
+        for &(probe_x, xa, xb) in &[(2, 15, 16), (2, CHUNK_SIZE - 1, CHUNK_SIZE), (1, 12, 11)] {
+            let probe_chunk = ChunkCoord::new(probe_x, 0);
+            let mut lod = chunk_lod(
+                chunk_distance(probe_chunk, ground(Point::new(xa, 0))),
+                1.0,
+                None,
+            );
+            let initial_lod = lod;
+            for _ in 0..10 {
+                lod = chunk_lod(
+                    chunk_distance(probe_chunk, ground(Point::new(xb, 0))),
+                    1.0,
+                    Some(lod),
+                );
+                assert_eq!(lod, initial_lod, "LOD flickered on step to x={xb}");
+                lod = chunk_lod(
+                    chunk_distance(probe_chunk, ground(Point::new(xa, 0))),
+                    1.0,
+                    Some(lod),
+                );
+                assert_eq!(lod, initial_lod, "LOD flickered on step to x={xa}");
+            }
+        }
     }
 }

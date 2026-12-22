@@ -1,3 +1,5 @@
+#![warn(clippy::unwrap_used)]
+
 use super::{
     Activity, Address, Person, Site,
     paths::Paths,
@@ -148,7 +150,9 @@ pub(super) fn move_staff(
     tick: u64,
     owner: Option<BankCustomer>,
 ) {
-    let b = plan.branch.as_ref().unwrap();
+    let Some(b) = plan.branch.as_ref() else {
+        return;
+    };
     if p.hold > 0 {
         p.hold -= 1;
         return;
@@ -161,12 +165,14 @@ pub(super) fn move_staff(
         }
         return;
     }
-    let chair = plan
+    let Some(chair) = plan
         .posts
         .iter()
         .find(|d| d.bank == Some(post))
         .and_then(|d| d.patron_seat)
-        .unwrap();
+    else {
+        return;
+    };
     if p.jobs == 0 && tick % 32 >= 16 {
         p.jobs = 1;
     }
@@ -203,10 +209,10 @@ pub(super) fn move_staff(
 }
 
 fn roll_available(world: &Sandbox, plan: &Plan) -> bool {
-    world.fixture_has_item(
-        plan.key.at(plan.branch.as_ref().unwrap().teller.point),
-        ItemKind::CoinRoll,
-    )
+    let Some(branch) = plan.branch.as_ref() else {
+        return false;
+    };
+    world.fixture_has_item(plan.key.at(branch.teller.point), ItemKind::CoinRoll)
 }
 
 fn clerk(site: &Site) -> Option<usize> {
@@ -220,20 +226,26 @@ fn patron(site: &Site) -> Option<usize> {
         .position(|d| matches!(d.bank, Some(Post::Customer(_))))
 }
 fn finish(site: &mut Site, teller: usize) {
-    let t = &mut site.people[teller];
-    t.parcel = None;
-    t.jobs = t.jobs.saturating_add(1);
-    t.deliveries = t.deliveries.saturating_add(1);
+    if let Some(t) = site.people.get_mut(teller) {
+        t.parcel = None;
+        t.jobs = t.jobs.saturating_add(1);
+        t.deliveries = t.deliveries.saturating_add(1);
+    }
     site.bank_customer = None;
 }
 
 pub(super) fn serve(world: &mut Sandbox, plan: &Plan, site: &mut Site) {
-    let b = plan.branch.as_ref().unwrap();
+    let Some(b) = plan.branch.as_ref() else {
+        return;
+    };
     let key = site.address;
     let Some(t) = clerk(site) else {
         return;
     };
-    let patron = patron(site);
+    if t >= site.people.len() {
+        return;
+    }
+    let patron = patron(site).filter(|&i| i < site.people.len());
     let patron_id = patron.map(|s| identity(world.seed(), key, s));
     let Some(owner) = site.bank_customer else {
         if let Some(i) = patron
@@ -269,10 +281,11 @@ pub(super) fn serve(world: &mut Sandbox, plan: &Plan, site: &mut Site) {
     }
     if prepared {
         if matches!(owner, BankCustomer::Resident(_)) {
-            let customer = &mut site.people[patron.unwrap()];
-            customer.parcel = Some(ItemKind::CoinRoll);
-            customer.deliveries = 1;
-            customer.activity = Activity::Working;
+            if let Some(customer) = patron.and_then(|i| site.people.get_mut(i)) {
+                customer.parcel = Some(ItemKind::CoinRoll);
+                customer.deliveries = 1;
+                customer.activity = Activity::Working;
+            }
             finish(site, t);
         }
     } else if world.exchange_bank_slip(
@@ -281,8 +294,9 @@ pub(super) fn serve(world: &mut Sandbox, plan: &Plan, site: &mut Site) {
         key.at(b.clerk),
         owner == BankCustomer::Player,
     ) {
-        if let BankCustomer::Resident(_) = owner {
-            let customer = &mut site.people[patron.unwrap()];
+        if let BankCustomer::Resident(_) = owner
+            && let Some(customer) = patron.and_then(|i| site.people.get_mut(i))
+        {
             debug_assert_eq!(customer.parcel, Some(ItemKind::DepositSlip));
             customer.parcel = None;
         }
@@ -298,7 +312,9 @@ pub(super) fn valid(seed: u64, plan: &Plan, site: &Site) -> bool {
     let Some(t) = clerk(site) else {
         return site.bank_customer.is_none();
     };
-    let till = &site.people[t];
+    let Some(till) = site.people.get(t) else {
+        return false;
+    };
     let Some(b) = plan.branch.as_ref() else {
         return false;
     };
@@ -313,7 +329,9 @@ pub(super) fn valid(seed: u64, plan: &Plan, site: &Site) -> bool {
     let Some(i) = patron(site) else {
         return !matches!(site.bank_customer, Some(BankCustomer::Resident(_)));
     };
-    let customer = &site.people[i];
+    let Some(customer) = site.people.get(i) else {
+        return false;
+    };
     let prepared =
         site.bank_customer == Some(BankCustomer::Resident(identity(seed, site.address, i)));
     if matches!(site.bank_customer, Some(BankCustomer::Resident(_))) && !prepared {
@@ -351,20 +369,21 @@ impl Sandbox {
         if self.player_level() != b.level {
             return None;
         }
-        let site = &self.life.sites[self.life.index(key).ok()?];
+        let site = self.life.sites.get(self.life.index(key).ok()?)?;
         let t = clerk(site)?;
+        let teller = site.people.get(t)?;
         Some(BankService {
             counter: key.at(b.teller.point),
             staff: key.at(b.clerk),
             customer_side: key.at(b.customer),
             teller: identity(self.seed(), key, t),
             customer: site.bank_customer,
-            phase: match (site.bank_customer, site.people[t].parcel) {
+            phase: match (site.bank_customer, teller.parcel) {
                 (None, _) => BankPhase::Idle,
                 (_, None) => BankPhase::Requested,
                 _ => BankPhase::Ready,
             },
-            completed: site.people[t].deliveries,
+            completed: teller.deliveries,
             has_rolls: self.fixture_has_item(key.at(b.teller.point), ItemKind::CoinRoll),
         })
     }
@@ -377,7 +396,9 @@ impl Sandbox {
         let Some(s) = self.bank_service() else {
             return false;
         };
-        let key = Address::current(self).unwrap();
+        let Some(key) = Address::current(self) else {
+            return false;
+        };
         if s.completed == u32::MAX
             || s.phase != BankPhase::Idle
             || !key.visitor_here(self, s.customer_side.point)
@@ -389,10 +410,19 @@ impl Sandbox {
         {
             return false;
         }
-        let i = self.life.index(key).unwrap();
-        let site = &mut self.life.sites[i];
-        let t = clerk(site).unwrap();
-        site.people[t].hold = 4;
+        let Ok(i) = self.life.index(key) else {
+            return false;
+        };
+        let Some(site) = self.life.sites.get_mut(i) else {
+            return false;
+        };
+        let Some(t) = clerk(site) else {
+            return false;
+        };
+        let Some(teller) = site.people.get_mut(t) else {
+            return false;
+        };
+        teller.hold = 4;
         site.bank_customer = Some(BankCustomer::Player);
         true
     }
@@ -403,18 +433,33 @@ impl Sandbox {
         let Some(s) = self.bank_service() else {
             return false;
         };
-        let key = Address::current(self).unwrap();
-        let i = self.life.index(key).unwrap();
-        let t = clerk(&self.life.sites[i]).unwrap();
+        let Some(key) = Address::current(self) else {
+            return false;
+        };
+        let Ok(i) = self.life.index(key) else {
+            return false;
+        };
+        let Some(site) = self.life.sites.get(i) else {
+            return false;
+        };
+        let Some(t) = clerk(site) else {
+            return false;
+        };
+        let Some(teller_pos) = site.people.get(t).map(|p| p.at(key)) else {
+            return false;
+        };
         if s.phase != BankPhase::Ready
             || s.customer != Some(BankCustomer::Player)
             || !key.visitor_here(self, s.customer_side.point)
-            || self.life.sites[i].people[t].at(key) != s.staff
+            || teller_pos != s.staff
             || !self.receive_bank_roll()
         {
             return false;
         }
-        finish(&mut self.life.sites[i], t);
+        let Some(site) = self.life.sites.get_mut(i) else {
+            return false;
+        };
+        finish(site, t);
         true
     }
 }

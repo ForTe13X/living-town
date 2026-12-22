@@ -682,22 +682,29 @@ pub(crate) fn shadows(
     exp: Res<crate::Expedition>,
     shells: Query<(Entity, &MotelShell, Has<NotShadowCaster>)>,
     gallery_pieces: Query<(Entity, &gallery::Piece)>,
-    camera: Single<&Transform, With<Camera3d>>,
+    cameras: Query<(&Transform, Option<&Camera>), With<Camera3d>>,
     mut foreground: Local<Foreground>,
     mut visibility: Query<&mut Visibility, Without<Cutaway>>,
 ) {
     let WorldSource::Region(region) = exp.world.worldgen() else {
         return;
     };
+    let Some((camera, _)) = cameras
+        .iter()
+        .find(|(_, cam)| cam.is_none_or(|c| c.is_active))
+        .or_else(|| cameras.iter().next())
+    else {
+        return;
+    };
     let parcel = region.motel_building_on(exp.world.player(), exp.world.player_level());
     let active = parcel.map(|m| m.site.entrance);
     if let Some(parcel) = parcel.filter(|_| exp.world.player_level() == 0) {
-        foreground.update(&exp.world, &camera, parcel);
+        foreground.update(&exp.world, camera, parcel);
     } else {
         foreground.key = None;
         foreground.blocked.clear();
     }
-    foreground.gallery.update(&exp.world, parcel, &camera);
+    foreground.gallery.update(&exp.world, parcel, camera);
     for (e, p) in &gallery_pieces {
         if let Ok(mut v) = visibility.get_mut(e) {
             v.set_if_neq(if foreground.gallery.visible(&exp.world, p) {

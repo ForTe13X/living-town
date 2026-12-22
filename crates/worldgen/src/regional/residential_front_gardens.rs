@@ -316,7 +316,7 @@ fn fit_home(
                         }
                         let mut elevations = (lower..=upper)
                             .flat_map(|y| (first..=last).map(move |x| at(x, y)))
-                            .map(|p| lawn(p).expect("validated bed elevation"));
+                            .filter_map(&mut lawn);
                         let start = elevations.next()?;
                         let (low, high) =
                             elevations.fold((start, start), |(lo, hi), h| (lo.min(h), hi.max(h)));

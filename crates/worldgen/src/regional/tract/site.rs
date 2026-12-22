@@ -158,7 +158,7 @@ impl Frame {
 
     pub(super) fn bounds(self) -> (Point, Point) {
         bounds(
-            self.world(-59, self.shoulders.into_iter().min().unwrap() + 1),
+            self.world(-59, self.shoulders.into_iter().min().unwrap_or(0) + 1),
             self.world(59, self.start + 2 * BLOCK - 1),
         )
     }
@@ -264,9 +264,7 @@ impl SettlementTract {
             let mut first_house: Option<CompactHouse> = None;
             let mut house_forms = [None; 2];
             for (slot, offset) in [16, 40].into_iter().enumerate() {
-                let donor = donors
-                    .as_mut()
-                    .map(|lots| lots.next().expect("one admitted donor per relocated home"));
+                let donor = donors.as_mut().and_then(Iterator::next);
                 let roll = sample(
                     seed,
                     SHAPE,
@@ -297,7 +295,12 @@ impl SettlementTract {
                             .all(|&point| within(point, min, max))
                             .then_some((offset, id, house, plan))
                     })
-                    .expect("centered compact shell fits a reserved house plot");
+                    .unwrap_or_else(|| {
+                        let id = frame.world(sign * setback, front + offset);
+                        let house = CompactHouse::new(seed, id, 25);
+                        let plan = house.plan(id, inward);
+                        (offset, id, house, plan)
+                    });
                 let draw = neighbors % 100;
                 if let Some(previous) = first_house {
                     if draw < 40 {
@@ -335,7 +338,9 @@ impl SettlementTract {
                     donor_lot: donor,
                 });
             }
-            if version >= RESIDENTIAL_PARCEL_FIT_REGION_GENERATOR_VERSION {
+            if version >= RESIDENTIAL_PARCEL_FIT_REGION_GENERATOR_VERSION
+                && let [Some(first), Some(second)] = house_forms
+            {
                 let pair_start = parcels.len() - 2;
                 let drives = homes::fit_pair(
                     seed,
@@ -346,8 +351,7 @@ impl SettlementTract {
                         sign,
                         front,
                     },
-                    house_forms
-                        .map(|house| house.expect("two house forms for a residential block")),
+                    [first, second],
                     &mut parcels[pair_start..],
                 );
                 residential_drives.extend(drives.into_iter().flatten());
@@ -491,8 +495,9 @@ fn orient_fittings(seed: u64, plan: &mut BuildingPlan) {
             }
         }
     }
-    plan.props
-        .clone_from(&interior.floor(0).expect("compact grade floor").props);
+    if let Some(grade) = interior.floor(0) {
+        plan.props.clone_from(&grade.props);
+    }
 }
 
 fn bounds(a: Point, b: Point) -> (Point, Point) {

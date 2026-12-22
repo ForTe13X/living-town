@@ -4,6 +4,7 @@
 
 use bevy::{
     asset::RenderAssetUsages,
+    ecs::system::SystemParam,
     input::mouse::MouseWheel,
     math::DVec2,
     prelude::*,
@@ -95,6 +96,9 @@ pub struct RegionMapState {
     refresh_sample: bool,
     last_sample: Vec<Point>,
     last_player: Option<Point>,
+    last_diplomacy_sig: (usize, usize, usize),
+    focused_layer: Option<LayerToggle>,
+    focused_action: Option<MapAction>,
 }
 
 impl Default for RegionMapState {
@@ -122,6 +126,9 @@ impl Default for RegionMapState {
             refresh_sample: false,
             last_sample: Vec::new(),
             last_player: None,
+            last_diplomacy_sig: (0, 0, 0),
+            focused_layer: None,
+            focused_action: Some(MapAction::Zoom(0)),
         }
     }
 }
@@ -208,6 +215,9 @@ struct CompassMiniHudRoot;
 
 #[derive(Component)]
 struct CompassMiniHudText;
+
+#[derive(Component)]
+struct CompassRoseChip;
 
 #[derive(Component, Clone, Copy, PartialEq, Eq)]
 enum LayerToggle {
@@ -353,7 +363,8 @@ fn setup_region_map_ui(
                 ..default()
             },
             BackgroundColor(Color::srgb(0.84, 0.88, 0.91)),
-            GlobalZIndex(24),
+            GlobalZIndex(hud::layers::Z_REGION_MAP),
+            hud::PanelTransition::new(state.open),
             if state.open {
                 Visibility::Visible
             } else {
@@ -411,7 +422,9 @@ fn setup_region_map_ui(
 
                 col.spawn(Node {
                     flex_direction: FlexDirection::Row,
+                    flex_wrap: FlexWrap::Wrap,
                     column_gap: px(6),
+                    row_gap: px(6),
                     ..default()
                 })
                 .with_children(|row| {
@@ -426,13 +439,18 @@ fn setup_region_map_ui(
                     ] {
                         row.spawn((
                             Node {
-                                padding: UiRect::axes(px(12), px(6)),
+                                min_width: px(hud::MIN_TOUCH_TARGET_PX),
+                                min_height: px(hud::MIN_TOUCH_TARGET_PX),
+                                justify_content: JustifyContent::Center,
+                                align_items: AlignItems::Center,
+                                padding: UiRect::axes(px(12), px(10)),
                                 border: UiRect::all(px(1)),
                                 border_radius: BorderRadius::all(px(999)),
                                 ..default()
                             },
                             BackgroundColor(chip_bg(true)),
                             card_outline(),
+                            hud::focus_ring_with_color(false, hud::FOCUS_RING_LIGHT_SURFACE_COLOR),
                             toggle,
                         ))
                         .with_children(|btn| {
@@ -463,26 +481,37 @@ fn setup_region_map_ui(
                     (MapAction::FastTravel, "Teleport [Enter]"),
                     (MapAction::Close, "Close [M]"),
                 ] {
+                    let active_zoom = matches!(action, MapAction::Zoom(z) if z == state.zoom_tier);
                     row.spawn((
                         Node {
-                            padding: UiRect::axes(px(11), px(7)),
+                            min_width: px(hud::MIN_TOUCH_TARGET_PX),
+                            min_height: px(hud::MIN_TOUCH_TARGET_PX),
+                            justify_content: JustifyContent::Center,
+                            align_items: AlignItems::Center,
+                            padding: UiRect::axes(px(12), px(10)),
                             border: UiRect::all(px(1)),
                             border_radius: BorderRadius::all(px(8)),
                             ..default()
                         },
-                        BackgroundColor(chip_bg(false)),
+                        BackgroundColor(chip_bg(active_zoom)),
                         card_outline(),
+                        hud::focus_ring_with_color(
+                            active_zoom,
+                            hud::FOCUS_RING_LIGHT_SURFACE_COLOR,
+                        ),
                         hud::card_shadow(),
                         action,
                     ))
                     .with_children(|btn| {
-                        btn.spawn(hud::label(caption, 12.0, chip_ink(false)));
+                        btn.spawn(hud::label(caption, 12.0, chip_ink(active_zoom)));
                     });
                 }
                 row.spawn((
                     Node {
-                        width: px(32),
-                        height: px(32),
+                        width: px(hud::MIN_TOUCH_TARGET_PX),
+                        height: px(hud::MIN_TOUCH_TARGET_PX),
+                        min_width: px(hud::MIN_TOUCH_TARGET_PX),
+                        min_height: px(hud::MIN_TOUCH_TARGET_PX),
                         border: UiRect::all(px(1)),
                         border_radius: BorderRadius::all(px(999)),
                         justify_content: JustifyContent::Center,
@@ -491,6 +520,7 @@ fn setup_region_map_ui(
                     },
                     BackgroundColor(Color::srgba(0.11, 0.16, 0.23, 0.92)),
                     BorderColor::all(Color::srgba(1.0, 1.0, 1.0, 0.65)),
+                    CompassRoseChip,
                 ))
                 .with_children(|n| {
                     n.spawn(hud::label("N", 13.0, Color::srgb(0.99, 0.84, 0.42)));
@@ -599,7 +629,7 @@ fn setup_region_map_ui(
                 justify_content: JustifyContent::Center,
                 ..default()
             },
-            GlobalZIndex(12),
+            GlobalZIndex(hud::layers::Z_COMPASS_MINI),
             Visibility::Hidden,
             CompassMiniHudRoot,
         ))
@@ -865,19 +895,29 @@ fn handle_map_hotkey_and_nav(
     }
 }
 
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn handle_map_buttons(
     mouse: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
     windows: Query<&Window>,
     mut expedition: ResMut<Expedition>,
     mut state: ResMut<RegionMapState>,
-    mut layer_q: Query<(
-        &ComputedNode,
-        &UiGlobalTransform,
-        &LayerToggle,
-        &mut BackgroundColor,
-    )>,
-    action_q: Query<(&ComputedNode, &UiGlobalTransform, &MapAction)>,
+    mut layer_q: Query<
+        (
+            &ComputedNode,
+            &UiGlobalTransform,
+            &LayerToggle,
+            &mut BackgroundColor,
+            &mut Outline,
+            &Children,
+        ),
+        Without<MapAction>,
+    >,
+    mut action_q: Query<
+        (&ComputedNode, &UiGlobalTransform, &MapAction, &mut Outline),
+        Without<LayerToggle>,
+    >,
+    mut text_color_q: Query<&mut TextColor>,
 ) {
     if !state.open {
         return;
@@ -926,7 +966,7 @@ fn handle_map_buttons(
             }
         }
     };
-    for (node, tf, &toggle, mut bg) in &mut layer_q {
+    for (node, tf, &toggle, mut bg, _outline, children) in &mut layer_q {
         let key_pressed = match toggle {
             LayerToggle::Roads => keys.just_pressed(KeyCode::KeyR),
             LayerToggle::Chords => keys.just_pressed(KeyCode::KeyC),
@@ -938,7 +978,15 @@ fn handle_map_buttons(
         };
         let clicked = click_phys.is_some_and(|pt| node.contains_point(*tf, pt));
         if key_pressed || clicked {
-            bg.0 = chip_bg(toggle_hit(&mut state, toggle));
+            let active = toggle_hit(&mut state, toggle);
+            bg.0 = chip_bg(active);
+            for child in children.iter() {
+                if let Ok(mut tc) = text_color_q.get_mut(child) {
+                    tc.0 = chip_ink(active);
+                }
+            }
+            state.focused_layer = Some(toggle);
+            state.focused_action = None;
             state.dragging = false;
             state.dirty = true;
         }
@@ -948,7 +996,7 @@ fn handle_map_buttons(
         let WorldSource::Region(region) = expedition.world.worldgen() else {
             return;
         };
-        for (node, tf, &action) in &action_q {
+        for (node, tf, &action, _outline) in &mut action_q {
             let key_pressed = match action {
                 MapAction::Zoom(0) => keys.just_pressed(KeyCode::Digit1),
                 MapAction::Zoom(1) => keys.just_pressed(KeyCode::Digit2),
@@ -964,6 +1012,8 @@ fn handle_map_buttons(
             if !key_pressed && !click_phys.is_some_and(|pt| node.contains_point(*tf, pt)) {
                 continue;
             }
+            state.focused_action = Some(action);
+            state.focused_layer = None;
             state.dragging = false;
             match action {
                 MapAction::Zoom(z) => {
@@ -1021,6 +1071,22 @@ fn handle_map_buttons(
                 }
             }
         }
+    }
+    for (_, _, &toggle, _, mut outline, _) in &mut layer_q {
+        outline.set_if_neq(hud::focus_ring_with_color(
+            state.focused_layer == Some(toggle),
+            hud::FOCUS_RING_LIGHT_SURFACE_COLOR,
+        ));
+    }
+    for (_, _, &action, mut outline) in &mut action_q {
+        let focused = state.focused_action == Some(action)
+            || (state.focused_action.is_none()
+                && state.focused_layer.is_none()
+                && matches!(action, MapAction::Zoom(z) if z == state.zoom_tier));
+        outline.set_if_neq(hud::focus_ring_with_color(
+            focused,
+            hud::FOCUS_RING_LIGHT_SURFACE_COLOR,
+        ));
     }
     if let Some((pt, label)) = pending_fast_travel
         && try_fast_travel_to(&mut expedition, pt, &label).is_some()
@@ -1103,15 +1169,13 @@ fn collect_pins(
     pins
 }
 
-#[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn sync_and_render_region_map(
-    expedition: Res<Expedition>,
-    windows: Query<&Window>,
-    mut images: ResMut<Assets<Image>>,
-    mut state: ResMut<RegionMapState>,
-    mut root_vis: Query<&mut Visibility, With<RegionMapRoot>>,
-    mut title_q: Query<
-        &mut Text,
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+struct RegionMapTextQueries<'w, 's> {
+    title_q: Query<
+        'w,
+        's,
+        &'static mut Text,
         (
             With<MapTitleText>,
             Without<MapSubtitleText>,
@@ -1122,8 +1186,10 @@ fn sync_and_render_region_map(
             Without<ScaleBarLabel>,
         ),
     >,
-    mut sub_q: Query<
-        &mut Text,
+    sub_q: Query<
+        'w,
+        's,
+        &'static mut Text,
         (
             With<MapSubtitleText>,
             Without<MapTitleText>,
@@ -1134,8 +1200,10 @@ fn sync_and_render_region_map(
             Without<ScaleBarLabel>,
         ),
     >,
-    mut insp_title_q: Query<
-        &mut Text,
+    insp_title_q: Query<
+        'w,
+        's,
+        &'static mut Text,
         (
             With<InspectorTitleText>,
             Without<MapTitleText>,
@@ -1146,8 +1214,10 @@ fn sync_and_render_region_map(
             Without<ScaleBarLabel>,
         ),
     >,
-    mut insp_body_q: Query<
-        &mut Text,
+    insp_body_q: Query<
+        'w,
+        's,
+        &'static mut Text,
         (
             With<InspectorBodyText>,
             Without<MapTitleText>,
@@ -1158,8 +1228,10 @@ fn sync_and_render_region_map(
             Without<ScaleBarLabel>,
         ),
     >,
-    mut leg_title_q: Query<
-        &mut Text,
+    leg_title_q: Query<
+        'w,
+        's,
+        &'static mut Text,
         (
             With<LegendTitleText>,
             Without<MapTitleText>,
@@ -1170,8 +1242,10 @@ fn sync_and_render_region_map(
             Without<ScaleBarLabel>,
         ),
     >,
-    mut leg_body_q: Query<
-        &mut Text,
+    leg_body_q: Query<
+        'w,
+        's,
+        &'static mut Text,
         (
             With<LegendBodyText>,
             Without<MapTitleText>,
@@ -1182,8 +1256,10 @@ fn sync_and_render_region_map(
             Without<ScaleBarLabel>,
         ),
     >,
-    mut scale_lbl_q: Query<
-        &mut Text,
+    scale_lbl_q: Query<
+        'w,
+        's,
+        &'static mut Text,
         (
             With<ScaleBarLabel>,
             Without<MapTitleText>,
@@ -1194,18 +1270,59 @@ fn sync_and_render_region_map(
             Without<LegendBodyText>,
         ),
     >,
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn sync_and_render_region_map(
+    expedition: Res<Expedition>,
+    time: Option<Res<Time>>,
+    accessibility: Option<Res<hud::AccessibilitySettings>>,
+    windows: Query<&Window>,
+    mut images: ResMut<Assets<Image>>,
+    mut state: ResMut<RegionMapState>,
+    mut root_vis: Query<
+        (
+            &mut Visibility,
+            &mut hud::PanelTransition,
+            &mut BackgroundColor,
+        ),
+        (With<RegionMapRoot>, Without<MapAction>),
+    >,
+    mut texts: RegionMapTextQueries,
     mut scale_bar_q: Query<&mut Node, With<ScaleBarFill>>,
-    mut action_bg_q: Query<(&MapAction, &mut BackgroundColor)>,
+    mut action_bg_q: Query<(&MapAction, &mut BackgroundColor, &Children), Without<RegionMapRoot>>,
+    mut text_color_q: Query<&mut TextColor>,
 ) {
     let want_vis = if state.open {
         Visibility::Visible
     } else {
         Visibility::Hidden
     };
-    for mut v in &mut root_vis {
+    let dt = time.as_deref().map_or(0.0, Time::delta_secs);
+    let reduce_motion = accessibility.as_deref().is_some_and(|a| a.reduce_motion);
+    for (mut v, mut transition, mut bg) in &mut root_vis {
         if *v != want_vis {
             *v = want_vis;
         }
+        let eased = transition.advance(state.open, dt, reduce_motion);
+        bg.set_if_neq(BackgroundColor(Color::srgba(
+            0.84,
+            0.88,
+            0.91,
+            eased.clamp(0.05, 1.0),
+        )));
+    }
+    let active_treaties_count = expedition.world.active_intertown_treaties().count();
+    let embargoes = expedition.world.rival_guild_embargoes();
+    let open_embargoes_count = embargoes.iter().filter(|e| !e.settled).count();
+    let settled_embargoes_count = embargoes.len().saturating_sub(open_embargoes_count);
+    let diplomacy_sig = (
+        active_treaties_count,
+        open_embargoes_count,
+        settled_embargoes_count,
+    );
+    if state.open && state.last_diplomacy_sig != diplomacy_sig {
+        state.dirty = true;
     }
     if !state.open || !(state.dirty || state.refresh_sample) {
         return;
@@ -1297,10 +1414,10 @@ fn sync_and_render_region_map(
         "CLASSIC ATLAS"
     };
     let z = state.zoom_tier.min(3) as usize;
-    if let Ok(mut t) = title_q.single_mut() {
+    if let Ok(mut t) = texts.title_q.single_mut() {
         t.0 = format!("REGIONAL ATLAS  |  SEED {}  |  {mode}", atlas.seed());
     }
-    if let Ok(mut t) = sub_q.single_mut() {
+    if let Ok(mut t) = texts.sub_q.single_mut() {
         t.0 = format!(
             "{}  |  Center ({:.1}, {:.1}) km",
             ZOOM_LABELS[z],
@@ -1308,9 +1425,15 @@ fn sync_and_render_region_map(
             state.center_m.y / 1000.0,
         );
     }
-    for (act, mut bg) in &mut action_bg_q {
+    for (act, mut bg, children) in &mut action_bg_q {
         if let MapAction::Zoom(tz) = *act {
-            bg.0 = chip_bg(tz == state.zoom_tier);
+            let active = tz == state.zoom_tier;
+            bg.0 = chip_bg(active);
+            for child in children.iter() {
+                if let Ok(mut tc) = text_color_q.get_mut(child) {
+                    tc.0 = chip_ink(active);
+                }
+            }
         }
     }
 
@@ -1325,7 +1448,7 @@ fn sync_and_render_region_map(
     let settlement = state
         .selected_settlement
         .and_then(|id| atlas.settlements().iter().find(|s| s.id == id));
-    if let Ok(mut title) = insp_title_q.single_mut() {
+    if let Ok(mut title) = texts.insp_title_q.single_mut() {
         title.0 = if let Some(site) = selected {
             site.label.to_owned()
         } else if let Some(s) = settlement {
@@ -1334,7 +1457,7 @@ fn sync_and_render_region_map(
             "Region overview".into()
         }
     }
-    if let Ok(mut t) = insp_body_q.single_mut() {
+    if let Ok(mut t) = texts.insp_body_q.single_mut() {
         let mut body = String::new();
         if let Some(point) = selected
             .map(|s| s.point)
@@ -1348,12 +1471,29 @@ fn sync_and_render_region_map(
         } else {
             body.push_str("Select a settlement or a marked site\n");
         }
-        if let Some(s) = settlement
-            && let Some(profile) = region.settlement_profile(s.id)
-        {
+        if let Some(s) = settlement {
+            if let Some(profile) = region.settlement_profile(s.id) {
+                body.push_str(&format!(
+                    "Planning population {}  |  {:?}\n",
+                    profile.population, profile.economic_base
+                ));
+            }
+            let town_id = s.id % (sandbox_world::intertown_v53::INTERTOWN_TOWN_COUNT as u32);
+            let town_treaties = expedition
+                .world
+                .active_intertown_treaties()
+                .filter(|t| t.town_a == town_id || t.town_b == town_id)
+                .count();
+            let town_embargoes = embargoes
+                .iter()
+                .filter(|e| !e.settled && (e.origin_town == town_id || e.target_town == town_id))
+                .count();
             body.push_str(&format!(
-                "Planning population {}  |  {:?}\n",
-                profile.population, profile.economic_base
+                "Diplomacy (Town #{town_id}): {town_treaties} treaties  |  {town_embargoes} open embargoes  ([F12] Alt+T)\n"
+            ));
+        } else {
+            body.push_str(&format!(
+                "Diplomacy: {active_treaties_count} treaties  |  {open_embargoes_count} open, {settled_embargoes_count} settled embargoes  ([F12] Alt+T)\n"
             ));
         }
         body.push_str(&format!(
@@ -1375,7 +1515,10 @@ fn sync_and_render_region_map(
         t.0 = body;
     }
 
-    if let (Ok(mut lt), Ok(mut lb)) = (leg_title_q.single_mut(), leg_body_q.single_mut()) {
+    if let (Ok(mut lt), Ok(mut lb)) = (
+        texts.leg_title_q.single_mut(),
+        texts.leg_body_q.single_mut(),
+    ) {
         if state.zoom_tier == 3 {
             lt.0 = "DISTRICT & RESIDENT SAMPLE".into();
             lb.0 = "Amber: Arterial   Yellow: Collector\nPeach: Commercial   Blue: Civic\nGreen: Park   Grey: Residential\nBright green: Observed residents\nEmerald/Gold: Destinations\nBlue: Player   Shift+Click: Travel".into();
@@ -1391,12 +1534,13 @@ fn sync_and_render_region_map(
     if let Ok(mut node) = scale_bar_q.single_mut() {
         node.width = px(bar_px);
     }
-    if let Ok(mut lbl) = scale_lbl_q.single_mut() {
+    if let Ok(mut lbl) = texts.scale_lbl_q.single_mut() {
         lbl.0 = bar_label.into();
     }
 
     state.last_player = Some(player);
     state.last_sample = live_actor_pts;
+    state.last_diplomacy_sig = diplomacy_sig;
     state.dirty = false;
 }
 
@@ -1405,7 +1549,8 @@ fn sync_worldview_compass_mini_hud(
     expedition: Res<Expedition>,
     state: Res<RegionMapState>,
     hud_vis: Option<Res<hud::HudVisibility>>,
-    mut root_q: Query<&mut Visibility, With<CompassMiniHudRoot>>,
+    hud_layout: Option<Res<hud::HudLayout>>,
+    mut root_q: Query<(&mut Visibility, &mut Node), With<CompassMiniHudRoot>>,
     mut text_q: Query<&mut Text, With<CompassMiniHudText>>,
 ) {
     let hud_visible = hud_vis.is_none_or(|v| v.0 != Visibility::Hidden);
@@ -1420,9 +1565,19 @@ fn sync_worldview_compass_mini_hud(
     } else {
         Visibility::Hidden
     };
-    for mut v in &mut root_q {
-        if *v != target_vis {
-            *v = target_vis;
+    for (mut v, mut node) in &mut root_q {
+        v.set_if_neq(target_vis);
+        if let Some(layout) = hud_layout.as_deref() {
+            let safe_x = layout.safe_column_ui[0];
+            let safe_w = layout.safe_column_ui[2];
+            let desired_left = px(safe_x + (safe_w * 0.26).min(372.0));
+            let desired_right = px(safe_x + (safe_w * 0.22).min(314.0));
+            if node.left != desired_left {
+                node.left = desired_left;
+            }
+            if node.right != desired_right {
+                node.right = desired_right;
+            }
         }
     }
     if !show {
@@ -1475,5 +1630,80 @@ mod tests {
         assert_eq!(compass_bearing_label(100.0, 0.0), "E");
         assert_eq!(compass_bearing_label(0.0, -100.0), "N");
         assert_eq!(compass_bearing_label(-100.0, 100.0), "SW");
+    }
+
+    #[test]
+    fn region_map_layers_sit_above_shop_overlays_without_z_collision() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<RegionMapLaunch>()
+            .init_resource::<RegionMapState>()
+            .add_systems(Startup, setup_region_map_ui);
+        app.update();
+
+        let world = app.world_mut();
+        let map_z = world
+            .query_filtered::<&GlobalZIndex, With<RegionMapRoot>>()
+            .single(world)
+            .expect("RegionMapRoot")
+            .0;
+        let compass_z = world
+            .query_filtered::<&GlobalZIndex, With<CompassMiniHudRoot>>()
+            .single(world)
+            .expect("CompassMiniHudRoot")
+            .0;
+        assert_eq!(map_z, hud::layers::Z_REGION_MAP);
+        assert_eq!(compass_z, hud::layers::Z_COMPASS_MINI);
+        assert_ne!(map_z, hud::layers::Z_SHOP_PROMPT);
+        assert!(map_z > hud::layers::Z_SHOP_MENU);
+    }
+
+    #[test]
+    fn region_map_interactive_controls_meet_44px_hit_targets_and_focus_rings() {
+        let mut app = App::new();
+        app.init_resource::<Assets<Image>>()
+            .init_resource::<RegionMapLaunch>()
+            .init_resource::<RegionMapState>()
+            .add_systems(Startup, setup_region_map_ui);
+        app.update();
+
+        let val_px = |v: Val| match v {
+            Val::Px(p) => p,
+            _ => 0.0,
+        };
+        let world = app.world_mut();
+        let mut layer_count = 0;
+        for (node, _outline) in world
+            .query_filtered::<(&Node, &Outline), With<LayerToggle>>()
+            .iter(world)
+        {
+            assert!(val_px(node.min_width) >= hud::MIN_TOUCH_TARGET_PX);
+            assert!(val_px(node.min_height) >= hud::MIN_TOUCH_TARGET_PX);
+            layer_count += 1;
+        }
+        assert_eq!(layer_count, 7);
+
+        let mut action_count = 0;
+        let mut focused_actions = 0;
+        for (node, outline) in world
+            .query_filtered::<(&Node, &Outline), With<MapAction>>()
+            .iter(world)
+        {
+            assert!(val_px(node.min_width) >= hud::MIN_TOUCH_TARGET_PX);
+            assert!(val_px(node.min_height) >= hud::MIN_TOUCH_TARGET_PX);
+            if outline.color != Color::NONE {
+                focused_actions += 1;
+            }
+            action_count += 1;
+        }
+        assert_eq!(action_count, 8);
+        assert_eq!(focused_actions, 1);
+
+        let compass = world
+            .query_filtered::<&Node, With<CompassRoseChip>>()
+            .single(world)
+            .expect("CompassRoseChip");
+        assert!(val_px(compass.width) >= hud::MIN_TOUCH_TARGET_PX);
+        assert!(val_px(compass.height) >= hud::MIN_TOUCH_TARGET_PX);
     }
 }

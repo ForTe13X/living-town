@@ -44,12 +44,14 @@ pub(super) fn install(address: &mut WorksAddress) {
         return;
     }
     let Some(plan) = fit(address) else { return };
-    let floor = &mut address
+    let Some(floor) = address
         .building
         .resolved_storeys
         .as_mut()
-        .expect("signed warehouse floor")
-        .floors[0];
+        .and_then(|storeys| storeys.floor_mut(0))
+    else {
+        return;
+    };
     floor.edges.extend(
         plan.partition
             .iter()
@@ -74,7 +76,7 @@ fn local(t: WorksTenant, p: Point) -> (i32, i32) {
 }
 
 fn front(p: Point, facing: u8) -> Point {
-    let (dx, dy) = DIRECTIONS[usize::from(facing)];
+    let (dx, dy) = DIRECTIONS[usize::from(facing) & 3];
     Point::new(p.x + dx, p.y + dy)
 }
 

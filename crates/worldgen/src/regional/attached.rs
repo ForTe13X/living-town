@@ -88,7 +88,7 @@ impl Fit {
                 .iter()
                 .flat_map(|b| b.rear_wall_offsets)
                 .find(|&v| v != 0)
-                .unwrap()
+                .unwrap_or(0)
                 .signum();
             if count == 6 {
                 // The intact pair sits at one end. Reverse the complete

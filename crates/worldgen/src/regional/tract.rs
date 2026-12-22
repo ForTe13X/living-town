@@ -105,7 +105,9 @@ impl TractAtlas {
         tiles: std::collections::BTreeMap<Point, TractTile>,
         streets: Vec<super::CommercialStreet>,
     ) {
-        let id = self.tracts.iter().position(|s| s.id == tract).unwrap();
+        let Some(id) = self.tracts.iter().position(|s| s.id == tract) else {
+            return;
+        };
         for coordinate in tiles.keys().map(|p| p.chunk()).collect::<BTreeSet<_>>() {
             let owners = self.chunks.entry(coordinate).or_default();
             if !owners.contains(&id) {
@@ -127,13 +129,10 @@ impl TractAtlas {
     }
 
     pub(super) fn infill_postal(&mut self, tract: Point, parcel: TractParcel, paving: &[Point]) {
-        let site = self
-            .tracts
-            .iter_mut()
-            .find(|site| site.id == tract)
-            .expect("postal branch belongs to an existing tract");
-        site.parcels.insert(0, parcel);
-        site.infill_paths.extend(paving);
+        if let Some(site) = self.tracts.iter_mut().find(|site| site.id == tract) {
+            site.parcels.insert(0, parcel);
+            site.infill_paths.extend(paving);
+        }
     }
 
     pub(super) fn pave_postal_route(
@@ -141,12 +140,9 @@ impl TractAtlas {
         tract: Point,
         paving: impl IntoIterator<Item = Point>,
     ) {
-        let site = self
-            .tracts
-            .iter_mut()
-            .find(|site| site.id == tract)
-            .expect("postal collection belongs to an existing tract");
-        site.infill_paths.extend(paving);
+        if let Some(site) = self.tracts.iter_mut().find(|site| site.id == tract) {
+            site.infill_paths.extend(paving);
+        }
     }
 
     pub(super) fn fitted_plans_mut(&mut self) -> impl Iterator<Item = &mut crate::BuildingPlan> {
@@ -661,7 +657,7 @@ fn frontage(world: &RegionalWorld, proposal: Nomination) -> Result<Frame, TractR
         }
         frame.shoulders[index] = step - 1;
     }
-    frame.start = frame.shoulders.iter().max().unwrap() + proposal.lead;
+    frame.start = frame.shoulders.iter().copied().max().unwrap_or(0) + proposal.lead;
     Ok(frame)
 }
 

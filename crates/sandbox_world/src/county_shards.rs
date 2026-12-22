@@ -165,6 +165,41 @@ pub struct ShardedSlsave01Bundle {
     pub shard_blobs: Vec<Arc<Vec<u8>>>,
 }
 
+/// JSON- and `SLSAVE01`-embeddable verified snapshot of a [`CountyShardedAgentStore`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CountyShardsSnapshot {
+    pub manifest: ShardedSlsave01Manifest,
+    #[serde(default)]
+    pub shard_blobs_b64: Vec<String>,
+}
+
+impl CountyShardsSnapshot {
+    pub fn from_store(store: &CountyShardedAgentStore, parallel: bool) -> Result<Self, SaveError> {
+        let bundle = store.to_sharded_slsave01_readonly(parallel)?;
+        let shard_blobs_b64 = bundle
+            .shard_blobs
+            .iter()
+            .map(|blob| encode_base64(blob.as_slice()))
+            .collect();
+        Ok(Self {
+            manifest: bundle.manifest,
+            shard_blobs_b64,
+        })
+    }
+
+    pub fn into_store(self) -> Result<CountyShardedAgentStore, SaveError> {
+        let mut shard_blobs = Vec::with_capacity(self.shard_blobs_b64.len());
+        for b64 in &self.shard_blobs_b64 {
+            let raw = decode_base64(b64)?;
+            shard_blobs.push(Arc::new(raw));
+        }
+        CountyShardedAgentStore::from_sharded_slsave01(&ShardedSlsave01Bundle {
+            manifest: self.manifest,
+            shard_blobs,
+        })
+    }
+}
+
 impl ShardedSlsave01Bundle {
     pub fn total_compressed_bytes(&self) -> usize {
         self.shard_blobs.iter().map(|b| b.len()).sum()
@@ -636,8 +671,14 @@ impl CountyShardedAgentStore {
                             "county shard SLSAVE01 blob exceeds 64 MiB limit".into(),
                         ));
                     }
+                    let tail = bytes
+                        .get(bytes.len().saturating_sub(32)..)
+                        .filter(|s| s.len() == 32)
+                        .ok_or_else(|| {
+                            SaveError::Binary("truncated county shard SLSAVE01 checksum".into())
+                        })?;
                     let mut hash = [0_u8; 32];
-                    hash.copy_from_slice(&bytes[bytes.len() - 32..]);
+                    hash.copy_from_slice(tail);
                     shard.last_saved_tick = county_tick;
                     shard.cached_blake3 = hash;
                     shard.cached_slsave01 = Some(Arc::new(bytes));
@@ -826,6 +867,91 @@ impl CountyShardedAgentStore {
         Ok(written)
     }
 
+    /// Immutable `SLSAVE01` bundle serialization (`&self`, respecting `parallel` so serial frame
+    /// saves never wake the global Rayon pool).
+    pub fn to_sharded_slsave01_readonly(
+        &self,
+        parallel: bool,
+    ) -> Result<ShardedSlsave01Bundle, SaveError> {
+        let seed = self.seed;
+        let gen_ver = self.generator_version;
+        let county_tick = self.tick;
+        let shard_count = self.shards.len() as u16;
+
+        type EncodedCountyShard = (Arc<Vec<u8>>, [u8; 32], u64);
+
+        let encode_one = |shard: &CountyAgentShard| -> Result<EncodedCountyShard, SaveError> {
+            if !shard.dirty
+                && let Some(blob) = shard.cached_slsave01.as_ref()
+            {
+                return Ok((Arc::clone(blob), shard.cached_blake3, shard.last_saved_tick));
+            }
+            let bytes = encode_shard_slsave01(shard, shard_count, seed, gen_ver, county_tick)?;
+            if bytes.len() > MAX_BINARY_SAVE_BYTES {
+                return Err(SaveError::Binary(
+                    "county shard SLSAVE01 blob exceeds 64 MiB limit".into(),
+                ));
+            }
+            let tail = bytes
+                .get(bytes.len().saturating_sub(32)..)
+                .filter(|s| s.len() == 32)
+                .ok_or_else(|| {
+                    SaveError::Binary("truncated county shard SLSAVE01 checksum".into())
+                })?;
+            let mut hash = [0_u8; 32];
+            hash.copy_from_slice(tail);
+            Ok((Arc::new(bytes), hash, county_tick))
+        };
+
+        let encoded: Vec<EncodedCountyShard> = if parallel && self.shards.len() > 1 {
+            self.shards
+                .par_iter()
+                .map(encode_one)
+                .collect::<Result<_, _>>()?
+        } else {
+            self.shards
+                .iter()
+                .map(encode_one)
+                .collect::<Result<_, _>>()?
+        };
+
+        let mut entries = Vec::with_capacity(self.shards.len());
+        let mut shard_blobs = Vec::with_capacity(self.shards.len());
+        let mut total_residents = 0_u32;
+
+        for (shard, (blob, hash, saved_tick)) in self.shards.iter().zip(encoded) {
+            let rc = shard.agents.len() as u32;
+            total_residents = total_residents.saturating_add(rc);
+            entries.push(ShardManifestEntry {
+                shard_id: shard.shard_id,
+                grid_coord: shard.grid_coord,
+                saved_tick,
+                resident_count: rc,
+                byte_len: blob.len() as u32,
+                shard_blake3: hash,
+            });
+            shard_blobs.push(blob);
+        }
+
+        let mut manifest = ShardedSlsave01Manifest {
+            magic: SHARDED_MANIFEST_MAGIC,
+            schema_version: SAVE_SCHEMA_VERSION,
+            generator_version: gen_ver,
+            seed,
+            county_tick,
+            total_residents,
+            shard_count,
+            entries,
+            county_root_blake3: [0_u8; 32],
+        };
+        manifest.county_root_blake3 = manifest.compute_root_blake3();
+
+        Ok(ShardedSlsave01Bundle {
+            manifest,
+            shard_blobs,
+        })
+    }
+
     /// Bounded (`<= 64 MiB` per file, TOCTOU-free) load of a sharded `SLSAVE01` county directory.
     pub fn load_bundle_from_dir(dir: &Path) -> Result<Self, SaveError> {
         let manifest_bytes = read_file_bounded(&dir.join("manifest.slshrd"))?;
@@ -848,6 +974,86 @@ impl CountyShardedAgentStore {
             manifest,
             shard_blobs,
         })
+    }
+}
+
+impl crate::Sandbox {
+    /// Read-only access to the attached sharded county resident store (`None` until seeded/loaded).
+    pub fn county_shards(&self) -> Option<&CountyShardedAgentStore> {
+        self.county_shards.as_ref()
+    }
+
+    /// Mutable access to the attached sharded county resident store (`None` until seeded/loaded).
+    pub fn county_shards_mut(&mut self) -> Option<&mut CountyShardedAgentStore> {
+        self.county_shards.as_mut()
+    }
+
+    /// Attach or detach a [`CountyShardedAgentStore`] directly on this sandbox.
+    pub fn set_county_shards(&mut self, store: Option<CountyShardedAgentStore>) {
+        self.county_shards = store;
+    }
+
+    /// Idempotently seed a default `4x4` (`16`-shard) county store with `total_residents`
+    /// matched to this sandbox's `seed` and `generation_version`.
+    pub fn ensure_county_shards_seeded(
+        &mut self,
+        total_residents: usize,
+    ) -> Result<&CountyShardedAgentStore, SaveError> {
+        self.ensure_county_shards_with_grid(
+            total_residents,
+            DEFAULT_COUNTY_SHARDS_X,
+            DEFAULT_COUNTY_SHARDS_Y,
+        )
+    }
+
+    /// Idempotently seed a county shard store with an explicit `(shards_x, shards_y)` grid.
+    pub fn ensure_county_shards_with_grid(
+        &mut self,
+        total_residents: usize,
+        shards_x: usize,
+        shards_y: usize,
+    ) -> Result<&CountyShardedAgentStore, SaveError> {
+        if self.county_shards.is_none() {
+            let store = CountyShardedAgentStore::new_seeded_with_shard_grid(
+                self.seed(),
+                self.generation_version(),
+                total_residents,
+                shards_x,
+                shards_y,
+            )?;
+            self.county_shards = Some(store);
+        }
+        self.county_shards
+            .as_ref()
+            .ok_or_else(|| SaveError::Binary("county shards unavailable".into()))
+    }
+
+    /// Advance the attached sharded county store by one deterministic tick focused on `self.player`.
+    pub fn step_county_shards_tick(&mut self) -> Option<CountyParallelTickStats> {
+        let focus = self.player;
+        self.county_shards
+            .as_mut()
+            .map(|store| store.step_parallel_tick(focus))
+    }
+
+    /// Atomically persist the attached sharded county store to `dir` (`manifest.slshrd` + `shard_XX.slsave`).
+    pub fn save_county_shards_to_dir(&mut self, dir: &Path) -> Result<usize, SaveError> {
+        let Some(store) = self.county_shards.as_mut() else {
+            return Ok(0);
+        };
+        store.save_bundle_to_dir(dir)
+    }
+
+    /// Load and verify a sharded county store from `dir`, checking seed & generator agreement.
+    pub fn load_county_shards_from_dir(&mut self, dir: &Path) -> Result<(), SaveError> {
+        let store = CountyShardedAgentStore::load_bundle_from_dir(dir)?;
+        if store.seed() != self.seed() || store.generator_version() != self.generation_version() {
+            return Err(SaveError::Binary(
+                "county shard bundle belongs to another world seed or generator version".into(),
+            ));
+        }
+        self.county_shards = Some(store);
+        Ok(())
     }
 }
 
@@ -1619,4 +1825,87 @@ const fn splitmix64(mut x: u64) -> u64 {
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
+}
+
+const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+fn encode_base64(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut chunks = input.chunks_exact(3);
+    for c in &mut chunks {
+        let n = (u32::from(c[0]) << 16) | (u32::from(c[1]) << 8) | u32::from(c[2]);
+        out.push(B64_TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(B64_TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(B64_TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(B64_TABLE[(n & 0x3F) as usize] as char);
+    }
+    let rem = chunks.remainder();
+    match rem.len() {
+        1 => {
+            let n = u32::from(rem[0]) << 16;
+            out.push(B64_TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(B64_TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+            out.push(B64_TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(B64_TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(B64_TABLE[((n >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+const fn decode_b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, SaveError> {
+    let bytes = input.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err(SaveError::Binary("invalid base64 shard length".into()));
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    let total_quads = bytes.len() / 4;
+    for (qi, q) in bytes.chunks_exact(4).enumerate() {
+        let is_last = qi + 1 == total_quads;
+        let v0 = decode_b64_val(q[0])
+            .ok_or_else(|| SaveError::Binary("invalid base64 shard byte".into()))?;
+        let v1 = decode_b64_val(q[1])
+            .ok_or_else(|| SaveError::Binary("invalid base64 shard byte".into()))?;
+        if q[2] == b'=' && q[3] == b'=' && is_last {
+            let n = (u32::from(v0) << 18) | (u32::from(v1) << 12);
+            out.push((n >> 16) as u8);
+        } else if q[3] == b'=' && is_last {
+            let v2 = decode_b64_val(q[2])
+                .ok_or_else(|| SaveError::Binary("invalid base64 shard byte".into()))?;
+            let n = (u32::from(v0) << 18) | (u32::from(v1) << 12) | (u32::from(v2) << 6);
+            out.push((n >> 16) as u8);
+            out.push(((n >> 8) & 0xFF) as u8);
+        } else {
+            let v2 = decode_b64_val(q[2])
+                .ok_or_else(|| SaveError::Binary("invalid base64 shard byte".into()))?;
+            let v3 = decode_b64_val(q[3])
+                .ok_or_else(|| SaveError::Binary("invalid base64 shard byte".into()))?;
+            let n = (u32::from(v0) << 18)
+                | (u32::from(v1) << 12)
+                | (u32::from(v2) << 6)
+                | u32::from(v3);
+            out.push((n >> 16) as u8);
+            out.push(((n >> 8) & 0xFF) as u8);
+            out.push((n & 0xFF) as u8);
+        }
+    }
+    Ok(out)
 }

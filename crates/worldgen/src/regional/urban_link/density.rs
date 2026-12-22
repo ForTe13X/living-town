@@ -55,12 +55,14 @@ impl UrbanAtlas {
             if site.grid.block_depth == 38 {
                 continue;
             }
-            let stats = &mut self
+            let Some(stats) = self
                 .stats
                 .iter_mut()
                 .find(|s| s.tier == site.tier)
-                .unwrap()
-                .density;
+                .map(|s| &mut s.density)
+            else {
+                continue;
+            };
             stats.medium_districts += 1;
             let draw = sample(world.seed, PROGRAM, site.id.x, site.id.y);
             let threshold = if site.tier == SettlementKind::Metro {
@@ -80,20 +82,20 @@ impl UrbanAtlas {
             let units: Vec<_> = parcels
                 .iter()
                 .flat_map(|parcel| {
-                    parcel
-                        .plan_ref()
-                        .unwrap()
-                        .dwellings
-                        .iter()
-                        .map(|unit| (parcel.id, unit.entrance))
+                    let id = parcel.id;
+                    parcel.plan_ref().into_iter().flat_map(move |plan| {
+                        plan.dwellings.iter().map(move |unit| (id, unit.entrance))
+                    })
                 })
                 .collect();
-            let anchor = *world
+            let Some(&anchor) = world
                 .atlas
                 .settlements()
                 .iter()
                 .find(|a| a.id == site.settlement)
-                .unwrap();
+            else {
+                continue;
+            };
             let donors =
                 world
                     .tracts

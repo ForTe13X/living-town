@@ -29,7 +29,7 @@ from mathutils import Euler, Matrix, Quaternion, Vector
 
 REPO = Path(r"E:\Dev\Bevy\survival-lab-audit\bevy-survival-lab")
 MODELS_DIR = REPO / "assets" / "kits" / "models"
-QA_DIR = Path(r"%USERPROFILE%\.gemini\antigravity\brain\d0dbfbff-09d8-439f-b52b-61566df55eb8\v6b_v7_slides")
+QA_DIR = Path(r"C:\Users\yp\.gemini\antigravity\brain\d0dbfbff-09d8-439f-b52b-61566df55eb8\v6b_v7_slides")
 QA_DIR.mkdir(parents=True, exist_ok=True)
 REPORT_JSON = Path(r"E:\Dev\Bevy\survival-lab-audit\captures\v38-fluid-motion-and-living-world\v38_anim_biomech_telemetry.json")
 REPORT_JSON.parent.mkdir(parents=True, exist_ok=True)

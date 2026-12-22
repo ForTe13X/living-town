@@ -48,15 +48,15 @@ pub(super) fn fit_pair(
     forms: [CompactHouse; 2],
     pair: &mut [TractParcel],
 ) -> [Option<ResidentialDrive>; 2] {
+    if pair.len() < 2 {
+        return [None; 2];
+    }
     let row_address = frame.world(sign * FRONT, front + 5);
     let key = sample(seed, PARCEL, row_address.x, row_address.y);
-    let bounds = |parcel: &TractParcel| {
+    let bounds = |parcel: &TractParcel| -> Option<Envelope> {
         let (setback, door) = frame.local(parcel.id);
-        let building = parcel.plan_ref().expect("compact dwelling");
-        let storeys = building
-            .resolved_storeys
-            .as_ref()
-            .expect("resolved dwelling");
+        let building = parcel.plan_ref()?;
+        let storeys = building.resolved_storeys.as_ref()?;
         let mut envelope = Envelope {
             left: door - front - 1,
             right: door - front + 1,
@@ -71,7 +71,7 @@ pub(super) fn fit_pair(
             envelope.right = envelope.right.max(along - front);
             envelope.rear = envelope.rear.max(sign * across);
         }
-        for cell in &storeys.floor(0).expect("ground floor").cells {
+        for cell in &storeys.floor(0)?.cells {
             let (across, along) = frame.local(cell.point);
             if sign * across <= DRIVE_CENTER + 2 {
                 let along = along - front;
@@ -79,9 +79,12 @@ pub(super) fn fit_pair(
                 envelope.shallow_walls = Some((first.min(along), last.max(along)));
             }
         }
-        envelope
+        Some(envelope)
     };
-    let envelopes = [bounds(&pair[0]), bounds(&pair[1])];
+    let (Some(a_env), Some(b_env)) = (bounds(&pair[0]), bounds(&pair[1])) else {
+        return [None; 2];
+    };
+    let envelopes = [a_env, b_env];
     let stable_addresses = [pair[0].id, pair[1].id];
     let requests = stable_addresses.map(|p| {
         let roll = sample(seed, DRIVE, p.x, p.y);
@@ -130,7 +133,9 @@ pub(super) fn fit_pair(
         let id = frame.world(sign * shape.setback, front + door);
         let mut plan = forms[index].plan(id, candidate.forward);
         orient_fittings(seed, &mut plan);
-        let storeys = plan.resolved_storeys.as_ref().expect("resolved dwelling");
+        let Some(storeys) = plan.resolved_storeys.as_ref() else {
+            return [None; 2];
+        };
         let reachable = storeys.reachable_cells(
             StoreyPosition {
                 point: id,
@@ -161,13 +166,16 @@ pub(super) fn fit_pair(
             }) {
                 return [None; 2];
             }
+            let Some(request) = requests[index] else {
+                return [None; 2];
+            };
             let drive = ResidentialDrive::new(
                 seed,
                 id,
                 frame.world(sign * DRIVE_CENTER, front + lane),
                 candidate.forward,
                 stable_addresses[index],
-                requests[index].expect("requested drive"),
+                request,
             );
             if drive.cells().filter(|&p| drive.on_pad(p)).any(|p| {
                 !within(p, min, max)

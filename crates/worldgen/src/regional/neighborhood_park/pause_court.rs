@@ -155,7 +155,9 @@ pub(super) fn fit(
                         continue;
                     };
                     for &p in &court.cells {
-                        surfaces.insert(p, court.tile(p).expect("fitted court cell"));
+                        if let Some(tile) = court.tile(p) {
+                            surfaces.insert(p, tile);
+                        }
                     }
                     return Some(court);
                 }

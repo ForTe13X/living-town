@@ -402,7 +402,7 @@ impl Frame {
         props: &mut Vec<PropSlot>,
     ) -> TrainingFixture {
         let normal = [contact.x - at.x, contact.y - at.y];
-        let facing = CARDINAL.iter().position(|&d| d == normal).unwrap() as u8;
+        let facing = CARDINAL.iter().position(|&d| d == normal).unwrap_or(0) as u8;
         props.push(PropSlot {
             point: at,
             role,

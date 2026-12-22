@@ -93,6 +93,7 @@ struct GlobalBinarySnapshotOwned {
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
 struct NpcCustodySnapshot {
     hospital_lifts: Vec<(AgentId, Point)>,
     subway_lifts: Vec<(AgentId, Point)>,
@@ -114,8 +115,256 @@ struct NpcCustodySnapshot {
     player_vehicle: Option<u32>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct CommunitySnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub groups: Vec<crate::community::CommunityGroup>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub known_rumours: Vec<(u64, Vec<crate::community::GossipRumour>)>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub seasons_elapsed: u32,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub last_life_course_day: u32,
+}
+
+impl CommunitySnapshot {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.groups.is_empty()
+            && self.known_rumours.is_empty()
+            && self.seasons_elapsed == 0
+            && self.last_life_course_day == 0
+    }
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct SavedWorkOrder {
+    pub target: StoreyPosition,
+    pub started_tick: u64,
+    pub due_tick: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_buffer: Vec<ItemStack>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct SavedColdPath {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waypoints: Vec<StoreyPosition>,
+    pub cursor: u16,
+    pub blocked_ticks: u8,
+    pub nav_epoch: u64,
+    pub goal: StoreyPosition,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct SavedAgentRecord {
+    pub slot_id: u32,
+    pub kinematic: AgentKinematic,
+    pub warm: AgentWarm,
+    pub needs: NeedsPacked,
+    pub conditions: ConditionFlags,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub bag: Vec<ItemStack>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<SavedWorkOrder>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rels: Vec<(u64, u32, u64, bool)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub memories: Vec<AgentMemory>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cold_path: Option<SavedColdPath>,
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct LivingWorldBinarySnapshot {
+pub(crate) struct AgentStoreJsonSnapshot {
+    #[serde(default)]
+    pub total_slots: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<SavedAgentRecord>,
+}
+
+impl AgentStoreJsonSnapshot {
+    pub(crate) fn from_agents(agents: &AgentStore) -> Result<Option<Self>, SaveError> {
+        let total_slots = agents.slot_len();
+        if total_slots == 0 && agents.is_empty() {
+            return Ok(None);
+        }
+        let mut records = Vec::with_capacity(agents.len());
+        let mut seen_ids = rustc_hash::FxHashSet::default();
+        for (idx, k) in agents.kinematics.iter().enumerate() {
+            if k.flags & FLAG_ALIVE == 0 {
+                continue;
+            }
+            let w = agents.warm[idx];
+            if w.stable_id != 0 && !seen_ids.insert(w.stable_id) {
+                return Err(SaveError::Binary("duplicate resident identity".into()));
+            }
+            let id = AgentId(idx as u32);
+            let needs = agents.needs_of(id);
+            let conditions = agents.conditions_of(id);
+            let bag = agents.bag_of(id).to_vec();
+            let order = agents.work_order(id).map(|o| SavedWorkOrder {
+                target: o.target,
+                started_tick: o.started_tick,
+                due_tick: o.due_tick,
+                work_buffer: o.work_buffer.iter().copied().collect(),
+            });
+            let rels = agents.relations_of(id).map_or_else(Vec::new, |rel| {
+                rel.edges()
+                    .iter()
+                    .map(|e| (e.other_id, e.greetings, e.last_tick, e.same_household))
+                    .collect()
+            });
+            let memories = agents.memories_of_raw(id).unwrap_or(&[]).to_vec();
+            let cold_path = agents.path_of(id).map(|p| SavedColdPath {
+                waypoints: p.waypoints.iter().copied().collect(),
+                cursor: p.cursor,
+                blocked_ticks: p.blocked_ticks,
+                nav_epoch: p.nav_epoch,
+                goal: p.goal,
+            });
+            records.push(SavedAgentRecord {
+                slot_id: idx as u32,
+                kinematic: *k,
+                warm: w,
+                needs,
+                conditions,
+                bag,
+                order,
+                rels,
+                memories,
+                cold_path,
+            });
+        }
+        Ok(Some(Self {
+            total_slots: total_slots as u32,
+            records,
+        }))
+    }
+
+    pub(crate) fn apply_to_sandbox(self, s: &mut crate::Sandbox) -> Result<(), SaveError> {
+        let total_slots = self.total_slots as usize;
+        if total_slots > crate::agents::MAX_SIM_AGENTS {
+            return Err(SaveError::Binary("agent slots exceed cap".into()));
+        }
+        let mut slots = BTreeSet::new();
+        let mut identities = BTreeSet::new();
+        for rec in &self.records {
+            let pos = Point::new(rec.kinematic.pos_x, rec.kinematic.pos_y);
+            if !pos.in_bounds() {
+                return Err(SaveError::OutOfBounds(pos));
+            }
+            if rec.warm.carrying != AgentWarm::CARRY_NONE
+                && item_from_u16(rec.warm.carrying).is_none()
+            {
+                return Err(SaveError::Binary("invalid carried item code".into()));
+            }
+            if rec.rels.len() > crate::agents::relations::MAX_RELATIONS_PER_AGENT {
+                return Err(SaveError::Binary("relation count exceeds cap".into()));
+            }
+            if rec.slot_id as usize >= total_slots || !slots.insert(rec.slot_id) {
+                return Err(SaveError::Binary("invalid or duplicate agent slot".into()));
+            }
+            if rec.warm.stable_id != 0 && !identities.insert(rec.warm.stable_id) {
+                return Err(SaveError::Binary("duplicate resident identity".into()));
+            }
+        }
+        s.agents.reserve_dead_slots(total_slots);
+        for rec in self.records {
+            let id = s
+                .agents
+                .spawn_at_slot(
+                    rec.slot_id,
+                    rec.kinematic,
+                    rec.warm,
+                    rec.needs,
+                    rec.conditions,
+                )
+                .map_err(|e| SaveError::Binary(e.to_string()))?;
+            for stack in rec.bag {
+                s.agents.add_bag_item(id, stack.item, stack.quantity);
+            }
+            if let Some(order) = rec.order {
+                s.agents.set_work_order(
+                    id,
+                    Some(WorkOrder {
+                        target: order.target,
+                        started_tick: order.started_tick,
+                        due_tick: order.due_tick,
+                        work_buffer: order.work_buffer.into_iter().collect(),
+                    }),
+                );
+            }
+            for (other, greetings, last_tick, same_home) in rec.rels {
+                s.agents
+                    .relations
+                    .entry(id)
+                    .or_default()
+                    .restore_edge(other, greetings, last_tick, same_home);
+            }
+            for mem in rec.memories {
+                s.agents.restore_memory_raw(id, mem);
+            }
+            if let Some(path) = rec.cold_path {
+                s.agents.restore_path(
+                    id,
+                    AgentColdPath {
+                        waypoints: path.waypoints.into_iter().collect(),
+                        cursor: path.cursor,
+                        blocked_ticks: path.blocked_ticks,
+                        nav_epoch: path.nav_epoch,
+                        goal: path.goal,
+                    },
+                );
+            }
+        }
+        s.agents.rebuild_spatial();
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct TierSimSnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heap: Vec<crate::tiers::SimEvent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tier2_since: Vec<(AgentId, u64)>,
+    #[serde(default)]
+    pub next_seq: u64,
+}
+
+impl TierSimSnapshot {
+    pub(crate) fn from_tiers(tiers: &TierSim) -> Option<Self> {
+        if tiers.heap.is_empty() && tiers.tier2_since.is_empty() && tiers.next_seq == 0 {
+            return None;
+        }
+        let mut heap: Vec<crate::tiers::SimEvent> = tiers.heap.iter().map(|r| r.0).collect();
+        heap.sort_unstable();
+        let mut tier2_since: Vec<(AgentId, u64)> =
+            tiers.tier2_since.iter().map(|(&k, &v)| (k, v)).collect();
+        tier2_since.sort_unstable_by_key(|(k, _)| *k);
+        Some(Self {
+            heap,
+            tier2_since,
+            next_seq: tiers.next_seq,
+        })
+    }
+
+    pub(crate) fn into_tiers(self) -> TierSim {
+        let mut tiers = TierSim::new();
+        tiers.heap = self.heap.into_iter().map(std::cmp::Reverse).collect();
+        tiers.tier2_since = self.tier2_since.into_iter().collect();
+        tiers.next_seq = self.next_seq;
+        tiers
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct LivingWorldBinarySnapshot {
     npc_custody: NpcCustodySnapshot,
     aff_next_id: u64,
     affordances: Vec<AdvertisedAffordance>,
@@ -173,10 +422,28 @@ struct LivingWorldBinarySnapshot {
     isic_value_cents: Vec<(crate::ontology::IsicSection, i64)>,
     #[serde(default)]
     gameplay_loop: crate::gameplay_loop::GameplayLoopState,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    household_demographics: Vec<(u64, crate::urban_demographics::DemographicProfile)>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    household_last_aged_year: u32,
+    #[serde(default, skip_serializing_if = "CommunitySnapshot::is_empty")]
+    community: CommunitySnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sku_custody: Option<crate::sku_custody_v52::SkuCustodySnapshot>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::dining_v53::DiningServiceLedger::is_empty"
+    )]
+    dining_ledger: crate::dining_v53::DiningServiceLedger,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    county_shards: Option<crate::county_shards::CountyShardsSnapshot>,
 }
 
 impl LivingWorldBinarySnapshot {
-    fn from_sandbox(s: &crate::Sandbox) -> Option<Self> {
+    pub(crate) fn from_sandbox(
+        s: &crate::Sandbox,
+        parallel: bool,
+    ) -> Result<Option<Self>, SaveError> {
         let is_empty = s.npc_custody.hospital_lifts.is_empty()
             && s.npc_custody.subway_lifts.is_empty()
             && s.npc_custody.escalators.is_empty()
@@ -201,16 +468,25 @@ impl LivingWorldBinarySnapshot {
             && s.routines.agents.is_empty()
             && s.perception.sound_queue.events().is_empty()
             && s.perception.sound_queue.total_emitted == 0
+            && s.perception.sound_queue.dropped_overflow == 0
             && s.perception.memories.rings.is_empty()
             && s.households.households.is_empty()
             && s.households.agent_to_household.is_empty()
             && s.households.home_to_household.is_empty()
             && s.households.workplace_rosters.is_empty()
+            && s.households.demographics.is_empty()
+            && s.households.last_aged_year == 0
             && s.social.relations.is_empty()
             && s.social.player_reputation.global_score == 0
             && s.social.player_reputation.per_district.is_empty()
             && s.social.player_reputation.per_npc.is_empty()
+            && s.community.groups.is_empty()
+            && s.community.known_rumours.is_empty()
+            && s.community.seasons_elapsed == 0
+            && s.community.last_life_course_day == 0
             && s.economy.accounts.balances.is_empty()
+            && s.economy.accounts.total_cents_issued == 0
+            && s.economy.accounts.total_transfers == 0
             && s.economy.accounts.bank_deposits.is_empty()
             && s.economy.prices.multipliers_bps.is_empty()
             && s.economy.spoilage.batches.is_empty()
@@ -223,6 +499,7 @@ impl LivingWorldBinarySnapshot {
             && s.economy.waste.total_collected == 0
             && s.economy.production.factories.is_empty()
             && s.economy.production.admissions.is_empty()
+            && s.economy.production.total_discharged == 0
             && s.economy.grocery_sites.is_empty()
             && s.economy.blocked_grocery_trucks.is_empty()
             && s.economy.last_economy_tick == 0
@@ -234,15 +511,194 @@ impl LivingWorldBinarySnapshot {
             && s.ownership.unseen_thefts.is_empty()
             && s.ownership.blockage_ticks.is_empty()
             && s.fauna.animals.is_empty()
+            && s.fauna.next_id() == 0
             && s.pasture_yields.is_empty()
             && s.ontology.is_empty()
-            && s.gameplay_loop.is_empty();
+            && s.gameplay_loop.is_empty()
+            && s.sku_custody
+                .as_ref()
+                .is_none_or(crate::sku_custody_v52::FourTierSkuCustodyLedger::is_empty)
+            && s.dining_ledger.is_empty()
+            && s.county_shards.is_none();
         if is_empty {
-            return None;
+            return Ok(None);
         }
-        let (aff_next_id, affordances) = s.ai_state.affordances.snapshot_parts();
-        let (bb_next_id, blackboard_tickets) = s.ai_state.blackboard.snapshot_parts();
-        Some(Self {
+        let (aff_next_id, mut affordances) = s.ai_state.affordances.snapshot_parts();
+        affordances.sort_unstable_by_key(|a| a.id);
+        let (bb_next_id, mut blackboard_tickets) = s.ai_state.blackboard.snapshot_parts();
+        blackboard_tickets.sort_unstable_by_key(|t| t.id);
+
+        let mut inventories: Vec<(AgentId, AgentInventoryProfile)> = s
+            .npc_custody
+            .inventories
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        inventories.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut brains: Vec<(AgentId, AiBrainState)> = s
+            .ai_state
+            .brains
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        brains.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut routine_agents: Vec<(AgentId, AgentRoutineState)> = s
+            .routines
+            .agents
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        routine_agents.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut memories: Vec<(AgentId, MemoryRing<DEFAULT_MEMORY_CAP>)> = s
+            .perception
+            .memories
+            .rings
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        memories.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut agent_to_household: Vec<(AgentId, usize)> = s
+            .households
+            .agent_to_household
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        agent_to_household.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut home_to_household: Vec<(StoreyPosition, usize)> = s
+            .households
+            .home_to_household
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        home_to_household.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut workplace_rosters: Vec<(Point, Vec<AgentId>)> = s
+            .households
+            .workplace_rosters
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        workplace_rosters.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut household_demographics: Vec<(u64, crate::urban_demographics::DemographicProfile)> =
+            s.households
+                .demographics
+                .iter()
+                .map(|(&k, v)| (k, v.clone()))
+                .collect();
+        household_demographics.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut social_relations: Vec<(u64, RichRelationMap)> = s
+            .social
+            .relations
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        social_relations.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut reputation_district: Vec<(Point, i16)> = s
+            .social
+            .player_reputation
+            .per_district
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        reputation_district.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut reputation_npc: Vec<(u64, i16)> = s
+            .social
+            .player_reputation
+            .per_npc
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        reputation_npc.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut known_rumours: Vec<(u64, Vec<crate::community::GossipRumour>)> = s
+            .community
+            .known_rumours
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        known_rumours.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut prices: Vec<((Point, ItemKind), u16)> = s
+            .economy
+            .prices
+            .multipliers_bps
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        prices.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut factories: Vec<(Point, OffsiteFactoryState)> = s
+            .economy
+            .production
+            .factories
+            .iter()
+            .map(|(&k, v)| (k, v.clone()))
+            .collect();
+        factories.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut admissions: Vec<(AgentId, ClinicAdmission)> = s
+            .economy
+            .production
+            .admissions
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        admissions.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut utility_districts: Vec<(Point, DistrictUtilityOverride)> = s
+            .utilities_sim
+            .districts
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        utility_districts.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut zone_overrides: Vec<(StoreyPosition, OwnershipZone)> = s
+            .ownership
+            .zone_overrides
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        zone_overrides.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut offense_counts: Vec<(AgentId, u16)> = s
+            .ownership
+            .offense_counts
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        offense_counts.sort_unstable_by_key(|(k, _)| *k);
+
+        let mut blockage_ticks: Vec<((AgentId, AgentId), u16)> = s
+            .ownership
+            .blockage_ticks
+            .iter()
+            .map(|(&k, &v)| (k, v))
+            .collect();
+        blockage_ticks.sort_unstable_by_key(|(k, _)| *k);
+
+        let sku_custody = s
+            .sku_custody
+            .as_ref()
+            .filter(|l| !l.is_empty())
+            .map(crate::sku_custody_v52::FourTierSkuCustodyLedger::to_snapshot);
+        let county_shards = match s.county_shards.as_ref() {
+            Some(store) => Some(crate::county_shards::CountyShardsSnapshot::from_store(
+                store, parallel,
+            )?),
+            None => None,
+        };
+
+        Ok(Some(Self {
             npc_custody: NpcCustodySnapshot {
                 hospital_lifts: s
                     .npc_custody
@@ -318,81 +774,28 @@ impl LivingWorldBinarySnapshot {
                     .iter()
                     .map(|(&k, &v)| (k, v))
                     .collect(),
-                inventories: s
-                    .npc_custody
-                    .inventories
-                    .iter()
-                    .map(|(&k, v)| (k, v.clone()))
-                    .collect(),
+                inventories,
                 player_vehicle: s.npc_custody.player_vehicle,
             },
             aff_next_id,
             affordances,
             bb_next_id,
             blackboard_tickets,
-            brains: s
-                .ai_state
-                .brains
-                .iter()
-                .map(|(&k, v)| (k, v.clone()))
-                .collect(),
+            brains,
             utilities: s.routines.utilities,
-            routine_agents: s
-                .routines
-                .agents
-                .iter()
-                .map(|(&k, v)| (k, v.clone()))
-                .collect(),
+            routine_agents,
             sound_events: s.perception.sound_queue.events().to_vec(),
             sound_total_emitted: s.perception.sound_queue.total_emitted,
             sound_dropped_overflow: s.perception.sound_queue.dropped_overflow,
-            memories: s
-                .perception
-                .memories
-                .rings
-                .iter()
-                .map(|(&k, v)| (k, v.clone()))
-                .collect(),
+            memories,
             households: s.households.households.clone(),
-            agent_to_household: s
-                .households
-                .agent_to_household
-                .iter()
-                .map(|(&k, &v)| (k, v))
-                .collect(),
-            home_to_household: s
-                .households
-                .home_to_household
-                .iter()
-                .map(|(&k, &v)| (k, v))
-                .collect(),
-            workplace_rosters: s
-                .households
-                .workplace_rosters
-                .iter()
-                .map(|(&k, v)| (k, v.clone()))
-                .collect(),
-            social_relations: s
-                .social
-                .relations
-                .iter()
-                .map(|(&k, v)| (k, v.clone()))
-                .collect(),
+            agent_to_household,
+            home_to_household,
+            workplace_rosters,
+            social_relations,
             reputation_global: s.social.player_reputation.global_score,
-            reputation_district: s
-                .social
-                .player_reputation
-                .per_district
-                .iter()
-                .map(|(&k, &v)| (k, v))
-                .collect(),
-            reputation_npc: s
-                .social
-                .player_reputation
-                .per_npc
-                .iter()
-                .map(|(&k, &v)| (k, v))
-                .collect(),
+            reputation_district,
+            reputation_npc,
             accounts_balances: s
                 .economy
                 .accounts
@@ -409,13 +812,7 @@ impl LivingWorldBinarySnapshot {
                 .iter()
                 .map(|(&k, &v)| (k, v))
                 .collect(),
-            prices: s
-                .economy
-                .prices
-                .multipliers_bps
-                .iter()
-                .map(|(&k, &v)| (k, v))
-                .collect(),
+            prices,
             spoilage_batches: s.economy.spoilage.batches.clone(),
             spoilage_site_stocks: s
                 .economy
@@ -454,51 +851,19 @@ impl LivingWorldBinarySnapshot {
                 .collect(),
             waste_bins: s.economy.waste.bins.iter().map(|(&k, &v)| (k, v)).collect(),
             waste_collected: s.economy.waste.total_collected,
-            factories: s
-                .economy
-                .production
-                .factories
-                .iter()
-                .map(|(&k, v)| (k, v.clone()))
-                .collect(),
-            admissions: s
-                .economy
-                .production
-                .admissions
-                .iter()
-                .map(|(&k, &v)| (k, v))
-                .collect(),
+            factories,
+            admissions,
             total_discharged: s.economy.production.total_discharged,
             grocery_sites: s.economy.grocery_sites.clone(),
             blocked_grocery_trucks: s.economy.blocked_grocery_trucks.clone(),
             last_economy_tick: s.economy.last_economy_tick,
-            utility_districts: s
-                .utilities_sim
-                .districts
-                .iter()
-                .map(|(&k, &v)| (k, v))
-                .collect(),
+            utility_districts,
             utility_global_reason: s.utilities_sim.global_reason,
-            zone_overrides: s
-                .ownership
-                .zone_overrides
-                .iter()
-                .map(|(&k, &v)| (k, v))
-                .collect(),
-            offense_counts: s
-                .ownership
-                .offense_counts
-                .iter()
-                .map(|(&k, &v)| (k, v))
-                .collect(),
+            zone_overrides,
+            offense_counts,
             crime_reports: s.ownership.crime_reports.clone(),
             unseen_thefts: s.ownership.unseen_thefts.clone(),
-            blockage_ticks: s
-                .ownership
-                .blockage_ticks
-                .iter()
-                .map(|(&k, &v)| (k, v))
-                .collect(),
+            blockage_ticks,
             animals: s.fauna.animals.clone(),
             fauna_next_id: s.fauna.next_id(),
             pasture_yields: s.pasture_yields.iter().map(|(&k, &v)| (k, v)).collect(),
@@ -516,10 +881,50 @@ impl LivingWorldBinarySnapshot {
                 .map(|(&k, &v)| (k, v))
                 .collect(),
             gameplay_loop: s.gameplay_loop.clone(),
-        })
+            household_demographics,
+            household_last_aged_year: s.households.last_aged_year,
+            community: CommunitySnapshot {
+                groups: s.community.groups.clone(),
+                known_rumours,
+                seasons_elapsed: s.community.seasons_elapsed,
+                last_life_course_day: s.community.last_life_course_day,
+            },
+            sku_custody,
+            dining_ledger: s.dining_ledger.clone(),
+            county_shards,
+        }))
     }
 
-    fn apply_to_sandbox(self, s: &mut crate::Sandbox) {
+    pub(crate) fn apply_to_sandbox(self, s: &mut crate::Sandbox) -> Result<(), SaveError> {
+        let decoded_county_shards = match self.county_shards {
+            Some(cs) => {
+                let store = cs.into_store()?;
+                if store.seed() != s.seed() || store.generator_version() != s.generation_version() {
+                    return Err(SaveError::Binary(
+                        "county shards snapshot disagrees with sandbox seed or generator version"
+                            .into(),
+                    ));
+                }
+                Some(store)
+            }
+            None => None,
+        };
+        let decoded_sku_custody = match self.sku_custody {
+            Some(snap) => {
+                let ledger = crate::sku_custody_v52::FourTierSkuCustodyLedger::from_snapshot(snap);
+                if !ledger.conservation_holds_exact() {
+                    return Err(SaveError::InvalidStock);
+                }
+                Some(ledger)
+            }
+            None => None,
+        };
+        if !self.dining_ledger.item_conservation_holds()
+            || !self.dining_ledger.cent_conservation_holds()
+        {
+            return Err(SaveError::InvalidStock);
+        }
+
         s.npc_custody = NpcSubsystemCustody {
             hospital_lifts: self.npc_custody.hospital_lifts.into_iter().collect(),
             subway_lifts: self.npc_custody.subway_lifts.into_iter().collect(),
@@ -557,10 +962,16 @@ impl LivingWorldBinarySnapshot {
         s.households.agent_to_household = self.agent_to_household.into_iter().collect();
         s.households.home_to_household = self.home_to_household.into_iter().collect();
         s.households.workplace_rosters = self.workplace_rosters.into_iter().collect();
+        s.households.demographics = self.household_demographics.into_iter().collect();
+        s.households.last_aged_year = self.household_last_aged_year;
         s.social.relations = self.social_relations.into_iter().collect();
         s.social.player_reputation.global_score = self.reputation_global;
         s.social.player_reputation.per_district = self.reputation_district.into_iter().collect();
         s.social.player_reputation.per_npc = self.reputation_npc.into_iter().collect();
+        s.community.groups = self.community.groups;
+        s.community.known_rumours = self.community.known_rumours.into_iter().collect();
+        s.community.seasons_elapsed = self.community.seasons_elapsed;
+        s.community.last_life_course_day = self.community.last_life_course_day;
         s.economy.accounts.balances = self.accounts_balances.into_iter().collect();
         s.economy.accounts.total_cents_issued = self.total_cents_issued;
         s.economy.accounts.total_transfers = self.total_transfers;
@@ -600,6 +1011,10 @@ impl LivingWorldBinarySnapshot {
         s.ontology.icatus_minutes = self.icatus_minutes.into_iter().collect();
         s.ontology.isic_value_cents = self.isic_value_cents.into_iter().collect();
         s.gameplay_loop = self.gameplay_loop;
+        s.sku_custody = decoded_sku_custody;
+        s.dining_ledger = self.dining_ledger;
+        s.county_shards = decoded_county_shards;
+        Ok(())
     }
 }
 
@@ -1436,7 +1851,7 @@ impl crate::Sandbox {
             parking: &self.parking,
             tiers: &self.tiers,
             total_agent_slots: self.agents.slot_len() as u32,
-            living_world: LivingWorldBinarySnapshot::from_sandbox(self),
+            living_world: LivingWorldBinarySnapshot::from_sandbox(self, parallel)?,
         };
         let global_raw = serde_json::to_vec(&global_env)?;
         if global_raw.len() > MAX_BLOCK_UNCOMPRESSED_BYTES {
@@ -1738,7 +2153,7 @@ impl crate::Sandbox {
             .agents
             .reserve_dead_slots(global_owned.total_agent_slots as usize);
         if let Some(lw) = global_owned.living_world {
-            lw.apply_to_sandbox(&mut sandbox);
+            lw.apply_to_sandbox(&mut sandbox)?;
         }
 
         let player = sandbox.player();

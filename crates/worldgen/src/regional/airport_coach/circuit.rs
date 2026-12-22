@@ -45,30 +45,52 @@ struct Sample {
 
 impl AirportCoachCircuit {
     pub fn length_mm(&self) -> u32 {
-        self.samples
-            .last()
-            .expect("a fitted circuit has samples")
-            .distance_mm
+        self.samples.last().map_or(0, |sample| sample.distance_mm)
     }
 
     pub fn pose(&self, distance_mm: f64) -> AirportLinkGeometryPose {
+        let total_mm = self.length_mm();
+        if self.samples.len() < 2 || total_mm == 0 {
+            let position = self.samples.first().map_or([0.0, 0.0], |sample| {
+                [
+                    sample.center[0] as f32 / 1000.,
+                    sample.center[1] as f32 / 1000.,
+                ]
+            });
+            return AirportLinkGeometryPose {
+                position,
+                forward: [1.0, 0.0],
+            };
+        }
+        let total = f64::from(total_mm);
         let distance = if distance_mm.is_finite() {
-            distance_mm.rem_euclid(f64::from(self.length_mm()))
+            let wrapped = distance_mm.rem_euclid(total);
+            if wrapped >= total { 0.0 } else { wrapped }
         } else {
             0.
         };
         let next = self
             .samples
-            .partition_point(|sample| f64::from(sample.distance_mm) <= distance);
+            .partition_point(|sample| f64::from(sample.distance_mm) <= distance)
+            .clamp(1, self.samples.len() - 1);
         let [a, b] = [self.samples[next - 1], self.samples[next]];
-        let fraction =
-            (distance - f64::from(a.distance_mm)) / f64::from(b.distance_mm - a.distance_mm);
+        let span = f64::from(b.distance_mm.saturating_sub(a.distance_mm));
+        let fraction = if span > 0.0 {
+            ((distance - f64::from(a.distance_mm)) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let blend = |a: i32, b: i32| f64::from(a) + f64::from(b - a) * fraction;
         let [x, y] = [0, 1].map(|axis| blend(a.heading[axis], b.heading[axis]));
         let length = x.hypot(y);
+        let forward = if length > 0.0 {
+            [(x / length) as f32, (y / length) as f32]
+        } else {
+            [1.0, 0.0]
+        };
         AirportLinkGeometryPose {
             position: [0, 1].map(|axis| (blend(a.center[axis], b.center[axis]) / 1000.) as f32),
-            forward: [(x / length) as f32, (y / length) as f32],
+            forward,
         }
     }
 }
@@ -361,4 +383,63 @@ fn same_heading(a: [i32; 2], b: [i32; 2]) -> bool {
         .map(|(a, b)| f64::from(a) * f64::from(b))
         .sum::<f64>()
         >= 0.999_99 * HEADING_SCALE * HEADING_SCALE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_circuit(samples: Vec<Sample>) -> AirportCoachCircuit {
+        let stop = AirportCoachStop {
+            boarding: Point::new(0, 0),
+            distance_mm: 0,
+            forward: [1, 0],
+        };
+        AirportCoachCircuit {
+            airport: Point::new(0, 0),
+            bus: Point::new(10, 0),
+            stops: [stop, stop],
+            gateway_shared_mm: [0, 0],
+            airport_link_gateway_shared: [0, 0],
+            town_traffic_mm: [0, 0],
+            town_refuge_stops: [false, false],
+            samples,
+        }
+    }
+
+    #[test]
+    fn coach_pose_handles_tiny_negative_non_finite_and_empty_circuits() {
+        let circuit = sample_circuit(vec![
+            Sample {
+                center: [0, 0],
+                heading: [1_000_000, 0],
+                distance_mm: 0,
+            },
+            Sample {
+                center: [10_000, 0],
+                heading: [1_000_000, 0],
+                distance_mm: 10_000,
+            },
+        ]);
+        assert_eq!(circuit.length_mm(), 10_000);
+        for d in [
+            -1.0e-18_f64,
+            0.0,
+            5_000.0,
+            10_000.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            let pose = circuit.pose(d);
+            assert!(pose.position[0].is_finite() && pose.position[1].is_finite());
+            assert!(pose.forward[0].is_finite() && pose.forward[1].is_finite());
+        }
+
+        let empty = sample_circuit(Vec::new());
+        assert_eq!(empty.length_mm(), 0);
+        let pose = empty.pose(42.0);
+        assert_eq!(pose.position, [0.0, 0.0]);
+        assert_eq!(pose.forward, [1.0, 0.0]);
+    }
 }

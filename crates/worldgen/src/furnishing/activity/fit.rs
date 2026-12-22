@@ -619,9 +619,13 @@ pub(crate) fn furnish(seed: u64, version: u32, b: &mut BuildingPlan) {
             }
         }
     }
-    let levels = b.resolved_storeys.as_deref_mut().unwrap();
+    let Some(levels) = b.resolved_storeys.as_deref_mut() else {
+        return;
+    };
     for (z, index, groups, carpet, pantry) in fits {
-        let floor = levels.floors.iter_mut().find(|f| f.level == z).unwrap();
+        let Some(floor) = levels.floors.iter_mut().find(|f| f.level == z) else {
+            continue;
+        };
         for g in &groups {
             floor.props.extend(g.fixtures.iter().map(|s| PropSlot {
                 point: s.point,
@@ -637,11 +641,21 @@ pub(crate) fn furnish(seed: u64, version: u32, b: &mut BuildingPlan) {
             });
         }
         floor.props.sort_unstable_by_key(|s| s.point);
-        if let Some((index, rug)) = carpet {
-            levels.seating.get_mut(&z).unwrap()[index].rug = Some(rug);
+        if let Some((seat_index, rug)) = carpet
+            && let Some(seat) = levels
+                .seating
+                .get_mut(&z)
+                .and_then(|seats| seats.get_mut(seat_index))
+        {
+            seat.rug = Some(rug);
         }
-        let room = &mut levels.upper_home.get_mut(&z).unwrap()[index];
-        room.activities = groups;
-        room.pantry = pantry;
+        if let Some(room) = levels
+            .upper_home
+            .get_mut(&z)
+            .and_then(|rooms| rooms.get_mut(index))
+        {
+            room.activities = groups;
+            room.pantry = pantry;
+        }
     }
 }

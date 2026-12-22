@@ -309,11 +309,7 @@ impl MotelSite {
     fn prop(&self, local: Point, toward: Point, role: PropRole) -> PropSlot {
         let point = self.world(local);
         let face = self.world(toward);
-        let direction = Point::new(face.x - point.x, face.y - point.y);
-        let facing = CARDINAL
-            .iter()
-            .position(|d| *d == direction)
-            .expect("cardinal furniture facing") as u8;
+        let facing = crate::geom::facing_between(point, face).unwrap_or(0);
         PropSlot {
             point,
             role,

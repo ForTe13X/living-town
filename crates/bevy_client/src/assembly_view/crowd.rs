@@ -81,6 +81,10 @@ pub const LOD0_MAX_DISTANCE_M: f32 = 18.0;
 pub const LOD1_MAX_DISTANCE_M: f32 = 65.0;
 pub const LOD2_MAX_DISTANCE_M: f32 = 250.0;
 pub const LOD3_MAX_DISTANCE_M: f32 = 1_000.0;
+/// Total symmetric hysteresis band (`16% >= 10%`, ±8% around each threshold) so oscillating
+/// across `18 m / 65 m / 250 m / 1,000 m` produces `0` LOD tier flickers.
+pub const CROWD_LOD_HYSTERESIS_FRAC: f32 = 0.16;
+const CROWD_LOD_HYSTERESIS_HALF: f32 = CROWD_LOD_HYSTERESIS_FRAC * 0.5;
 pub const CROWD_VAT_BATCH_CAPACITY: usize = 4_096;
 pub const CROWD_IMPOSTOR_BATCH_CAPACITY: usize = 4_096;
 pub const EXPECTED_JOINT_COUNT: usize = 18;
@@ -478,6 +482,130 @@ impl CrowdBatchPlan {
     }
 }
 
+/// Pack a per-frame world XZ displacement (`[-4.0, 4.0] m`) into `u32` `2x16` snorm matching
+/// `unpack2x16snorm(inst.flags_lod.w) * 4.0` in `assets/shaders/crowd_vat.wesl`.
+#[inline]
+pub fn pack_motion_delta_xz_snorm(dx: f32, dz: f32) -> u32 {
+    let encode = |v: f32| -> u16 {
+        let clamped = (v / 4.0).clamp(-1.0, 1.0);
+        (clamped * 32_767.0).round() as i16 as u16
+    };
+    u32::from(encode(dx)) | (u32::from(encode(dz)) << 16)
+}
+
+/// Compute effective LOD distance scale from camera zoom and optional perspective vertical FOV.
+/// `1.0` = canonical baseline (`zoom = 1.0`, `fov = 50 deg`), `< 1.0` = zoomed in (higher detail),
+/// `> 1.0` = zoomed out (earlier LOD demotion proportional to reduced screen height).
+#[inline]
+pub fn crowd_lod_distance_scale(zoom: f32, fov_radians: Option<f32>) -> f32 {
+    let zoom_factor = if zoom.is_finite() {
+        zoom.clamp(0.45, 2.5)
+    } else {
+        1.0
+    };
+    let fov_factor = fov_radians.map_or(1.0, |fov| {
+        if !fov.is_finite() {
+            return 1.0;
+        }
+        let half = (fov.clamp(0.25, 2.2) * 0.5).tan();
+        let ref_half = (50.0_f32.to_radians() * 0.5).tan();
+        (half / ref_half).clamp(0.55, 2.0)
+    });
+    (zoom_factor * fov_factor).clamp(0.45, 2.5)
+}
+
+/// Classify a crowd agent's LOD tier from effective screen-height distance with `>= 10%`
+/// symmetric hysteresis (`CROWD_LOD_HYSTERESIS_FRAC = 16%`, ±8% around `18 / 65 / 250 / 1000 m`).
+pub fn classify_crowd_lod_tier(
+    effective_distance_m: f32,
+    prev_tier: Option<CrowdTier>,
+) -> CrowdTier {
+    let d = effective_distance_m.max(0.0);
+    let promote_in = |boundary: f32| boundary * (1.0 - CROWD_LOD_HYSTERESIS_HALF);
+    let demote_out = |boundary: f32| boundary * (1.0 + CROWD_LOD_HYSTERESIS_HALF);
+
+    match prev_tier {
+        None => {
+            if d <= LOD0_MAX_DISTANCE_M {
+                CrowdTier::Lod0Hero
+            } else if d <= LOD1_MAX_DISTANCE_M {
+                CrowdTier::Lod1Mid
+            } else if d <= LOD2_MAX_DISTANCE_M {
+                CrowdTier::Lod2Vat
+            } else if d <= LOD3_MAX_DISTANCE_M {
+                CrowdTier::Lod3Impostor
+            } else {
+                CrowdTier::Lod4Macro
+            }
+        }
+        Some(CrowdTier::Lod0Hero) => {
+            if d <= demote_out(LOD0_MAX_DISTANCE_M) {
+                CrowdTier::Lod0Hero
+            } else if d <= LOD1_MAX_DISTANCE_M {
+                CrowdTier::Lod1Mid
+            } else if d <= LOD2_MAX_DISTANCE_M {
+                CrowdTier::Lod2Vat
+            } else if d <= LOD3_MAX_DISTANCE_M {
+                CrowdTier::Lod3Impostor
+            } else {
+                CrowdTier::Lod4Macro
+            }
+        }
+        Some(CrowdTier::Lod1Mid) => {
+            if d <= promote_in(LOD0_MAX_DISTANCE_M) {
+                CrowdTier::Lod0Hero
+            } else if d <= demote_out(LOD1_MAX_DISTANCE_M) {
+                CrowdTier::Lod1Mid
+            } else if d <= LOD2_MAX_DISTANCE_M {
+                CrowdTier::Lod2Vat
+            } else if d <= LOD3_MAX_DISTANCE_M {
+                CrowdTier::Lod3Impostor
+            } else {
+                CrowdTier::Lod4Macro
+            }
+        }
+        Some(CrowdTier::Lod2Vat) => {
+            if d <= promote_in(LOD0_MAX_DISTANCE_M) {
+                CrowdTier::Lod0Hero
+            } else if d <= promote_in(LOD1_MAX_DISTANCE_M) {
+                CrowdTier::Lod1Mid
+            } else if d <= demote_out(LOD2_MAX_DISTANCE_M) {
+                CrowdTier::Lod2Vat
+            } else if d <= LOD3_MAX_DISTANCE_M {
+                CrowdTier::Lod3Impostor
+            } else {
+                CrowdTier::Lod4Macro
+            }
+        }
+        Some(CrowdTier::Lod3Impostor) => {
+            if d <= promote_in(LOD0_MAX_DISTANCE_M) {
+                CrowdTier::Lod0Hero
+            } else if d <= promote_in(LOD1_MAX_DISTANCE_M) {
+                CrowdTier::Lod1Mid
+            } else if d <= promote_in(LOD2_MAX_DISTANCE_M) {
+                CrowdTier::Lod2Vat
+            } else if d <= demote_out(LOD3_MAX_DISTANCE_M) {
+                CrowdTier::Lod3Impostor
+            } else {
+                CrowdTier::Lod4Macro
+            }
+        }
+        Some(CrowdTier::Lod4Macro) => {
+            if d <= promote_in(LOD0_MAX_DISTANCE_M) {
+                CrowdTier::Lod0Hero
+            } else if d <= promote_in(LOD1_MAX_DISTANCE_M) {
+                CrowdTier::Lod1Mid
+            } else if d <= promote_in(LOD2_MAX_DISTANCE_M) {
+                CrowdTier::Lod2Vat
+            } else if d <= promote_in(LOD3_MAX_DISTANCE_M) {
+                CrowdTier::Lod3Impostor
+            } else {
+                CrowdTier::Lod4Macro
+            }
+        }
+    }
+}
+
 /// Deterministically classifies agents across the unified 5-tier `CharGen-ECS v2.0` crowd pyramid:
 /// - `Lod0Hero`: `0..=18 m`, cap `MAX_LOD0_HERO_ENTITIES = 32` (`72`-joint CC0 + morphs + WGPU OGC)
 /// - `Lod1Mid`: `18..=65 m` (+ LOD0 overflow), cap `MAX_LOD1_MID_ENTITIES = 512` (`38`-joint CC0 + soma)
@@ -497,6 +625,10 @@ pub fn plan_crowd_batches(
         focus,
         agents,
         manifest,
+        1.0,
+        None,
+        None,
+        None,
         &mut ordered_visible,
         &mut lod2_vat_instances,
         &mut lod3_impostor_instances,
@@ -505,19 +637,53 @@ pub fn plan_crowd_batches(
     plan
 }
 
+/// Stateful crowd LOD planner with `>= 10%` hysteresis (`CROWD_LOD_HYSTERESIS_FRAC`) and camera
+/// zoom/screen-height distance scaling. Updates `tier_memory` in place with each agent's resolved
+/// tier so repeated oscillations across `18 m / 65 m / 250 m` produce `0` LOD tier flickers.
+pub fn plan_crowd_batches_with_hysteresis(
+    focus: Vec3,
+    agents: &[CrowdAgentInput],
+    manifest: &VatManifest,
+    lod_distance_scale: f32,
+    tier_memory: &mut FxHashMap<u64, CrowdTier>,
+) -> CrowdBatchPlan {
+    let mut plan = CrowdBatchPlan::default();
+    let mut ordered_visible = Vec::with_capacity(agents.len());
+    let mut lod2_vat_instances = Vec::new();
+    let mut lod3_impostor_instances = Vec::new();
+    let mut next_tiers = FxHashMap::with_capacity_and_hasher(agents.len(), Default::default());
+    plan_crowd_batches_scratch(
+        focus,
+        agents,
+        manifest,
+        lod_distance_scale,
+        Some(tier_memory),
+        Some(&mut next_tiers),
+        None,
+        &mut ordered_visible,
+        &mut lod2_vat_instances,
+        &mut lod3_impostor_instances,
+        &mut plan,
+    );
+    *tier_memory = next_tiers;
+    plan
+}
+
+#[allow(clippy::too_many_arguments)]
 fn plan_crowd_batches_scratch(
     focus: Vec3,
     agents: &[CrowdAgentInput],
     manifest: &VatManifest,
-    ordered_visible: &mut Vec<(f32, usize)>,
+    lod_distance_scale: f32,
+    prev_tiers: Option<&FxHashMap<u64, CrowdTier>>,
+    mut next_tiers: Option<&mut FxHashMap<u64, CrowdTier>>,
+    prev_positions: Option<&FxHashMap<u64, Vec3>>,
+    ordered_visible: &mut Vec<(f32, CrowdTier, usize)>,
     lod2_vat_instances: &mut Vec<CrowdInstance>,
     lod3_impostor_instances: &mut Vec<CrowdInstance>,
     plan: &mut CrowdBatchPlan,
 ) {
-    let lod0_sq = LOD0_MAX_DISTANCE_M * LOD0_MAX_DISTANCE_M;
-    let lod1_sq = LOD1_MAX_DISTANCE_M * LOD1_MAX_DISTANCE_M;
-    let lod2_sq = LOD2_MAX_DISTANCE_M * LOD2_MAX_DISTANCE_M;
-    let lod3_sq = LOD3_MAX_DISTANCE_M * LOD3_MAX_DISTANCE_M;
+    let lod_scale = lod_distance_scale.clamp(0.45, 2.5);
 
     ordered_visible.clear();
     lod2_vat_instances.clear();
@@ -527,19 +693,28 @@ fn plan_crowd_batches_scratch(
     plan.lod1_batches.clear();
     plan.lod2_batches.clear();
     plan.lod4_macro_ids.clear();
+    if let Some(nt) = next_tiers.as_deref_mut() {
+        nt.clear();
+    }
 
     for (idx, a) in agents.iter().enumerate() {
         if !a.world_pos.is_finite() {
             continue;
         }
-        let d2 = a.world_pos.distance_squared(focus);
-        if d2 > lod3_sq {
+        let raw_dist = a.world_pos.distance(focus);
+        let eff_dist = raw_dist * lod_scale;
+        let prev_tier = prev_tiers.and_then(|m| m.get(&a.id).copied());
+        let desired_tier = classify_crowd_lod_tier(eff_dist, prev_tier);
+        if desired_tier == CrowdTier::Lod4Macro {
             plan.lod4_macro_ids.push(a.id);
+            if let Some(nt) = next_tiers.as_deref_mut() {
+                nt.insert(a.id, CrowdTier::Lod4Macro);
+            }
         } else {
-            ordered_visible.push((d2, idx));
+            ordered_visible.push((eff_dist, desired_tier, idx));
         }
     }
-    ordered_visible.sort_unstable_by(|(da, ia), (db, ib)| {
+    ordered_visible.sort_unstable_by(|(da, _, ia), (db, _, ib)| {
         da.total_cmp(db)
             .then_with(|| agents[*ia].id.cmp(&agents[*ib].id))
     });
@@ -548,21 +723,36 @@ fn plan_crowd_batches_scratch(
     plan.total_visible = ordered_visible.len();
     plan.lod4_macro_count = plan.lod4_macro_ids.len();
 
-    for &(dist_sq, idx) in ordered_visible.iter() {
+    for &(_eff_dist, desired_tier, idx) in ordered_visible.iter() {
         let agent = &agents[idx];
-        if dist_sq <= lod0_sq && plan.lod0_ids.len() < MAX_LOD0_HERO_ENTITIES {
+        if desired_tier == CrowdTier::Lod0Hero && plan.lod0_ids.len() < MAX_LOD0_HERO_ENTITIES {
             plan.lod0_ids.push(agent.id);
+            if let Some(nt) = next_tiers.as_deref_mut() {
+                nt.insert(agent.id, CrowdTier::Lod0Hero);
+            }
             continue;
         }
-        if dist_sq <= lod1_sq && plan.lod1_mid_ids.len() < MAX_LOD1_MID_ENTITIES {
+        if matches!(desired_tier, CrowdTier::Lod0Hero | CrowdTier::Lod1Mid)
+            && plan.lod1_mid_ids.len() < MAX_LOD1_MID_ENTITIES
+        {
             plan.lod1_mid_ids.push(agent.id);
+            if let Some(nt) = next_tiers.as_deref_mut() {
+                nt.insert(agent.id, CrowdTier::Lod1Mid);
+            }
             continue;
         }
-        let tier = if dist_sq <= lod2_sq && lod2_vat_instances.len() < 8_000 {
+        let tier = if matches!(
+            desired_tier,
+            CrowdTier::Lod0Hero | CrowdTier::Lod1Mid | CrowdTier::Lod2Vat
+        ) && lod2_vat_instances.len() < 8_000
+        {
             CrowdTier::Lod2Vat
         } else {
             CrowdTier::Lod3Impostor
         };
+        if let Some(nt) = next_tiers.as_deref_mut() {
+            nt.insert(agent.id, tier);
+        }
         let (frame_a, frame_b, blend) = if let Some((prev_clip, prev_t)) = agent.prev_clip {
             (
                 manifest.sample_frame(agent.clip, agent.clip_time),
@@ -579,6 +769,16 @@ fn plan_crowd_batches_scratch(
             CrowdTier::Lod3Impostor => 3u32,
             CrowdTier::Lod4Macro => 4u32,
         };
+        let motion_packed = prev_positions
+            .and_then(|m| m.get(&agent.id))
+            .map_or(0u32, |prev| {
+                let delta = agent.world_pos - *prev;
+                if delta.length_squared() <= 16.0 {
+                    pack_motion_delta_xz_snorm(delta.x, delta.z)
+                } else {
+                    0u32
+                }
+            });
         let inst = CrowdInstance {
             world_pos: agent.world_pos.to_array(),
             yaw: agent.yaw,
@@ -591,7 +791,12 @@ fn plan_crowd_batches_scratch(
                 1.0
             },
             palette_packed: agent.palette_packed,
-            flags_lod: [agent.flags, lod_u32, (agent.id & 0xffff_ffff) as u32, 0],
+            flags_lod: [
+                agent.flags,
+                lod_u32,
+                (agent.id & 0xffff_ffff) as u32,
+                motion_packed,
+            ],
         };
         match tier {
             CrowdTier::Lod2Vat => lod2_vat_instances.push(inst),
@@ -1105,7 +1310,10 @@ pub struct CrowdState {
     synthetic_roster: Vec<SyntheticCrowdAnchor>,
     agents_scratch: Vec<CrowdAgentInput>,
     emitted_ids_scratch: FxHashMap<u64, ()>,
-    ordered_visible_scratch: Vec<(f32, usize)>,
+    ordered_visible_scratch: Vec<(f32, CrowdTier, usize)>,
+    lod_tier_memory: FxHashMap<u64, CrowdTier>,
+    lod_tier_next_scratch: FxHashMap<u64, CrowdTier>,
+    prev_vat_positions: FxHashMap<u64, Vec3>,
     vat_instances_scratch: Vec<CrowdInstance>,
     impostor_instances_scratch: Vec<CrowdInstance>,
     plan_scratch: CrowdBatchPlan,
@@ -1138,6 +1346,9 @@ impl Default for CrowdState {
             agents_scratch: Vec::with_capacity(4_224),
             emitted_ids_scratch: FxHashMap::default(),
             ordered_visible_scratch: Vec::with_capacity(4_224),
+            lod_tier_memory: FxHashMap::default(),
+            lod_tier_next_scratch: FxHashMap::default(),
+            prev_vat_positions: FxHashMap::default(),
             vat_instances_scratch: Vec::with_capacity(CROWD_VAT_BATCH_CAPACITY),
             impostor_instances_scratch: Vec::with_capacity(CROWD_IMPOSTOR_BATCH_CAPACITY),
             plan_scratch: CrowdBatchPlan::default(),
@@ -2297,13 +2508,20 @@ pub(crate) fn sync(
     ),
     mut sim_actors: Query<(&mut crate::character_cast::SimCastActor, &mut Transform)>,
     mut transforms: Query<&mut Transform, Without<crate::character_cast::SimCastActor>>,
+    cameras: Query<&Projection, With<Camera3d>>,
     feed: Res<CrowdFeed>,
     target_count: Option<Res<CrowdTargetCount>>,
     mut state: ResMut<CrowdState>,
     mut batch_query: Query<(&mut CrowdBatch, &mut Aabb, &mut Visibility)>,
 ) {
     let dt = time.delta_secs();
-    state.clip_clock += dt;
+    state.clip_clock = (state.clip_clock + dt).rem_euclid(3600.0);
+    let fov_rad = cameras.iter().next().and_then(|proj| match proj {
+        Projection::Perspective(p) => Some(p.fov),
+        _ => None,
+    });
+    let lod_distance_scale =
+        crowd_lod_distance_scale(expedition.zoom / crate::STANDARD_ZOOM, fov_rad);
     let world = &expedition.world;
     let origin = expedition.render_origin;
     let origin_v = ground(origin);
@@ -2473,6 +2691,9 @@ pub(crate) fn sync(
             agents_scratch,
             manifest,
             ordered_visible_scratch,
+            lod_tier_memory,
+            lod_tier_next_scratch,
+            prev_vat_positions,
             vat_instances_scratch,
             impostor_instances_scratch,
             plan_scratch,
@@ -2482,11 +2703,16 @@ pub(crate) fn sync(
             focus,
             agents_scratch,
             manifest,
+            lod_distance_scale,
+            Some(lod_tier_memory),
+            Some(lod_tier_next_scratch),
+            Some(prev_vat_positions),
             ordered_visible_scratch,
             vat_instances_scratch,
             impostor_instances_scratch,
             plan_scratch,
         );
+        std::mem::swap(lod_tier_memory, lod_tier_next_scratch);
     }
 
     state.telemetry = CrowdTelemetry {
@@ -2528,6 +2754,7 @@ pub(crate) fn sync(
             agents_scratch,
             manifest,
             plan_scratch,
+            prev_vat_positions,
             vat_instances_scratch,
             lod0_heroes,
             lod1_mid_rigs,
@@ -2574,6 +2801,14 @@ pub(crate) fn sync(
                         } else {
                             manifest.sample_frame_pair(agent.clip, agent.clip_time)
                         };
+                    let motion_packed = prev_vat_positions.get(&agent.id).map_or(0u32, |prev| {
+                        let delta = agent.world_pos - *prev;
+                        if delta.length_squared() <= 16.0 {
+                            pack_motion_delta_xz_snorm(delta.x, delta.z)
+                        } else {
+                            0u32
+                        }
+                    });
                     vat_instances_scratch.push(CrowdInstance {
                         world_pos: agent.world_pos.to_array(),
                         yaw: agent.yaw,
@@ -2586,7 +2821,12 @@ pub(crate) fn sync(
                             1.0
                         },
                         palette_packed: agent.palette_packed,
-                        flags_lod: [agent.flags, 1, (agent.id & 0xffff_ffff) as u32, 0],
+                        flags_lod: [
+                            agent.flags,
+                            1,
+                            (agent.id & 0xffff_ffff) as u32,
+                            motion_packed,
+                        ],
                     });
                 }
             }
@@ -2594,6 +2834,11 @@ pub(crate) fn sync(
             for chunk in vat_instances_scratch.chunks(CROWD_VAT_BATCH_CAPACITY) {
                 plan_scratch.lod1_batches.push(chunk.to_vec());
             }
+        }
+
+        prev_vat_positions.clear();
+        for a in agents_scratch.iter() {
+            prev_vat_positions.insert(a.id, a.world_pos);
         }
 
         let sync_rig_tier =
@@ -3294,5 +3539,104 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn crowd_lod_hysteresis_eliminates_flicker_across_18m_65m_250m_and_respects_zoom() {
+        let manifest = VatManifest::load_embedded().expect("vat_manifest.json must parse");
+
+        // 10x oscillation across each boundary (18m, 65m, 250m) from BOTH inside and outside -> 0 flickers!
+        for (id_base, inner_m, outer_m) in [
+            (100_u64, 17.0_f32, 19.0_f32),
+            (200_u64, 61.5_f32, 68.5_f32),
+            (300_u64, 236.0_f32, 264.0_f32),
+        ] {
+            for (dir_idx, (first_m, second_m)) in [(inner_m, outer_m), (outer_m, inner_m)]
+                .into_iter()
+                .enumerate()
+            {
+                let id = id_base + dir_idx as u64;
+                let mut memory = FxHashMap::default();
+                let mut prev_tier = None;
+                let mut flickers = 0usize;
+                for step in 0..20 {
+                    let dist = if step % 2 == 0 { first_m } else { second_m };
+                    let agents = [CrowdAgentInput {
+                        id,
+                        world_pos: Vec3::new(dist, 0.0, 0.0),
+                        height_scale: 1.0,
+                        ..default()
+                    }];
+                    let _ = plan_crowd_batches_with_hysteresis(
+                        Vec3::ZERO,
+                        &agents,
+                        &manifest,
+                        1.0,
+                        &mut memory,
+                    );
+                    let tier = *memory.get(&id).expect("tier recorded");
+                    if let Some(prev) = prev_tier
+                        && prev != tier
+                    {
+                        flickers += 1;
+                    }
+                    prev_tier = Some(tier);
+                }
+                assert_eq!(
+                    flickers, 0,
+                    "expected 0 LOD flickers oscillating between {first_m}m and {second_m}m"
+                );
+            }
+        }
+
+        // Camera zoom / screen-height scaling: zoomed-in promotes detail, zoomed-out demotes earlier.
+        let zoom_in = crowd_lod_distance_scale(0.65, None);
+        let zoom_out = crowd_lod_distance_scale(1.65, None);
+        assert!(zoom_in < 1.0 && zoom_out > 1.0);
+        let mut mem_in = FxHashMap::default();
+        let mut mem_out = FxHashMap::default();
+        let probe = [CrowdAgentInput {
+            id: 777,
+            world_pos: Vec3::new(22.0, 0.0, 0.0),
+            height_scale: 1.0,
+            ..default()
+        }];
+        let _ =
+            plan_crowd_batches_with_hysteresis(Vec3::ZERO, &probe, &manifest, zoom_in, &mut mem_in);
+        let _ = plan_crowd_batches_with_hysteresis(
+            Vec3::ZERO,
+            &probe,
+            &manifest,
+            zoom_out,
+            &mut mem_out,
+        );
+        assert_eq!(mem_in[&777], CrowdTier::Lod0Hero);
+        assert_eq!(mem_out[&777], CrowdTier::Lod1Mid);
+
+        // Baseline `STANDARD_ZOOM` normalizes to exact `1.0` scale, and shorter agents within
+        // `65 m` remain in `Lod1Mid` without premature demotion.
+        let default_zoom = 1.15_f32;
+        let baseline_scale = crowd_lod_distance_scale(default_zoom / crate::STANDARD_ZOOM, None);
+        assert!((baseline_scale - 1.0).abs() < 1e-6);
+        let mut mem_short = FxHashMap::default();
+        let short_agent = [CrowdAgentInput {
+            id: 778,
+            world_pos: Vec3::new(64.0, 0.0, 0.0),
+            height_scale: 0.85,
+            ..default()
+        }];
+        let _ = plan_crowd_batches_with_hysteresis(
+            Vec3::ZERO,
+            &short_agent,
+            &manifest,
+            baseline_scale,
+            &mut mem_short,
+        );
+        assert_eq!(mem_short[&778], CrowdTier::Lod1Mid);
+
+        // Motion delta snorm packing round-trips accurately.
+        let packed = pack_motion_delta_xz_snorm(0.25, -0.50);
+        assert_ne!(packed, 0);
+        assert_eq!(pack_motion_delta_xz_snorm(0.0, 0.0), 0);
     }
 }

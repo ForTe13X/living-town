@@ -73,11 +73,13 @@ pub(super) fn fit(
         let center_cost = |p: Point| {
             (i64::from(p.x) * count - sum_x).pow(2) + (i64::from(p.y) * count - sum_y).pow(2)
         };
-        let anchor = bed
+        let Some(anchor) = bed
             .iter()
             .copied()
             .min_by_key(|p| (center_cost(*p), sample(key, BED, p.x, p.y), *p))
-            .expect("each component contains its first cell");
+        else {
+            continue;
+        };
         let cohort = Cohort::new(key, BED, anchor, 13, ParkPlantKind::Flowers);
         bed.retain(|&p| legal(p));
         bed.sort_unstable_by_key(|&p| {

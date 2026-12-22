@@ -506,7 +506,11 @@ fn fit_block(
             if world.version >= HIGHSTREET_HARDWARE_REGION_GENERATOR_VERSION {
                 compound.hardware = hardware::fit(&compound, &parcels[2]);
             }
-            let plans = parcels.map(|p| p.plan.expect("admitted compound member"));
+            let [p0, p1, p2] = parcels;
+            let [Some(plan0), Some(plan1), Some(plan2)] = [p0.plan, p1.plan, p2.plan] else {
+                continue;
+            };
+            let plans = [plan0, plan1, plan2];
             let mut site = HighStreetSite {
                 compound,
                 settlement: town.id,
@@ -516,11 +520,8 @@ fn fit_block(
             };
             if world.version >= crate::regional::HIGHSTREET_UPPER_STUDY_REGION_GENERATOR_VERSION
                 && let Some((fitted, study)) = study::fit(&site)
+                && let Some(lobby) = site.plans.iter().position(|b| b.id == site.compound.lobby)
             {
-                let lobby = site
-                    .plans
-                    .iter()
-                    .position(|b| b.id == site.compound.lobby)?;
                 let previous = std::mem::replace(&mut site.plans[lobby], fitted);
                 if let Some(facades) = facade::fit(&site, &pad, &lots) {
                     site.study = Some(study);

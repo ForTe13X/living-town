@@ -20,11 +20,13 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use worldgen::{
-    CustodyTier, DefaultTownInteriorClass, SkuAtlasBatch, SkuDomainCategory,
-    TownFourTierCustodyChain,
+    ChunkCoord, CustodyTier, DefaultTownInteriorClass, SkuAtlasBatch, SkuDomainCategory,
+    SkuShelfInstancePod, TownFourTierCustodyChain,
     regional::RegionalWorld,
     sku_catalog::{ItemSkuId, decode_sku},
 };
+
+use crate::{Sandbox, WorldSource};
 
 use crate::axiomatic_ontology::{
     CoicopDivision, OntologicalAxiom, OntologicalEventSnapshot, UnClassificationQuad,
@@ -104,6 +106,28 @@ pub struct CustodyCycleAuditReport {
     pub cent_conservation_exact: bool,
     pub axiom_events_verified: u64,
     pub axiom_leak_count: u64,
+}
+
+/// JSON-safe deterministic snapshot of [`FourTierSkuCustodyLedger`] using sorted `Vec` entries
+/// so `serde_json` never encounters non-string struct/tuple map keys.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkuCustodySnapshot {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chains: Vec<(u32, TownFourTierCustodyChain)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stocks: Vec<((CustodyNodeKey, ItemSkuId), u32)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub balances_cents: Vec<(CustodyNodeKey, i64)>,
+    #[serde(default)]
+    pub total_seeded_units: u64,
+    #[serde(default)]
+    pub total_seeded_cents: i64,
+    #[serde(default)]
+    pub total_consumed_units: u64,
+    #[serde(default)]
+    pub axiom_events_verified: u64,
+    #[serde(default)]
+    pub axiom_violations_rejected: u64,
 }
 
 /// Conserved 4-tier `Farm -> GranaryWarehouse -> RetailShop -> HouseholdPantry` SKU custody ledger.
@@ -190,6 +214,49 @@ impl FourTierSkuCustodyLedger {
 
     pub fn towns_count(&self) -> usize {
         self.chains.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.chains.is_empty()
+            && self.stocks.is_empty()
+            && self.balances_cents.is_empty()
+            && self.total_seeded_units == 0
+            && self.total_seeded_cents == 0
+            && self.total_consumed_units == 0
+            && self.axiom_events_verified == 0
+            && self.axiom_violations_rejected == 0
+    }
+
+    /// Capture a deterministic JSON- and `SLSAVE01`-safe snapshot of this custody ledger.
+    pub fn to_snapshot(&self) -> SkuCustodySnapshot {
+        SkuCustodySnapshot {
+            chains: self
+                .chains
+                .iter()
+                .map(|(&sid, chain)| (sid, chain.clone()))
+                .collect(),
+            stocks: self.stocks.iter().map(|(&k, &v)| (k, v)).collect(),
+            balances_cents: self.balances_cents.iter().map(|(&k, &v)| (k, v)).collect(),
+            total_seeded_units: self.total_seeded_units,
+            total_seeded_cents: self.total_seeded_cents,
+            total_consumed_units: self.total_consumed_units,
+            axiom_events_verified: self.axiom_events_verified,
+            axiom_violations_rejected: self.axiom_violations_rejected,
+        }
+    }
+
+    /// Reconstruct a conserved custody ledger from a [`SkuCustodySnapshot`].
+    pub fn from_snapshot(snap: SkuCustodySnapshot) -> Self {
+        Self {
+            chains: snap.chains.into_iter().collect(),
+            stocks: snap.stocks.into_iter().collect(),
+            balances_cents: snap.balances_cents.into_iter().collect(),
+            total_seeded_units: snap.total_seeded_units,
+            total_seeded_cents: snap.total_seeded_cents,
+            total_consumed_units: snap.total_consumed_units,
+            axiom_events_verified: snap.axiom_events_verified,
+            axiom_violations_rejected: snap.axiom_violations_rejected,
+        }
     }
 
     pub fn chain(&self, settlement_id: u32) -> Option<&TownFourTierCustodyChain> {
@@ -704,6 +771,202 @@ impl FourTierSkuCustodyLedger {
             *map.entry(entry.domain).or_insert(0) += 1;
         }
         map
+    }
+}
+
+impl Sandbox {
+    /// Read-only access to the live 4-tier SKU custody ledger when initialized (`None` while lazy).
+    pub fn sku_custody(&self) -> Option<&FourTierSkuCustodyLedger> {
+        self.sku_custody.as_ref()
+    }
+
+    /// Idempotently seed the 4-tier SKU custody ledger from the regional world's `DefaultTownSkuAtlas`
+    /// and return an immutable reference.
+    pub fn ensure_sku_custody_seeded(&mut self) -> &FourTierSkuCustodyLedger {
+        self.sku_custody_mut()
+    }
+
+    /// Idempotently seed the 4-tier SKU custody ledger if uninitialized and return mutable access.
+    pub fn sku_custody_mut(&mut self) -> &mut FourTierSkuCustodyLedger {
+        if self.sku_custody.is_none() {
+            let seeded = match self.worldgen() {
+                WorldSource::Region(region) => {
+                    FourTierSkuCustodyLedger::from_regional_world(region)
+                }
+                WorldSource::Expedition(_) => FourTierSkuCustodyLedger::default(),
+            };
+            self.sku_custody = Some(seeded);
+        }
+        self.sku_custody
+            .get_or_insert_with(FourTierSkuCustodyLedger::default)
+    }
+
+    /// Synchronize a `SkuAtlasBatch`'s stocked shelf counts against live SKU custody state when active.
+    pub fn sync_live_sku_atlas_batch(&self, batch: &mut SkuAtlasBatch) {
+        if let Some(ledger) = self.sku_custody.as_ref() {
+            ledger.sync_live_sku_atlas_batch(batch);
+        }
+    }
+
+    /// Compile all stocked `Q-013` SKU shelf GPU instances in `coord`, synchronized against live
+    /// `FourTierSkuCustodyLedger` stock when seeded (or the generated `DefaultTownSkuAtlas` baseline).
+    pub fn compile_live_sku_chunk_gpu_instances(
+        &self,
+        coord: ChunkCoord,
+    ) -> Vec<SkuShelfInstancePod> {
+        let WorldSource::Region(region) = self.worldgen() else {
+            return Vec::new();
+        };
+        let atlas = region.default_town_sku_atlas();
+        if let Some(ledger) = self.sku_custody.as_ref() {
+            let catalog = atlas.catalog();
+            let mut out = Vec::new();
+            for batch in atlas.sku_batches_in_chunk(coord) {
+                let mut synced = batch.clone();
+                ledger.sync_live_sku_atlas_batch(&mut synced);
+                out.extend(synced.compile_gpu_instances(catalog));
+            }
+            out
+        } else {
+            atlas.compile_chunk_merged_gpu_instances(coord)
+        }
+    }
+
+    /// Live shelf fill ratio (`0.0..=1.0`) for a custody building inside `settlement_id`.
+    pub fn sku_shelf_fill_ratio(
+        &self,
+        settlement_id: u32,
+        tier: CustodyTier,
+        building_id: u64,
+    ) -> Option<f32> {
+        let WorldSource::Region(region) = self.worldgen() else {
+            return None;
+        };
+        let atlas = region.default_town_sku_atlas();
+        let batch = atlas
+            .sku_batches_for_settlement(settlement_id)
+            .into_iter()
+            .find(|b| b.custody_tier == tier && b.building_id == building_id)?;
+        let mut total_cap = 0_u32;
+        let mut total_stocked = 0_u32;
+        let node = CustodyNodeKey {
+            settlement_id,
+            tier,
+            building_id,
+        };
+        for slot in &batch.slots {
+            let cap = u32::from(slot.capacity_units);
+            total_cap = total_cap.saturating_add(cap);
+            let stocked = match self.sku_custody.as_ref() {
+                Some(ledger) => ledger.node_sku_units(node, slot.sku_id).min(cap),
+                None => u32::from(slot.stocked_units).min(cap),
+            };
+            total_stocked = total_stocked.saturating_add(stocked);
+        }
+        if total_cap == 0 {
+            return Some(0.0);
+        }
+        Some((total_stocked as f32 / total_cap as f32).clamp(0.0, 1.0))
+    }
+
+    #[inline]
+    fn sku_custody_day(&self) -> u16 {
+        self.gameplay_loop
+            .days_elapsed
+            .clamp(1, u32::from(u16::MAX)) as u16
+    }
+
+    /// Execute one conserved daily 4-tier custody cycle across all seeded towns on this sandbox.
+    pub fn step_sku_custody_daily_cycle(&mut self) -> CustodyCycleAuditReport {
+        let day = self.sku_custody_day();
+        self.sku_custody_mut()
+            .step_24town_daily_conserved_cycle(day)
+    }
+
+    /// Stage `0`: record harvested farm units into a town's `CustodyTier::Farm` intake node.
+    pub fn record_sku_custody_farm_harvest(
+        &mut self,
+        settlement_id: u32,
+        sku_id: ItemSkuId,
+        harvested_units: u32,
+    ) -> Result<CustodyNodeKey, CustodyAxiomError> {
+        self.sku_custody_mut()
+            .record_farm_crop_harvest(settlement_id, sku_id, harvested_units)
+    }
+
+    /// Stage `0 -> 1`: conserved `A01–A08`-verified shipment `Farm -> GranaryWarehouse`.
+    pub fn ship_sku_custody_farm_to_warehouse(
+        &mut self,
+        settlement_id: u32,
+        sku_id: ItemSkuId,
+        units: u32,
+    ) -> Result<CustodyTransferReceipt, CustodyAxiomError> {
+        let day = self.sku_custody_day();
+        self.sku_custody_mut()
+            .ship_farm_to_warehouse(settlement_id, sku_id, units, day)
+    }
+
+    /// Stage `1 -> 2`: conserved `A01–A08`-verified wholesale restock `GranaryWarehouse -> RetailShop`.
+    pub fn restock_sku_custody_warehouse_to_retail(
+        &mut self,
+        settlement_id: u32,
+        retail_building_id: u64,
+        sku_id: ItemSkuId,
+        units: u32,
+    ) -> Result<CustodyTransferReceipt, CustodyAxiomError> {
+        let day = self.sku_custody_day();
+        self.sku_custody_mut().restock_warehouse_to_retail(
+            settlement_id,
+            retail_building_id,
+            sku_id,
+            units,
+            day,
+        )
+    }
+
+    /// Stage `2 -> 3`: conserved `A01–A08`-verified retail purchase `RetailShop -> HouseholdPantry`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn purchase_sku_custody_retail_to_pantry(
+        &mut self,
+        settlement_id: u32,
+        retail_building_id: u64,
+        home_building_id: u64,
+        sku_id: ItemSkuId,
+        units: u32,
+        actor_colocated: bool,
+        venue_open_now: bool,
+    ) -> Result<CustodyTransferReceipt, CustodyAxiomError> {
+        let day = self.sku_custody_day();
+        self.sku_custody_mut().purchase_retail_to_household_pantry(
+            settlement_id,
+            retail_building_id,
+            home_building_id,
+            sku_id,
+            units,
+            day,
+            actor_colocated,
+            venue_open_now,
+        )
+    }
+
+    /// Terminal Stage `3`: conserved `A01–A08`-verified household pantry consumption.
+    pub fn consume_sku_custody_pantry(
+        &mut self,
+        settlement_id: u32,
+        home_building_id: u64,
+        sku_id: ItemSkuId,
+        units: u32,
+        actor_colocated: bool,
+    ) -> Result<CustodyConsumptionReceipt, CustodyAxiomError> {
+        let day = self.sku_custody_day();
+        self.sku_custody_mut().consume_household_pantry_sku(
+            settlement_id,
+            home_building_id,
+            sku_id,
+            units,
+            day,
+            actor_colocated,
+        )
     }
 }
 

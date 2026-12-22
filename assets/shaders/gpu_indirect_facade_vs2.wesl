@@ -1,11 +1,12 @@
 // Report 47 (Vertical Slice 2): Live Bevy 0.20.1 GPU-Storage-Buffered Instanced Facade Shader.
 //
 // Reads 64-byte `GpuFacadeInstancePod` records directly from `@storage(1, read_only)` `ShaderBuffer`
-// (`GpuIndirectFacadeMaterial`) — rendering 65,000+ horizon/street modular bays in <= 20 draw calls
-// with zero per-bay Bevy ECS entity overhead, matched L1/L3 ray-box interior parallax, 4x4 Bayer
-// 6m cross-fade, and mobile-safe Schlick Fresnel glazing.
+// (`GpuIndirectFacadeMaterial`) — rendering distant horizon modular facade bays with matched
+// L1/L3 ray-box interior parallax, 4x4 Bayer cross-fade, and mobile-safe Schlick Fresnel glazing.
 
-import bevy_pbr::{
+import bevy_pbr::render::{
+    forward_io::{Vertex, decompress_vertex},
+    mesh_functions,
     mesh_view_bindings::view,
     view_transformations::position_world_to_clip,
 };
@@ -30,13 +31,6 @@ var<uniform> u_frame: IndirectFacadeUniforms;
 @group(constants::MATERIAL_BIND_GROUP) @binding(1)
 var<storage, read> instances: array<GpuFacadeInstancePod>;
 
-struct VertexInput {
-    @location(0) position: vec3<f32>,
-    @location(1) normal: vec3<f32>,
-    @location(2) uv: vec2<f32>,
-    @builtin(instance_index) instance_idx: u32,
-};
-
 struct VertexOut {
     @builtin(position) clip_position: vec4<f32>,
     @location(0) world_position: vec3<f32>,
@@ -52,42 +46,50 @@ fn bayer4x4(pixel: vec2<u32>) -> f32 {
          0.0,  8.0,  2.0, 10.0,
         12.0,  4.0, 14.0,  6.0,
          3.0, 11.0,  1.0,  9.0,
-        15.0,  7.0, 13.0,  5.0
+        15.0,  7.0, 13.0,  5.0,
     );
     return (m[idx] + 0.5) / 16.0;
 }
 
 @vertex
-fn vertex(in: VertexInput) -> VertexOut {
-    let inst = instances[in.instance_idx];
-    let yaw = inst.yaw_height_width_fade.x;
-    let cy = cos(yaw);
-    let sy = sin(yaw);
+fn vertex(vertex_no_morph: Vertex) -> VertexOut {
+    let vertex = decompress_vertex(vertex_no_morph, vertex_no_morph.instance_index);
+    let inst_count = max(arrayLength(&instances), 1u);
+@if(VERTEX_UVS_B)
+    let raw_slot = u32(max(vertex.uv_b.x, 0.0)) + vertex_no_morph.instance_index;
+@else
+    let raw_slot = vertex_no_morph.instance_index;
+    let inst = instances[raw_slot % inst_count];
 
-    let scaled = vec3<f32>(
-        in.position.x * inst.yaw_height_width_fade.z,
-        in.position.y * inst.yaw_height_width_fade.y,
-        in.position.z * inst.pos_scale.w
-    );
-    let rot_pos = vec3<f32>(
-        scaled.x * cy - scaled.z * sy,
-        scaled.y,
-        scaled.x * sy + scaled.z * cy
-    );
-    let world_pos = rot_pos + inst.pos_scale.xyz;
-    let world_n = normalize(vec3<f32>(
-        in.normal.x * cy - in.normal.z * sy,
-        in.normal.y,
-        in.normal.x * sy + in.normal.z * cy
+    let world_from_local = mesh_functions::get_world_from_local(vertex_no_morph.instance_index);
+    let world_pos = mesh_functions::mesh_position_local_to_world(
+        world_from_local,
+        vec4<f32>(vertex.position, 1.0),
+    ).xyz;
+
+@if(VERTEX_NORMALS)
+    let world_n = normalize(mesh_functions::mesh_normal_local_to_world(
+        vertex.normal,
+        vertex_no_morph.instance_index,
     ));
+@else
+    let world_n = vec3<f32>(0.0, 0.0, 1.0);
+
+@if(VERTEX_UVS_A)
+    let uv = vertex.uv;
+@else
+    let uv = vec2<f32>(0.5, 0.5);
 
     var out: VertexOut;
     out.clip_position = position_world_to_clip(world_pos);
     out.world_position = world_pos;
     out.world_normal = world_n;
-    out.uv = in.uv;
+    out.uv = uv;
     out.interior_rgba = inst.interior_rgba;
-    out.fade_and_sig = vec2<f32>(inst.yaw_height_width_fade.w, f32(inst.packed_meta.z & 255u));
+    out.fade_and_sig = vec2<f32>(
+        clamp(inst.yaw_height_width_fade.w, 0.0, 1.0),
+        f32(inst.packed_meta.z & 255u),
+    );
     return out;
 }
 
@@ -104,8 +106,9 @@ fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
     let n = normalize(in.world_normal);
     let view_to_cam = normalize(view.world_position.xyz - in.world_position);
     let ray_world = -view_to_cam;
-    let right = normalize(cross(vec3<f32>(0.0, 1.0, 0.0), n));
-    let up = vec3<f32>(0.0, 1.0, 0.0);
+    let up_ref = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(n.y) > 0.92);
+    let right = normalize(cross(up_ref, n));
+    let up = normalize(cross(n, right));
 
     let uv = fract(in.uv);
     // Dark wrought-iron Haussmann casement mullions matching L3 window geometry
@@ -115,8 +118,10 @@ fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
 
     let p2 = uv * 2.0 - vec2<f32>(1.0, 1.0);
     let depth = max(u_frame.frame_params.y, 0.55);
-    let rdx = select(dot(ray_world, right), 0.0005, abs(dot(ray_world, right)) < 0.0005);
-    let rdy = select(-dot(ray_world, up), 0.0005, abs(dot(ray_world, up)) < 0.0005);
+    let rdx_raw = dot(ray_world, right);
+    let rdy_raw = -dot(ray_world, up);
+    let rdx = select(rdx_raw, 0.0005, abs(rdx_raw) < 0.0005);
+    let rdy = select(rdy_raw, 0.0005, abs(rdy_raw) < 0.0005);
     let rdz = max(dot(ray_world, -n), 0.14);
 
     let tx = (select(-1.0, 1.0, rdx > 0.0) - p2.x) / rdx;

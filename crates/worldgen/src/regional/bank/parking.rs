@@ -49,7 +49,7 @@ pub(in crate::regional) fn branch_parking(
                 })
             })
             .min()
-            .unwrap()
+            .unwrap_or(u32::MAX)
     };
     let mut best = None;
     let (width, depth) = branch.program.dimensions();

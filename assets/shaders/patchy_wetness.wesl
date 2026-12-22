@@ -107,7 +107,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         let ripple_amp = u_wet.specular_params.w * puddle_mask;
         var meniscus_n = up_n;
         if ripple_amp > 0.0005 {
-            let t = globals.time * 2.4;
+            let t = (globals.time % 3600.0) * 2.4;
             let cell = floor(world_xz * 1.45);
             let local = fract(world_xz * 1.45) - vec2(0.5, 0.5);
             let phase = fract(t * 0.35 + hash21(cell) * 7.1);

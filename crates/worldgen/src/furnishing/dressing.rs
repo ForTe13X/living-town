@@ -492,13 +492,9 @@ pub fn room_dressings(
             || room == Reading && reception.is_empty())
             && (!fitted_home
                 || room != Living
-                || super::houseplants::paint_room(
-                    seed,
-                    version,
-                    building,
-                    floor,
-                    *cells.first().unwrap(),
-                ))
+                || cells.first().copied().is_some_and(|first| {
+                    super::houseplants::paint_room(seed, version, building, floor, first)
+                }))
             && let Some(picture) = fit.painting(&cells)
         {
             fit.objects.push(picture);

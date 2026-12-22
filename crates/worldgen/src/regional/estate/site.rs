@@ -385,7 +385,7 @@ impl EmploymentEstate {
             false,
         );
         let back = (hall_front + hall_depth).max(workshop_front + workshop_depth) + 4;
-        let y_min = shoulder.into_iter().min().unwrap() + 1;
+        let y_min = shoulder.into_iter().min().unwrap_or(0) + 1;
         let (min, max) = bounds(access, forward, (-half_width, y_min), (half_width, back));
         let apron = world(0, 28);
         Self {

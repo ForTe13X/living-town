@@ -138,7 +138,11 @@ impl Quatf {
 
 #[inline]
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
-    let t = ((x - e0) / (e1 - e0).max(1e-6)).clamp(0.0, 1.0);
+    let span = e1 - e0;
+    if span.abs() < 1e-6 {
+        return if x >= e1 { 1.0 } else { 0.0 };
+    }
+    let t = ((x - e0) / span).clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
 }
 
@@ -1780,5 +1784,84 @@ mod tests {
             pend.theta_pitch_rad.to_degrees().abs() < 0.5,
             "lantern pendulum must damp smoothly to rest"
         );
+    }
+
+    #[test]
+    fn v12_descending_smoothstep_drives_3rd_rocker_pushoff_and_preserves_floor_guard() {
+        // Ascending edges remain standard Hermite smoothstep.
+        assert!(smoothstep(0.11, 0.23, 0.11).abs() < 1e-6);
+        assert!((smoothstep(0.11, 0.23, 0.17) - 0.5).abs() < 1e-6);
+        assert!((smoothstep(0.11, 0.23, 0.23) - 1.0).abs() < 1e-6);
+
+        // Descending edges (3rd-rocker trailing leg rel_fwd in [-0.09, -0.23]) must ramp 0 -> 1.
+        assert!(smoothstep(-0.09, -0.23, -0.09).abs() < 1e-6);
+        assert!((smoothstep(-0.09, -0.23, -0.16) - 0.5).abs() < 1e-6);
+        assert!((smoothstep(-0.09, -0.23, -0.23) - 1.0).abs() < 1e-6);
+
+        // Flat Oxford push-off must engage full 3rd-rocker plantarflexion & MTP toe roll.
+        let flat = FootwearSpecV12::FLAT_DEFAULT;
+        let a2s = flat.ankle_elevation_m(1.0);
+        let pushoff = solve_leg_3rocker_v12(&LegIkInputV12 {
+            hip_world: Vec3f::new(0.09, 0.0, 0.94),
+            thigh_len: 0.43,
+            shin_len: 0.42,
+            target_ankle: Vec3f::new(0.09, -0.25, a2s),
+            pelvis_fwd: Vec3f::new(0.0, 1.0, 0.0),
+            pelvis_left: Vec3f::new(1.0, 0.0, 0.0),
+            is_left: true,
+            is_walk: true,
+            stance_weight: 1.0,
+            ankle_to_sole: a2s,
+            sole_probes_local: standard_sole_probes(a2s),
+            footwear: flat,
+        });
+        assert!(
+            pushoff.ankle_pitch_deg <= -14.0,
+            "3rd-rocker push-off plantarflexion expected <= -14 deg, got {:.2}",
+            pushoff.ankle_pitch_deg
+        );
+        assert!(
+            pushoff.mtp_toe_deg >= 20.0,
+            "3rd-rocker MTP toe-roll expected >= 20 deg, got {:.2}",
+            pushoff.mtp_toe_deg
+        );
+        assert!(pushoff.min_sole_z_mm >= 0.50);
+
+        // Every footwear archetype in CATALOG_16 must retain non-zero push-off & >= +0.50 mm sole guard.
+        for fw in FootwearSpecV12::CATALOG_16 {
+            let az = fw.ankle_elevation_m(1.0);
+            let out = solve_leg_3rocker_v12(&LegIkInputV12 {
+                hip_world: Vec3f::new(0.09, 0.0, 0.90 + fw.heel_height_mm * 0.0008),
+                thigh_len: 0.43,
+                shin_len: 0.42,
+                target_ankle: Vec3f::new(0.09, -0.24, az),
+                pelvis_fwd: Vec3f::new(0.0, 1.0, 0.0),
+                pelvis_left: Vec3f::new(1.0, 0.0, 0.0),
+                is_left: true,
+                is_walk: true,
+                stance_weight: 0.95,
+                ankle_to_sole: az,
+                sole_probes_local: standard_sole_probes(az),
+                footwear: fw,
+            });
+            assert!(
+                out.ankle_pitch_deg < -fw.heel_pitch_deg - 4.0,
+                "{}: expected active 3rd-rocker plantarflexion, got {:.2}",
+                fw.label,
+                out.ankle_pitch_deg
+            );
+            assert!(
+                out.mtp_toe_deg > 0.92 * fw.heel_pitch_deg + 8.0,
+                "{}: expected active MTP toe roll, got {:.2}",
+                fw.label,
+                out.mtp_toe_deg
+            );
+            assert!(
+                out.min_sole_z_mm >= 0.50,
+                "{}: 8-probe sole floor guard breached during push-off ({:.3} mm)",
+                fw.label,
+                out.min_sole_z_mm
+            );
+        }
     }
 }

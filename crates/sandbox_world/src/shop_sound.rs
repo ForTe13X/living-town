@@ -1,11 +1,14 @@
 use super::Sandbox;
-use crate::compat_math::wall_distance;
+use crate::acoustics_3d::{
+    AcousticMaterial, FloorAcousticQuery, VenueAcousticClass, evaluate_floor_acoustics,
+    material_from_step_surface, sample_floor_plan_enclosure, sample_floor_wall_clearance,
+};
 use worldgen::{
-    Point, RoomKind,
+    RoomKind,
     regional::{
         AFTER_HOURS_SHOP_REGION_GENERATOR_VERSION, REAR_SHOP_STAIR_REGION_GENERATOR_VERSION,
     },
-    storeys::{FloorCellKind, FloorPlan, StoreyPosition},
+    storeys::{FloorCellKind, StoreyPosition},
 };
 
 /// Listener values on an active shop floor. The wall searches sample this
@@ -58,6 +61,40 @@ impl Sandbox {
         })
     }
 
+    /// Unified `acoustics_3d` floor enclosure, aperture, transmission, and RT60 query for
+    /// the active shop floor at the player's position.
+    pub fn shop_acoustic_query(&self) -> Option<FloorAcousticQuery> {
+        self.shop_acoustic_query_at(StoreyPosition {
+            point: self.player(),
+            level: self.player_level(),
+        })
+    }
+
+    pub(crate) fn shop_acoustic_query_at(&self, pos: StoreyPosition) -> Option<FloorAcousticQuery> {
+        let fields = self.shop_sound_fields_at(pos)?;
+        let surface = if pos.point == self.player() && pos.level == self.player_level() {
+            self.rear_shop_surface()
+        } else {
+            None
+        };
+        let fallback = if pos.level == 0 {
+            AcousticMaterial::Stone
+        } else {
+            AcousticMaterial::Wood
+        };
+        let venue = if pos.level == 0 {
+            VenueAcousticClass::MarketHall
+        } else {
+            VenueAcousticClass::Domestic
+        };
+        let material = material_from_step_surface(surface, fallback);
+        Some(evaluate_floor_acoustics(
+            fields.inside_fraction,
+            venue,
+            material,
+        ))
+    }
+
     pub(crate) fn shop_sound_fields_at(&self, pos: StoreyPosition) -> Option<ShopSoundFields> {
         if self.generation_version() < AFTER_HOURS_SHOP_REGION_GENERATOR_VERSION {
             return None;
@@ -77,67 +114,30 @@ impl Sandbox {
             })
             .and_then(|p| p.floor(level))?;
         let indoors = |at| plan.cell(at).is_some() && !access.is_exterior_stair_cell(at, level);
-        let (all, facades) = wall_gaps(plan, center, indoors);
+        let clearance = sample_floor_wall_clearance(plan, center, indoors);
         Some(ShopSoundFields {
-            inside_fraction: crate::hotel_sound::floor_enclosure_at(
-                self,
+            inside_fraction: sample_floor_plan_enclosure(
                 center,
                 plan,
+                |door_pos| self.door_open_at(door_pos),
                 indoors,
                 |_, _| false,
             ),
-            wall_span: wall_distance(all, !indoors(center), false),
-            exterior_wall_clearance: wall_distance(facades, !indoors(center), true),
+            wall_span: clearance.wall_span,
+            exterior_wall_clearance: clearance.exterior_wall_clearance,
         })
     }
-}
-
-fn wall_gaps(
-    floor: &FloorPlan,
-    center: Point,
-    indoors: impl Fn(Point) -> bool,
-) -> ([Option<u8>; 4], [Option<u8>; 4]) {
-    let mut all = [None; 4];
-    let mut facades = [None; 4];
-    for (i, (dx, dy)) in [(-1, 0), (1, 0), (0, -1), (0, 1)].into_iter().enumerate() {
-        let advance = |p: Point| Point::new(p.x + dx, p.y + dy);
-        let mut here = center;
-        for gap in 0..32 {
-            let next = advance(here);
-            if next.x.div_euclid(8).abs_diff(center.x.div_euclid(8)) > 3
-                || next.y.div_euclid(8).abs_diff(center.y.div_euclid(8)) > 3
-            {
-                break;
-            }
-            // Older shop partitions occupy a whole cell. Measure to its near
-            // face and use the far side to distinguish a facade from a divider.
-            let facing = if floor.edge_between(here, next).is_some() {
-                Some(indoors(here) != indoors(next))
-            } else if matches!(
-                floor.cell(next),
-                Some(FloorCellKind::Wall | FloorCellKind::Door)
-            ) {
-                Some(indoors(here) != indoors(advance(next)))
-            } else {
-                None
-            };
-            if let Some(facade) = facing {
-                all[i].get_or_insert(gap);
-                if facade {
-                    facades[i] = Some(gap);
-                    break;
-                }
-            }
-            here = next;
-        }
-    }
-    (all, facades)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use worldgen::{RoomKind, storeys::FloorCell};
+    use crate::acoustics_3d::sample_floor_wall_gaps;
+    use crate::compat_math::wall_distance;
+    use worldgen::{
+        Point, RoomKind,
+        storeys::{FloorCell, FloorPlan},
+    };
 
     #[test]
     fn internal_divider_changes_the_short_span_while_the_facade_stays_put() {
@@ -159,10 +159,23 @@ mod tests {
             }
         }
         let center = Point::new(0, 0);
-        let (all, outside) = wall_gaps(&floor, center, |p| floor.cell(p).is_some());
+        let indoors = |p| floor.cell(p).is_some();
+        let (all, outside) = sample_floor_wall_gaps(&floor, center, indoors);
         assert_eq!(all, [Some(4), Some(0), Some(3), Some(3)]);
         assert_eq!(outside, [Some(4), Some(4), Some(3), Some(3)]);
         assert_eq!(wall_distance(all, false, false), 5);
         assert_eq!(wall_distance(outside, false, true), 3);
+
+        let unified = sample_floor_wall_clearance(&floor, center, indoors);
+        assert_eq!(unified.wall_span, 5);
+        assert_eq!(unified.exterior_wall_clearance, 3);
+        let enc = sample_floor_plan_enclosure(center, &floor, |_| false, indoors, |_, _| false);
+        let query = evaluate_floor_acoustics(
+            enc,
+            VenueAcousticClass::Domestic,
+            material_from_step_surface(Some("Wood"), AcousticMaterial::Wood),
+        );
+        assert!((query.enclosure_01 - 1.0).abs() < 1e-5);
+        assert!(query.estimated_rt60_s >= 0.25 && query.estimated_rt60_s <= 2.8);
     }
 }

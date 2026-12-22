@@ -121,14 +121,20 @@ pub(super) fn furnish(seed: u64, building: &mut BuildingPlan) {
             fitted.push((floor.level, index, program));
         }
     }
-    let storeys = building.resolved_storeys.as_deref_mut().unwrap();
+    let Some(storeys) = building.resolved_storeys.as_deref_mut() else {
+        return;
+    };
     for (level, index, program) in fitted {
-        let floor = storeys
-            .floors
-            .iter_mut()
-            .find(|f| f.level == level)
-            .unwrap();
-        let run = &mut storeys.kitchen_runs.get_mut(&level).unwrap()[index];
+        let Some(floor) = storeys.floors.iter_mut().find(|f| f.level == level) else {
+            continue;
+        };
+        let Some(run) = storeys
+            .kitchen_runs
+            .get_mut(&level)
+            .and_then(|runs| runs.get_mut(index))
+        else {
+            continue;
+        };
         for module in &program.extra {
             let prop = module.slot();
             floor.props.push(prop);

@@ -19,7 +19,7 @@ pub use flow_field::{FLOW_FIELD_CACHE_CAP, FlowField, FlowFieldCache};
 pub use grid::{
     AStarBudget, CHUNK_TILES, CachedPath, DIRS, EDGE_EAST, EDGE_NORTH, EDGE_SOUTH, EDGE_WEST,
     MAX_ASTAR_PER_TICK, NAV_CHUNK_LRU_CAP, NavGrid, NavGridChunk, TILE_DOORWAY, TILE_INDOOR,
-    TILE_ROAD, TILE_WALKABLE, local_astar,
+    TILE_ROAD, TILE_WALKABLE, local_astar, local_astar_toward,
 };
 pub use hpa::{HpaGraph, PortalEdge, PortalKind, PortalNode, PortalStep, TravelMode};
 pub use lru::BoundedLru;

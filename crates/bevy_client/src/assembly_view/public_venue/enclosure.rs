@@ -11,11 +11,18 @@ pub(crate) struct Enclosure {
 pub(crate) fn update(
     mut commands: Commands,
     expedition: Res<crate::Expedition>,
-    camera: Single<&Transform, With<Camera3d>>,
+    cameras: Query<(&Transform, Option<&Camera>), With<Camera3d>>,
     assets: Res<ViewAssets>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut enclosure: Local<Enclosure>,
 ) {
+    let Some((camera, _)) = cameras
+        .iter()
+        .find(|(_, cam)| cam.is_none_or(|c| c.is_active))
+        .or_else(|| cameras.iter().next())
+    else {
+        return;
+    };
     let world = &expedition.world;
     let building = world.active_building_plan().filter(|b| {
         world.player_level() == 0
@@ -36,9 +43,10 @@ pub(crate) fn update(
             commands.entity(entity).despawn();
         }
         enclosure.anchor = anchor;
-        if let Some(b) = building {
-            let venue = b.civic_venue().unwrap();
-            let floor = b.resolved_storeys.as_ref().unwrap().floor(0).unwrap();
+        if let Some(b) = building
+            && let Some(venue) = b.civic_venue()
+            && let Some(floor) = b.resolved_storeys.as_ref().and_then(|s| s.floor(0))
+        {
             for (dx, dy) in [(0, -1), (1, 0), (0, 1), (-1, 0)] {
                 let normal = Vec3::new(dx as f32, 0., dy as f32);
                 let mut batch = Batch::default();

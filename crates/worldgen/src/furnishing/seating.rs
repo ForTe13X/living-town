@@ -309,7 +309,7 @@ pub fn seating_groups(
         if let Some(row) = best {
             claimed.extend(row.seats());
             let room = floor.room_region(row.left, |_| true);
-            let anchor = *room.first().expect("living seat belongs to a room");
+            let anchor = room.first().copied().unwrap_or(row.left);
             let main = row.group(seed, floor, true);
             if has_living_room_rug(seed, building, floor.level, anchor) {
                 // Some rooms have several table settings. Center their single rug on a sofa first.
@@ -723,8 +723,11 @@ pub(crate) fn furnish(seed: u64, version: u32, b: &mut BuildingPlan) {
             {
                 continue;
             }
-            let mut program = (version >= FOCAL)
-                .then(|| focal::Program::for_room(seed, b, f.level, *room.first().unwrap()));
+            let Some(&room_anchor) = room.first() else {
+                continue;
+            };
+            let mut program =
+                (version >= FOCAL).then(|| focal::Program::for_room(seed, b, f.level, room_anchor));
             if sitting && let Some(p) = &mut program {
                 p.fit_sitting_room();
                 p.screen_wall = screen_wall;
@@ -737,11 +740,11 @@ pub(crate) fn furnish(seed: u64, version: u32, b: &mut BuildingPlan) {
                          occupied: &mut BTreeMap<Point, PropRole>,
                          reserved: &mut BTreeSet<Point>| {
                 if occupied.insert(slot.point, slot.role).is_some() {
-                    f.props
-                        .iter_mut()
-                        .find(|old| old.point == slot.point)
-                        .unwrap()
-                        .facing = slot.facing;
+                    if let Some(old) = f.props.iter_mut().find(|old| old.point == slot.point) {
+                        old.facing = slot.facing;
+                    } else {
+                        f.props.push(slot);
+                    }
                 } else {
                     f.props.push(slot);
                 }
@@ -776,7 +779,7 @@ pub(crate) fn furnish(seed: u64, version: u32, b: &mut BuildingPlan) {
                 }
             }
             if let Some(program) = program {
-                if has_living_room_rug(seed, b, f.level, *room.first().unwrap()) {
+                if has_living_room_rug(seed, b, f.level, room_anchor) {
                     main.fit_rug();
                 }
                 if program.screen_wall.is_none() {

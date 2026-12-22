@@ -507,7 +507,9 @@ pub fn houseplants(
             continue;
         }
         let cells = floor.room_region(cell.point, |_| true);
-        let key = *cells.first().unwrap();
+        let Some(&key) = cells.first() else {
+            continue;
+        };
         let choice = layout(seed, version, building, floor, key);
         seen.extend(cells.iter().copied());
         for i in 0..choice.floor + choice.surface {

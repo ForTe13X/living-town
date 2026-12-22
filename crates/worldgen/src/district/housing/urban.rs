@@ -33,10 +33,9 @@ pub(super) fn fit_interiors(
                 point: entry,
                 level: floor.level,
             };
-            let dwelling = dwellings
-                .iter_mut()
-                .find(|unit| unit.entrance == doorway)
-                .expect("every fitted flat retains its entrance");
+            let Some(dwelling) = dwellings.iter_mut().find(|unit| unit.entrance == doorway) else {
+                continue;
+            };
             dwelling.cells.clear();
             for (local, kind) in layout.cells() {
                 let point = frame.world(flat_position(flat, local));

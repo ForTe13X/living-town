@@ -90,12 +90,9 @@ impl RegionalWorld {
         {
             if chosen.contains(&parcel.id) {
                 let forward = parcel.forward;
-                refit(
-                    parcel.plan.as_mut().expect("eligible serviced plan"),
-                    forward,
-                    seed,
-                    version,
-                );
+                if let Some(plan) = parcel.plan.as_mut() {
+                    refit(plan, forward, seed, version);
+                }
             }
         }
     }
@@ -123,10 +120,22 @@ pub(super) fn refit(plan: &mut BuildingPlan, [dx, dy]: [i32; 2], seed: u64, vers
         )
     };
     let world = |x, y| Point::new(origin.x + x * dy + y * dx, origin.y - x * dx + y * dy);
-    let floor = &mut plan.resolved_storeys.as_mut().unwrap().floors[0];
-    let left = floor.cells.iter().map(|c| local(c.point).0).min().unwrap();
-    let right = floor.cells.iter().map(|c| local(c.point).0).max().unwrap();
-    let back = floor.cells.iter().map(|c| local(c.point).1).max().unwrap();
+    let Some(floor) = plan
+        .resolved_storeys
+        .as_mut()
+        .and_then(|storeys| storeys.floor_mut(0))
+    else {
+        return;
+    };
+    let Some(left) = floor.cells.iter().map(|c| local(c.point).0).min() else {
+        return;
+    };
+    let Some(right) = floor.cells.iter().map(|c| local(c.point).0).max() else {
+        return;
+    };
+    let Some(back) = floor.cells.iter().map(|c| local(c.point).1).max() else {
+        return;
+    };
     let split = back - 3;
     let goods = ShopGoods::at_version(seed, plan.id, version);
     let mirror = sample(seed, STREET_TRADE + 1, origin.x, origin.y) % 2 == 1;
@@ -159,13 +168,7 @@ pub(super) fn refit(plan: &mut BuildingPlan, [dx, dy]: [i32; 2], seed: u64, vers
     let mut place = |x: i32, y: i32, role, fx: i32, fy: i32| {
         let a = world(x, y);
         let b = world(x + fx, y + fy);
-        let facing = match (b.x - a.x, b.y - a.y) {
-            (0, -1) => 0,
-            (1, 0) => 1,
-            (0, 1) => 2,
-            (-1, 0) => 3,
-            _ => unreachable!(),
-        };
+        let facing = crate::geom::facing_between(a, b).unwrap_or(0);
         floor.props.push(PropSlot {
             point: a,
             role,

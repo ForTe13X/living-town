@@ -41,7 +41,7 @@ pub(super) fn settlements(atlas: &RegionAtlas) -> Vec<Settlement> {
         .flat_map(|y| (0..SITE_COLUMNS).filter_map(move |x| dry_site(atlas, x, y)))
         .collect::<Vec<_>>();
     let metro_target = Point::new(60_000, -208_000);
-    let metro_index = candidates
+    let Some(metro_index) = candidates
         .iter()
         .enumerate()
         .filter(|(_, site)| {
@@ -51,8 +51,16 @@ pub(super) fn settlements(atlas: &RegionAtlas) -> Vec<Settlement> {
             }
         })
         .min_by_key(|(_, site)| distance_squared(site.point, metro_target))
+        .or_else(|| {
+            candidates
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, site)| distance_squared(site.point, metro_target))
+        })
         .map(|(index, _)| index)
-        .expect("atlas has dry land for a metropolitan anchor");
+    else {
+        return Vec::new();
+    };
     let metro = candidates.swap_remove(metro_index);
     let mut settlements = vec![promote(seed, metro, SettlementKind::Metro)];
 
@@ -65,7 +73,7 @@ pub(super) fn settlements(atlas: &RegionAtlas) -> Vec<Settlement> {
                     .iter()
                     .map(|chosen| distance_squared(chosen.center, site.point))
                     .min()
-                    .expect("metro chosen before other sites");
+                    .unwrap_or(0);
                 (nearest, site.rank, site.id)
             })
             .map(|(index, _)| index)
@@ -158,15 +166,14 @@ pub(super) fn roads(seed: u64, settlements: &[Settlement], lakes: &[Lake]) -> Ve
     let mut links = Vec::new();
     let mut existing_pairs = BTreeSet::new();
     for (index, &site) in settlements.iter().enumerate().skip(1) {
-        let &parent = settlements[..index]
-            .iter()
-            .min_by_key(|candidate| {
-                (
-                    distance_squared(site.center, candidate.center),
-                    candidate.id,
-                )
-            })
-            .expect("the network has an earlier site");
+        let Some(&parent) = settlements[..index].iter().min_by_key(|candidate| {
+            (
+                distance_squared(site.center, candidate.center),
+                candidate.id,
+            )
+        }) else {
+            continue;
+        };
         links.push(align(seed, site, parent));
         existing_pairs.insert(pair(site, parent));
     }
@@ -200,15 +207,14 @@ pub(super) fn roads_v2(atlas: &RegionAtlas, settlements: &[Settlement]) -> Vec<R
     let mut link_pairs = Vec::new();
     let mut existing_pairs = BTreeSet::new();
     for (index, &site) in settlements.iter().enumerate().skip(1) {
-        let &parent = settlements[..index]
-            .iter()
-            .min_by_key(|candidate| {
-                (
-                    distance_squared(site.center, candidate.center),
-                    candidate.id,
-                )
-            })
-            .expect("the network has an earlier site");
+        let Some(&parent) = settlements[..index].iter().min_by_key(|candidate| {
+            (
+                distance_squared(site.center, candidate.center),
+                candidate.id,
+            )
+        }) else {
+            continue;
+        };
         link_pairs.push((site, parent));
         existing_pairs.insert(pair(site, parent));
     }
@@ -447,7 +453,7 @@ pub(super) fn settlements_macro_v2(atlas: &RegionAtlas) -> Vec<Settlement> {
     let target_y = lake_y0 + (mh % (lake_y1 - lake_y0).max(1) as u64) as i32;
     let target_x = 12_000 + ((mh >> 24) % 58_000) as i32;
     let metro_target = Point::new(target_x, target_y);
-    let metro_index = candidates
+    let Some(metro_index) = candidates
         .iter()
         .enumerate()
         .filter(|(_, site)| {
@@ -466,7 +472,9 @@ pub(super) fn settlements_macro_v2(atlas: &RegionAtlas) -> Vec<Settlement> {
                 .min_by_key(|(_, site)| distance_squared(site.point, metro_target))
         })
         .map(|(i, _)| i)
-        .expect("macro_v2 atlas has dry land for metro");
+    else {
+        return Vec::new();
+    };
     let metro = promote(
         seed,
         candidates.swap_remove(metro_index),
@@ -543,10 +551,10 @@ pub(super) fn settlements_macro_v2(atlas: &RegionAtlas) -> Vec<Settlement> {
     // Inject dense suburban collar-county candidates around Metro & Regional hubs + river valleys.
     for ci in 0..220i32 {
         let h = sample(seed, MACRO_SITE ^ 0x11, ci, 3);
-        let hub = if ci < 96 {
+        let hub = if ci < 96 || settlements.len() <= 1 {
             settlements[0]
         } else {
-            settlements[1 + (ci as usize % (settlements.len() - 1).max(1))]
+            settlements[1 + (ci as usize % (settlements.len() - 1))]
         };
         let (r_min, r_span) = if ci < 96 {
             (hub.radius + 3_200, 38_000)
@@ -856,7 +864,11 @@ impl CorridorGrid {
             }
         }
         if raw.last().copied() != Some(to) {
-            if raw.len() > 1 && distance_squared(*raw.last().unwrap(), to) < 2_200 * 2_200 {
+            if raw.len() > 1
+                && raw
+                    .last()
+                    .is_some_and(|&last| distance_squared(last, to) < 2_200 * 2_200)
+            {
                 raw.pop();
             }
             raw.push(to);
@@ -1065,17 +1077,24 @@ fn chaikin_smooth(pts: &[Point], passes: usize) -> Vec<Point> {
             next.push(q);
             next.push(r);
         }
-        next.push(*cur.last().unwrap());
+        if let Some(&last) = cur.last() {
+            next.push(last);
+        }
         cur = next;
     }
     // Decimate overly dense vertices while keeping smooth macro curves (< ~2.8 km chord step).
     let mut out = vec![cur[0]];
     for &p in cur.iter().skip(1).take(cur.len().saturating_sub(2)) {
-        if distance_squared(*out.last().unwrap(), p) >= 2_400 * 2_400 {
+        if out
+            .last()
+            .is_some_and(|&last| distance_squared(last, p) >= 2_400 * 2_400)
+        {
             out.push(p);
         }
     }
-    out.push(*cur.last().unwrap());
+    if let Some(&last) = cur.last() {
+        out.push(last);
+    }
     out
 }
 
@@ -1114,8 +1133,12 @@ pub(super) fn roads_macro_v2(atlas: &RegionAtlas, settlements: &[Settlement]) ->
             RoadClass::Local => 180,
         };
         grid.mark_corridor(&points, trunk_w);
-        degree[id_to_idx[&a.id]] += 1;
-        degree[id_to_idx[&b.id]] += 1;
+        if let Some(&idx) = id_to_idx.get(&a.id) {
+            degree[idx] += 1;
+        }
+        if let Some(&idx) = id_to_idx.get(&b.id) {
+            degree[idx] += 1;
+        }
         links.push(RoadLink {
             from: a.id,
             to: b.id,
@@ -1125,15 +1148,14 @@ pub(super) fn roads_macro_v2(atlas: &RegionAtlas, settlements: &[Settlement]) ->
     };
 
     for (index, &site) in settlements.iter().enumerate().skip(1) {
-        let &parent = settlements[..index]
-            .iter()
-            .min_by_key(|candidate| {
-                (
-                    distance_squared(site.center, candidate.center),
-                    candidate.id,
-                )
-            })
-            .expect("the network has an earlier site");
+        let Some(&parent) = settlements[..index].iter().min_by_key(|candidate| {
+            (
+                distance_squared(site.center, candidate.center),
+                candidate.id,
+            )
+        }) else {
+            continue;
+        };
         push_link(
             &mut grid,
             &mut links,
@@ -1216,6 +1238,14 @@ fn align(seed: u64, a: Settlement, b: Settlement) -> RoadLink {
     };
 
     let length = distance(a.center, b.center) as i64;
+    if length == 0 {
+        return RoadLink {
+            from: a.id,
+            to: b.id,
+            class,
+            points: vec![a.center, b.center],
+        };
+    }
     let segments = (length / 5_000).clamp(2, 35);
     let dx = i64::from(b.center.x - a.center.x);
     let dy = i64::from(b.center.y - a.center.y);
@@ -1236,5 +1266,34 @@ fn align(seed: u64, a: Settlement, b: Settlement) -> RoadLink {
         to: b.id,
         class,
         points,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chaikin_smooth_align_and_roads_handle_degenerate_inputs_safely() {
+        assert!(chaikin_smooth(&[], 2).is_empty());
+        let p0 = Point::new(0, 0);
+        let p1 = Point::new(5_000, 0);
+        let p2 = Point::new(10_000, 5_000);
+        assert_eq!(chaikin_smooth(&[p0], 2), vec![p0]);
+        assert_eq!(chaikin_smooth(&[p0, p2], 2), vec![p0, p2]);
+        let smoothed = chaikin_smooth(&[p0, p1, p2], 2);
+        assert_eq!(smoothed.first(), Some(&p0));
+        assert_eq!(smoothed.last(), Some(&p2));
+
+        let town = Settlement {
+            id: 1,
+            center: p0,
+            kind: SettlementKind::Town,
+            radius: 1_000,
+        };
+        let coincident = align(42, town, town);
+        assert_eq!(coincident.points, vec![p0, p0]);
+        assert!(roads(42, &[], &[]).is_empty());
+        assert!(roads(42, &[town], &[]).is_empty());
     }
 }

@@ -146,6 +146,79 @@ impl SkuAtlasBatch {
         true
     }
 
+    /// Compute the visible facing count (`0..=3`) for a shelf slot from its live fill ratio (`0..1`).
+    /// Empty slots (`<= 0.01`) honestly yield `0` facings so depleted retail shelves show real gaps.
+    #[inline]
+    pub fn live_facing_count(fill_01: f32) -> usize {
+        if !fill_01.is_finite() || fill_01 <= 0.01 {
+            return 0;
+        }
+        ((fill_01.clamp(0.0, 1.0) * 3.0).ceil() as usize).clamp(1, 3)
+    }
+
+    /// Unified 3D SKU shelf emitter shared across `DefaultTownSkuAtlas` custody pods and
+    /// `KonbiniLiveShelfState` supply-shock masks. Returns the number of stocked facings pushed.
+    pub fn push_live_shelf_pod(
+        &mut self,
+        pod: &worldgen::SkuShelfInstancePod,
+        shelf_origin: Vec3,
+        shelf_rot: Quat,
+        yaw: f32,
+        live_fill_scale_01: f32,
+        shelf_mask: Option<&KonbiniLiveShelfState>,
+    ) -> usize {
+        let raw_fill = if pod.yaw_elev_fill_cold[2].is_finite() {
+            pod.yaw_elev_fill_cold[2].clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let scale = if live_fill_scale_01.is_finite() {
+            live_fill_scale_01.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let facings = Self::live_facing_count(raw_fill * scale);
+        if facings == 0 {
+            return 0;
+        }
+        let tile_idx = (pod.packed_meta[1] & 0xFFFF) as u16;
+        let domain_u8 = ((pod.packed_meta[1] >> 16) & 0xFF) as u8;
+        let shape = match (domain_u8, tile_idx % 3) {
+            (0 | 2, 1) => SkuShape::TallBottle,
+            (0 | 2 | 4, 2) => SkuShape::CylinderCanTin,
+            _ => SkuShape::BoxCarton,
+        };
+        let item_size = match shape {
+            SkuShape::TallBottle => Vec3::new(0.095, 0.27, 0.095),
+            SkuShape::CylinderCanTin => Vec3::new(0.11, 0.19, 0.11),
+            SkuShape::BoxCarton => Vec3::new(0.16, 0.22, 0.12),
+        };
+        let mut pushed = 0usize;
+        for f_i in 0..facings {
+            let fx_off = (f_i as f32 - (facings as f32 - 1.0) * 0.5) * 0.22;
+            let base_pos = shelf_origin + shelf_rot * Vec3::new(fx_off, 0.0, 0.0);
+            let slot_u8 = ((usize::from(tile_idx) + f_i * 7) % 120) as u8;
+            let placement = SkuPlacement {
+                base_center: base_pos,
+                size: item_size,
+                yaw,
+                atlas_slot: slot_u8,
+                shape,
+            };
+            let ok = match shelf_mask {
+                Some(mask) => self.push_if_stocked(placement, mask),
+                None => {
+                    self.push(placement);
+                    true
+                }
+            };
+            if ok {
+                pushed += 1;
+            }
+        }
+        pushed
+    }
+
     #[inline]
     fn xform(base: Vec3, yaw: f32, local: Vec3) -> [f32; 3] {
         let (s, c) = yaw.sin_cos();
@@ -482,5 +555,72 @@ mod tests {
             );
         }
         assert!(half_batch.sku_count() <= 56);
+    }
+
+    #[test]
+    fn push_live_shelf_pod_reflects_live_fill_and_empty_depletion_honestly() {
+        let make_pod = |fill_01: f32, tile_idx: u16| worldgen::SkuShelfInstancePod {
+            pos_scale: [0.0, 0.0, 0.0, 1.0],
+            yaw_elev_fill_cold: [0.0, 1.0, fill_01, 0.0],
+            atlas_uv_rect: [0.0, 0.0, 0.125, 0.066],
+            packed_meta: [1, u32::from(tile_idx), 42, 0],
+        };
+        let mut batch = SkuAtlasBatch::with_capacity_skus(12);
+        assert_eq!(
+            batch.push_live_shelf_pod(
+                &make_pod(1.0, 3),
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                0.0,
+                1.0,
+                None
+            ),
+            3
+        );
+        assert_eq!(
+            batch.push_live_shelf_pod(
+                &make_pod(0.5, 4),
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                0.0,
+                1.0,
+                None
+            ),
+            2
+        );
+        assert_eq!(
+            batch.push_live_shelf_pod(
+                &make_pod(0.2, 5),
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                0.0,
+                1.0,
+                None
+            ),
+            1
+        );
+        assert_eq!(
+            batch.push_live_shelf_pod(
+                &make_pod(0.0, 6),
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                0.0,
+                1.0,
+                None
+            ),
+            0
+        );
+        assert_eq!(
+            batch.push_live_shelf_pod(
+                &make_pod(1.0, 7),
+                Vec3::ZERO,
+                Quat::IDENTITY,
+                0.0,
+                0.0,
+                None
+            ),
+            0
+        );
+        assert_eq!(batch.sku_count(), 6);
     }
 }

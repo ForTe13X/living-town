@@ -13,8 +13,12 @@ pub(super) fn usable(compound: &TractCompound, parcels: &[TractParcel; 3]) -> bo
         (produce, compound.produce),
         (stationery, compound.stationery),
     ] {
-        let plan = parcel.plan_ref().expect("admitted shop");
-        let storeys = plan.resolved_storeys.as_ref().expect("shop floor");
+        let Some(plan) = parcel.plan_ref() else {
+            return false;
+        };
+        let Some(storeys) = plan.resolved_storeys.as_ref() else {
+            return false;
+        };
         let at = |point| StoreyPosition { level: 0, point };
         let reachable = storeys.reachable_cells(at(shop.entrance), |_| true);
         let usable = [shop.counter_side, shop.stock_side, shop.receiving]
@@ -25,8 +29,12 @@ pub(super) fn usable(compound: &TractCompound, parcels: &[TractParcel; 3]) -> bo
             return false;
         }
     }
-    let plan = lobby.plan_ref().expect("admitted flats");
-    let storeys = plan.resolved_storeys.as_ref().expect("private floors");
+    let Some(plan) = lobby.plan_ref() else {
+        return false;
+    };
+    let Some(storeys) = plan.resolved_storeys.as_ref() else {
+        return false;
+    };
     let reachable = storeys.reachable_cells(
         StoreyPosition {
             level: 0,
@@ -36,7 +44,9 @@ pub(super) fn usable(compound: &TractCompound, parcels: &[TractParcel; 3]) -> bo
     );
     plan.dwellings.iter().all(|unit| {
         let StoreyPosition { level, .. } = unit.entrance;
-        let floor = storeys.floor(level).expect("private floor");
+        let Some(floor) = storeys.floor(level) else {
+            return false;
+        };
         reachable.contains(&unit.entrance)
             && [
                 RoomKind::Living,

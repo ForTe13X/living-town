@@ -231,10 +231,12 @@ impl Zoning {
                         {
                             continue;
                         }
-                        let owner = operators
+                        let Some(owner) = operators
                             .iter()
                             .min_by_key(|op| op.door.x.abs_diff(lot.door.x))
-                            .unwrap();
+                        else {
+                            continue;
+                        };
                         if let Some(yard) =
                             FrontageYard::fit(world, anchor, original, owner.door, street_y, zone)
                         {

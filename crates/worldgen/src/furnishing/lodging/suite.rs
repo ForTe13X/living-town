@@ -202,11 +202,9 @@ pub(super) fn fit(
         owner.entry(p).or_insert(Circulation);
     }
     for (point, kind) in owner {
-        zones
-            .get_mut(&kind)
-            .expect("declared suite zone")
-            .cells
-            .push(point);
+        if let Some(zone) = zones.get_mut(&kind) {
+            zone.cells.push(point);
+        }
     }
     let clear = guest.difference(&occupied).count();
     let layout = if guest.len() <= 24 || clear <= 15 {

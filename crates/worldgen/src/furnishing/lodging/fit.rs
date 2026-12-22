@@ -97,10 +97,9 @@ pub(crate) fn fit(
         Property::CompactRoadside if profile % 100 >= 70 => Property::CompactTowerVariant,
         _ => property,
     };
-    let model = building
-        .resolved_storeys
-        .as_mut()
-        .expect("lodging has a compiled floor plan");
+    let Some(model) = building.resolved_storeys.as_mut() else {
+        return;
+    };
     for f in &mut model.floors {
         let guests = guests(f.level);
         if guests.is_empty() {
@@ -186,7 +185,9 @@ pub(crate) fn fit(
             model.lodging.insert(f.level, fitted);
         }
     }
-    building.props = model.floor(0).expect("grade plan").props.clone();
+    if let Some(grade) = model.floor(0) {
+        building.props = grade.props.clone();
+    }
 }
 
 fn service_shelf(f: &mut FloorPlan, protected: &BTreeSet<Point>, seed: u64) -> Option<PropSlot> {
@@ -394,7 +395,9 @@ impl<'a> Room<'a> {
         Some(bed)
     }
     fn add_bed(&mut self, bed: GuestBed) {
-        let towards = (0..4).find(|&d| step(bed.head, d) == bed.approach).unwrap();
+        let towards = (0..4)
+            .find(|&d| step(bed.head, d) == bed.approach)
+            .unwrap_or(bed.facing);
         self.add(slot(bed.head, towards, PropRole::Cot));
         self.add(slot(bed.foot, (bed.facing + 2) % 4, PropRole::BedFoot));
         if let Some([head, foot]) = bed.companion {
@@ -613,15 +616,13 @@ fn bedroom_fittings(
                 .filter_map(|(b, _)| {
                     let x = b.head.x - p.x;
                     let y = b.head.y - p.y;
-                    (x * dx + y * dy > 0).then_some(
-                        b.occupied()
-                            .map(|t| dist(p, t))
-                            .min()
-                            .unwrap()
-                            .abs_diff(target)
-                            * 3
-                            + (x * dy - y * dx).unsigned_abs(),
-                    )
+                    (x * dx + y * dy > 0)
+                        .then(|| {
+                            b.occupied().map(|t| dist(p, t)).min().map(|nearest| {
+                                nearest.abs_diff(target) * 3 + (x * dy - y * dx).unsigned_abs()
+                            })
+                        })
+                        .flatten()
                 })
                 .min()
         })

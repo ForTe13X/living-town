@@ -488,8 +488,7 @@ impl Plate {
         let mut place = |a: Point, b: Point, role| {
             let point = site.world(a);
             let dest = site.world(b);
-            let delta = p(dest.x - point.x, dest.y - point.y);
-            let facing = CARDINAL.iter().position(|dir| *dir == delta).unwrap() as u8;
+            let facing = crate::geom::facing_between(point, dest).unwrap_or(0);
             props.push(PropSlot {
                 point,
                 role,

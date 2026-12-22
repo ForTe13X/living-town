@@ -65,7 +65,11 @@ impl Footprint {
         Self { spans, bounds }
     }
     fn distance2(&self, p: Point) -> u32 {
-        self.spans.iter().map(|r| square_gap(*r, p)).min().unwrap()
+        self.spans
+            .iter()
+            .map(|r| square_gap(*r, p))
+            .min()
+            .unwrap_or(u32::MAX)
     }
     fn roads(&self, w: &RegionalWorld, m: &MotelBuilding) -> (u32, u32) {
         // The registered approach supplies an actual upper bound for every motel.
@@ -114,7 +118,7 @@ impl Footprint {
             .flat_map(|(min, max)| points(Rect { min, max }))
             .map(|p| self.distance2(p))
             .min()
-            .unwrap()
+            .unwrap_or(u32::MAX)
     }
 }
 
@@ -226,7 +230,7 @@ impl NeighborSurvey {
                 .flat_map(points)
                 .map(|p| f.distance2(p))
                 .min()
-                .unwrap();
+                .unwrap_or(u32::MAX);
             near += usize::from(gap <= 50 * 50);
             far += usize::from(gap <= 150 * 150);
         }
@@ -296,7 +300,7 @@ impl NeighborSurvey {
                 .flat_map(points)
                 .map(|p| f.distance2(p))
                 .min()
-                .unwrap();
+                .unwrap_or(u32::MAX);
             near += usize::from(gap <= 50 * 50);
             far += usize::from(gap <= 150 * 150);
         }

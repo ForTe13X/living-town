@@ -75,7 +75,24 @@ impl StudioSite {
             fit.reversed,
             false,
         )
-        .expect("a v27 gallery has room for its required furnishings")
+        .unwrap_or_else(|| self.fallback_plan())
+    }
+
+    fn fallback_plan(&self) -> BuildingPlan {
+        BuildingPlan {
+            id: self.entrance,
+            kind: BuildingKind::Apartment,
+            storeys: 1,
+            door: self.entrance,
+            supply: self.entrance,
+            tiles: vec![self.entrance],
+            room_tiles: Vec::new(),
+            props: Vec::new(),
+            resolved_storeys: None,
+            dwellings: Vec::new(),
+            detached_family: None,
+            storefront: None,
+        }
     }
 
     fn validate_site(&self) {
@@ -144,15 +161,14 @@ impl StudioSite {
                 }
             })
             .collect();
-        let grade = &floors[0];
+        let grade = floors.first()?;
         let supply = grade
             .cells
             .iter()
             .find(|cell| {
                 cell.kind == FloorCellKind::Room(RoomKind::Storage)
                     && grade.props.iter().all(|p| p.point != cell.point)
-            })
-            .unwrap()
+            })?
             .point;
         Some(BuildingPlan {
             id: self.entrance,
@@ -352,7 +368,7 @@ impl Layout {
                 break;
             }
         }
-        let (_, bays) = best.unwrap();
+        let (_, bays) = best.unwrap_or_default();
         let sizes: Vec<_> = bays.iter().map(|b| b.area(true)).collect();
         let total: i32 = sizes.iter().sum();
         let mut selection = None;
@@ -390,7 +406,7 @@ impl Layout {
             stair_start: 5 + ((draw >> 18) % 18) as i32,
             reversed: draw & 8 != 0,
             bays,
-            grade_amenities: selection.unwrap().1,
+            grade_amenities: selection.map_or([0, 1, 7, 8], |(_, slots)| slots),
             cap_at_front,
         }
     }
@@ -538,10 +554,12 @@ impl Deck {
         }
         if kind != DeckKind::Grade {
             for i in 1..=3 {
-                deck.spaces
+                if let Some(space) = deck
+                    .spaces
                     .get_mut(&Point::new(layout.stair_lane, layout.stair_start + i))
-                    .unwrap()
-                    .kind = FloorCellKind::Opening;
+                {
+                    space.kind = FloorCellKind::Opening;
+                }
             }
         }
         deck.seal();
@@ -663,8 +681,12 @@ impl Deck {
                     (RoomKind::Living, PropRole::Table),
                 ]
             } else {
-                let FloorCellKind::Room(role) = self.spaces[&points[0]].kind else {
-                    unreachable!()
+                let Some(FloorCellKind::Room(role)) = points
+                    .first()
+                    .and_then(|pt| self.spaces.get(pt))
+                    .map(|space| space.kind)
+                else {
+                    return None;
                 };
                 let furniture = match role {
                     RoomKind::Reading => [PropRole::Shelf, PropRole::Chair],
@@ -762,13 +784,10 @@ impl Deck {
                     .find(|&j| {
                         !taken[j] && self.spaces[&points[i]].kind == self.spaces[&points[j]].kind
                     })
-                    .unwrap_or_else(|| *neighbors[i].iter().find(|&&j| !taken[j]).unwrap());
+                    .or_else(|| neighbors[i].iter().copied().find(|&j| !taken[j]))?;
                 let at = site.world(points[i]);
                 let to = site.world(points[face]);
-                let facing = DIRECTIONS
-                    .iter()
-                    .position(|&v| adjacent(at, v) == to)
-                    .unwrap() as u8;
+                let facing = crate::geom::facing_between(at, to).unwrap_or(0);
                 props.push(PropSlot {
                     point: at,
                     role,

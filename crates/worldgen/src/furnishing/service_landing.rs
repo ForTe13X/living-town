@@ -179,8 +179,11 @@ pub(crate) fn fit(
         .map(|(_, _, slot, working)| (slot, working))?;
 
     let mut route = vec![working];
-    while *route.last().unwrap() != axial {
-        route.push(came_from[route.last().unwrap()].1);
+    let mut cur = working;
+    while cur != axial {
+        let &(_, prev) = came_from.get(&cur)?;
+        route.push(prev);
+        cur = prev;
     }
     route.extend([inside, door, outside]);
     route.reverse();
