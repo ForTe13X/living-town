@@ -37,7 +37,8 @@ struct VertexOut {
     @location(1) world_normal: vec3<f32>,
     @location(2) uv: vec2<f32>,
     @location(3) interior_rgba: vec4<f32>,
-    @location(4) fade_and_sig: vec2<f32>,
+    // `.x` = fade_01, `.y` = room_sig, `.z` = mullion_kit (0..7), `.w` = bay_rhythm (1..8)
+    @location(4) fade_and_sig: vec4<f32>,
 };
 
 fn bayer4x4(pixel: vec2<u32>) -> f32 {
@@ -80,15 +81,21 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOut {
 @else
     let uv = vec2<f32>(0.5, 0.5);
 
+    let variant_bits = inst.packed_meta.y >> 16u;
+    let mullion_kit = f32(variant_bits & 7u);
+    let bay_rhythm = f32(((variant_bits >> 3u) & 7u) + 1u);
+
     var out: VertexOut;
     out.clip_position = position_world_to_clip(world_pos);
     out.world_position = world_pos;
     out.world_normal = world_n;
     out.uv = uv;
     out.interior_rgba = inst.interior_rgba;
-    out.fade_and_sig = vec2<f32>(
+    out.fade_and_sig = vec4<f32>(
         clamp(inst.yaw_height_width_fade.w, 0.0, 1.0),
         f32(inst.packed_meta.z & 255u),
+        mullion_kit,
+        bay_rhythm,
     );
     return out;
 }
@@ -110,10 +117,43 @@ fn fragment(in: VertexOut) -> @location(0) vec4<f32> {
     let right = normalize(cross(up_ref, n));
     let up = normalize(cross(n, right));
 
-    let uv = fract(in.uv);
-    // Dark wrought-iron Haussmann casement mullions matching L3 window geometry
-    if abs(uv.x - 0.5) < 0.025 || abs(uv.y - 0.35) < 0.020 || abs(uv.y - 0.68) < 0.020 {
-        return vec4<f32>(0.05, 0.055, 0.065, 1.0);
+    let bay_cols = clamp(round(in.fade_and_sig.w), 1.0, 8.0);
+    let uv = fract(vec2<f32>(in.uv.x * max(bay_cols * 0.25, 1.0), in.uv.y));
+    let kit = u32(round(clamp(in.fade_and_sig.z, 0.0, 7.0)));
+    // 8 code-driven architectural mullion/shoji/curtain-wall/factory-sash kits (0 texture taps!)
+    var is_mullion = false;
+    if kit == 1u {
+        // Machiya Shoji fine timber lattice
+        let gx = abs(fract(uv.x * 3.0) - 0.5);
+        let gy = abs(fract(uv.y * 4.0) - 0.5);
+        is_mullion = gx > 0.44 || gy > 0.44;
+    } else if kit == 2u {
+        // Prairie Chicago horizontal ribbon transom + wide side piers
+        is_mullion = uv.x < 0.06 || uv.x > 0.94 || abs(uv.y - 0.26) < 0.025;
+    } else if kit == 3u {
+        // Bauhaus / Contemporary slim steel curtain-wall grid
+        is_mullion = abs(uv.x - 0.33) < 0.016 || abs(uv.x - 0.67) < 0.016 || abs(uv.y - 0.50) < 0.018;
+    } else if kit == 4u {
+        // Art Deco fluted vertical piers + spandrel band
+        is_mullion = uv.x < 0.09 || uv.x > 0.91 || abs(uv.x - 0.5) < 0.032 || uv.y > 0.86;
+    } else if kit == 5u {
+        // Industrial Heritage 3x3 multi-pane factory sash
+        let sx = abs(fract(uv.x * 3.0) - 0.5);
+        let sy = abs(fract(uv.y * 3.0) - 0.5);
+        is_mullion = sx > 0.45 || sy > 0.45;
+    } else if kit == 6u {
+        // Nordic Timber & Brick asymmetric casement + hopper
+        is_mullion = abs(uv.x - 0.38) < 0.022 || abs(uv.y - 0.72) < 0.020;
+    } else if kit == 7u {
+        // Mass Timber Contemporary deep brise-soleil post & lintel
+        is_mullion = uv.x < 0.07 || uv.y < 0.07 || abs(uv.x - 0.5) < 0.020;
+    } else {
+        // Default Haussmann wrought-iron double casement matching L3 window geometry
+        is_mullion = abs(uv.x - 0.5) < 0.025 || abs(uv.y - 0.35) < 0.020 || abs(uv.y - 0.68) < 0.020;
+    }
+    if is_mullion {
+        let frame_tone = select(vec3<f32>(0.05, 0.055, 0.065), vec3<f32>(0.16, 0.12, 0.08), kit == 1u || kit == 7u);
+        return vec4<f32>(frame_tone, 1.0);
     }
 
     let p2 = uv * 2.0 - vec2<f32>(1.0, 1.0);

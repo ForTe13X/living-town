@@ -70,6 +70,7 @@ pub use urban_planning::{
     demographics_spec,
 };
 mod county_joins;
+pub mod datum_signing;
 mod downtown_survey;
 mod estate;
 mod farmsteads;
@@ -150,11 +151,13 @@ pub use plaza_elevation::{
 mod urban_link;
 pub mod urban_v3_ribbons;
 pub use urban_v3_ribbons::{
-    JunctionFillet, Q010_MAX_RING3_DRAWS, Q010_MAX_SOCKET_ERROR_MM, Q010_MAX_SPLINE_GRADE_PCT,
+    JunctionFillet, MOD90_PAVING_MAX_SEARCH_M, MOD90_PAVING_MIN_SEG_M, PavingJointSample,
+    Q010_MAX_RING3_DRAWS, Q010_MAX_SOCKET_ERROR_MM, Q010_MAX_SPLINE_GRADE_PCT,
     Q010_MIN_ROAD_CLEARANCE_M, Q010DrawBudgetReport, Q010TownSummary, RING3_HORIZON_SPAN_M,
     RigidInteriorFrame, RoadRibbonCurbSpec, RotatedFixtureAnchor, RotatedInteriorArchetype,
-    RotatedInteriorPlan, RotatedInteriorPortal, RotatedRoomCell, SplineRoadRibbon,
-    SplineRoadSample, UrbanRibbonAtlas, obb_overlaps_sat,
+    RotatedInteriorPlan, RotatedInteriorPortal, RotatedRoomCell, SPLINE_LANE_DRIP_WIDTH_M,
+    SplineRoadRibbon, SplineRoadSample, SplineRoadWearSample, UrbanRibbonAtlas, obb_overlaps_sat,
+    quantize_paving_angle_mod90,
 };
 pub mod rural_village_v3;
 pub use rural_village_v3::{
@@ -226,6 +229,10 @@ pub use civic::{
 };
 use county_joins::CountyJoins;
 pub use county_joins::{CountyConnection, CountyJoinStatus};
+pub use datum_signing::{
+    DATUM_AUDIT_DOMAIN_TAG, DATUM_RECEIPT_DOMAIN_TAG, DatumContactKind, DatumGradeAudit,
+    DatumGradeReceipt, ROOT_CELLAR_STAIR_DROP_CM,
+};
 use estate::EstateAtlas;
 pub use estate::{
     EmploymentEstate, EstateBand, EstateBuilding, EstateBuildingKind, EstateCandidateScreen,
@@ -249,7 +256,11 @@ pub use industry_site::{
 };
 pub use industry_site::{StockistEquipment, StockistZone};
 pub use journey::{JourneyStop, JourneyWaypoint, RegionalJourney};
-pub use layer::{LayerRegistry, SiteLayer, StageDag, StageDagError, StageSpec};
+pub use layer::{
+    LayerRegistry, SETTLEMENT_MACRO_BIN_METRES, SettlementMacroBinOwnership, SiteLayer, StageDag,
+    StageDagError, StageSpec, settlement_macro_bin_at, voronoi_macro_bin_settlement_owners,
+    voronoi_nearest_settlement_owner,
+};
 use public_courts::CourtAtlas;
 pub use public_courts::{
     MarketPavilion, MarketPavilionKind, MarketPavilionTile, MarketStall, MarketStallKind,
@@ -1452,8 +1463,18 @@ impl RegionalWorld {
         }
         if since_epoch(version, STUDIO_TRANSFER_REGION_GENERATOR_VERSION) {
             world.transfers = TransferAtlas::new(&world);
-            world.live_lots_cache.clear();
-            world.retained_lots_cache.clear();
+            // `TransferAtlas` only creates wards in `Metro` and `Regional` settlements; preserve
+            // `lots_cache` globally and keep all `Town`/`Village` derived lot blocks resident.
+            let transfer_settlements: Vec<Settlement> = world
+                .atlas
+                .settlements()
+                .iter()
+                .copied()
+                .filter(|s| matches!(s.kind, SettlementKind::Metro | SettlementKind::Regional))
+                .collect();
+            for s in transfer_settlements {
+                world.invalidate_derived_lot_caches_for_settlement(s);
+            }
         }
         if since_epoch(version, MOTEL_REGION_GENERATOR_VERSION) {
             world.motels = MotelAtlas::for_world(&world);
@@ -1505,16 +1526,18 @@ impl RegionalWorld {
         }
         if since_epoch(version, FRONTAGE_ZONE_REGION_GENERATOR_VERSION) {
             world.zoning = Some(zoning::Zoning::plan(&world));
+            // `Zoning` rezones street frontages across all settlements (`lots_cache` and
+            // `retained_lots_cache` remain warm). Neither `ParkingAtlas::fit`, `SideStreets::new`,
+            // nor `CommercialBlocks::default` populates `live_lots_cache`, eliminating the two
+            // redundant follow-up clears on `SIDE_STREET` and `COMMERCIAL_BLOCK`.
             world.live_lots_cache.clear();
             world.parking = parking::ParkingAtlas::fit(&world);
         }
         if since_epoch(version, SIDE_STREET_REGION_GENERATOR_VERSION) {
             world.side_streets = Some(side_street::SideStreets::new(&world));
-            world.live_lots_cache.clear();
         }
         if since_epoch(version, COMMERCIAL_BLOCK_REGION_GENERATOR_VERSION) {
             world.commercial = Some(commercial::CommercialBlocks::default());
-            world.live_lots_cache.clear();
         }
         if since_epoch(version, WORKS_DISTRICT_REGION_GENERATOR_VERSION) {
             world.works = works_district::WorksAtlas::fit(&world);
@@ -1536,12 +1559,38 @@ impl RegionalWorld {
         }
         if since_epoch(version, HIGHSTREET_COMPOUND_REGION_GENERATOR_VERSION) {
             world.highstreet = HighStreetAtlas::fit(&world);
-            world.live_lots_cache.clear();
+            let compound_bounds: Vec<(Point, Point)> = world
+                .highstreet
+                .compounds()
+                .map(|site| {
+                    let mut min = Point::new(site.id.x - 24, site.id.y - 24);
+                    let mut max = Point::new(site.id.x + 24, site.id.y + 24);
+                    if let Some(frontage) = site.highstreet_frontage {
+                        min.x = min.x.min(frontage.former_yard.x - 24);
+                        min.y = min.y.min(frontage.former_yard.y - 24);
+                        max.x = max.x.max(frontage.former_yard.x + 24);
+                        max.y = max.y.max(frontage.former_yard.y + 24);
+                        if let Some(parcels) = frontage.parcels {
+                            for addr in parcels.addresses {
+                                min.x = min.x.min(addr.min.x - 8);
+                                min.y = min.y.min(addr.min.y - 8);
+                                max.x = max.x.max(addr.max.x + 8);
+                                max.y = max.y.max(addr.max.y + 8);
+                            }
+                        }
+                    }
+                    (min, max)
+                })
+                .collect();
+            for (min, max) in compound_bounds {
+                world.invalidate_live_lots_in_world_bounds(min, max);
+            }
             for site in world.highstreet.compounds() {
                 world.parking.register_compound(seed, site);
             }
         }
-        // Staff access uses the final parcels and drives from the existing siting pass.
+        // Staff access uses the final parcels and drives from the existing siting pass;
+        // `enable_staff_access` activates lazy `StaffAccesses` across `CommercialBlocks`.
         if since_epoch(version, OFFICE_STAFF_ACCESS_REGION_GENERATOR_VERSION)
             && let Some(commercial) = &mut world.commercial
         {
@@ -1702,7 +1751,18 @@ impl RegionalWorld {
         }
         if since_epoch(version, LIBRARY_PRINT_REGION_GENERATOR_VERSION) {
             world.library_print = library_print::LibraryPrintAtlas::fit(&world);
-            world.live_lots_cache.clear();
+            // Surgically evict only blocks overlapping fitted library print storefronts (`<= ~15`
+            // buildings region-wide) instead of wiping thousands of warmed late-pipeline blocks.
+            let print_entrances: Vec<Point> = world
+                .library_print_rooms()
+                .map(|room| room.entrance)
+                .collect();
+            for entrance in print_entrances {
+                world.invalidate_lot_caches_in_world_bounds(
+                    Point::new(entrance.x - 24, entrance.y - 24),
+                    Point::new(entrance.x + 24, entrance.y + 24),
+                );
+            }
         }
         if since_epoch(version, POSTAL_COLLECTION_REGION_GENERATOR_VERSION) {
             let mut postal = std::mem::take(&mut world.postal_branches);
@@ -2880,10 +2940,11 @@ impl RegionalWorld {
         self.retained_lots_cache.clear();
     }
 
-    fn invalidate_lot_cache_block(&self, key: (u32, Point)) {
-        self.lots_cache.remove(key);
-        self.live_lots_cache.remove(key);
-        self.retained_lots_cache.remove(key);
+    fn invalidate_lot_cache_block(&self, key: (u32, Point)) -> bool {
+        let a = self.lots_cache.remove(key);
+        let b = self.live_lots_cache.remove(key);
+        let c = self.retained_lots_cache.remove(key);
+        a || b || c
     }
 
     fn invalidate_lot_caches_for_donors(&self, donors: impl IntoIterator<Item = Point>) {
@@ -2901,6 +2962,124 @@ impl RegionalWorld {
                 self.invalidate_lot_cache_block(key);
             }
         }
+    }
+
+    /// Surgically evicts cached lot blocks (`lots_cache`, `retained_lots_cache`, `live_lots_cache`)
+    /// intersecting `[min, max]` (padded by the 8 m block-frontage halo) without wiping unrelated
+    /// blocks across the region. Returns the count of resident block keys evicted.
+    pub fn invalidate_lot_caches_in_world_bounds(&self, min: Point, max: Point) -> usize {
+        const BLOCK_LOT_HALO_M: i32 = 8;
+        let lo = Point::new(
+            min.x.min(max.x).saturating_sub(BLOCK_LOT_HALO_M),
+            min.y.min(max.y).saturating_sub(BLOCK_LOT_HALO_M),
+        );
+        let hi = Point::new(
+            min.x.max(max.x).saturating_add(BLOCK_LOT_HALO_M),
+            min.y.max(max.y).saturating_add(BLOCK_LOT_HALO_M),
+        );
+        let mut visited = FxHashSet::default();
+        let mut evicted = 0usize;
+        for anchor in self.atlas.settlements_in_rect(lo, hi) {
+            let district = self.district(anchor);
+            let first = district.block_at(lo).key;
+            let last = district.block_at(hi).key;
+            for by in first.y..=last.y {
+                for bx in first.x..=last.x {
+                    let key = (anchor.id, Point::new(bx, by));
+                    if visited.insert(key) && self.invalidate_lot_cache_block(key) {
+                        evicted += 1;
+                    }
+                }
+            }
+        }
+        evicted
+    }
+
+    fn invalidate_live_lots_in_world_bounds(&self, min: Point, max: Point) -> usize {
+        const BLOCK_LOT_HALO_M: i32 = 8;
+        let lo = Point::new(
+            min.x.min(max.x).saturating_sub(BLOCK_LOT_HALO_M),
+            min.y.min(max.y).saturating_sub(BLOCK_LOT_HALO_M),
+        );
+        let hi = Point::new(
+            min.x.max(max.x).saturating_add(BLOCK_LOT_HALO_M),
+            min.y.max(max.y).saturating_add(BLOCK_LOT_HALO_M),
+        );
+        let mut visited = FxHashSet::default();
+        let mut evicted = 0usize;
+        for anchor in self.atlas.settlements_in_rect(lo, hi) {
+            let district = self.district(anchor);
+            let first = district.block_at(lo).key;
+            let last = district.block_at(hi).key;
+            for by in first.y..=last.y {
+                for bx in first.x..=last.x {
+                    let key = (anchor.id, Point::new(bx, by));
+                    if visited.insert(key) && self.live_lots_cache.remove(key) {
+                        evicted += 1;
+                    }
+                }
+            }
+        }
+        evicted
+    }
+
+    fn invalidate_derived_lot_caches_for_settlement(&self, anchor: Settlement) {
+        const BLOCK_LOT_HALO_M: i32 = 8;
+        let pad = anchor.radius.saturating_add(BLOCK_LOT_HALO_M);
+        let lo = Point::new(
+            anchor.center.x.saturating_sub(pad),
+            anchor.center.y.saturating_sub(pad),
+        );
+        let hi = Point::new(
+            anchor.center.x.saturating_add(pad),
+            anchor.center.y.saturating_add(pad),
+        );
+        let district = self.district(anchor);
+        let first = district.block_at(lo).key;
+        let last = district.block_at(hi).key;
+        for by in first.y..=last.y {
+            for bx in first.x..=last.x {
+                let key = (anchor.id, Point::new(bx, by));
+                self.live_lots_cache.remove(key);
+                self.retained_lots_cache.remove(key);
+            }
+        }
+    }
+
+    /// Audits cryptographic 64-bit `BLAKE3` elevation datum receipts across water banks, bridges,
+    /// and `-2.60 m` `RootCellarPlan` stair thresholds against live post-stage terrain heights.
+    pub fn audit_datum_grade_receipts(&self) -> DatumGradeAudit {
+        datum_signing::audit_world_datum_grade_receipts_with(self, |p| self.height_cm(p))
+    }
+
+    /// Audits stage-signed elevation datum receipts against a custom terrain height sampler (`cm`),
+    /// enabling deterministic fault-injection verification (e.g. simulated `1 cm` drift checks).
+    pub fn audit_datum_grade_receipts_with(
+        &self,
+        height_cm_at: impl Fn(Point) -> i32,
+    ) -> DatumGradeAudit {
+        datum_signing::audit_world_datum_grade_receipts_with(self, height_cm_at)
+    }
+
+    /// Returns the Voronoi nearest settlement owner for `point`.
+    pub fn voronoi_settlement_owner_at(&self, point: Point) -> Option<Settlement> {
+        voronoi_nearest_settlement_owner(self.atlas.settlements(), point)
+    }
+
+    /// Returns `6 km` macro-bin Voronoi settlement ownership at `point`, padded by `StageDag`'s
+    /// `240 m` maximum input halo.
+    pub fn settlement_macro_bin_ownership_at(
+        &self,
+        point: Point,
+    ) -> Option<SettlementMacroBinOwnership> {
+        let halo_m = StageDag::regional_siting()
+            .map(|dag| dag.max_input_halo_m())
+            .unwrap_or(240);
+        voronoi_macro_bin_settlement_owners(
+            self.atlas.settlements(),
+            settlement_macro_bin_at(point),
+            halo_m,
+        )
     }
 
     fn live_lots_for_block(
@@ -5058,5 +5237,122 @@ mod tests {
             &preserved_retained_after
         ));
         assert!(Arc::ptr_eq(&preserved_live_before, &preserved_live_after));
+    }
+
+    fn canonical_lot_pipeline_digest64(world: &RegionalWorld) -> u64 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&world.seed().to_le_bytes());
+        hasher.update(&world.version().to_le_bytes());
+        let spawn = world.spawn();
+        hasher.update(&spawn.x.to_le_bytes());
+        hasher.update(&spawn.y.to_le_bytes());
+        let out = world.first_outpost();
+        hasher.update(&out.x.to_le_bytes());
+        hasher.update(&out.y.to_le_bytes());
+
+        // Sample chunks across spawn, first town, first village, highstreet compounds, and library print rooms.
+        let mut anchors: Vec<Point> = vec![spawn, out];
+        for kind in [
+            SettlementKind::Regional,
+            SettlementKind::Town,
+            SettlementKind::Village,
+        ] {
+            if let Some(s) = world.atlas().settlements().iter().find(|s| s.kind == kind) {
+                anchors.push(s.center);
+            }
+        }
+        for site in world.highstreet_compounds().take(4) {
+            anchors.push(site.id);
+        }
+        for room in world.library_print_rooms().take(4) {
+            anchors.push(room.entrance);
+        }
+        for anchor in anchors {
+            let base = anchor.chunk();
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    let cc = ChunkCoord::new(base.x + dx, base.y + dy);
+                    let chunk = world.chunk(cc);
+                    for tile in &chunk.tiles {
+                        hasher.update(&[
+                            tile.terrain as u8,
+                            tile.feature.map_or(255, |f| f as u8),
+                            tile.elevation,
+                        ]);
+                    }
+                    let mut plans = world.buildings_in_chunk(cc);
+                    plans.sort_by_key(|b| (b.id.x, b.id.y, b.door.x, b.door.y));
+                    hasher.update(&(plans.len() as u32).to_le_bytes());
+                    for b in plans {
+                        hasher.update(&b.id.x.to_le_bytes());
+                        hasher.update(&b.id.y.to_le_bytes());
+                        hasher.update(&b.door.x.to_le_bytes());
+                        hasher.update(&b.door.y.to_le_bytes());
+                        hasher.update(&(b.tiles.len() as u32).to_le_bytes());
+                        hasher.update(&(b.props.len() as u32).to_le_bytes());
+                        hasher.update(&(b.dwellings.len() as u32).to_le_bytes());
+                    }
+                }
+            }
+        }
+        hasher.update(&world.site_oracle().blake3_digest);
+        let bytes = *hasher.finalize().as_bytes();
+        u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ])
+    }
+
+    #[test]
+    fn surgical_lot_cache_invalidation_preserves_exact_v215_and_v300_digests_across_seeds() {
+        let world = RegionalWorld::new(42).expect("v215 world");
+        let room = world
+            .library_print_rooms()
+            .next()
+            .expect("library print room");
+        let anchor = world
+            .atlas
+            .sample(room.entrance)
+            .and_then(|s| s.settlement)
+            .expect("room settlement");
+        let district = world.district(anchor);
+        let target_block = district.block_at(room.entrance);
+        let far_block = district.block(Point::new(target_block.key.x + 3, target_block.key.y + 3));
+
+        let target_before = world.live_lots_for_block(district, target_block, anchor);
+        let far_before = world.live_lots_for_block(district, far_block, anchor);
+
+        let evicted = world.invalidate_lot_caches_in_world_bounds(room.entrance, room.entrance);
+        assert!(evicted >= 1);
+
+        let target_after = world.live_lots_for_block(district, target_block, anchor);
+        let far_after = world.live_lots_for_block(district, far_block, anchor);
+        assert!(!Arc::ptr_eq(&target_before, &target_after));
+        assert_eq!(*target_before, *target_after);
+        assert!(Arc::ptr_eq(&far_before, &far_after));
+
+        // Exact pre-change golden BLAKE3 64-bit reference digests across seeds 42, 573114, 99173
+        // for both frozen `v215` (`REGION_GENERATOR_VERSION`) and `v300` (`PCG_V2`).
+        let expected: &[(u64, u64, u64)] = &[
+            (42, 0xe84a_0035_57f1_031c, 0x5dab_a068_5579_4831),
+            (573_114, 0x186d_dbed_5efa_da44, 0x5e59_4798_792b_6091),
+            (99_173, 0x0fc5_f4f2_ef89_eb41, 0xbee3_2dbe_5c54_ce2d),
+        ];
+        for &(seed, expected_v215, expected_v300) in expected {
+            let w215 = RegionalWorld::new(seed).expect("v215");
+            assert_eq!(w215.version(), REGION_GENERATOR_VERSION);
+            let h215 = canonical_lot_pipeline_digest64(&w215);
+            assert_eq!(
+                h215, expected_v215,
+                "seed {seed} v215 lot-cache parity hash drifted: got 0x{h215:016x}, expected 0x{expected_v215:016x}"
+            );
+
+            let w300 = RegionalWorld::new_v2(seed).expect("v300");
+            assert_eq!(w300.version(), PCG_V2_REGION_GENERATOR_VERSION);
+            let h300 = canonical_lot_pipeline_digest64(&w300);
+            assert_eq!(
+                h300, expected_v300,
+                "seed {seed} v300 lot-cache parity hash drifted: got 0x{h300:016x}, expected 0x{expected_v300:016x}"
+            );
+        }
     }
 }

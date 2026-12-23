@@ -44,6 +44,35 @@ struct OgcSimUniforms {
 @group(0) @binding(3) var<storage, read> obstacles: array<OgcCapsuleObstacle>;
 
 const OGC_TIME_WRAP_SECS: f32 = 3600.0;
+const OGC_MIN_SEAM_EXCURSION_M: f32 = 0.035;
+const OGC_MAX_TIP_EXCURSION_M: f32 = 0.220;
+
+fn ogc_max_excursion_m(inv_mass: f32, layer_idx: f32) -> f32 {
+    let m = clamp(inv_mass, 0.0, 1.0);
+    let m_smooth = m * m * (3.0 - 2.0 * m);
+    let l = clamp(layer_idx, 0.0, 3.0);
+    let layer_gain = clamp(0.36 + 0.30 * l, 0.36, 1.0);
+    return OGC_MIN_SEAM_EXCURSION_M
+        + (OGC_MAX_TIP_EXCURSION_M - OGC_MIN_SEAM_EXCURSION_M) * m_smooth * layer_gain;
+}
+
+fn ogc_layer_shell_offset_m(layer_idx: f32, obstacle_kind: f32) -> f32 {
+    let l = clamp(layer_idx, 0.0, 3.0);
+    if (obstacle_kind >= 0.5) {
+        return 0.0035 + l * 0.0030;
+    }
+    return 0.0045 + l * 0.0068;
+}
+
+fn capsule_closest_point(p: vec3<f32>, a: vec3<f32>, b: vec3<f32>) -> vec3<f32> {
+    let ab = b - a;
+    let ab_len_sq = dot(ab, ab);
+    var t = 0.0;
+    if (ab_len_sq > 1e-8) {
+        t = clamp(dot(p - a, ab) / ab_len_sq, 0.0, 1.0);
+    }
+    return a + ab * t;
+}
 
 fn pcg_hash_u32(v_in: u32) -> u32 {
     let state = v_in * 747796405u + 2891336453u;
@@ -130,9 +159,9 @@ fn verlet_predict(@builtin(global_invocation_id) gid: vec3<u32>) {
     var next_p = mix(cur + c1 * dt, eq_pos, tether_alpha);
     let next_v = (vel - c1 * (omega * dt)) * drag_decay;
 
-    // Guard against runaway excursion and torso collapse.
+    // Guard against runaway excursion and torso collapse while allowing natural outer hem & hair drape.
     let disp = next_p - rest;
-    let max_excursion = 0.055;
+    let max_excursion = ogc_max_excursion_m(inv_mass, v.rest_pos.w);
     let dlen = length(disp);
     if (dlen > max_excursion) {
         next_p = rest + (disp / dlen) * max_excursion;
@@ -204,20 +233,79 @@ fn ogc_capsule_project(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var p = v.pos.xyz;
     let bubble = max(v.prev_pos.w, 0.004);
-    let layer_idx = v.rest_pos.w;
-    let layer_offset = layer_idx * 0.004 + 0.003;
+    let bubble_bonus = clamp(bubble - 0.008, 0.0, 0.0025);
+    let layer_idx = clamp(v.rest_pos.w, 0.0, 3.0);
 
     let obs_start = u_sim.dispatch_span.w;
     let obs_end = min(obs_start + u_sim.counts.z, arrayLength(&obstacles));
+
+    var furn_n = vec3<f32>(0.0, 0.0, 0.0);
+    var has_furn_contact = false;
+
+    // Pass 1: Chair / table FurnAffordanceSDF obstacles (`ob.a.w >= 0.5`).
+    let furn_offset = ogc_layer_shell_offset_m(layer_idx, 1.0) + bubble_bonus * 0.5;
     for (var oi = obs_start; oi < obs_end; oi = oi + 1u) {
         let ob = obstacles[oi];
+        if (ob.a.w < 0.5) {
+            continue;
+        }
         let sd_n = capsule_signed_dist_and_normal(p, ob.a.xyz, ob.b_radius.xyz, ob.b_radius.w);
-        let sd = sd_n.w;
-        if (sd < layer_offset) {
-            // SIGGRAPH-2025 OGC bubble projection with strict safety floor for deep contacts.
-            let needed = layer_offset - sd;
-            let push = select(min(needed, bubble), needed, sd < 0.0);
-            p = p + sd_n.xyz * push;
+        if (sd_n.w < furn_offset) {
+            p = p + sd_n.xyz * (furn_offset - sd_n.w);
+            furn_n = sd_n.xyz;
+            has_furn_contact = true;
+        }
+    }
+
+    // Pass 2: Ordered multi-layer (`0 -> 1 -> 2 -> 3`) body capsule safety-bubble projection
+    // with exact Gram-Schmidt lateral tangent escape when pinched against seated furniture.
+    let body_offset = ogc_layer_shell_offset_m(layer_idx, 0.0) + bubble_bonus;
+    for (var oi = obs_start; oi < obs_end; oi = oi + 1u) {
+        let ob = obstacles[oi];
+        if (ob.a.w >= 0.5) {
+            continue;
+        }
+        let sd_n = capsule_signed_dist_and_normal(p, ob.a.xyz, ob.b_radius.xyz, ob.b_radius.w);
+        if (sd_n.w < body_offset) {
+            let r_target = ob.b_radius.w + body_offset;
+            if (has_furn_contact && dot(sd_n.xyz, furn_n) < -0.05) {
+                let closest = capsule_closest_point(p, ob.a.xyz, ob.b_radius.xyz);
+                let rel = p - closest;
+                let d_n = dot(rel, furn_n);
+                if (abs(d_n) < r_target) {
+                    var lat = rel - furn_n * d_n;
+                    let ab = ob.b_radius.xyz - ob.a.xyz;
+                    let ab_sq = dot(ab, ab);
+                    if (ab_sq > 1e-8) {
+                        let ab_in_plane = ab - furn_n * dot(ab, furn_n);
+                        let ab_p_sq = dot(ab_in_plane, ab_in_plane);
+                        if (ab_p_sq > 1e-8) {
+                            lat = lat - ab_in_plane * (dot(lat, ab_in_plane) / ab_p_sq);
+                        }
+                    }
+                    let lat_len = length(lat);
+                    var lat_dir = vec3<f32>(1.0, 0.0, 0.0);
+                    if (lat_len > 1e-5) {
+                        lat_dir = lat / lat_len;
+                    } else {
+                        let fallback = cross(furn_n, vec3<f32>(0.0, 0.0, 1.0));
+                        let flen = length(fallback);
+                        if (flen > 1e-5) {
+                            lat_dir = fallback / flen;
+                        }
+                    }
+                    let r_lat_needed = sqrt(max(r_target * r_target - d_n * d_n, 0.0));
+                    if (lat_len < r_lat_needed) {
+                        p = p + lat_dir * (r_lat_needed - lat_len);
+                    }
+                    let post = capsule_signed_dist_and_normal(p, ob.a.xyz, ob.b_radius.xyz, ob.b_radius.w);
+                    if (post.w < body_offset) {
+                        p = p + post.xyz * (body_offset - post.w);
+                    }
+                    continue;
+                }
+            }
+            p = p + sd_n.xyz * (body_offset - sd_n.w);
         }
     }
 

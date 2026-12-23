@@ -24,7 +24,7 @@ use std::ops::{Add, Sub};
 use serde::{Deserialize, Serialize};
 
 /// Lightweight cache-local 3D vector for zero-allocation biomechanics evaluation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Vec3f {
     pub x: f32,
     pub y: f32,
@@ -40,6 +40,11 @@ impl Vec3f {
     pub const X: Self = Self {
         x: 1.0,
         y: 0.0,
+        z: 0.0,
+    };
+    pub const Y: Self = Self {
+        x: 0.0,
+        y: 1.0,
         z: 0.0,
     };
     pub const Z: Self = Self {
@@ -107,7 +112,7 @@ impl Sub for Vec3f {
 }
 
 /// Minimal unit quaternion for exact shortest-arc bone & sole rotation.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Quatf {
     pub w: f32,
     pub x: f32,
@@ -1647,6 +1652,612 @@ pub fn write_sound_events_json(
     std::fs::write(path, payload)
 }
 
+// ============================================================================
+// Wave 5A P10: Rotational Inertia & Stamina-Bounded PD Muscle Torque Actuation
+// ============================================================================
+
+/// Canonical survival & artisan physical implement archetypes shared symmetrically by Player & NPCs.
+#[derive(
+    Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PhysicalImplementKind {
+    FellingAxe,
+    MasonrySledge,
+    LongswordBlade,
+    Quarterstaff,
+    BlacksmithHammer,
+    #[default]
+    UtilityKnife,
+}
+
+impl PhysicalImplementKind {
+    pub const ALL: [Self; 6] = [
+        Self::FellingAxe,
+        Self::MasonrySledge,
+        Self::LongswordBlade,
+        Self::Quarterstaff,
+        Self::BlacksmithHammer,
+        Self::UtilityKnife,
+    ];
+
+    #[inline]
+    pub const fn spec(self) -> PhysicalImplementSpec {
+        PhysicalImplementSpec::for_kind(self)
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::FellingAxe => "Woodland Felling Axe",
+            Self::MasonrySledge => "Quarry Masonry Sledge",
+            Self::LongswordBlade => "Balanced Longsword Blade",
+            Self::Quarterstaff => "Seasoned Ash Quarterstaff",
+            Self::BlacksmithHammer => "Cross-Peen Blacksmith Hammer",
+            Self::UtilityKnife => "Artisan Utility Knife",
+        }
+    }
+}
+
+/// Physical mass, geometry, center-of-mass balance, edge sharpness, and derived grip rotational
+/// inertia `I = m * (L^2 / 12.0 + d_grip^2)` for embodied survival tools & melee implements.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalImplementSpec {
+    pub kind: PhysicalImplementKind,
+    pub mass_kg: f32,
+    pub length_m: f32,
+    /// Center-of-mass distance `d_grip` (`m`) measured along the shaft/blade from the grip pivot.
+    pub com_offset_m: f32,
+    /// Cutting-edge sharpness in `[0.0, 1.0]` (`0.0` = pure blunt percussion, `~0.9+` = keen blade).
+    pub edge_sharpness_01: f32,
+    /// Physical collision capsule radius (`m`) for continuous `swept_capsule_ccd`.
+    pub head_radius_m: f32,
+    /// Whether primary actuation recruits two-handed shoulder/core leverage.
+    pub two_handed: bool,
+    /// Derived rotational inertia about the grip pivot: `I = m * (L^2 / 12.0 + d_grip^2)` (`kg*m^2`).
+    pub rotational_inertia_kg_m2: f32,
+}
+
+impl PhysicalImplementSpec {
+    /// Parallel-axis rotational inertia of an implement of `mass_kg` and `length_m` about a grip
+    /// located at `com_offset_m` (`d_grip`) from its center of mass:
+    /// `I = m * (L^2 / 12.0 + d_grip^2)`.
+    #[inline]
+    pub const fn derive_grip_inertia_kg_m2(mass_kg: f32, length_m: f32, com_offset_m: f32) -> f32 {
+        mass_kg * ((length_m * length_m) / 12.0 + com_offset_m * com_offset_m)
+    }
+
+    #[inline]
+    pub const fn label(self) -> &'static str {
+        self.kind.label()
+    }
+
+    pub const FELLING_AXE: Self = Self {
+        kind: PhysicalImplementKind::FellingAxe,
+        mass_kg: 2.15,
+        length_m: 0.86,
+        com_offset_m: 0.58,
+        edge_sharpness_01: 0.88,
+        head_radius_m: 0.036,
+        two_handed: true,
+        rotational_inertia_kg_m2: Self::derive_grip_inertia_kg_m2(2.15, 0.86, 0.58),
+    };
+
+    pub const MASONRY_SLEDGE: Self = Self {
+        kind: PhysicalImplementKind::MasonrySledge,
+        mass_kg: 4.60,
+        length_m: 0.90,
+        com_offset_m: 0.68,
+        edge_sharpness_01: 0.04,
+        head_radius_m: 0.046,
+        two_handed: true,
+        rotational_inertia_kg_m2: Self::derive_grip_inertia_kg_m2(4.60, 0.90, 0.68),
+    };
+
+    pub const LONGSWORD_BLADE: Self = Self {
+        kind: PhysicalImplementKind::LongswordBlade,
+        mass_kg: 1.45,
+        length_m: 1.12,
+        com_offset_m: 0.22,
+        edge_sharpness_01: 0.90,
+        head_radius_m: 0.022,
+        two_handed: true,
+        rotational_inertia_kg_m2: Self::derive_grip_inertia_kg_m2(1.45, 1.12, 0.22),
+    };
+
+    pub const QUARTERSTAFF: Self = Self {
+        kind: PhysicalImplementKind::Quarterstaff,
+        mass_kg: 1.65,
+        length_m: 1.75,
+        com_offset_m: 0.26,
+        edge_sharpness_01: 0.0,
+        head_radius_m: 0.024,
+        two_handed: true,
+        rotational_inertia_kg_m2: Self::derive_grip_inertia_kg_m2(1.65, 1.75, 0.26),
+    };
+
+    pub const BLACKSMITH_HAMMER: Self = Self {
+        kind: PhysicalImplementKind::BlacksmithHammer,
+        mass_kg: 1.35,
+        length_m: 0.38,
+        com_offset_m: 0.26,
+        edge_sharpness_01: 0.08,
+        head_radius_m: 0.032,
+        two_handed: false,
+        rotational_inertia_kg_m2: Self::derive_grip_inertia_kg_m2(1.35, 0.38, 0.26),
+    };
+
+    pub const UTILITY_KNIFE: Self = Self {
+        kind: PhysicalImplementKind::UtilityKnife,
+        mass_kg: 0.24,
+        length_m: 0.26,
+        com_offset_m: 0.04,
+        edge_sharpness_01: 0.94,
+        head_radius_m: 0.018,
+        two_handed: false,
+        rotational_inertia_kg_m2: Self::derive_grip_inertia_kg_m2(0.24, 0.26, 0.04),
+    };
+
+    pub const CATALOG_6: [Self; 6] = [
+        Self::FELLING_AXE,
+        Self::MASONRY_SLEDGE,
+        Self::LONGSWORD_BLADE,
+        Self::QUARTERSTAFF,
+        Self::BLACKSMITH_HAMMER,
+        Self::UTILITY_KNIFE,
+    ];
+
+    #[inline]
+    pub const fn for_kind(kind: PhysicalImplementKind) -> Self {
+        match kind {
+            PhysicalImplementKind::FellingAxe => Self::FELLING_AXE,
+            PhysicalImplementKind::MasonrySledge => Self::MASONRY_SLEDGE,
+            PhysicalImplementKind::LongswordBlade => Self::LONGSWORD_BLADE,
+            PhysicalImplementKind::Quarterstaff => Self::QUARTERSTAFF,
+            PhysicalImplementKind::BlacksmithHammer => Self::BLACKSMITH_HAMMER,
+            PhysicalImplementKind::UtilityKnife => Self::UTILITY_KNIFE,
+        }
+    }
+
+    /// Rotational inertia about the grip pivot (`I = m * (L^2 / 12.0 + d_grip^2)`).
+    #[inline]
+    pub const fn rotational_inertia_about_grip(self) -> f32 {
+        Self::derive_grip_inertia_kg_m2(self.mass_kg, self.length_m, self.com_offset_m)
+    }
+
+    /// Coupled anatomical arm/forearm + implement rotational inertia (`kg*m^2`) driven by joint muscles.
+    #[inline]
+    pub const fn coupled_swing_inertia_kg_m2(self) -> f32 {
+        let limb_i = if self.two_handed { 0.135 } else { 0.085 };
+        limb_i + self.rotational_inertia_about_grip()
+    }
+
+    /// Coupled forearm pronation/supination + longitudinal shaft roll inertia (`kg*m^2`).
+    #[inline]
+    pub const fn coupled_roll_inertia_kg_m2(self) -> f32 {
+        let forearm_roll_i = if self.two_handed { 0.028 } else { 0.018 };
+        forearm_roll_i
+            + 0.25 * self.mass_kg * self.head_radius_m * self.head_radius_m
+            + 0.08 * self.rotational_inertia_about_grip()
+    }
+
+    /// Peak fresh-stamina (`stamina = 1.0`) human joint torque (`N*m`).
+    #[inline]
+    pub const fn peak_joint_torque_nm(self) -> f32 {
+        if self.two_handed { 78.0 } else { 42.0 }
+    }
+
+    /// Stamina-scaled joint torque ceiling `tau_max(stamina)` (`N*m`).
+    /// Retains a `28%` physiological postural floor at `stamina = 0.0` so exhausted wrists slow
+    /// down and yield under heavy blows without degenerating into zero-torque floppy ragdolls.
+    #[inline]
+    pub fn max_joint_torque_nm(self, stamina_01: f32) -> f32 {
+        let s = stamina_01.clamp(0.0, 1.0);
+        self.peak_joint_torque_nm() * (0.28 + 0.72 * s)
+    }
+
+    /// Critically damped (`zeta = 1.0`) PD gains `(kp, kd, tau_max_nm)` at `stamina_01`.
+    #[inline]
+    pub fn critically_damped_pd_gains(self, stamina_01: f32) -> (f32, f32, f32) {
+        const LINEAR_BRAKE_BAND_RAD: f32 = 0.65;
+        let tau_max = self.max_joint_torque_nm(stamina_01);
+        let i_eff = self.coupled_swing_inertia_kg_m2().max(0.01);
+        let kp = tau_max / LINEAR_BRAKE_BAND_RAD;
+        let kd = 2.0 * (kp * i_eff).sqrt();
+        (kp, kd, tau_max)
+    }
+}
+
+/// Scalar stamina-bounded PD joint torque law:
+/// `tau = clamp(kp * err - kd * omega, -tau_max, +tau_max)`.
+#[inline]
+pub fn clamp_pd_joint_torque(
+    err_rad: f32,
+    omega_rad_s: f32,
+    kp: f32,
+    kd: f32,
+    tau_max_nm: f32,
+) -> f32 {
+    let lim = tau_max_nm.max(0.0);
+    (kp * err_rad - kd * omega_rad_s).clamp(-lim, lim)
+}
+
+#[inline]
+fn orthogonal_unit_vec3f(d: Vec3f) -> Vec3f {
+    let ref_axis = if d.x.abs() < 0.85 { Vec3f::X } else { Vec3f::Y };
+    d.cross(ref_axis).normalized()
+}
+
+/// Project `edge_hint` onto the plane strictly orthogonal to `dir` (`||out|| == 1`, `dir . out == 0`).
+#[inline]
+pub fn orthonormalize_edge_forward(dir: Vec3f, edge_hint: Vec3f) -> Vec3f {
+    let d = dir.normalized();
+    let proj = edge_hint.sub(d.scale(edge_hint.dot(d)));
+    let len = proj.length();
+    if len > 1.0e-5 {
+        proj.scale(1.0 / len)
+    } else {
+        orthogonal_unit_vec3f(d)
+    }
+}
+
+#[inline]
+fn quat_from_rotvec(rotvec: Vec3f) -> Quatf {
+    let a2 = rotvec.dot(rotvec);
+    if a2 <= 0.0625 {
+        // Exact to 24-bit f32 precision for substep angles <= 0.25 rad (zero sqrt / sin_cos).
+        let w = 1.0 - a2 * 0.125 + (a2 * a2) * (1.0 / 384.0);
+        let k = 0.5 - a2 * (1.0 / 48.0) + (a2 * a2) * (1.0 / 3840.0);
+        Quatf {
+            w,
+            x: rotvec.x * k,
+            y: rotvec.y * k,
+            z: rotvec.z * k,
+        }
+    } else {
+        let angle = a2.sqrt();
+        let (s, c) = (angle * 0.5).sin_cos();
+        let k = s / angle;
+        Quatf {
+            w: c,
+            x: rotvec.x * k,
+            y: rotvec.y * k,
+            z: rotvec.z * k,
+        }
+    }
+}
+
+/// Freeform 3D rotational state of a gripped tool or melee blade (`Z`-up biomechanical frame).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolSwingKinematics {
+    pub spec: PhysicalImplementSpec,
+    /// Unit 3D direction from grip pivot along shaft/blade to tip.
+    pub current_dir: Vec3f,
+    /// Unit 3D direction of the primary cutting edge / striking face (`orthogonal` to `current_dir`).
+    pub edge_forward: Vec3f,
+    /// 3D swing angular velocity (`rad/s`, orthogonal to `current_dir`).
+    pub omega_rad_s: Vec3f,
+    /// Longitudinal pronation/supination roll angular velocity around `current_dir` (`rad/s`).
+    pub omega_roll_rad_s: f32,
+    /// Current physiological stamina in `[0.0, 1.0]`, scaling `tau_max(stamina)`.
+    pub stamina_01: f32,
+    /// Last applied 3D PD muscle torque vector (`N*m`).
+    pub last_torque_nm: Vec3f,
+    /// Cumulative positive mechanical muscle work expended (`J`).
+    pub cumulative_work_j: f32,
+}
+
+impl ToolSwingKinematics {
+    #[inline]
+    pub fn new(
+        spec: PhysicalImplementSpec,
+        initial_dir: Vec3f,
+        initial_edge_forward: Vec3f,
+        stamina_01: f32,
+    ) -> Self {
+        let d = initial_dir.normalized();
+        let e = orthonormalize_edge_forward(d, initial_edge_forward);
+        Self {
+            spec,
+            current_dir: d,
+            edge_forward: e,
+            omega_rad_s: Vec3f::ZERO,
+            omega_roll_rad_s: 0.0,
+            stamina_01: stamina_01.clamp(0.0, 1.0),
+            last_torque_nm: Vec3f::ZERO,
+            cumulative_work_j: 0.0,
+        }
+    }
+
+    /// Instantaneous tip linear velocity (`m/s`) relative to the grip pivot: `omega x (L * dir)`.
+    #[inline]
+    pub fn tip_relative_velocity_mps(&self) -> Vec3f {
+        self.omega_rad_s
+            .cross(self.current_dir.scale(self.spec.length_m))
+    }
+
+    /// Rotational kinetic energy (`J`) of the coupled limb + implement swing: `0.5 * I_eff * ||omega||^2`.
+    #[inline]
+    pub fn rotational_kinetic_energy_j(&self) -> f32 {
+        0.5 * self.spec.coupled_swing_inertia_kg_m2() * self.omega_rad_s.dot(self.omega_rad_s)
+    }
+}
+
+/// Telemetry & `4x` sub-stepped arc samples emitted by [`step_inertia_bounded_tool_swing`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolSwingStepReport {
+    pub prev_dir: Vec3f,
+    pub curr_dir: Vec3f,
+    pub edge_forward: Vec3f,
+    pub angular_speed_rad_s: f32,
+    pub tip_linear_speed_mps: f32,
+    pub applied_torque_nm: f32,
+    pub tau_max_nm: f32,
+    pub remaining_angle_err_rad: f32,
+    pub substep_dirs: [Vec3f; 4],
+    pub substep_edge_forwards: [Vec3f; 4],
+    pub stamina_01: f32,
+    pub substeps: u8,
+}
+
+#[derive(Clone, Copy)]
+struct SwingConstants {
+    peak_tau: f32,
+    inv_i_eff: f32,
+    inv_i_roll: f32,
+    kd_over_sqrt_tau: f32,
+    kd_roll_over_sqrt_tau: f32,
+}
+
+impl SwingConstants {
+    #[inline]
+    fn from_spec(spec: PhysicalImplementSpec) -> Self {
+        const INV_BAND: f32 = 1.0 / 0.65;
+        let i_eff = spec.coupled_swing_inertia_kg_m2().max(0.01);
+        let i_roll = spec.coupled_roll_inertia_kg_m2().max(0.005);
+        Self {
+            peak_tau: spec.peak_joint_torque_nm(),
+            inv_i_eff: 1.0 / i_eff,
+            inv_i_roll: 1.0 / i_roll,
+            kd_over_sqrt_tau: 2.0 * (i_eff * INV_BAND).sqrt(),
+            kd_roll_over_sqrt_tau: 2.0 * (i_roll * 0.35 * INV_BAND).sqrt(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SwingDeriv {
+    rot_vel: Vec3f,
+    alpha_swing: Vec3f,
+    alpha_roll: f32,
+    d_stamina: f32,
+    tau_swing: Vec3f,
+    mech_power_w: f32,
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_swing_deriv(
+    consts: SwingConstants,
+    dir: Vec3f,
+    edge_fwd: Vec3f,
+    omega: Vec3f,
+    omega_roll: f32,
+    stamina_01: f32,
+    target_dir: Vec3f,
+    target_edge_fwd: Vec3f,
+) -> SwingDeriv {
+    const INV_BAND: f32 = 1.0 / 0.65;
+    let s = stamina_01.clamp(0.0, 1.0);
+    let tau_max = consts.peak_tau * (0.28 + 0.72 * s);
+    let sqrt_tau = tau_max.sqrt();
+    let kp = tau_max * INV_BAND;
+    let kd = consts.kd_over_sqrt_tau * sqrt_tau;
+
+    // Geodesic SO(3) shortest-arc angular error vector from `dir` to `target_dir`.
+    let cross = dir.cross(target_dir);
+    let sin_sq = cross.dot(cross);
+    let cos_th = dir.dot(target_dir).clamp(-1.0, 1.0);
+    let err_vec = if cos_th > 0.0 && sin_sq <= 0.04 {
+        let ratio = 1.0 + sin_sq * ((1.0 / 6.0) + sin_sq * ((3.0 / 40.0) + sin_sq * (5.0 / 112.0)));
+        cross.scale(ratio)
+    } else if sin_sq > 1.0e-12 {
+        let sin_th = sin_sq.sqrt();
+        let theta = sin_th.atan2(cos_th);
+        cross.scale(theta / sin_th)
+    } else if cos_th < 0.0 {
+        orthogonal_unit_vec3f(dir).scale(std::f32::consts::PI)
+    } else {
+        Vec3f::ZERO
+    };
+
+    let omega_perp = omega.sub(dir.scale(omega.dot(dir)));
+    let tau_raw = err_vec.scale(kp).sub(omega_perp.scale(kd));
+    let tau_perp = tau_raw.sub(dir.scale(tau_raw.dot(dir)));
+    let tau_sq = tau_perp.dot(tau_perp);
+    let (tau_swing, tau_len) = if tau_sq > tau_max * tau_max {
+        let mag = tau_sq.sqrt();
+        (tau_perp.scale(tau_max / mag), tau_max)
+    } else if tau_sq > 1.0e-12 {
+        (tau_perp, tau_sq.sqrt())
+    } else {
+        (Vec3f::ZERO, 0.0)
+    };
+    let alpha_swing = tau_swing.scale(consts.inv_i_eff);
+
+    // Critically damped wrist pronation/supination edge-plane alignment around `dir`.
+    let tgt_e_proj = target_edge_fwd.sub(dir.scale(target_edge_fwd.dot(dir)));
+    let tgt_e_len_sq = tgt_e_proj.dot(tgt_e_proj);
+    let roll_err = if tgt_e_len_sq > 1.0e-10 {
+        let tgt_e = tgt_e_proj.scale(1.0 / tgt_e_len_sq.sqrt());
+        let sin_r = edge_fwd.cross(tgt_e).dot(dir);
+        let cos_r = edge_fwd.dot(tgt_e).clamp(-1.0, 1.0);
+        sin_r.atan2(cos_r)
+    } else {
+        0.0
+    };
+    let tau_roll_max = tau_max * 0.35;
+    let kp_roll = tau_roll_max * INV_BAND;
+    let kd_roll = consts.kd_roll_over_sqrt_tau * sqrt_tau;
+    let tau_roll = clamp_pd_joint_torque(roll_err, omega_roll, kp_roll, kd_roll, tau_roll_max);
+    let alpha_roll = tau_roll * consts.inv_i_roll;
+
+    let mech_power_w = tau_swing.dot(omega_perp).abs() + (tau_roll * omega_roll).abs();
+    let d_stamina = -(0.00045 * mech_power_w + 0.00085 * (tau_len + tau_roll.abs()));
+    let rot_vel = omega_perp.add(dir.scale(omega_roll));
+
+    SwingDeriv {
+        rot_vel,
+        alpha_swing,
+        alpha_roll,
+        d_stamina,
+        tau_swing,
+        mech_power_w,
+    }
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn advance_swing_manifold_fast(
+    d0: Vec3f,
+    e0: Vec3f,
+    w0: Vec3f,
+    wr0: f32,
+    s0: f32,
+    rot_vel: Vec3f,
+    alpha_swing: Vec3f,
+    alpha_roll: f32,
+    d_stamina: f32,
+    h: f32,
+) -> (Vec3f, Vec3f, Vec3f, f32, f32) {
+    let q = quat_from_rotvec(rot_vel.scale(h));
+    let d1 = q.rotate_vec(d0);
+    let e1 = q.rotate_vec(e0);
+    let w_raw = w0.add(alpha_swing.scale(h));
+    let w1 = w_raw.sub(d1.scale(w_raw.dot(d1)));
+    let wr1 = wr0 + alpha_roll * h;
+    let s1 = (s0 + d_stamina * h).clamp(0.0, 1.0);
+    (d1, e1, w1, wr1, s1)
+}
+
+/// Advance freeform 3D tool/melee swing kinematics across `4x` substeps using critically damped,
+/// stamina-bounded PD muscle joint torque limits:
+/// `tau = clamp(kp * err - kd * omega, -tau_max(stamina), +tau_max(stamina))`.
+///
+/// Guarantees frame-rate invariance across `30 / 60 / 144 Hz` (`< 1.5%` divergence) while
+/// eliminating both floppy zero-damping ragdoll wrists and zero-inertia high-frequency wiggle-spam.
+pub fn step_inertia_bounded_tool_swing(
+    kin: &mut ToolSwingKinematics,
+    target_dir: Vec3f,
+    target_edge_forward: Vec3f,
+    dt_s: f32,
+) -> ToolSwingStepReport {
+    let prev_dir = kin.current_dir.normalized();
+    kin.current_dir = prev_dir;
+    kin.edge_forward = orthonormalize_edge_forward(kin.current_dir, kin.edge_forward);
+
+    let tgt_dir = if target_dir.length() > 1.0e-6 {
+        target_dir.normalized()
+    } else {
+        kin.current_dir
+    };
+    let tgt_edge = if target_edge_forward.length() > 1.0e-6 {
+        target_edge_forward.normalized()
+    } else {
+        kin.edge_forward
+    };
+
+    let dt = if dt_s.is_finite() && dt_s > 1.0e-5 {
+        dt_s.clamp(1.0e-4, 0.10)
+    } else {
+        1.0 / 60.0
+    };
+    let h = dt * 0.25;
+
+    let consts = SwingConstants::from_spec(kin.spec);
+    let mut substep_dirs = [kin.current_dir; 4];
+    let mut substep_edge_forwards = [kin.edge_forward; 4];
+    let mut last_tau = Vec3f::ZERO;
+
+    for sub_idx in 0..4 {
+        let d0 = kin.current_dir;
+        let e0 = kin.edge_forward;
+        let w0 = kin.omega_rad_s;
+        let wr0 = kin.omega_roll_rad_s;
+        let s0 = kin.stamina_01;
+
+        // 2-stage SO(3) Midpoint (RK2) integration across 4x substeps (120 / 240 / 576 Hz).
+        let k1 = eval_swing_deriv(consts, d0, e0, w0, wr0, s0, tgt_dir, tgt_edge);
+        let (d_mid, e_mid, w_mid, wr_mid, s_mid) = advance_swing_manifold_fast(
+            d0,
+            e0,
+            w0,
+            wr0,
+            s0,
+            k1.rot_vel,
+            k1.alpha_swing,
+            k1.alpha_roll,
+            k1.d_stamina,
+            0.5 * h,
+        );
+        let k2 = eval_swing_deriv(
+            consts, d_mid, e_mid, w_mid, wr_mid, s_mid, tgt_dir, tgt_edge,
+        );
+
+        let (d_raw, e_raw, w_next, wr_next, s_next) = advance_swing_manifold_fast(
+            d0,
+            e0,
+            w0,
+            wr0,
+            s0,
+            k2.rot_vel,
+            k2.alpha_swing,
+            k2.alpha_roll,
+            k2.d_stamina,
+            h,
+        );
+        let (d_next, e_next) = if sub_idx == 3 {
+            let dn = d_raw.normalized();
+            (dn, orthonormalize_edge_forward(dn, e_raw))
+        } else {
+            (d_raw, e_raw)
+        };
+        kin.current_dir = d_next;
+        kin.edge_forward = e_next;
+        kin.omega_rad_s = w_next;
+        kin.omega_roll_rad_s = wr_next;
+        kin.stamina_01 = s_next;
+        kin.cumulative_work_j += k2.mech_power_w * h;
+
+        last_tau = k2.tau_swing;
+        substep_dirs[sub_idx] = d_next;
+        substep_edge_forwards[sub_idx] = e_next;
+    }
+
+    kin.last_torque_nm = last_tau;
+    let tau_max_nm = kin.spec.max_joint_torque_nm(kin.stamina_01);
+    let angular_speed = kin.omega_rad_s.length();
+    let tip_linear_speed_mps = kin.tip_relative_velocity_mps().length();
+    let rem_cross = kin.current_dir.cross(tgt_dir).length();
+    let rem_cos = kin.current_dir.dot(tgt_dir).clamp(-1.0, 1.0);
+    let remaining_angle_err_rad = rem_cross.atan2(rem_cos);
+
+    ToolSwingStepReport {
+        prev_dir,
+        curr_dir: kin.current_dir,
+        edge_forward: kin.edge_forward,
+        angular_speed_rad_s: angular_speed,
+        tip_linear_speed_mps,
+        applied_torque_nm: last_tau.length().min(tau_max_nm),
+        tau_max_nm,
+        remaining_angle_err_rad,
+        substep_dirs,
+        substep_edge_forwards,
+        stamina_01: kin.stamina_01,
+        substeps: 4,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1863,5 +2474,201 @@ mod tests {
                 out.min_sole_z_mm
             );
         }
+    }
+
+    #[test]
+    fn p10_implement_catalog_grip_inertia_and_30_60_144hz_invariance_pass() {
+        assert_eq!(PhysicalImplementSpec::CATALOG_6.len(), 6);
+        for spec in PhysicalImplementSpec::CATALOG_6 {
+            let expected_i = spec.mass_kg
+                * ((spec.length_m * spec.length_m) / 12.0 + spec.com_offset_m * spec.com_offset_m);
+            assert!(
+                (spec.rotational_inertia_kg_m2 - expected_i).abs() < 1.0e-6,
+                "{}: grip inertia mismatch ({} vs {})",
+                spec.label(),
+                spec.rotational_inertia_kg_m2,
+                expected_i
+            );
+            assert_eq!(spec.rotational_inertia_about_grip(), expected_i);
+            assert!((0.0..=1.0).contains(&spec.edge_sharpness_01));
+        }
+
+        // Physical inertia spectrum: knife < hammer < balanced longsword < quarterstaff < felling axe < sledge.
+        assert!(
+            PhysicalImplementSpec::UTILITY_KNIFE.rotational_inertia_kg_m2
+                < PhysicalImplementSpec::BLACKSMITH_HAMMER.rotational_inertia_kg_m2
+        );
+        assert!(
+            PhysicalImplementSpec::BLACKSMITH_HAMMER.rotational_inertia_kg_m2
+                < PhysicalImplementSpec::LONGSWORD_BLADE.rotational_inertia_kg_m2
+        );
+        assert!(
+            PhysicalImplementSpec::LONGSWORD_BLADE.rotational_inertia_kg_m2
+                < PhysicalImplementSpec::QUARTERSTAFF.rotational_inertia_kg_m2
+        );
+        assert!(
+            PhysicalImplementSpec::QUARTERSTAFF.rotational_inertia_kg_m2
+                < PhysicalImplementSpec::FELLING_AXE.rotational_inertia_kg_m2
+        );
+        assert!(
+            PhysicalImplementSpec::FELLING_AXE.rotational_inertia_kg_m2
+                < PhysicalImplementSpec::MASONRY_SLEDGE.rotational_inertia_kg_m2
+        );
+
+        // 1. Mid-swing (0.30 s) AND 2.0 s dynamic 3D figure-8 swing across 30 / 60 / 144 Hz (< 1.5% divergence).
+        let rates = [30_u32, 60, 144];
+        let start_dir = Vec3f::new(-0.55, 0.25, 0.80).normalized();
+        let start_edge = Vec3f::new(0.65, 0.72, 0.24).normalized();
+        let static_target = Vec3f::new(0.68, 0.62, -0.39).normalized();
+        let static_edge = Vec3f::new(0.50, -0.78, -0.37).normalized();
+        let arc_span = start_dir
+            .cross(static_target)
+            .length()
+            .atan2(start_dir.dot(static_target))
+            .max(0.5);
+
+        for spec in PhysicalImplementSpec::CATALOG_6 {
+            let mut mid_dirs = [Vec3f::ZERO; 3];
+            let mut mid_staminas = [0.0_f32; 3];
+            for (r_idx, &hz) in rates.iter().enumerate() {
+                let dt = 1.0 / hz as f32;
+                let steps = ((0.30_f32 * hz as f32).round() as usize).max(1);
+                let mut kin = ToolSwingKinematics::new(spec, start_dir, start_edge, 0.85);
+                for _ in 0..steps {
+                    let rep =
+                        step_inertia_bounded_tool_swing(&mut kin, static_target, static_edge, dt);
+                    assert_eq!(rep.substeps, 4);
+                    assert!(rep.applied_torque_nm <= rep.tau_max_nm + 1.0e-4);
+                }
+                mid_dirs[r_idx] = kin.current_dir;
+                mid_staminas[r_idx] = kin.stamina_01;
+            }
+            for i in 0..3 {
+                for j in (i + 1)..3 {
+                    let ang_diff = mid_dirs[i]
+                        .cross(mid_dirs[j])
+                        .length()
+                        .atan2(mid_dirs[i].dot(mid_dirs[j]).clamp(-1.0, 1.0));
+                    let div_pct = (ang_diff / arc_span) * 100.0;
+                    assert!(
+                        div_pct < 1.5,
+                        "{} mid-swing {}Hz vs {}Hz diverged by {:.4}% (>= 1.5%)",
+                        spec.label(),
+                        rates[i],
+                        rates[j],
+                        div_pct
+                    );
+                    let stam_div_pct = (mid_staminas[i] - mid_staminas[j]).abs() * 100.0;
+                    assert!(stam_div_pct < 0.5);
+                }
+            }
+
+            // Continuous 2.0 s dynamic 3D slash path (matching G1 2.0 s protocol).
+            let mut dyn_dirs = [Vec3f::ZERO; 3];
+            for (r_idx, &hz) in rates.iter().enumerate() {
+                let dt = 1.0 / hz as f32;
+                let steps = (2.0_f32 * hz as f32).round() as usize;
+                let mut kin = ToolSwingKinematics::new(spec, Vec3f::Z, Vec3f::X, 1.0);
+                for s in 0..steps {
+                    let t_mid = (s as f32 + 0.5) * dt;
+                    let aim =
+                        Vec3f::new((2.4 * t_mid).sin() * 0.75, 0.65, (1.7 * t_mid).cos() * 0.55)
+                            .normalized();
+                    let edge =
+                        Vec3f::new((2.4 * t_mid).cos(), 0.25, -(1.7 * t_mid).sin()).normalized();
+                    let _ = step_inertia_bounded_tool_swing(&mut kin, aim, edge, dt);
+                }
+                dyn_dirs[r_idx] = kin.current_dir;
+            }
+            for i in 0..3 {
+                for j in (i + 1)..3 {
+                    let ang_diff = dyn_dirs[i]
+                        .cross(dyn_dirs[j])
+                        .length()
+                        .atan2(dyn_dirs[i].dot(dyn_dirs[j]).clamp(-1.0, 1.0));
+                    let div_pct = (ang_diff / 1.5) * 100.0;
+                    assert!(
+                        div_pct < 1.5,
+                        "{} 2.0s dynamic {}Hz vs {}Hz diverged by {:.4}%",
+                        spec.label(),
+                        rates[i],
+                        rates[j],
+                        div_pct
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn p10_critical_damping_eliminates_floppy_wrists_and_inertia_blocks_wiggle_spam() {
+        // 1. Zero overshoot (no floppy ragdoll wrist wobble) across 150-deg swings at fresh & exhausted stamina.
+        let init_d = Vec3f::Z;
+        let tgt_d = Vec3f::new(0.866_025_4, 0.0, -0.5).normalized(); // 120 deg from +Z
+        for spec in PhysicalImplementSpec::CATALOG_6 {
+            for init_stam in [1.0_f32, 0.0_f32] {
+                let mut kin = ToolSwingKinematics::new(spec, init_d, Vec3f::X, init_stam);
+                let mut prev_err = std::f32::consts::PI;
+                for _ in 0..150 {
+                    let rep =
+                        step_inertia_bounded_tool_swing(&mut kin, tgt_d, Vec3f::X, 1.0 / 60.0);
+                    // Orthonormality invariants preserved strictly on SO(3).
+                    assert!((kin.current_dir.length() - 1.0).abs() < 1.0e-5);
+                    assert!((kin.edge_forward.length() - 1.0).abs() < 1.0e-5);
+                    assert!(kin.current_dir.dot(kin.edge_forward).abs() < 1.0e-4);
+                    assert!(
+                        rep.remaining_angle_err_rad <= prev_err + 1.0e-4,
+                        "{} (stamina={}) overshot / oscillated: err {:.5} > prev {:.5}",
+                        spec.label(),
+                        init_stam,
+                        rep.remaining_angle_err_rad,
+                        prev_err
+                    );
+                    prev_err = rep.remaining_angle_err_rad;
+                }
+                assert!(
+                    prev_err < 0.02,
+                    "{} (stamina={}) failed to settle: remaining err={:.4} rad",
+                    spec.label(),
+                    init_stam,
+                    prev_err
+                );
+            }
+        }
+
+        // 2. Anti-wiggle-spam: rapid 20 Hz target oscillation on MasonrySledge cannot build kinetic energy
+        //    compared to a committed 0.45 s windup-to-strike arc, yet still burns muscle stamina.
+        let sledge = PhysicalImplementSpec::MASONRY_SLEDGE;
+        let mut committed = ToolSwingKinematics::new(sledge, Vec3f::Z, Vec3f::X, 1.0);
+        let mut peak_committed_ke = 0.0_f32;
+        for _ in 0..28 {
+            let _ = step_inertia_bounded_tool_swing(
+                &mut committed,
+                Vec3f::X,
+                Vec3f::new(0.0, 0.0, -1.0),
+                1.0 / 60.0,
+            );
+            peak_committed_ke = peak_committed_ke.max(committed.rotational_kinetic_energy_j());
+        }
+
+        let mut wiggle = ToolSwingKinematics::new(sledge, Vec3f::Z, Vec3f::X, 1.0);
+        let mut peak_wiggle_ke = 0.0_f32;
+        for frame in 0..28 {
+            // Flip target +/-60 deg every 2 frames (~15 Hz wiggle spam).
+            let sign = if (frame / 2) % 2 == 0 { 1.0 } else { -1.0 };
+            let spam_tgt = Vec3f::new(0.866 * sign, 0.0, 0.5).normalized();
+            let _ = step_inertia_bounded_tool_swing(&mut wiggle, spam_tgt, Vec3f::X, 1.0 / 60.0);
+            peak_wiggle_ke = peak_wiggle_ke.max(wiggle.rotational_kinetic_energy_j());
+        }
+
+        assert!(
+            peak_wiggle_ke < peak_committed_ke * 0.12,
+            "wiggle-spam KE ({peak_wiggle_ke:.3} J) must be < 12% of committed swing KE ({peak_committed_ke:.3} J)"
+        );
+        assert!(
+            wiggle.stamina_01 < 0.98,
+            "wiggle-spam must still drain metabolic muscle stamina, got {}",
+            wiggle.stamina_01
+        );
     }
 }

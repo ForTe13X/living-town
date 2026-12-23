@@ -1,5 +1,5 @@
 use std::fs;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use ktx2::{Format, Header, SupercompressionScheme};
@@ -125,15 +125,16 @@ pub fn compress_mip_bc5(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
     intel_tex_2::bc5::compress_blocks(&surface)
 }
 
-/// Write a KTX2 file from pre-encoded mip block buffers (largest level first).
-pub fn write_ktx2_blocks(
-    path: &Path,
+/// Encode a KTX2 binary buffer in memory from pre-encoded mip block buffers (largest level first).
+/// When `zlib_supercompress` is true, each mip payload is Zlib-compressed (`SupercompressionScheme::ZLIB`).
+pub fn encode_ktx2_blocks_to_vec(
     format: Format,
     width: u32,
     height: u32,
     levels_blocks: &[Vec<u8>],
     writer_name: &str,
-) -> Result<(), String> {
+    zlib_supercompress: bool,
+) -> Result<Vec<u8>, String> {
     if levels_blocks.is_empty() {
         return Err("cannot write KTX2 with zero mip levels".into());
     }
@@ -160,25 +161,47 @@ pub fn write_ktx2_blocks(
     let index_bytes = 24 * level_count;
     let dfd_offset = Header::LENGTH + index_bytes;
     let kvd_offset = dfd_offset + dfd_bytes.len();
-    // KTX2 specification requires level data alignment to max(texel/block_size, 4).
-    // BC7/BC5 blocks are 16 bytes.
+    // KTX2 specification requires level data alignment to max(texel/block_size, 4) when uncompressed,
+    // and 16-byte alignment keeps BC7/BC5 blocks aligned on 16-byte boundaries.
     let mut data_offset = kvd_offset + kvd_bytes.len();
     let align = 16usize;
     let rem = data_offset % align;
     let kvd_pad = if rem == 0 { 0 } else { align - rem };
     data_offset += kvd_pad;
 
+    let mut encoded_payloads: Vec<Vec<u8>> = Vec::with_capacity(level_count);
+    for block_data in levels_blocks {
+        if zlib_supercompress {
+            let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+            enc.write_all(block_data)
+                .map_err(|e| format!("zlib supercompress KTX2 mip failed: {e}"))?;
+            let compressed = enc
+                .finish()
+                .map_err(|e| format!("zlib finish KTX2 mip failed: {e}"))?;
+            encoded_payloads.push(compressed);
+        } else {
+            encoded_payloads.push(block_data.clone());
+        }
+    }
+
     let mut level_index = vec![[0u64; 3]; level_count];
-    let mut payload_parts: Vec<&[u8]> = Vec::with_capacity(level_count);
+    let mut payload_order: Vec<&[u8]> = Vec::with_capacity(level_count);
     let mut offset = data_offset as u64;
     // KTX2 stores smallest mip level first in the file payload.
     for level in (0..level_count).rev() {
-        let block_data = &levels_blocks[level];
-        let len = block_data.len() as u64;
-        level_index[level] = [offset, len, len];
-        payload_parts.push(block_data.as_slice());
-        offset += len;
+        let uncompressed_len = levels_blocks[level].len() as u64;
+        let stored_bytes = encoded_payloads[level].as_slice();
+        let stored_len = stored_bytes.len() as u64;
+        level_index[level] = [offset, stored_len, uncompressed_len];
+        payload_order.push(stored_bytes);
+        offset += stored_len;
     }
+
+    let supercomp_u32 = if zlib_supercompress {
+        SupercompressionScheme::ZLIB.value()
+    } else {
+        0u32
+    };
 
     let mut out = Vec::with_capacity(offset as usize);
     // KTX2 Header (80 bytes)
@@ -193,7 +216,7 @@ pub fn write_ktx2_blocks(
     out.extend_from_slice(&0u32.to_le_bytes()); // layerCount
     out.extend_from_slice(&1u32.to_le_bytes()); // faceCount
     out.extend_from_slice(&(level_count as u32).to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // supercompressionScheme = None
+    out.extend_from_slice(&supercomp_u32.to_le_bytes());
     out.extend_from_slice(&(dfd_offset as u32).to_le_bytes());
     out.extend_from_slice(&(dfd_bytes.len() as u32).to_le_bytes());
     out.extend_from_slice(&(kvd_offset as u32).to_le_bytes());
@@ -209,10 +232,22 @@ pub fn write_ktx2_blocks(
     out.extend_from_slice(&dfd_bytes);
     out.extend_from_slice(&kvd_bytes);
     out.resize(out.len() + kvd_pad, 0);
-    for part in payload_parts {
+    for part in payload_order {
         out.extend_from_slice(part);
     }
+    Ok(out)
+}
 
+/// Write a KTX2 file from pre-encoded mip block buffers (largest level first).
+pub fn write_ktx2_blocks(
+    path: &Path,
+    format: Format,
+    width: u32,
+    height: u32,
+    levels_blocks: &[Vec<u8>],
+    writer_name: &str,
+) -> Result<(), String> {
+    let out = encode_ktx2_blocks_to_vec(format, width, height, levels_blocks, writer_name, false)?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
             .map_err(|e| format!("failed to create directory {}: {e}", parent.display()))?;
@@ -465,11 +500,10 @@ pub fn build_normal_and_arm_mips_toksvig(
     (n_levels, arm_levels)
 }
 
-/// Decode a KTX2 file (RGBA8, BC5_UNORM, BC7_UNORM, BC7_SRGB; Zstd/Zlib/None) into RGBA8 mip levels.
-pub fn decode_ktx2_to_rgba8(path: &Path) -> Result<DecodedKtx2, String> {
-    let raw_file = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
-    let reader = ktx2::Reader::new(raw_file.as_slice())
-        .map_err(|e| format!("failed to parse KTX2 {}: {e:?}", path.display()))?;
+/// Decode an in-memory KTX2 byte slice (RGBA8, BC5_UNORM, BC7_UNORM, BC7_SRGB; Zstd/Zlib/None).
+pub fn decode_ktx2_bytes_to_rgba8(raw_file: &[u8], label: &str) -> Result<DecodedKtx2, String> {
+    let reader =
+        ktx2::Reader::new(raw_file).map_err(|e| format!("failed to parse KTX2 {label}: {e:?}"))?;
     let header = reader.header();
     let vk_format = header.format.map(|f| f.value()).unwrap_or(0);
     let w0 = header.pixel_width;
@@ -499,8 +533,7 @@ pub fn decode_ktx2_to_rgba8(path: &Path) -> Result<DecodedKtx2, String> {
             }
             Some(other) => {
                 return Err(format!(
-                    "unsupported KTX2 supercompression scheme {other:?} in {}",
-                    path.display()
+                    "unsupported KTX2 supercompression scheme {other:?} in {label}"
                 ));
             }
         };
@@ -516,8 +549,7 @@ pub fn decode_ktx2_to_rgba8(path: &Path) -> Result<DecodedKtx2, String> {
                 let expected = (mw * mh * 4) as usize;
                 if data.len() != expected {
                     return Err(format!(
-                        "{}: mip {lvl_idx} RGBA8 byte len {} != {expected}",
-                        path.display(),
+                        "{label}: mip {lvl_idx} RGBA8 byte len {} != {expected}",
                         data.len()
                     ));
                 }
@@ -529,8 +561,7 @@ pub fn decode_ktx2_to_rgba8(path: &Path) -> Result<DecodedKtx2, String> {
             }
             other => {
                 return Err(format!(
-                    "{}: unsupported KTX2 format {other:?} for decoding",
-                    path.display()
+                    "{label}: unsupported KTX2 format {other:?} for decoding"
                 ));
             }
         };
@@ -543,6 +574,12 @@ pub fn decode_ktx2_to_rgba8(path: &Path) -> Result<DecodedKtx2, String> {
         height: h0,
         levels_rgba,
     })
+}
+
+/// Decode a KTX2 file (RGBA8, BC5_UNORM, BC7_UNORM, BC7_SRGB; Zstd/Zlib/None) into RGBA8 mip levels.
+pub fn decode_ktx2_to_rgba8(path: &Path) -> Result<DecodedKtx2, String> {
+    let raw_file = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    decode_ktx2_bytes_to_rgba8(raw_file.as_slice(), &path.display().to_string())
 }
 
 fn decode_bc4_block(block: &[u8]) -> [u8; 16] {
@@ -1146,4 +1183,171 @@ pub fn encode_single_png(
         "Survival Lab art_baker",
     )?;
     Ok((w, h, count))
+}
+
+/// Encoded in-memory procedural BC7/BC5 KTX2 PBR triplet with exact raw baseline byte counts.
+#[derive(Debug, Clone)]
+pub struct EncodedPbrTriplet {
+    pub width: u32,
+    pub height: u32,
+    pub mip_count: usize,
+    /// `BC7_SRGB_BLOCK` KTX2 (`RGB` = sRGB diffuse albedo, `A` = normalized heightfield).
+    pub diffuse_height_ktx2: Vec<u8>,
+    /// `BC5_UNORM_BLOCK` KTX2 (`RG` = OpenGL `+Y`-up tangent-space normal).
+    pub normal_gl_ktx2: Vec<u8>,
+    /// `BC7_UNORM_BLOCK` KTX2 (`R` = AO, `G` = Toksvig-folded roughness, `B` = metallic).
+    pub arm_toksvig_ktx2: Vec<u8>,
+    /// Total byte size of the 3 un-supercompressed (`supercompressionScheme = None`) BC7/BC5 KTX2 files.
+    pub raw_bcn_ktx2_bytes: usize,
+    /// Total byte size of the 3 uncompressed `R8G8B8A8` full-mipchain KTX2 files.
+    pub raw_rgba8_ktx2_bytes: usize,
+}
+
+/// Build full linear/Toksvig mip chains and encode a procedural PBR BC7/BC5 KTX2 triplet in memory.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_procedural_pbr_triplet_ktx2(
+    diffuse_height_rgba: &[u8],
+    normal_gl_rgba: &[u8],
+    arm_rgba: &[u8],
+    width: u32,
+    height: u32,
+    zero_dielectric_metal: bool,
+    fast_bc7: bool,
+    zlib_supercompress: bool,
+) -> Result<EncodedPbrTriplet, String> {
+    let expected = (width * height * 4) as usize;
+    if diffuse_height_rgba.len() != expected
+        || normal_gl_rgba.len() != expected
+        || arm_rgba.len() != expected
+    {
+        return Err(format!(
+            "PBR triplet input buffer mismatch for {width}x{height} (expected {expected} bytes/map)"
+        ));
+    }
+
+    let diffuse_mips = build_rgba_mips(diffuse_height_rgba, width, height, true);
+    let (normal_mips, arm_mips_opt) = build_normal_and_arm_mips_toksvig(
+        normal_gl_rgba,
+        Some(arm_rgba),
+        width,
+        height,
+        zero_dielectric_metal,
+    );
+    let arm_mips =
+        arm_mips_opt.ok_or_else(|| "ARM mip chain missing from Toksvig builder".to_string())?;
+    let mip_count = diffuse_mips.len();
+
+    let diffuse_rgba_payloads: Vec<Vec<u8>> =
+        diffuse_mips.iter().map(|(_, _, d)| d.clone()).collect();
+    let normal_rgba_payloads: Vec<Vec<u8>> =
+        normal_mips.iter().map(|(_, _, d)| d.clone()).collect();
+    let arm_rgba_payloads: Vec<Vec<u8>> = arm_mips.iter().map(|(_, _, d)| d.clone()).collect();
+
+    let raw_rgba8_diffuse = encode_ktx2_blocks_to_vec(
+        Format::R8G8B8A8_SRGB,
+        width,
+        height,
+        &diffuse_rgba_payloads,
+        "Survival Lab art_baker",
+        false,
+    )?;
+    let raw_rgba8_normal = encode_ktx2_blocks_to_vec(
+        Format::R8G8B8A8_UNORM,
+        width,
+        height,
+        &normal_rgba_payloads,
+        "Survival Lab art_baker",
+        false,
+    )?;
+    let raw_rgba8_arm = encode_ktx2_blocks_to_vec(
+        Format::R8G8B8A8_UNORM,
+        width,
+        height,
+        &arm_rgba_payloads,
+        "Survival Lab art_baker",
+        false,
+    )?;
+    let raw_rgba8_ktx2_bytes =
+        raw_rgba8_diffuse.len() + raw_rgba8_normal.len() + raw_rgba8_arm.len();
+
+    let diffuse_blocks: Vec<Vec<u8>> = diffuse_mips
+        .par_iter()
+        .map(|(mw, mh, data)| compress_mip_bc7(data, *mw, *mh, true, fast_bc7))
+        .collect();
+    let normal_blocks: Vec<Vec<u8>> = normal_mips
+        .par_iter()
+        .map(|(mw, mh, data)| compress_mip_bc5(data, *mw, *mh))
+        .collect();
+    let arm_blocks: Vec<Vec<u8>> = arm_mips
+        .par_iter()
+        .map(|(mw, mh, data)| compress_mip_bc7(data, *mw, *mh, false, fast_bc7))
+        .collect();
+
+    let raw_bcn_diffuse = encode_ktx2_blocks_to_vec(
+        Format::BC7_SRGB_BLOCK,
+        width,
+        height,
+        &diffuse_blocks,
+        "Survival Lab art_baker",
+        false,
+    )?;
+    let raw_bcn_normal = encode_ktx2_blocks_to_vec(
+        Format::BC5_UNORM_BLOCK,
+        width,
+        height,
+        &normal_blocks,
+        "Survival Lab art_baker",
+        false,
+    )?;
+    let raw_bcn_arm = encode_ktx2_blocks_to_vec(
+        Format::BC7_UNORM_BLOCK,
+        width,
+        height,
+        &arm_blocks,
+        "Survival Lab art_baker",
+        false,
+    )?;
+    let raw_bcn_ktx2_bytes = raw_bcn_diffuse.len() + raw_bcn_normal.len() + raw_bcn_arm.len();
+
+    let (diffuse_height_ktx2, normal_gl_ktx2, arm_toksvig_ktx2) = if zlib_supercompress {
+        (
+            encode_ktx2_blocks_to_vec(
+                Format::BC7_SRGB_BLOCK,
+                width,
+                height,
+                &diffuse_blocks,
+                "Survival Lab art_baker",
+                true,
+            )?,
+            encode_ktx2_blocks_to_vec(
+                Format::BC5_UNORM_BLOCK,
+                width,
+                height,
+                &normal_blocks,
+                "Survival Lab art_baker",
+                true,
+            )?,
+            encode_ktx2_blocks_to_vec(
+                Format::BC7_UNORM_BLOCK,
+                width,
+                height,
+                &arm_blocks,
+                "Survival Lab art_baker",
+                true,
+            )?,
+        )
+    } else {
+        (raw_bcn_diffuse, raw_bcn_normal, raw_bcn_arm)
+    };
+
+    Ok(EncodedPbrTriplet {
+        width,
+        height,
+        mip_count,
+        diffuse_height_ktx2,
+        normal_gl_ktx2,
+        arm_toksvig_ktx2,
+        raw_bcn_ktx2_bytes,
+        raw_rgba8_ktx2_bytes,
+    })
 }

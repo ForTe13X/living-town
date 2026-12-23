@@ -1,19 +1,30 @@
-//! Report 54 — Phase 2 Deterministic Live Tier-0 Kinetics (`sandbox_world::physics_kinetics`).
+//! Report 54 & Wave 5A P9 — Deterministic Live Tier-0 Kinetics & Ring-1 Continuum Physics
+//! (`sandbox_world::physics_kinetics`).
 //!
 //! Pure-Rust, zero-dependency, bit-exact physical solvers powering live Bevy presentation without
 //! ever threatening the `20M`-resident SoA or mobile thermal budgets (`< 0.15 ms` total):
 //! 1. **8-Pontoon Archimedean Hydrostatic Buoyancy (`ArchimedeanBoatBody`):** Replaces scripted
 //!    `sin(t)` boat bobbing with real multi-pontoon water displacement, wave-field torque,
-//!    hydrodynamic damping, and authentic `80 kg` passenger boarding draft sink & heel!
+//!    hydrodynamic damping, authentic `80 kg` passenger boarding draft sink & heel, and two-way
+//!    shallow-water wake coupling (`step_with_continuum`)!
 //! 2. **SIGGRAPH 2025 AVBD Cable/Rope Chain (`AvbdCableChain`):** Augmented Vertex Block Descent
 //!    solver for stiff high-mass-ratio (`400:1`) chains, alpine rescue lines, and Glacial Tarn's
 //!    live dynamic catenary mooring rope between the pier brass cleat and the bobbing rowboat bow!
 //! 3. **Continuous Capsule KCC & Dual-Foot Grounding (`evaluate_kcc_stair_traversal`):** Eliminates
 //!    legacy `1.0 m` tile stepping & hard gait resets across Haussmann stairs and `22°` Alpine
 //!    switchback risers (`0.000 mm` foot contact error, `0` gait resets).
+//! 4. **Olivier St-Laurent Ring-1 Toroidal Continuum Granular & Shallow-Water Wake Solver
+//!    (`ToroidalContinuumField`):** Fixed `128 × 128 m` Ring-1 toroidal clipmap (`256 × 256` at
+//!    `0.50 m` pitch or `0.25 m` high-res pitch) with zero heap reallocation on camera shift,
+//!    exact mass-conserving (`|sum(delta_h)| < 1e-4`) `FootwearSpecV12` & `Car`/`Rv`/`Bicycle`
+//!    snow/sand/mud tracks, capillary pore-water darkening, `dt`-invariant exponential
+//!    precipitation/wind healing, and two-way damped 2D shallow-water wakes.
 #![warn(clippy::unwrap_used)]
 
 use serde::Serialize;
+
+use crate::biomech_v12::{FootwearGaitClass, FootwearSpecV12};
+use crate::nav::VehicleKind;
 
 // ============================================================================
 // 1. 8-PONTOON ARCHIMEDEAN HYDROSTATIC BUOYANCY SOLVER
@@ -119,6 +130,114 @@ impl ArchimedeanBoatBody {
         let wz = self.anchor_xz[1] + lz * cy;
         let wy = self.y + 0.30 + lz * self.pitch_rad.sin();
         [wx, wy, wz]
+    }
+
+    /// Two-way coupled hull step against [`ToroidalContinuumField`] without advancing the entire
+    /// 2D continuum grid internally (useful when coupling multiple boats before one shared
+    /// [`ToroidalContinuumField::step_continuum`] tick).
+    pub fn couple_hull_with_continuum(
+        &mut self,
+        continuum: &mut ToroidalContinuumField,
+        dt_s: f32,
+        t_s: f32,
+    ) {
+        let dt = dt_s.clamp(1.0 / 480.0, 1.0 / 20.0);
+        let substeps = ((dt / RING1_WAVE_MAX_SUBSTEP_DT).ceil() as u32).clamp(1, 32);
+        let sub_dt = dt / substeps as f32;
+        for s in 0..substeps {
+            let t_mid = t_s + (s as f32 + 0.5) * sub_dt;
+            self.step_coupled_substep(continuum, sub_dt, t_mid);
+        }
+    }
+
+    /// Advance both this 8-pontoon [`ArchimedeanBoatBody`] and [`ToroidalContinuumField`] in
+    /// lockstep `dt`-invariant substeps (`<= 1/288 s`):
+    /// - Reads ambient lake ripples + local continuum wake height & vertical wave velocity at all
+    ///   8 hull pontoons (incoming wakes heave, pitch, and roll the hull!).
+    /// - Injects mass-balanced hull displacement wake impulses back into the continuum water grid
+    ///   proportional to pontoon vertical slip velocity & submergence!
+    pub fn step_with_continuum(
+        &mut self,
+        continuum: &mut ToroidalContinuumField,
+        dt_s: f32,
+        t_s: f32,
+    ) {
+        let dt = dt_s.clamp(1.0 / 480.0, 1.0 / 20.0);
+        let substeps = ((dt / RING1_WAVE_MAX_SUBSTEP_DT).ceil() as u32).clamp(1, 32);
+        let sub_dt = dt / substeps as f32;
+        for s in 0..substeps {
+            let t_mid = t_s + (s as f32 + 0.5) * sub_dt;
+            self.step_coupled_substep(continuum, sub_dt, t_mid);
+            continuum.step_continuum_substep(sub_dt);
+        }
+    }
+
+    fn step_coupled_substep(
+        &mut self,
+        continuum: &mut ToroidalContinuumField,
+        sub_dt: f32,
+        t_mid: f32,
+    ) {
+        let rho_g = 1_000.0 * 9.81_f32;
+        let (pax_m, pax_x, pax_z) = self.passenger_load.unwrap_or((0.0, 0.0, 0.0));
+        let total_mass = (self.hull_mass_kg + pax_m).max(20.0);
+        let i_pitch = total_mass * (self.hull_half_z * self.hull_half_z) * 0.42;
+        let i_roll = total_mass * (self.hull_half_x * self.hull_half_x) * 0.55;
+
+        let mut f_y = -total_mass * 9.81;
+        let mut tau_pitch = -pax_m * 9.81 * pax_z;
+        let mut tau_roll = -pax_m * 9.81 * pax_x;
+
+        let (sy, cy) = self.yaw_rad.sin_cos();
+        let sin_pitch = self.pitch_rad.sin();
+        let sin_roll = self.roll_rad.sin();
+        let wake_radius_m = (continuum.cell_pitch_m() * 1.45).max(0.45);
+
+        for &sx in &[-0.82_f32, 0.82] {
+            for &sz in &[-0.86_f32, -0.28, 0.28, 0.86] {
+                let lx = sx * self.hull_half_x;
+                let lz = sz * self.hull_half_z;
+                let wx = self.anchor_xz[0] + lx * cy + lz * sy;
+                let wz = self.anchor_xz[1] - lx * sy + lz * cy;
+                let py = self.y + lz * sin_pitch + lx * sin_roll - 0.12;
+                let ambient_y = Self::lake_wave_height(wx, wz, t_mid);
+                let wake_y = continuum.sample_wave_height(wx, wz);
+                let wake_vy = continuum.sample_wave_velocity(wx, wz);
+                let wave_y = ambient_y + wake_y;
+                let sub = (wave_y - py).clamp(0.0, 0.42);
+                if sub > 0.0 {
+                    let v_pontoon = self.vy + lz * self.v_pitch + lx * self.v_roll;
+                    let v_rel = v_pontoon - wake_vy;
+                    let buoy = rho_g * self.pontoon_area_m2 * sub;
+                    let damp = -v_rel * 145.0 * self.pontoon_area_m2;
+                    let f_p = (buoy + damp).max(0.0);
+                    f_y += f_p;
+                    tau_pitch += f_p * lz;
+                    tau_roll += f_p * lx;
+
+                    // Two-way action-reaction hull displacement wake: descending pontoon depresses
+                    // water column beneath the hull while pushing a mass-balanced lateral crest!
+                    if v_rel.abs() > 1e-4 {
+                        let sub_weight = (sub / 0.14).clamp(0.15, 1.0);
+                        let dv_impulse = (-v_rel * 1.85 * sub_weight * sub_dt).clamp(-0.18, 0.18);
+                        if dv_impulse.abs() > 1e-7 {
+                            continuum.inject_wake_impulse([wx, wz], wake_radius_m, dv_impulse);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact dt-invariant exponential hydrodynamic damping across 30 / 60 / 144 Hz!
+        let lin_damp = (-2.4 * sub_dt).exp();
+        let ang_damp = (-3.6 * sub_dt).exp();
+        self.vy = (self.vy + (f_y / total_mass) * sub_dt) * lin_damp;
+        self.v_pitch = (self.v_pitch + (tau_pitch / i_pitch) * sub_dt) * ang_damp;
+        self.v_roll = (self.v_roll + (tau_roll / i_roll) * sub_dt) * ang_damp;
+
+        self.y = (self.y + self.vy * sub_dt).clamp(-0.35, 0.55);
+        self.pitch_rad = (self.pitch_rad + self.v_pitch * sub_dt).clamp(-0.35, 0.35);
+        self.roll_rad = (self.roll_rad + self.v_roll * sub_dt).clamp(-0.35, 0.35);
     }
 }
 
@@ -429,6 +548,1226 @@ pub fn glacial_tarn_pier_boarding_load(
     }
 }
 
+// ============================================================================
+// 4. WAVE 5A P9: RING-1 TOROIDAL CONTINUUM GRANULAR & SHALLOW-WATER WAKE SOLVER
+// ============================================================================
+
+/// Canonical `128 × 128 m` Ring-1 sliding continuum window side length (`m`).
+pub const RING1_WINDOW_SPAN_M: f32 = 128.0;
+/// Canonical `256 × 256` Ring-1 toroidal grid resolution (`256 * 0.50 m = 128.0 m`).
+pub const RING1_CONTINUUM_GRID_N: usize = 256;
+/// Canonical `0.50 m` cell pitch covering `128 × 128 m` at `256 × 256` resolution.
+pub const RING1_CONTINUUM_PITCH_M: f32 = 0.50;
+/// Periodic 1-hour simulation clock wrap (`s`) matching `assets/shaders/ring1_continuum.wesl`.
+pub const RING1_CONTINUUM_TIME_WRAP_SECS: f32 = 3600.0;
+/// Maximum internal 2D wave PDE substep (`1/288 s`), keeping `30 / 60 / 144 Hz` within `< 0.5%`.
+pub const RING1_WAVE_MAX_SUBSTEP_DT: f32 = 1.0 / 288.0;
+
+const MACRO_TILES_PER_SIDE: usize = 16;
+
+/// 16-byte per-cell continuum state shared 1:1 with `ContinuumCellGpu` in `ring1_continuum.wesl`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct ContinuumCell {
+    /// Granular height displacement (`m`): negative in compressed track ruts, positive in lateral rims.
+    pub granular_h_m: f32,
+    /// Capillary pore-water saturation darkening (`[0.0..=1.0]`).
+    pub pore_wetness_01: f32,
+    /// Shallow-water / puddle surface displacement (`m`).
+    pub wave_h_m: f32,
+    /// Shallow-water / puddle vertical velocity (`m/s`).
+    pub wave_vel_mps: f32,
+}
+
+impl ContinuumCell {
+    #[inline]
+    pub fn to_le_bytes_16(self) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[0..4].copy_from_slice(&self.granular_h_m.to_le_bytes());
+        out[4..8].copy_from_slice(&self.pore_wetness_01.to_le_bytes());
+        out[8..12].copy_from_slice(&self.wave_h_m.to_le_bytes());
+        out[12..16].copy_from_slice(&self.wave_vel_mps.to_le_bytes());
+        out
+    }
+}
+
+/// Deformable Ring-1 substrate rheology governing yield depth, rim dilatancy, pore-water squeeze,
+/// and precipitation/wind healing kinetics (Olivier St-Laurent continuum beach/snow adaptation).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq, Serialize)]
+pub enum GranularMedium {
+    #[default]
+    FreshSnow,
+    AlpineNeve,
+    DryBeachSand,
+    WetTidalSand,
+    LoamMud,
+}
+
+impl GranularMedium {
+    /// Vertical normal-stress compliance (`m` physical indentation per `kPa`).
+    #[inline]
+    pub const fn compliance_m_per_kpa(self) -> f32 {
+        match self {
+            Self::FreshSnow => 0.0024,
+            Self::AlpineNeve => 0.00095,
+            Self::DryBeachSand => 0.00145,
+            Self::WetTidalSand => 0.00085,
+            Self::LoamMud => 0.00175,
+        }
+    }
+
+    /// Compaction ceiling (`m`) preventing repeated stomping in one cell from digging to `-inf`.
+    #[inline]
+    pub const fn max_rut_depth_m(self) -> f32 {
+        match self {
+            Self::FreshSnow => 0.22,
+            Self::AlpineNeve => 0.10,
+            Self::DryBeachSand => 0.14,
+            Self::WetTidalSand => 0.09,
+            Self::LoamMud => 0.16,
+        }
+    }
+
+    /// Lateral ejecta / berm bias (`0.0` isotropic annular rim -> `1.6` strong lateral tire/boot berms).
+    #[inline]
+    pub const fn rim_lateral_bias(self) -> f32 {
+        match self {
+            Self::FreshSnow => 0.85,
+            Self::AlpineNeve => 0.70,
+            Self::DryBeachSand => 1.15,
+            Self::WetTidalSand => 1.05,
+            Self::LoamMud => 1.45,
+        }
+    }
+
+    /// Capillary pore-water darkening gain per unit normalized compressive load.
+    #[inline]
+    pub const fn pore_water_squeeze_gain(self) -> f32 {
+        match self {
+            Self::FreshSnow => 0.22,
+            Self::AlpineNeve => 0.18,
+            Self::DryBeachSand => 0.08,
+            Self::WetTidalSand => 0.58,
+            Self::LoamMud => 0.64,
+        }
+    }
+
+    /// Baseline uncompacted surface pore wetness (`[0.0..=1.0]`).
+    #[inline]
+    pub const fn ambient_wetness_01(self) -> f32 {
+        match self {
+            Self::FreshSnow => 0.06,
+            Self::AlpineNeve => 0.10,
+            Self::DryBeachSand => 0.02,
+            Self::WetTidalSand => 0.36,
+            Self::LoamMud => 0.42,
+        }
+    }
+
+    /// Exponential track healing rate (`s^-1`) driven by snowfall/rain intensity `[0..1]` and wind (`m/s`).
+    #[inline]
+    pub fn healing_rate_per_s(self, precip_01: f32, wind_mps: f32) -> f32 {
+        let p = precip_01.clamp(0.0, 1.0);
+        let w = wind_mps.clamp(0.0, 35.0);
+        match self {
+            Self::FreshSnow => 0.008 + 0.095 * p + 0.0085 * w,
+            Self::AlpineNeve => 0.004 + 0.055 * p + 0.0055 * w,
+            Self::DryBeachSand => 0.012 + 0.045 * p + 0.0110 * w,
+            Self::WetTidalSand => 0.015 + 0.120 * p + 0.0035 * w,
+            Self::LoamMud => 0.003 + 0.075 * p + 0.0012 * w,
+        }
+    }
+
+    /// Exponential pore-water drainage / evaporation relaxation rate (`s^-1`).
+    #[inline]
+    pub fn wetness_relax_rate_per_s(self, precip_01: f32, wind_mps: f32) -> f32 {
+        let p = precip_01.clamp(0.0, 1.0);
+        let w = wind_mps.clamp(0.0, 35.0);
+        let base = match self {
+            Self::FreshSnow | Self::AlpineNeve => 0.045,
+            Self::DryBeachSand => 0.110,
+            Self::WetTidalSand => 0.085,
+            Self::LoamMud => 0.035,
+        };
+        base + 0.03 * p + 0.004 * w
+    }
+}
+
+/// Oriented granular contact stamp generated from [`FootwearSpecV12`] footfalls or
+/// [`VehicleKind`] (`Car`, `Rv`, `Bicycle`) tires.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct GranularContactStamp {
+    pub world_xz: [f32; 2],
+    pub yaw_rad: f32,
+    pub half_width_m: f32,
+    pub half_length_m: f32,
+    pub rim_width_m: f32,
+    pub normal_load_n: f32,
+    pub rim_lateral_bias: f32,
+    pub heel_concentration: f32,
+}
+
+impl GranularContactStamp {
+    /// Construct a biomechanically grounded footfall contact from [`FootwearSpecV12`].
+    pub fn from_footwear(
+        footwear: &FootwearSpecV12,
+        world_xz: [f32; 2],
+        yaw_rad: f32,
+        wearer_mass_kg: f32,
+        stride_speed_mps: f32,
+    ) -> Self {
+        let mass = wearer_mass_kg.clamp(35.0, 160.0);
+        let speed = stride_speed_mps.clamp(0.0, 8.0);
+        // Peak vertical ground reaction force (~1.05x body weight walking up to ~1.85x running).
+        let dynamic_grf_factor = 1.04 + 0.11 * speed;
+        let normal_load_n = mass * 9.81 * dynamic_grf_factor * 0.58;
+
+        let (half_w, half_l, rim_w, lat_bias, heel_conc) = match footwear.gait_class {
+            FootwearGaitClass::HighHeel => {
+                let conc = ((footwear.heel_height_mm - footwear.platform_mm).max(20.0) / 85.0)
+                    .clamp(0.45, 1.25);
+                (0.041, 0.118, 0.14, 0.65, conc)
+            }
+            FootwearGaitClass::MidHeel => (0.045, 0.125, 0.15, 0.72, 0.42),
+            FootwearGaitClass::BootHeavy => (0.058, 0.148, 0.20, 1.05, 0.18),
+            FootwearGaitClass::BootAnkle => (0.053, 0.140, 0.18, 0.95, 0.22),
+            FootwearGaitClass::SneakerAthletic => (0.052, 0.138, 0.17, 0.88, 0.14),
+            FootwearGaitClass::FlatDress => (0.048, 0.136, 0.16, 0.82, 0.16),
+            FootwearGaitClass::Sandal => (0.050, 0.132, 0.16, 0.78, 0.10),
+        };
+
+        Self {
+            world_xz,
+            yaw_rad,
+            half_width_m: half_w,
+            half_length_m: half_l,
+            rim_width_m: rim_w,
+            normal_load_n,
+            rim_lateral_bias: lat_bias,
+            heel_concentration: heel_conc,
+        }
+    }
+
+    /// Construct a single tire contact patch for [`VehicleKind::Bicycle`], [`VehicleKind::Car`],
+    /// or [`VehicleKind::Rv`] (`None` for watercraft [`VehicleKind::Ferry`]).
+    pub fn from_vehicle_tire(
+        kind: VehicleKind,
+        world_xz: [f32; 2],
+        yaw_rad: f32,
+        speed_mps: f32,
+    ) -> Option<Self> {
+        let spd = speed_mps.clamp(0.0, 35.0);
+        let dyn_boost = 1.0 + 0.015 * spd;
+        match kind {
+            VehicleKind::Bicycle => Some(Self {
+                world_xz,
+                yaw_rad,
+                half_width_m: 0.032,
+                half_length_m: 0.155,
+                rim_width_m: 0.14,
+                normal_load_n: 46.0 * 9.81 * dyn_boost,
+                rim_lateral_bias: 1.55,
+                heel_concentration: 0.35,
+            }),
+            VehicleKind::Car => Some(Self {
+                world_xz,
+                yaw_rad,
+                half_width_m: 0.112,
+                half_length_m: 0.215,
+                rim_width_m: 0.24,
+                normal_load_n: 375.0 * 9.81 * dyn_boost,
+                rim_lateral_bias: 1.45,
+                heel_concentration: 0.12,
+            }),
+            VehicleKind::Rv => Some(Self {
+                world_xz,
+                yaw_rad,
+                half_width_m: 0.152,
+                half_length_m: 0.275,
+                rim_width_m: 0.30,
+                normal_load_n: 820.0 * 9.81 * dyn_boost,
+                rim_lateral_bias: 1.60,
+                heel_concentration: 0.15,
+            }),
+            VehicleKind::Ferry => None,
+        }
+    }
+
+    /// Generate all terrestrial wheel contact stamps for a vehicle chassis centered at `center_xz`
+    /// (`2` inline wheels for `Bicycle`, `4` corner tires for `Car` and `Rv`).
+    pub fn vehicle_wheel_stamps(
+        kind: VehicleKind,
+        center_xz: [f32; 2],
+        yaw_rad: f32,
+        speed_mps: f32,
+    ) -> Vec<Self> {
+        let Some(proto) = Self::from_vehicle_tire(kind, center_xz, yaw_rad, speed_mps) else {
+            return Vec::new();
+        };
+        let (sy, cy) = yaw_rad.sin_cos();
+        let to_world = |lx: f32, lz: f32| -> [f32; 2] {
+            [
+                center_xz[0] + lx * cy + lz * sy,
+                center_xz[1] - lx * sy + lz * cy,
+            ]
+        };
+        match kind {
+            VehicleKind::Bicycle => [-0.54_f32, 0.54]
+                .into_iter()
+                .map(|lz| Self {
+                    world_xz: to_world(0.0, lz),
+                    ..proto
+                })
+                .collect(),
+            VehicleKind::Car => [
+                (-0.76_f32, -1.32_f32),
+                (0.76, -1.32),
+                (-0.76, 1.32),
+                (0.76, 1.32),
+            ]
+            .into_iter()
+            .map(|(lx, lz)| Self {
+                world_xz: to_world(lx, lz),
+                ..proto
+            })
+            .collect(),
+            VehicleKind::Rv => [
+                (-1.04_f32, -2.15_f32),
+                (1.04, -2.15),
+                (-1.04, 2.15),
+                (1.04, 2.15),
+            ]
+            .into_iter()
+            .map(|(lx, lz)| Self {
+                world_xz: to_world(lx, lz),
+                ..proto
+            })
+            .collect(),
+            VehicleKind::Ferry => Vec::new(),
+        }
+    }
+}
+
+/// Diagnostic summary returned by [`ToroidalContinuumField::stamp_granular_contact`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize)]
+pub struct GranularStampReport {
+    pub cells_depressed: usize,
+    pub cells_rimmed: usize,
+    /// Minimum (most negative) height delta applied in the central depression (`m`).
+    pub max_depression_m: f32,
+    /// Maximum positive height delta deposited into surrounding lateral rims (`m`).
+    pub max_rim_m: f32,
+    /// Net displaced volume residual (`m^3`) across the entire grid (`|net| < 1e-6`).
+    pub net_volume_delta_m3: f32,
+    /// Peak pore-water saturation `[0..1]` in the stamped contact zone.
+    pub peak_pore_wetness_01: f32,
+}
+
+/// Dt-invariant exponential healing blend factor (`1.0 - (-heal_rate * dt).exp()`).
+#[inline]
+pub fn continuum_healing_alpha(heal_rate_per_s: f32, dt_s: f32) -> f32 {
+    1.0 - (-heal_rate_per_s.max(0.0) * dt_s.max(0.0)).exp()
+}
+
+/// Ring-1 Toroidal Continuum Granular & Two-Way Shallow-Water Wake Field.
+///
+/// Addresses a sliding world-space window (`default 256 × 256 @ 0.50 m = 128 × 128 m`) via
+/// toroidal modulo addressing `(gx.rem_euclid(N), gz.rem_euclid(N))` with **zero heap
+/// reallocation** across arbitrary camera/player movement.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ToroidalContinuumField {
+    grid_n: usize,
+    tile_span: usize,
+    cell_pitch_m: f32,
+    origin_cell_xz: [i32; 2],
+    medium: GranularMedium,
+    ambient_wetness_01: f32,
+    heal_rate_per_s: f32,
+    wetness_relax_rate_per_s: f32,
+    wave_speed_mps: f32,
+    wave_damping_per_s: f32,
+    cells: Vec<ContinuumCell>,
+    wave_h_scratch: Vec<f32>,
+    active_tiles: [u64; 4],
+}
+
+impl Default for ToroidalContinuumField {
+    fn default() -> Self {
+        Self::new_ring1([0.0, 0.0])
+    }
+}
+
+impl ToroidalContinuumField {
+    /// Construct the canonical `256 × 256` (`0.50 m` pitch = `128 × 128 m`) Ring-1 continuum field.
+    pub fn new_ring1(center_xz: [f32; 2]) -> Self {
+        Self::with_config(RING1_CONTINUUM_GRID_N, RING1_CONTINUUM_PITCH_M, center_xz)
+    }
+
+    /// Construct a custom toroidal continuum grid (`grid_n` rounded up to a multiple of `16`,
+    /// e.g. `128 × 128` at `0.50 m` / `1.0 m` or `256 × 256` at `0.50 m` / `0.25 m`).
+    pub fn with_config(grid_n: usize, cell_pitch_m: f32, center_xz: [f32; 2]) -> Self {
+        let n = grid_n.max(16).div_ceil(MACRO_TILES_PER_SIDE) * MACRO_TILES_PER_SIDE;
+        let tile_span = n / MACRO_TILES_PER_SIDE;
+        let pitch = cell_pitch_m.clamp(0.10, 4.0);
+        let origin_cell_xz = Self::compute_origin_cell(n, pitch, center_xz);
+        let medium = GranularMedium::FreshSnow;
+        let ambient = medium.ambient_wetness_01();
+        let init_cell = ContinuumCell {
+            granular_h_m: 0.0,
+            pore_wetness_01: ambient,
+            wave_h_m: 0.0,
+            wave_vel_mps: 0.0,
+        };
+        let total = n * n;
+        Self {
+            grid_n: n,
+            tile_span,
+            cell_pitch_m: pitch,
+            origin_cell_xz,
+            medium,
+            ambient_wetness_01: ambient,
+            heal_rate_per_s: medium.healing_rate_per_s(0.15, 2.5),
+            wetness_relax_rate_per_s: medium.wetness_relax_rate_per_s(0.15, 2.5),
+            wave_speed_mps: 2.15,
+            wave_damping_per_s: 1.35,
+            cells: vec![init_cell; total],
+            wave_h_scratch: vec![0.0; total],
+            active_tiles: [0; 4],
+        }
+    }
+
+    #[inline]
+    fn compute_origin_cell(grid_n: usize, pitch: f32, center_xz: [f32; 2]) -> [i32; 2] {
+        let half = (grid_n as i32) / 2;
+        let cx = (center_xz[0] / pitch).round() as i32;
+        let cz = (center_xz[1] / pitch).round() as i32;
+        [cx - half, cz - half]
+    }
+
+    #[inline]
+    pub fn grid_n(&self) -> usize {
+        self.grid_n
+    }
+
+    #[inline]
+    pub fn cell_pitch_m(&self) -> f32 {
+        self.cell_pitch_m
+    }
+
+    #[inline]
+    pub fn window_span_m(&self) -> f32 {
+        self.grid_n as f32 * self.cell_pitch_m
+    }
+
+    #[inline]
+    pub fn origin_cell_xz(&self) -> [i32; 2] {
+        self.origin_cell_xz
+    }
+
+    #[inline]
+    pub fn medium(&self) -> GranularMedium {
+        self.medium
+    }
+
+    #[inline]
+    pub fn ambient_wetness_01(&self) -> f32 {
+        self.ambient_wetness_01
+    }
+
+    #[inline]
+    pub fn heal_rate_per_s(&self) -> f32 {
+        self.heal_rate_per_s
+    }
+
+    #[inline]
+    pub fn wetness_relax_rate_per_s(&self) -> f32 {
+        self.wetness_relax_rate_per_s
+    }
+
+    #[inline]
+    pub fn wave_speed_mps(&self) -> f32 {
+        self.wave_speed_mps
+    }
+
+    #[inline]
+    pub fn wave_damping_per_s(&self) -> f32 {
+        self.wave_damping_per_s
+    }
+
+    #[inline]
+    pub fn cells(&self) -> &[ContinuumCell] {
+        &self.cells
+    }
+
+    /// Raw slice pointer + capacity used to prove zero heap reallocation across sliding window shifts.
+    #[inline]
+    pub fn cells_ptr_and_cap(&self) -> (*const ContinuumCell, usize) {
+        (self.cells.as_ptr(), self.cells.capacity())
+    }
+
+    #[inline]
+    pub fn active_macro_tile_count(&self) -> u32 {
+        self.active_tiles.iter().map(|w| w.count_ones()).sum()
+    }
+
+    /// Update substrate rheology and weather-driven exponential healing rates.
+    pub fn set_weather_and_medium(
+        &mut self,
+        medium: GranularMedium,
+        precip_intensity_01: f32,
+        wind_speed_mps: f32,
+    ) {
+        let prev_ambient = self.ambient_wetness_01;
+        let next_ambient = medium.ambient_wetness_01();
+        self.medium = medium;
+        self.ambient_wetness_01 = next_ambient;
+        self.heal_rate_per_s = medium.healing_rate_per_s(precip_intensity_01, wind_speed_mps);
+        self.wetness_relax_rate_per_s =
+            medium.wetness_relax_rate_per_s(precip_intensity_01, wind_speed_mps);
+        if (next_ambient - prev_ambient).abs() > 1e-5 && self.active_tiles == [0; 4] {
+            for c in &mut self.cells {
+                c.pore_wetness_01 = next_ambient;
+            }
+        }
+    }
+
+    /// Configure shallow-water gravity wave celerity (`m/s`) and viscous damping (`s^-1`).
+    pub fn set_water_wave_params(&mut self, wave_speed_mps: f32, wave_damping_per_s: f32) {
+        self.wave_speed_mps = wave_speed_mps.clamp(0.4, 8.0);
+        self.wave_damping_per_s = wave_damping_per_s.clamp(0.05, 12.0);
+    }
+
+    /// Toroidal storage index `(gx.rem_euclid(N), gz.rem_euclid(N))` into `cells`.
+    #[inline]
+    pub fn toroidal_index(&self, gx: i32, gz: i32) -> usize {
+        let n_i = self.grid_n as i32;
+        let tx = gx.rem_euclid(n_i) as usize;
+        let tz = gz.rem_euclid(n_i) as usize;
+        tz * self.grid_n + tx
+    }
+
+    /// Returns `true` when global integer cell `(gx, gz)` lies inside the active Ring-1 window.
+    #[inline]
+    pub fn contains_global_cell(&self, gx: i32, gz: i32) -> bool {
+        let n_i = self.grid_n as i32;
+        gx >= self.origin_cell_xz[0]
+            && gx < self.origin_cell_xz[0] + n_i
+            && gz >= self.origin_cell_xz[1]
+            && gz < self.origin_cell_xz[1] + n_i
+    }
+
+    /// Slide the Ring-1 window to `new_center_xz`, clearing newly uncovered toroidal edge strips
+    /// in-place with **zero heap allocations** while preserving all overlapping world cells intact!
+    pub fn shift_window_center(&mut self, new_center_xz: [f32; 2]) -> [i32; 2] {
+        let new_origin = Self::compute_origin_cell(self.grid_n, self.cell_pitch_m, new_center_xz);
+        let old_ox = self.origin_cell_xz[0];
+        let old_oz = self.origin_cell_xz[1];
+        let dx = new_origin[0] - old_ox;
+        let dz = new_origin[1] - old_oz;
+        if dx == 0 && dz == 0 {
+            return [0, 0];
+        }
+
+        let n_i = self.grid_n as i32;
+        let clear_cell = ContinuumCell {
+            granular_h_m: 0.0,
+            pore_wetness_01: self.ambient_wetness_01,
+            wave_h_m: 0.0,
+            wave_vel_mps: 0.0,
+        };
+
+        if dx.abs() >= n_i || dz.abs() >= n_i {
+            self.cells.fill(clear_cell);
+            self.wave_h_scratch.fill(0.0);
+            self.active_tiles = [0; 4];
+            self.origin_cell_xz = new_origin;
+            return [dx, dz];
+        }
+
+        // 1. Clear newly uncovered X columns across the full new Z range.
+        let x_range = if dx > 0 {
+            (old_ox + n_i)..(new_origin[0] + n_i)
+        } else {
+            new_origin[0]..old_ox
+        };
+        for gz in new_origin[1]..(new_origin[1] + n_i) {
+            for gx in x_range.clone() {
+                let idx = self.toroidal_index(gx, gz);
+                self.cells[idx] = clear_cell;
+                self.wave_h_scratch[idx] = 0.0;
+            }
+        }
+
+        // 2. Clear newly uncovered Z rows across the overlapping X range.
+        let overlap_x_start = new_origin[0].max(old_ox);
+        let overlap_x_end = (new_origin[0] + n_i).min(old_ox + n_i);
+        let z_range = if dz > 0 {
+            (old_oz + n_i)..(new_origin[1] + n_i)
+        } else {
+            new_origin[1]..old_oz
+        };
+        for gz in z_range {
+            for gx in overlap_x_start..overlap_x_end {
+                let idx = self.toroidal_index(gx, gz);
+                self.cells[idx] = clear_cell;
+                self.wave_h_scratch[idx] = 0.0;
+            }
+        }
+
+        self.origin_cell_xz = new_origin;
+        [dx, dz]
+    }
+
+    #[inline]
+    fn set_tile_bit(bits: &mut [u64; 4], mtx: usize, mtz: usize) {
+        let bit_idx = (mtz & 15) * MACRO_TILES_PER_SIDE + (mtx & 15);
+        bits[bit_idx >> 6] |= 1u64 << (bit_idx & 63);
+    }
+
+    #[inline]
+    fn mark_toroidal_cell_and_halo(bits: &mut [u64; 4], tx: usize, tz: usize, tile_span: usize) {
+        let mtx = tx / tile_span;
+        let mtz = tz / tile_span;
+        Self::set_tile_bit(bits, mtx, mtz);
+        let lx = tx % tile_span;
+        let lz = tz % tile_span;
+        let x_prev = lx == 0;
+        let x_next = lx + 1 == tile_span;
+        let z_prev = lz == 0;
+        let z_next = lz + 1 == tile_span;
+        if x_prev {
+            Self::set_tile_bit(bits, (mtx + 15) & 15, mtz);
+        }
+        if x_next {
+            Self::set_tile_bit(bits, (mtx + 1) & 15, mtz);
+        }
+        if z_prev {
+            Self::set_tile_bit(bits, mtx, (mtz + 15) & 15);
+        }
+        if z_next {
+            Self::set_tile_bit(bits, mtx, (mtz + 1) & 15);
+        }
+        if x_prev && z_prev {
+            Self::set_tile_bit(bits, (mtx + 15) & 15, (mtz + 15) & 15);
+        }
+        if x_next && z_prev {
+            Self::set_tile_bit(bits, (mtx + 1) & 15, (mtz + 15) & 15);
+        }
+        if x_prev && z_next {
+            Self::set_tile_bit(bits, (mtx + 15) & 15, (mtz + 1) & 15);
+        }
+        if x_next && z_next {
+            Self::set_tile_bit(bits, (mtx + 1) & 15, (mtz + 1) & 15);
+        }
+    }
+
+    /// Stamp an oriented [`GranularContactStamp`] (`FootwearSpecV12` footfall or `Car`/`Rv`/`Bicycle`
+    /// tire), depressing central contact cells, depositing the **exact** displaced volume into
+    /// surrounding lateral rims (`|sum(delta_h)| < 1e-6`), and squeezing capillary pore water `[0..1]`.
+    pub fn stamp_granular_contact(&mut self, stamp: &GranularContactStamp) -> GranularStampReport {
+        let p = self.cell_pitch_m;
+        let r_filter = 0.78 * p;
+        let eff_hw = stamp.half_width_m.max(0.025).hypot(r_filter);
+        let eff_hl = stamp.half_length_m.max(0.05).hypot(0.85 * p);
+        let rim_span = (stamp.rim_width_m.max(0.85 * p) / eff_hw.max(1e-4)).clamp(0.85, 1.85);
+        let max_reach = eff_hl.max(eff_hw) * (1.0 + rim_span) + p;
+
+        let min_gx = ((stamp.world_xz[0] - max_reach) / p).floor() as i32;
+        let max_gx = ((stamp.world_xz[0] + max_reach) / p).ceil() as i32;
+        let min_gz = ((stamp.world_xz[1] - max_reach) / p).floor() as i32;
+        let max_gz = ((stamp.world_xz[1] + max_reach) / p).ceil() as i32;
+
+        // Require the stamp center to lie comfortably inside the Ring-1 window so its full
+        // depression + rim kernel fits cleanly without boundary truncation.
+        let center_gx = (stamp.world_xz[0] / p).floor() as i32;
+        let center_gz = (stamp.world_xz[1] / p).floor() as i32;
+        if !self.contains_global_cell(center_gx, center_gz) {
+            return GranularStampReport::default();
+        }
+
+        let (sy, cy) = stamp.yaw_rad.sin_cos();
+        let seg_len = (eff_hl - eff_hw).max(0.0);
+        let lat_bias = 0.5 * (stamp.rim_lateral_bias + self.medium.rim_lateral_bias());
+
+        // Stack-buffered candidate cells (typical kernel <= 9x9 = 81 cells; zero heap alloc for <= 128!).
+        let mut dep_cells: [(usize, usize, usize, f32); 144] = [(0, 0, 0, 0.0); 144];
+        let mut dep_len = 0usize;
+        let mut dep_weight_sum = 0.0_f32;
+
+        let mut rim_cells: [(usize, usize, usize, f32); 256] = [(0, 0, 0, 0.0); 256];
+        let mut rim_len = 0usize;
+        let mut rim_weight_sum = 0.0_f32;
+
+        let n_i = self.grid_n as i32;
+        for gz in min_gz..=max_gz {
+            if gz < self.origin_cell_xz[1] || gz >= self.origin_cell_xz[1] + n_i {
+                continue;
+            }
+            let wz = (gz as f32 + 0.5) * p;
+            let dz = wz - stamp.world_xz[1];
+            for gx in min_gx..=max_gx {
+                if gx < self.origin_cell_xz[0] || gx >= self.origin_cell_xz[0] + n_i {
+                    continue;
+                }
+                let wx = (gx as f32 + 0.5) * p;
+                let dx = wx - stamp.world_xz[0];
+
+                // Transform into oriented contact frame: `u_right`, `v_fwd`.
+                let u_right = dx * cy - dz * sy;
+                let v_fwd = dx * sy + dz * cy;
+                let v_clamped = v_fwd.clamp(-seg_len, seg_len);
+                let dv = v_fwd - v_clamped;
+                let q = ((u_right / eff_hw).powi(2) + (dv / eff_hw).powi(2)).sqrt();
+
+                let tx = gx.rem_euclid(n_i) as usize;
+                let tz = gz.rem_euclid(n_i) as usize;
+                let idx = tz * self.grid_n + tx;
+
+                if q < 1.0 {
+                    let core = (1.0 - q * q).powi(2);
+                    // High-heel concentration biases indentation toward the rear heel strike (`v_fwd < 0`).
+                    let heel_factor = if v_fwd < 0.0 {
+                        1.0 + 0.45 * stamp.heel_concentration
+                    } else {
+                        1.0 - 0.15 * stamp.heel_concentration.min(1.0)
+                    };
+                    let w = core * heel_factor.max(0.35);
+                    if w > 1e-6 && dep_len < dep_cells.len() {
+                        dep_cells[dep_len] = (idx, tx, tz, w);
+                        dep_len += 1;
+                        dep_weight_sum += w;
+                    }
+                } else if q < 1.0 + rim_span {
+                    let phase = ((q - 1.0) / rim_span) * std::f32::consts::PI;
+                    let radial = phase.sin().powi(2);
+                    let dist_sq = u_right * u_right + dv * dv;
+                    let lat_cos_sq = if dist_sq > 1e-6 {
+                        (u_right * u_right) / dist_sq
+                    } else {
+                        0.5
+                    };
+                    let w = radial * (1.0 + lat_bias * lat_cos_sq);
+                    if w > 1e-6 && rim_len < rim_cells.len() {
+                        rim_cells[rim_len] = (idx, tx, tz, w);
+                        rim_len += 1;
+                        rim_weight_sum += w;
+                    }
+                }
+            }
+        }
+
+        if dep_len == 0 || rim_len == 0 || dep_weight_sum <= 1e-6 || rim_weight_sum <= 1e-6 {
+            return GranularStampReport::default();
+        }
+
+        // Physical indentation volume from normal load, true contact patch area & medium compliance.
+        let phys_area_m2 =
+            (4.0 * stamp.half_width_m.max(0.025) * stamp.half_length_m.max(0.05) * 0.78).max(1e-4);
+        let pressure_kpa = (stamp.normal_load_n.max(0.0) / phys_area_m2)
+            * 1e-3
+            * (1.0 + 0.55 * stamp.heel_concentration.max(0.0));
+        let phys_depth_m = (pressure_kpa * self.medium.compliance_m_per_kpa())
+            .clamp(0.0015, self.medium.max_rut_depth_m());
+        // Preserve tactile legibility across 0.25m..0.50m Ring-1 grid cells while respecting true volume scaling.
+        let effective_vol_m3 = phys_depth_m * phys_area_m2.max(0.045 * p);
+        let cell_area_m2 = p * p;
+        let requested_sum_dh = effective_vol_m3 / cell_area_m2;
+        let min_floor_h = -self.medium.max_rut_depth_m();
+        let pore_gain =
+            self.medium.pore_water_squeeze_gain() * (pressure_kpa / 45.0).clamp(0.20, 1.35);
+
+        let mut actual_displaced_dh = 0.0_f32;
+        let mut max_depression_m = 0.0_f32;
+        let mut peak_pore_wetness_01 = self.ambient_wetness_01;
+
+        for &(idx, tx, tz, w) in &dep_cells[..dep_len] {
+            let raw_dh = -requested_sum_dh * (w / dep_weight_sum);
+            let old_h = self.cells[idx].granular_h_m;
+            let new_h = (old_h + raw_dh).max(min_floor_h);
+            let applied_dh = new_h - old_h;
+            self.cells[idx].granular_h_m = new_h;
+            actual_displaced_dh += -applied_dh;
+            max_depression_m = max_depression_m.min(applied_dh);
+
+            let norm_w = (w / dep_weight_sum * dep_len as f32).clamp(0.25, 1.5);
+            let next_wet =
+                (self.cells[idx].pore_wetness_01 + pore_gain * 0.55 * norm_w).clamp(0.0, 1.0);
+            self.cells[idx].pore_wetness_01 = next_wet;
+            peak_pore_wetness_01 = peak_pore_wetness_01.max(next_wet);
+            Self::mark_toroidal_cell_and_halo(&mut self.active_tiles, tx, tz, self.tile_span);
+        }
+
+        let mut max_rim_m = 0.0_f32;
+        let mut rim_deposited_dh = 0.0_f32;
+        if actual_displaced_dh > 0.0 {
+            for &(idx, tx, tz, w) in &rim_cells[..rim_len] {
+                let rim_dh = actual_displaced_dh * (w / rim_weight_sum);
+                self.cells[idx].granular_h_m += rim_dh;
+                rim_deposited_dh += rim_dh;
+                max_rim_m = max_rim_m.max(rim_dh);
+
+                let next_wet = (self.cells[idx].pore_wetness_01 + pore_gain * 0.16).clamp(0.0, 1.0);
+                self.cells[idx].pore_wetness_01 = next_wet;
+                peak_pore_wetness_01 = peak_pore_wetness_01.max(next_wet);
+                Self::mark_toroidal_cell_and_halo(&mut self.active_tiles, tx, tz, self.tile_span);
+            }
+        }
+
+        let net_volume_delta_m3 = (rim_deposited_dh - actual_displaced_dh) * cell_area_m2;
+        GranularStampReport {
+            cells_depressed: dep_len,
+            cells_rimmed: rim_len,
+            max_depression_m,
+            max_rim_m,
+            net_volume_delta_m3,
+            peak_pore_wetness_01,
+        }
+    }
+
+    /// Advance exponential precipitation/wind granular track healing and capillary pore-water
+    /// relaxation (`alpha = 1.0 - (-heal_rate * dt).exp()`), preserving exact mass conservation!
+    pub fn step_granular_healing(&mut self, dt_s: f32) {
+        let dt = dt_s.max(0.0);
+        if dt <= 0.0 || self.active_tiles == [0; 4] {
+            return;
+        }
+        let heal_alpha = continuum_healing_alpha(self.heal_rate_per_s, dt);
+        let retain = 1.0 - heal_alpha;
+        let wet_alpha = continuum_healing_alpha(self.wetness_relax_rate_per_s, dt);
+        let ambient = self.ambient_wetness_01;
+
+        for word_idx in 0..4 {
+            let mut word = self.active_tiles[word_idx];
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let tile_idx = (word_idx << 6) + bit;
+                let mtz = tile_idx / MACRO_TILES_PER_SIDE;
+                let mtx = tile_idx % MACRO_TILES_PER_SIDE;
+                let z0 = mtz * self.tile_span;
+                let x0 = mtx * self.tile_span;
+                for tz in z0..(z0 + self.tile_span) {
+                    let row = tz * self.grid_n;
+                    for tx in x0..(x0 + self.tile_span) {
+                        let c = &mut self.cells[row + tx];
+                        c.granular_h_m *= retain;
+                        c.pore_wetness_01 = (c.pore_wetness_01
+                            + (ambient - c.pore_wetness_01) * wet_alpha)
+                            .clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Inject a mass-balanced radial shallow-water wake velocity impulse (`m/s`) at `world_xz`
+    /// (central plunge/crest core surrounded by an equal-volume annular counter-wave so mean lake
+    /// elevation never drifts!).
+    pub fn inject_wake_impulse(
+        &mut self,
+        world_xz: [f32; 2],
+        radius_m: f32,
+        velocity_impulse_mps: f32,
+    ) {
+        if velocity_impulse_mps.abs() <= 1e-7 {
+            return;
+        }
+        let p = self.cell_pitch_m;
+        let core_r = radius_m.max(0.82 * p);
+        let outer_r = core_r * 1.75;
+
+        let center_gx = (world_xz[0] / p).floor() as i32;
+        let center_gz = (world_xz[1] / p).floor() as i32;
+        if !self.contains_global_cell(center_gx, center_gz) {
+            return;
+        }
+
+        let min_gx = ((world_xz[0] - outer_r - p) / p).floor() as i32;
+        let max_gx = ((world_xz[0] + outer_r + p) / p).ceil() as i32;
+        let min_gz = ((world_xz[1] - outer_r - p) / p).floor() as i32;
+        let max_gz = ((world_xz[1] + outer_r + p) / p).ceil() as i32;
+        let n_i = self.grid_n as i32;
+
+        let mut core_slots: [(usize, usize, usize, f32); 144] = [(0, 0, 0, 0.0); 144];
+        let mut core_len = 0usize;
+        let mut core_sum = 0.0_f32;
+
+        let mut ring_slots: [(usize, usize, usize, f32); 256] = [(0, 0, 0, 0.0); 256];
+        let mut ring_len = 0usize;
+        let mut ring_sum = 0.0_f32;
+
+        for gz in min_gz..=max_gz {
+            if gz < self.origin_cell_xz[1] || gz >= self.origin_cell_xz[1] + n_i {
+                continue;
+            }
+            let dz = (gz as f32 + 0.5) * p - world_xz[1];
+            for gx in min_gx..=max_gx {
+                if gx < self.origin_cell_xz[0] || gx >= self.origin_cell_xz[0] + n_i {
+                    continue;
+                }
+                let dx = (gx as f32 + 0.5) * p - world_xz[0];
+                let r = (dx * dx + dz * dz).sqrt();
+                let tx = gx.rem_euclid(n_i) as usize;
+                let tz = gz.rem_euclid(n_i) as usize;
+                let idx = tz * self.grid_n + tx;
+
+                if r < core_r {
+                    let q = r / core_r;
+                    let w = (1.0 - q * q).powi(2);
+                    if w > 1e-6 && core_len < core_slots.len() {
+                        core_slots[core_len] = (idx, tx, tz, w);
+                        core_len += 1;
+                        core_sum += w;
+                    }
+                } else if r < outer_r {
+                    let phase = ((r - core_r) / (outer_r - core_r)) * std::f32::consts::PI;
+                    let w = phase.sin().powi(2);
+                    if w > 1e-6 && ring_len < ring_slots.len() {
+                        ring_slots[ring_len] = (idx, tx, tz, w);
+                        ring_len += 1;
+                        ring_sum += w;
+                    }
+                }
+            }
+        }
+
+        if core_len == 0 || core_sum <= 1e-6 {
+            return;
+        }
+
+        let mut total_dv = 0.0_f32;
+        for &(idx, tx, tz, w) in &core_slots[..core_len] {
+            let dv = velocity_impulse_mps * w;
+            self.cells[idx].wave_vel_mps = (self.cells[idx].wave_vel_mps + dv).clamp(-3.5, 3.5);
+            total_dv += dv;
+            Self::mark_toroidal_cell_and_halo(&mut self.active_tiles, tx, tz, self.tile_span);
+        }
+
+        if ring_len > 0 && ring_sum > 1e-6 {
+            for &(idx, tx, tz, w) in &ring_slots[..ring_len] {
+                let dv = -total_dv * (w / ring_sum);
+                self.cells[idx].wave_vel_mps = (self.cells[idx].wave_vel_mps + dv).clamp(-3.5, 3.5);
+                Self::mark_toroidal_cell_and_halo(&mut self.active_tiles, tx, tz, self.tile_span);
+            }
+        }
+    }
+
+    /// Advance the 2D damped shallow-water wave PDE across `dt_s` using adaptive `<= 1/288 s`
+    /// substeps, a 9-point $O(\Delta x^4)$ isotropic Laplacian, and Strang-split exponential damping.
+    pub fn step_water_wakes(&mut self, dt_s: f32) {
+        let dt = dt_s.clamp(0.0, 0.10);
+        if dt <= 0.0 || self.active_tiles == [0; 4] {
+            return;
+        }
+        let substeps = ((dt / RING1_WAVE_MAX_SUBSTEP_DT).ceil() as u32).clamp(1, 48);
+        let sub_dt = dt / substeps as f32;
+        for _ in 0..substeps {
+            self.step_water_wakes_substep(sub_dt);
+        }
+    }
+
+    /// Advance both granular healing and 2D shallow-water wakes across `dt_s`.
+    pub fn step_continuum(&mut self, dt_s: f32) {
+        let dt = dt_s.clamp(0.0, 0.10);
+        if dt <= 0.0 || self.active_tiles == [0; 4] {
+            return;
+        }
+        let substeps = ((dt / RING1_WAVE_MAX_SUBSTEP_DT).ceil() as u32).clamp(1, 48);
+        let sub_dt = dt / substeps as f32;
+        for _ in 0..substeps {
+            self.step_continuum_substep(sub_dt);
+        }
+    }
+
+    pub(crate) fn step_continuum_substep(&mut self, sub_dt: f32) {
+        self.step_granular_healing(sub_dt);
+        self.step_water_wakes_substep(sub_dt);
+    }
+
+    fn step_water_wakes_substep(&mut self, sub_dt: f32) {
+        if self.active_tiles == [0; 4] {
+            return;
+        }
+
+        // Pass 1: Snapshot `wave_h_m` on active tiles (and any 1-cell halo border) so the 9-point
+        // stencil is 100% order-independent and matches the parallel GPU compute shader 1:1.
+        for word_idx in 0..4 {
+            let mut word = self.active_tiles[word_idx];
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let tile_idx = (word_idx << 6) + bit;
+                let mtz = tile_idx / MACRO_TILES_PER_SIDE;
+                let mtx = tile_idx % MACRO_TILES_PER_SIDE;
+                let z0 = mtz * self.tile_span;
+                let x0 = mtx * self.tile_span;
+                for tz in z0..(z0 + self.tile_span) {
+                    let row = tz * self.grid_n;
+                    for tx in x0..(x0 + self.tile_span) {
+                        self.wave_h_scratch[row + tx] = self.cells[row + tx].wave_h_m;
+                    }
+                }
+            }
+        }
+
+        let n = self.grid_n;
+        let n_i = n as i32;
+        let orig_mod_x = self.origin_cell_xz[0].rem_euclid(n_i) as usize;
+        let orig_mod_z = self.origin_cell_xz[1].rem_euclid(n_i) as usize;
+        let inv_dx2 = 1.0 / (self.cell_pitch_m * self.cell_pitch_m);
+        let c_sq = self.wave_speed_mps * self.wave_speed_mps;
+        let base_damp = self.wave_damping_per_s;
+        let ambient = self.ambient_wetness_01;
+
+        let mut next_active = [0u64; 4];
+
+        for word_idx in 0..4 {
+            let mut word = self.active_tiles[word_idx];
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let tile_idx = (word_idx << 6) + bit;
+                let mtz = tile_idx / MACRO_TILES_PER_SIDE;
+                let mtx = tile_idx % MACRO_TILES_PER_SIDE;
+                let z0 = mtz * self.tile_span;
+                let x0 = mtx * self.tile_span;
+
+                for tz in z0..(z0 + self.tile_span) {
+                    let local_z = (tz + n - orig_mod_z) % n;
+                    let tz_n = if tz == 0 { n - 1 } else { tz - 1 };
+                    let tz_s = if tz + 1 == n { 0 } else { tz + 1 };
+                    let has_n = local_z > 0;
+                    let has_s = local_z + 1 < n;
+
+                    for tx in x0..(x0 + self.tile_span) {
+                        let local_x = (tx + n - orig_mod_x) % n;
+                        let tx_w = if tx == 0 { n - 1 } else { tx - 1 };
+                        let tx_e = if tx + 1 == n { 0 } else { tx + 1 };
+                        let has_w = local_x > 0;
+                        let has_e = local_x + 1 < n;
+
+                        let idx = tz * n + tx;
+                        let h_c = self.wave_h_scratch[idx];
+                        let h_w = if has_w {
+                            self.wave_h_scratch[tz * n + tx_w]
+                        } else {
+                            0.0
+                        };
+                        let h_e = if has_e {
+                            self.wave_h_scratch[tz * n + tx_e]
+                        } else {
+                            0.0
+                        };
+                        let h_n = if has_n {
+                            self.wave_h_scratch[tz_n * n + tx]
+                        } else {
+                            0.0
+                        };
+                        let h_s = if has_s {
+                            self.wave_h_scratch[tz_s * n + tx]
+                        } else {
+                            0.0
+                        };
+                        let h_nw = if has_n && has_w {
+                            self.wave_h_scratch[tz_n * n + tx_w]
+                        } else {
+                            0.0
+                        };
+                        let h_ne = if has_n && has_e {
+                            self.wave_h_scratch[tz_n * n + tx_e]
+                        } else {
+                            0.0
+                        };
+                        let h_sw = if has_s && has_w {
+                            self.wave_h_scratch[tz_s * n + tx_w]
+                        } else {
+                            0.0
+                        };
+                        let h_se = if has_s && has_e {
+                            self.wave_h_scratch[tz_s * n + tx_e]
+                        } else {
+                            0.0
+                        };
+
+                        let lap = ((2.0 / 3.0) * (h_w + h_e + h_n + h_s)
+                            + (1.0 / 6.0) * (h_nw + h_ne + h_sw + h_se)
+                            - (10.0 / 3.0) * h_c)
+                            * inv_dx2;
+
+                        // Outer 4-cell absorbing sponge prevents artificial reflections at ±64 m Ring-1 edge.
+                        let edge_dist = local_x
+                            .min(n - 1 - local_x)
+                            .min(local_z)
+                            .min(n - 1 - local_z);
+                        let sponge = (4usize.saturating_sub(edge_dist) as f32) * 3.5;
+                        let half_damp = (-0.5 * (base_damp + sponge) * sub_dt).exp();
+
+                        let c = &mut self.cells[idx];
+                        let accel = c_sq * lap - 0.35 * h_c;
+                        let mut v_next = (c.wave_vel_mps * half_damp + accel * sub_dt) * half_damp;
+                        let mut h_next = (h_c + v_next * sub_dt).clamp(-0.45, 0.45);
+
+                        let wave_alive = h_next.abs() > 1e-6 || v_next.abs() > 1e-6;
+                        if !wave_alive {
+                            h_next = 0.0;
+                            v_next = 0.0;
+                            self.wave_h_scratch[idx] = 0.0;
+                        }
+                        c.wave_h_m = h_next;
+                        c.wave_vel_mps = v_next;
+
+                        let gran_alive = c.granular_h_m.abs() > 1e-6
+                            || (c.pore_wetness_01 - ambient).abs() > 1e-5;
+                        if !gran_alive {
+                            c.granular_h_m = 0.0;
+                            c.pore_wetness_01 = ambient;
+                        }
+
+                        if wave_alive {
+                            Self::mark_toroidal_cell_and_halo(
+                                &mut next_active,
+                                tx,
+                                tz,
+                                self.tile_span,
+                            );
+                        } else if gran_alive {
+                            Self::set_tile_bit(&mut next_active, mtx, mtz);
+                        }
+                    }
+                }
+            }
+        }
+
+        self.active_tiles = next_active;
+    }
+
+    #[inline]
+    fn sample_bilinear_with(
+        &self,
+        wx: f32,
+        wz: f32,
+        default_val: f32,
+        f: impl Fn(ContinuumCell) -> f32,
+    ) -> f32 {
+        if self.active_tiles == [0; 4] {
+            return default_val;
+        }
+        let fx = wx / self.cell_pitch_m - 0.5;
+        let fz = wz / self.cell_pitch_m - 0.5;
+        let gx0 = fx.floor() as i32;
+        let gz0 = fz.floor() as i32;
+        let ux = fx - gx0 as f32;
+        let uz = fz - gz0 as f32;
+
+        let read = |gx: i32, gz: i32| -> f32 {
+            if self.contains_global_cell(gx, gz) {
+                f(self.cells[self.toroidal_index(gx, gz)])
+            } else {
+                default_val
+            }
+        };
+
+        let c00 = read(gx0, gz0);
+        let c10 = read(gx0 + 1, gz0);
+        let c01 = read(gx0, gz0 + 1);
+        let c11 = read(gx0 + 1, gz0 + 1);
+        let top = c00 + (c10 - c00) * ux;
+        let bot = c01 + (c11 - c01) * ux;
+        top + (bot - top) * uz
+    }
+
+    /// Bilinearly sample granular track height displacement (`m`) at world `(wx, wz)`.
+    #[inline]
+    pub fn sample_granular_height(&self, wx: f32, wz: f32) -> f32 {
+        self.sample_bilinear_with(wx, wz, 0.0, |c| c.granular_h_m)
+    }
+
+    /// Bilinearly sample capillary pore-water darkening `[0..1]` at world `(wx, wz)`.
+    #[inline]
+    pub fn sample_pore_wetness(&self, wx: f32, wz: f32) -> f32 {
+        self.sample_bilinear_with(wx, wz, self.ambient_wetness_01, |c| c.pore_wetness_01)
+    }
+
+    /// Bilinearly sample shallow-water wake surface elevation (`m`) at world `(wx, wz)`.
+    #[inline]
+    pub fn sample_wave_height(&self, wx: f32, wz: f32) -> f32 {
+        self.sample_bilinear_with(wx, wz, 0.0, |c| c.wave_h_m)
+    }
+
+    /// Bilinearly sample shallow-water vertical wave velocity (`m/s`) at world `(wx, wz)`.
+    #[inline]
+    pub fn sample_wave_velocity(&self, wx: f32, wz: f32) -> f32 {
+        self.sample_bilinear_with(wx, wz, 0.0, |c| c.wave_vel_mps)
+    }
+
+    /// Central-difference shallow-water surface slope `[dh/dx, dh/dz]` at world `(wx, wz)`.
+    #[inline]
+    pub fn sample_wave_gradient(&self, wx: f32, wz: f32) -> [f32; 2] {
+        let eps = self.cell_pitch_m;
+        let dh_dx = (self.sample_wave_height(wx + eps, wz) - self.sample_wave_height(wx - eps, wz))
+            / (2.0 * eps);
+        let dh_dz = (self.sample_wave_height(wx, wz + eps) - self.sample_wave_height(wx, wz - eps))
+            / (2.0 * eps);
+        [dh_dx, dh_dz]
+    }
+
+    /// Algebraic sum of `granular_h_m` across all `N × N` cells (`|sum| < 1e-4` verifies mass conservation!).
+    pub fn net_granular_height_sum(&self) -> f32 {
+        let mut sum = 0.0_f64;
+        for c in &self.cells {
+            sum += f64::from(c.granular_h_m);
+        }
+        sum as f32
+    }
+
+    /// Algebraic sum of `wave_h_m` across all `N × N` cells.
+    pub fn net_wave_height_sum(&self) -> f32 {
+        let mut sum = 0.0_f64;
+        for c in &self.cells {
+            sum += f64::from(c.wave_h_m);
+        }
+        sum as f32
+    }
+
+    /// Total discrete shallow-water wave mechanical energy proxy (`sum(h^2 + (v/c)^2) * dx^2`).
+    pub fn total_wave_energy(&self) -> f32 {
+        let inv_c2 = 1.0 / (self.wave_speed_mps * self.wave_speed_mps).max(1e-4);
+        let area = self.cell_pitch_m * self.cell_pitch_m;
+        let mut e = 0.0_f64;
+        for c in &self.cells {
+            e += f64::from(c.wave_h_m * c.wave_h_m + c.wave_vel_mps * c.wave_vel_mps * inv_c2);
+        }
+        (e as f32) * area
+    }
+
+    /// Peak absolute shallow-water wave elevation (`m`) currently active in the Ring-1 window.
+    pub fn peak_wave_amplitude_m(&self) -> f32 {
+        if self.active_tiles == [0; 4] {
+            return 0.0;
+        }
+        let mut peak = 0.0_f32;
+        for word_idx in 0..4 {
+            let mut word = self.active_tiles[word_idx];
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let tile_idx = (word_idx << 6) + bit;
+                let mtz = tile_idx / MACRO_TILES_PER_SIDE;
+                let mtx = tile_idx % MACRO_TILES_PER_SIDE;
+                let z0 = mtz * self.tile_span;
+                let x0 = mtx * self.tile_span;
+                for tz in z0..(z0 + self.tile_span) {
+                    let row = tz * self.grid_n;
+                    for tx in x0..(x0 + self.tile_span) {
+                        peak = peak.max(self.cells[row + tx].wave_h_m.abs());
+                    }
+                }
+            }
+        }
+        peak
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,5 +1840,248 @@ mod tests {
         assert!(p1[1] > p0[1] + 0.8, "KCC climbs smoothly uphill");
         assert!(glacial_tarn_pier_boarding_load([-0.22, 0.475, 0.85], [2.15, 0.15]).is_some());
         assert!(glacial_tarn_pier_boarding_load([-0.22, 0.475, 4.50], [2.15, 0.15]).is_none());
+    }
+
+    #[test]
+    fn toroidal_sliding_window_preserves_imprints_with_zero_heap_reallocation() {
+        let mut field = ToroidalContinuumField::new_ring1([0.0, 0.0]);
+        assert_eq!(field.grid_n(), 256);
+        assert!((field.window_span_m() - 128.0).abs() < 1e-5);
+        let (ptr_before, cap_before) = field.cells_ptr_and_cap();
+
+        let boot = &FootwearSpecV12::CATALOG_16[4]; // Lug-Sole Combat Boot
+        let stamp = GranularContactStamp::from_footwear(boot, [6.25, -4.75], 0.38, 78.0, 1.45);
+        let rep = field.stamp_granular_contact(&stamp);
+        assert!(rep.cells_depressed >= 1);
+        assert!(rep.cells_rimmed >= 4);
+        assert!(rep.max_depression_m < -1e-4);
+        assert!(rep.max_rim_m > 1e-4);
+
+        let h_at_boot = field.sample_granular_height(6.25, -4.75);
+        assert!(
+            h_at_boot < -1e-4,
+            "expected depressed snow boot track, got {h_at_boot}"
+        );
+
+        // Slide camera across multiple toroidal wrap boundaries while keeping (6.25, -4.75) in Ring-1.
+        for center in [[18.5, -14.0], [36.0, 22.5], [-24.0, 19.0], [12.0, -8.0]] {
+            let _ = field.shift_window_center(center);
+            let (ptr_now, cap_now) = field.cells_ptr_and_cap();
+            assert_eq!(
+                ptr_now, ptr_before,
+                "toroidal shift must NEVER reallocate cells"
+            );
+            assert_eq!(cap_now, cap_before);
+            let h_after = field.sample_granular_height(6.25, -4.75);
+            assert!(
+                (h_after - h_at_boot).abs() < 1e-6,
+                "world-space imprint must stay stationary across toroidal shifts: {h_after} vs {h_at_boot}"
+            );
+            assert!(
+                field.net_granular_height_sum().abs() < 1e-4,
+                "mass conservation broken after window shift: {}",
+                field.net_granular_height_sum()
+            );
+        }
+
+        // Far teleport (> 128 m) clears newly entered window without reallocating!
+        let _ = field.shift_window_center([420.0, -310.0]);
+        let _ = field.shift_window_center([0.0, 0.0]);
+        let (ptr_final, cap_final) = field.cells_ptr_and_cap();
+        assert_eq!(ptr_final, ptr_before);
+        assert_eq!(cap_final, cap_before);
+        assert_eq!(field.sample_granular_height(6.25, -4.75), 0.0);
+    }
+
+    #[test]
+    fn granular_contacts_conserve_mass_for_all_16_footwear_and_vehicles() {
+        for medium in [
+            GranularMedium::FreshSnow,
+            GranularMedium::WetTidalSand,
+            GranularMedium::DryBeachSand,
+            GranularMedium::LoamMud,
+        ] {
+            let mut field = ToroidalContinuumField::with_config(256, 0.25, [0.0, 0.0]);
+            field.set_weather_and_medium(medium, 0.25, 3.0);
+
+            // Sweep all 16 FootwearSpecV12 archetypes at sub-cell offsets & yaws.
+            for (i, shoe) in FootwearSpecV12::CATALOG_16.iter().enumerate() {
+                let angle = (i as f32) * 0.39;
+                let wx = -18.0 + (i % 4) as f32 * 3.17;
+                let wz = -14.0 + (i / 4) as f32 * 3.43;
+                let stamp = GranularContactStamp::from_footwear(shoe, [wx, wz], angle, 74.0, 1.35);
+                let rep = field.stamp_granular_contact(&stamp);
+                assert!(
+                    rep.max_depression_m < 0.0,
+                    "{}: expected depression",
+                    shoe.label
+                );
+                assert!(rep.max_rim_m > 0.0, "{}: expected lateral rim", shoe.label);
+                assert!(
+                    rep.net_volume_delta_m3.abs() < 1e-5,
+                    "{}: stamp volume residual too high: {}",
+                    shoe.label,
+                    rep.net_volume_delta_m3
+                );
+                assert!(
+                    (0.0..=1.0).contains(&rep.peak_pore_wetness_01)
+                        && rep.peak_pore_wetness_01 > field.ambient_wetness_01(),
+                    "{}: pore-water darkening missing: {}",
+                    shoe.label,
+                    rep.peak_pore_wetness_01
+                );
+            }
+
+            // Stamp Bicycle, Car, and RV multi-wheel tire tracks.
+            for (v_idx, kind) in [VehicleKind::Bicycle, VehicleKind::Car, VehicleKind::Rv]
+                .into_iter()
+                .enumerate()
+            {
+                let cx = 8.3 + v_idx as f32 * 6.4;
+                let cz = -6.2 + v_idx as f32 * 5.1;
+                let wheels = GranularContactStamp::vehicle_wheel_stamps(kind, [cx, cz], 0.52, 6.5);
+                assert!(!wheels.is_empty());
+                for w_stamp in &wheels {
+                    let rep = field.stamp_granular_contact(w_stamp);
+                    assert!(rep.max_depression_m < 0.0);
+                    assert!(rep.max_rim_m > 0.0);
+                    assert!(rep.net_volume_delta_m3.abs() < 1e-5);
+                }
+            }
+
+            let net_sum = field.net_granular_height_sum();
+            assert!(
+                net_sum.abs() < 1e-4,
+                "cumulative granular mass conservation violated for {medium:?}: sum(delta_h) = {net_sum}"
+            );
+        }
+    }
+
+    #[test]
+    fn continuum_healing_wakes_and_two_way_boat_are_dt_invariant_across_30_60_144_hz() {
+        let rates = [30_u32, 60, 144];
+        let duration_s = 2.0_f32;
+
+        // 1. Granular healing + shallow-water wake propagation dt-invariance over 2.0s (< 1.5%).
+        let mut final_gran = [0.0_f32; 3];
+        let mut final_wet = [0.0_f32; 3];
+        let mut final_wave_r = [0.0_f32; 3];
+        let mut final_wave_e = [0.0_f32; 3];
+
+        let boot = &FootwearSpecV12::CATALOG_16[3];
+        let init_stamp = GranularContactStamp::from_footwear(boot, [2.0, -1.5], 0.25, 82.0, 1.6);
+        let mut baseline_field = ToroidalContinuumField::new_ring1([0.0, 0.0]);
+        baseline_field.set_weather_and_medium(GranularMedium::WetTidalSand, 0.85, 9.0);
+        let _ = baseline_field.stamp_granular_contact(&init_stamp);
+        baseline_field.inject_wake_impulse([0.0, 0.0], 0.90, -0.85);
+        let initial_gran_abs = baseline_field
+            .sample_granular_height(2.0, -1.5)
+            .abs()
+            .max(1e-4);
+        let initial_wave_e = baseline_field.total_wave_energy().max(1e-5);
+
+        for (idx, &hz) in rates.iter().enumerate() {
+            let mut f = baseline_field.clone();
+            let dt = 1.0 / hz as f32;
+            let steps = (duration_s * hz as f32).round() as u32;
+            for _ in 0..steps {
+                f.step_continuum(dt);
+            }
+            assert!(
+                f.net_granular_height_sum().abs() < 1e-4,
+                "healing broke granular mass conservation at {hz} Hz: {}",
+                f.net_granular_height_sum()
+            );
+            final_gran[idx] = f.sample_granular_height(2.0, -1.5);
+            final_wet[idx] = f.sample_pore_wetness(2.0, -1.5);
+            final_wave_r[idx] = f.sample_wave_height(3.6, 0.0);
+            final_wave_e[idx] = f.total_wave_energy();
+        }
+
+        // Verify tracks actually healed and wave energy damped smoothly over 2.0s.
+        assert!(final_gran[1].abs() < initial_gran_abs * 0.82);
+        assert!(final_wave_e[1] < initial_wave_e * 0.55 && final_wave_e[1] > 0.0);
+
+        for i in 0..3 {
+            for j in (i + 1)..3 {
+                let gran_div = ((final_gran[i] - final_gran[j]).abs() / initial_gran_abs) * 100.0;
+                let wet_div = ((final_wet[i] - final_wet[j]).abs() / 1.0) * 100.0;
+                let wave_e_div =
+                    ((final_wave_e[i] - final_wave_e[j]).abs() / initial_wave_e) * 100.0;
+                let wave_r_scale = final_wave_r[2].abs().max(0.005);
+                let wave_r_div = ((final_wave_r[i] - final_wave_r[j]).abs() / wave_r_scale) * 100.0;
+                assert!(
+                    gran_div < 1.5 && wet_div < 1.5 && wave_e_div < 1.5 && wave_r_div < 1.5,
+                    "continuum dt-invariance failed ({} vs {} Hz): gran={gran_div:.3}%, wet={wet_div:.3}%, wave_e={wave_e_div:.3}%, wave_r={wave_r_div:.3}%",
+                    rates[i],
+                    rates[j]
+                );
+            }
+        }
+
+        // 2. Two-way ArchimedeanBoatBody <-> ToroidalContinuumField coupling & dt-invariance!
+        // Direction A (Boat -> Water): boarding plunge radiates outward continuum wakes.
+        // Direction B (Water -> Boat): external nearby wake wave pitches & rolls the boat relative
+        // to an unperturbed continuum field!
+        let mut calm_boat = ArchimedeanBoatBody::glacial_tarn_rowboat([0.0, 0.0], 0.0);
+        let mut calm_field = ToroidalContinuumField::new_ring1([0.0, 0.0]);
+        let mut hit_boat = calm_boat.clone();
+        let mut hit_field = calm_field.clone();
+        hit_field.inject_wake_impulse([-1.25, 0.85], 0.80, 1.35);
+
+        let mut peak_roll_response_deg = 0.0_f32;
+        let mut peak_heave_response_mm = 0.0_f32;
+        for s in 0..90 {
+            let dt = 1.0 / 60.0;
+            let t = s as f32 * dt;
+            calm_boat.step_with_continuum(&mut calm_field, dt, t);
+            hit_boat.step_with_continuum(&mut hit_field, dt, t);
+            peak_roll_response_deg = peak_roll_response_deg
+                .max((hit_boat.roll_rad - calm_boat.roll_rad).abs().to_degrees());
+            peak_heave_response_mm =
+                peak_heave_response_mm.max((hit_boat.y - calm_boat.y).abs() * 1_000.0);
+        }
+        assert!(
+            peak_roll_response_deg > 0.20 && peak_heave_response_mm > 1.0,
+            "incoming continuum wake must perturb ArchimedeanBoatBody during wave passage (peak_roll={peak_roll_response_deg:.3} deg, peak_heave={peak_heave_response_mm:.3} mm)"
+        );
+
+        // Coupled boat + continuum dt-invariance across 30 / 60 / 144 Hz over 2.0s (< 1.5%).
+        let mut boat_y_finals = [0.0_f32; 3];
+        let mut boat_roll_finals = [0.0_f32; 3];
+        let mut hull_wake_energy = [0.0_f32; 3];
+        for (idx, &hz) in rates.iter().enumerate() {
+            let dt = 1.0 / hz as f32;
+            let steps = (duration_s * hz as f32).round() as u32;
+            let mut boat = ArchimedeanBoatBody::glacial_tarn_rowboat([1.5, -0.5], 0.20);
+            boat.passenger_load = Some((85.0, -0.32, 0.24));
+            let mut field = ToroidalContinuumField::new_ring1([0.0, 0.0]);
+            for s in 0..steps {
+                boat.step_with_continuum(&mut field, dt, s as f32 * dt);
+            }
+            boat_y_finals[idx] = boat.y;
+            boat_roll_finals[idx] = boat.roll_rad;
+            hull_wake_energy[idx] = field.total_wave_energy();
+        }
+        assert!(
+            hull_wake_energy[1] > 1e-7,
+            "boarded heaving boat must inject displacement wakes into continuum field, got {}",
+            hull_wake_energy[1]
+        );
+        let y_scale = (0.04 - boat_y_finals[2]).abs().max(0.02);
+        let roll_scale = boat_roll_finals[2].abs().max(0.02);
+        for i in 0..3 {
+            for j in (i + 1)..3 {
+                let y_div = ((boat_y_finals[i] - boat_y_finals[j]).abs() / y_scale) * 100.0;
+                let r_div =
+                    ((boat_roll_finals[i] - boat_roll_finals[j]).abs() / roll_scale) * 100.0;
+                assert!(
+                    y_div < 1.5 && r_div < 1.5,
+                    "coupled boat+continuum dt-invariance failed ({} vs {} Hz): y_div={y_div:.3}%, roll_div={r_div:.3}%",
+                    rates[i],
+                    rates[j]
+                );
+            }
+        }
     }
 }

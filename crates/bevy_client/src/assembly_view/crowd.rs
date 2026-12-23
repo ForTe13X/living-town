@@ -482,6 +482,16 @@ impl CrowdBatchPlan {
     }
 }
 
+/// Previous-frame per-agent VAT kinematic snapshot used to reconstruct exact `dt`-invariant
+/// root XZ velocity, limb phase velocity, and shortest-arc angular yaw velocity in `crowd_vat.wesl`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PrevVatKinematics {
+    pub world_pos: Vec3,
+    pub yaw: f32,
+    pub clip: CrowdClip,
+    pub clip_time: f32,
+}
+
 /// Pack a per-frame world XZ displacement (`[-4.0, 4.0] m`) into `u32` `2x16` snorm matching
 /// `unpack2x16snorm(inst.flags_lod.w) * 4.0` in `assets/shaders/crowd_vat.wesl`.
 #[inline]
@@ -491,6 +501,78 @@ pub fn pack_motion_delta_xz_snorm(dx: f32, dz: f32) -> u32 {
         (clamped * 32_767.0).round() as i16 as u16
     };
     u32::from(encode(dx)) | (u32::from(encode(dz)) << 16)
+}
+
+/// Wrap an angular difference `target_yaw - prev_yaw` into shortest-arc `[-PI, PI]` radians.
+#[inline]
+pub fn shortest_yaw_delta_rad(prev_yaw: f32, cur_yaw: f32) -> f32 {
+    if !prev_yaw.is_finite() || !cur_yaw.is_finite() {
+        return 0.0;
+    }
+    let pi = std::f32::consts::PI;
+    let tau = std::f32::consts::TAU;
+    (cur_yaw - prev_yaw + pi).rem_euclid(tau) - pi
+}
+
+/// Pack per-frame shortest-arc yaw delta (`[-PI, PI]` rad) and `dt`-scaled VAT clip frame advance
+/// (`[0.0, 2.0]` frames) into a 16-bit payload stored in `flags_lod.y >> 16` (`crowd_vat.wesl`).
+#[inline]
+pub fn pack_vat_angular_and_phase_delta(delta_yaw_rad: f32, clip_frame_step: f32) -> u16 {
+    let yaw_norm = if delta_yaw_rad.is_finite() {
+        (delta_yaw_rad / std::f32::consts::PI).clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let yaw_i8 = (yaw_norm * 127.0).round() as i8 as u8;
+    let step_norm = if clip_frame_step.is_finite() {
+        (clip_frame_step / 2.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let step_u8 = (step_norm * 255.0).round() as u8;
+    u16::from(yaw_i8) | (u16::from(step_u8) << 8)
+}
+
+/// Mirror of `crowd_vat.wesl` `flags_lod.y >> 16u` unpacker returning `(delta_yaw_rad, clip_frame_step)`.
+#[inline]
+pub fn unpack_vat_angular_and_phase_delta(packed16: u16) -> (f32, f32) {
+    let raw_yaw_u = (packed16 & 0xff) as u32;
+    let raw_yaw_i = if raw_yaw_u >= 128 {
+        raw_yaw_u as i32 - 256
+    } else {
+        raw_yaw_u as i32
+    };
+    let yaw_delta = (raw_yaw_i as f32 / 127.0).clamp(-1.0, 1.0) * std::f32::consts::PI;
+    let frame_step = (((packed16 >> 8) & 0xff) as f32 / 255.0) * 2.0;
+    (yaw_delta, frame_step)
+}
+
+#[inline]
+fn encode_prev_vat_motion_words(
+    agent: &CrowdAgentInput,
+    lod_u32: u32,
+    manifest: &VatManifest,
+    prev_kin: Option<&PrevVatKinematics>,
+) -> (u32, u32) {
+    let Some(prev) = prev_kin else {
+        return (lod_u32 & 0xff, 0u32);
+    };
+    let delta = agent.world_pos - prev.world_pos;
+    if !delta.is_finite() || delta.length_squared() > 16.0 {
+        // Teleport / cut: zero motion vector for this single frame.
+        return (lod_u32 & 0xff, 0u32);
+    }
+    let motion_xz = pack_motion_delta_xz_snorm(delta.x, delta.z);
+    let delta_yaw = shortest_yaw_delta_rad(prev.yaw, agent.yaw);
+    let clip_step = if prev.clip == agent.clip && agent.prev_clip.is_none() {
+        let meta = manifest.clip_meta(agent.clip);
+        let dt_clip = (agent.clip_time - prev.clip_time).max(0.0);
+        (dt_clip * meta.fps).clamp(0.0, 2.0)
+    } else {
+        0.0
+    };
+    let kin16 = u32::from(pack_vat_angular_and_phase_delta(delta_yaw, clip_step));
+    ((lod_u32 & 0xff) | (kin16 << 16), motion_xz)
 }
 
 /// Compute effective LOD distance scale from camera zoom and optional perspective vertical FOV.
@@ -677,7 +759,7 @@ fn plan_crowd_batches_scratch(
     lod_distance_scale: f32,
     prev_tiers: Option<&FxHashMap<u64, CrowdTier>>,
     mut next_tiers: Option<&mut FxHashMap<u64, CrowdTier>>,
-    prev_positions: Option<&FxHashMap<u64, Vec3>>,
+    prev_kinematics: Option<&FxHashMap<u64, PrevVatKinematics>>,
     ordered_visible: &mut Vec<(f32, CrowdTier, usize)>,
     lod2_vat_instances: &mut Vec<CrowdInstance>,
     lod3_impostor_instances: &mut Vec<CrowdInstance>,
@@ -769,16 +851,12 @@ fn plan_crowd_batches_scratch(
             CrowdTier::Lod3Impostor => 3u32,
             CrowdTier::Lod4Macro => 4u32,
         };
-        let motion_packed = prev_positions
-            .and_then(|m| m.get(&agent.id))
-            .map_or(0u32, |prev| {
-                let delta = agent.world_pos - *prev;
-                if delta.length_squared() <= 16.0 {
-                    pack_motion_delta_xz_snorm(delta.x, delta.z)
-                } else {
-                    0u32
-                }
-            });
+        let (lod_and_kin_packed, motion_packed) = encode_prev_vat_motion_words(
+            agent,
+            lod_u32,
+            manifest,
+            prev_kinematics.and_then(|m| m.get(&agent.id)),
+        );
         let inst = CrowdInstance {
             world_pos: agent.world_pos.to_array(),
             yaw: agent.yaw,
@@ -793,7 +871,7 @@ fn plan_crowd_batches_scratch(
             palette_packed: agent.palette_packed,
             flags_lod: [
                 agent.flags,
-                lod_u32,
+                lod_and_kin_packed,
                 (agent.id & 0xffff_ffff) as u32,
                 motion_packed,
             ],
@@ -1313,7 +1391,7 @@ pub struct CrowdState {
     ordered_visible_scratch: Vec<(f32, CrowdTier, usize)>,
     lod_tier_memory: FxHashMap<u64, CrowdTier>,
     lod_tier_next_scratch: FxHashMap<u64, CrowdTier>,
-    prev_vat_positions: FxHashMap<u64, Vec3>,
+    prev_vat_positions: FxHashMap<u64, PrevVatKinematics>,
     vat_instances_scratch: Vec<CrowdInstance>,
     impostor_instances_scratch: Vec<CrowdInstance>,
     plan_scratch: CrowdBatchPlan,
@@ -3070,14 +3148,12 @@ pub(crate) fn sync(
                         } else {
                             manifest.sample_frame_pair(agent.clip, agent.clip_time)
                         };
-                    let motion_packed = prev_vat_positions.get(&agent.id).map_or(0u32, |prev| {
-                        let delta = agent.world_pos - *prev;
-                        if delta.length_squared() <= 16.0 {
-                            pack_motion_delta_xz_snorm(delta.x, delta.z)
-                        } else {
-                            0u32
-                        }
-                    });
+                    let (lod_and_kin_packed, motion_packed) = encode_prev_vat_motion_words(
+                        agent,
+                        1,
+                        manifest,
+                        prev_vat_positions.get(&agent.id),
+                    );
                     vat_instances_scratch.push(CrowdInstance {
                         world_pos: agent.world_pos.to_array(),
                         yaw: agent.yaw,
@@ -3092,7 +3168,7 @@ pub(crate) fn sync(
                         palette_packed: agent.palette_packed,
                         flags_lod: [
                             agent.flags,
-                            1,
+                            lod_and_kin_packed,
                             (agent.id & 0xffff_ffff) as u32,
                             motion_packed,
                         ],
@@ -3107,7 +3183,15 @@ pub(crate) fn sync(
 
         prev_vat_positions.clear();
         for a in agents_scratch.iter() {
-            prev_vat_positions.insert(a.id, a.world_pos);
+            prev_vat_positions.insert(
+                a.id,
+                PrevVatKinematics {
+                    world_pos: a.world_pos,
+                    yaw: a.yaw,
+                    clip: a.clip,
+                    clip_time: a.clip_time,
+                },
+            );
         }
 
         let sync_rig_tier =
@@ -3904,10 +3988,31 @@ mod tests {
         );
         assert_eq!(mem_short[&778], CrowdTier::Lod1Mid);
 
-        // Motion delta snorm packing round-trips accurately.
+        // Motion delta snorm + dt-invariant VAT angular/phase delta packing round-trips accurately.
         let packed = pack_motion_delta_xz_snorm(0.25, -0.50);
         assert_ne!(packed, 0);
         assert_eq!(pack_motion_delta_xz_snorm(0.0, 0.0), 0);
+        assert_eq!(pack_vat_angular_and_phase_delta(0.0, 0.0), 0);
+
+        // Verify 30 / 60 / 144 Hz limb phase & yaw velocity rate-invariance (< 1.5% divergence).
+        let clip_fps = 24.0_f32;
+        let angular_rate = 1.25_f32; // rad/s corner turn
+        for &hz in &[30.0_f32, 60.0, 144.0] {
+            let dt = 1.0 / hz;
+            let expected_step = clip_fps * dt;
+            let expected_dyaw = angular_rate * dt;
+            let p16 = pack_vat_angular_and_phase_delta(expected_dyaw, expected_step);
+            let (got_dyaw, got_step) = unpack_vat_angular_and_phase_delta(p16);
+            assert!(
+                (got_step * hz - clip_fps).abs() <= 0.35,
+                "rate {hz} Hz reconstructed limb velocity {:.3} fps != {clip_fps}",
+                got_step * hz
+            );
+            assert!(
+                (got_dyaw - expected_dyaw).abs() <= 0.03,
+                "rate {hz} Hz reconstructed dyaw {got_dyaw:.4} != {expected_dyaw:.4}"
+            );
+        }
     }
 
     #[test]

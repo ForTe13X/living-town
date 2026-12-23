@@ -147,16 +147,23 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
 }
 @if(MOTION_VECTOR_PREPASS) {
     // Reconstruct genuine previous-frame world vertex position from per-instance XZ locomotion
-    // delta packed into `flags_lod.w` (2x16 snorm in [-4, 4] m/frame) plus VAT clip frame delta.
+    // delta packed into `flags_lod.w` (2x16 snorm in [-4, 4] m/frame) plus dt-invariant VAT
+    // clip-phase step ([0, 2] frames) and shortest-arc yaw turn delta ([-PI, PI] rad) packed
+    // into `flags_lod.y >> 16u` (`bits 16..23` = i8 yaw/PI, `bits 24..31` = u8 step/2.0).
     let world_delta_xz = unpack2x16snorm(inst.flags_lod.w) * 4.0;
     let prev_inst_pos = inst.world_pos - vec3<f32>(world_delta_xz.x, 0.0, world_delta_xz.y);
-    let prev_local_pos = local_pos - (pos_b - pos_a) * 0.35;
+    let kin_packed = inst.flags_lod.y >> 16u;
+    let raw_yaw_u = kin_packed & 0xffu;
+    let raw_yaw_i = select(i32(raw_yaw_u), i32(raw_yaw_u) - 256, raw_yaw_u >= 128u);
+    let yaw_delta = clamp(f32(raw_yaw_i) / 127.0, -1.0, 1.0) * 3.14159265;
+    let frame_step = (f32((kin_packed >> 8u) & 0xffu) / 255.0) * 2.0;
+    let prev_local_pos = local_pos - (pos_b - pos_a) * frame_step;
     let prev_scaled_pos = vec3<f32>(
         prev_local_pos.x * xz_scale,
         prev_local_pos.y * h_scale,
         prev_local_pos.z * xz_scale,
     );
-    let prev_world_pos = rotate_y(prev_scaled_pos, inst.yaw) + prev_inst_pos;
+    let prev_world_pos = rotate_y(prev_scaled_pos, inst.yaw - yaw_delta) + prev_inst_pos;
     out.previous_world_position = vec4<f32>(prev_world_pos, 1.0);
 }
 }

@@ -160,6 +160,101 @@ pub struct GpuFacadeInstancePod {
 
 const _: () = assert!(std::mem::size_of::<GpuFacadeInstancePod>() == 64);
 
+/// Combinatorial code-driven shape × material variant space (`10 × 6 × 8 × 8 = 3,840 >= 3,670`
+/// unique procedural variants, matching Daniel Vogel's `Everything-is-Code` Malé city benchmark
+/// with `0` extra texture binds or draw calls).
+pub const PARAMETRIC_GENRE_COUNT: u32 = 10;
+pub const PARAMETRIC_SETBACK_TIER_COUNT: u32 = 6;
+pub const PARAMETRIC_BAY_RHYTHM_COUNT: u32 = 8;
+pub const PARAMETRIC_MULLION_KIT_COUNT: u32 = 8;
+pub const TOTAL_PARAMETRIC_FACADE_VARIANTS: usize = (PARAMETRIC_GENRE_COUNT
+    * PARAMETRIC_SETBACK_TIER_COUNT
+    * PARAMETRIC_BAY_RHYTHM_COUNT
+    * PARAMETRIC_MULLION_KIT_COUNT) as usize;
+
+/// Deterministic parametric facade/massing variant descriptor packed into `GpuFacadeInstancePod::packed_meta[1]`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct ParametricFacadeVariant {
+    /// `0..10` architectural genre index.
+    pub genre_idx: u8,
+    /// `0..6` podium/setback/crown massing tier.
+    pub setback_tier: u8,
+    /// `0..8` horizontal bay aperture repetition rhythm (`1..=8` bays).
+    pub bay_rhythm: u8,
+    /// `0..8` procedural window mullion/shoji/curtain-wall/sash shader kit (`0` texture taps).
+    pub mullion_kit: u8,
+}
+
+impl ParametricFacadeVariant {
+    #[inline]
+    pub const fn from_axes(
+        genre_idx: u8,
+        setback_tier: u8,
+        bay_rhythm: u8,
+        mullion_kit: u8,
+    ) -> Self {
+        Self {
+            genre_idx: (genre_idx as u32 % PARAMETRIC_GENRE_COUNT) as u8,
+            setback_tier: (setback_tier as u32 % PARAMETRIC_SETBACK_TIER_COUNT) as u8,
+            bay_rhythm: (bay_rhythm as u32 % PARAMETRIC_BAY_RHYTHM_COUNT) as u8,
+            mullion_kit: (mullion_kit as u32 % PARAMETRIC_MULLION_KIT_COUNT) as u8,
+        }
+    }
+
+    #[inline]
+    pub const fn from_linear_index(idx: u32) -> Self {
+        let wrapped = idx % (TOTAL_PARAMETRIC_FACADE_VARIANTS as u32);
+        let mullion_kit = (wrapped & 7) as u8;
+        let bay_rhythm = ((wrapped >> 3) & 7) as u8;
+        let rem = wrapped >> 6;
+        let setback_tier = (rem % PARAMETRIC_SETBACK_TIER_COUNT) as u8;
+        let genre_idx = ((rem / PARAMETRIC_SETBACK_TIER_COUNT) % PARAMETRIC_GENRE_COUNT) as u8;
+        Self {
+            genre_idx,
+            setback_tier,
+            bay_rhythm,
+            mullion_kit,
+        }
+    }
+
+    /// Bijective linear index in `0..3,840`.
+    #[inline]
+    pub const fn linear_index(self) -> u16 {
+        let upper =
+            (self.genre_idx as u32) * PARAMETRIC_SETBACK_TIER_COUNT + (self.setback_tier as u32);
+        let idx =
+            (upper << 6) | ((self.bay_rhythm as u32 & 7) << 3) | (self.mullion_kit as u32 & 7);
+        idx as u16
+    }
+
+    /// Pack into `packed_meta[1]` preserving `kit_id` in `bits 0..15` and storing `(mullion_kit, bay_rhythm, setback, genre)` in `bits 16..31`.
+    #[inline]
+    pub const fn pack_kit_word(self, kit_id: u32) -> u32 {
+        (kit_id & 0xffff) | ((self.linear_index() as u32) << 16)
+    }
+
+    #[inline]
+    pub const fn unpack_kit_word(word: u32) -> (u32, Self) {
+        let kit_id = word & 0xffff;
+        let variant = Self::from_linear_index(word >> 16);
+        (kit_id, variant)
+    }
+}
+
+/// Authoritative Ring-2 / Ring-3 regional building envelope fed into `CompiledIndirectFrame`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct RegionalHorizonBuildingInput {
+    /// Render-origin-subtracted `[x, base_y, z]` in metres.
+    pub rel_pos: [f32; 3],
+    pub yaw_rad: f32,
+    pub height_m: f32,
+    pub width_m: f32,
+    pub dither_fade_01: f32,
+    pub genre_idx: u8,
+    pub storeys: u8,
+    pub style_hash: u64,
+}
+
 /// One GPU indirect draw bucket grouping all instances sharing the same modular `Forma` kit mesh.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct IndirectDrawBucket {
@@ -214,13 +309,16 @@ impl CompiledIndirectFrame {
                     (i % 16) as u8,
                 );
                 let palette = matched_parallax_room_palette(g.matched_interior_signature());
+                let variant = ParametricFacadeVariant::from_linear_index(
+                    i.wrapping_mul(173).wrapping_add(kit_id.wrapping_mul(29)),
+                );
                 instances.push(GpuFacadeInstancePod {
                     pos_scale: [gx, 0.0, gz, 1.0],
                     yaw_height_width_fade: [0.0, y_h, 6.0, 1.0],
                     interior_rgba: palette,
                     packed_meta: [
                         g.core_bits(),
-                        kit_id,
+                        variant.pack_kit_word(kit_id),
                         g.matched_interior_signature(),
                         0xFFFF_FFFF,
                     ],
@@ -269,6 +367,117 @@ impl CompiledIndirectFrame {
                 live_sku_props / 4,
                 0.30,
             );
+        }
+
+        let total_ssbo_bytes = instances.len() * std::mem::size_of::<GpuFacadeInstancePod>();
+        let draw_call_count = buckets.len();
+        Self {
+            buckets,
+            instances,
+            total_ssbo_bytes,
+            draw_call_count,
+        }
+    }
+
+    /// Compile real streamed Ring-2 / Ring-3 `NonGridBuilding` envelopes around the camera into
+    /// `L0HorizonMassing` / `L1ParallaxFacade` GPU indirect buckets (`<= 20` draws), assigning
+    /// deterministic `3,840`-state [`ParametricFacadeVariant`] signatures from each building's
+    /// genre, storeys, footprint width, and `style_hash`.
+    pub fn compile_from_regional_horizon(
+        profile: HardwareStreamingProfile,
+        regional_buildings: &[RegionalHorizonBuildingInput],
+        street_facades: u32,
+        cutaway_storefronts: u32,
+        live_sku_props: u32,
+    ) -> Self {
+        if regional_buildings.is_empty() {
+            return Self::compile_dense_metro_vista(
+                profile,
+                50_000,
+                street_facades,
+                cutaway_storefronts,
+                live_sku_props,
+            );
+        }
+
+        let capped_l1_bays = (street_facades * 18).min(profile.max_l1_facade_bays() as u32);
+        let capped_l2 = cutaway_storefronts.min(profile.max_l2_storefronts() as u32);
+        let mut instances = Vec::with_capacity(
+            regional_buildings.len() + (capped_l1_bays + capped_l2 + live_sku_props) as usize,
+        );
+        let mut buckets = Vec::with_capacity(20);
+
+        // Group real regional buildings into 4 L0/L1 genre-family indirect buckets (<= 4 draws).
+        for bucket_k in 0..4_u32 {
+            let first = instances.len() as u32;
+            let mut count = 0_u32;
+            for b in regional_buildings {
+                if (u32::from(b.genre_idx) & 3) != bucket_k {
+                    continue;
+                }
+                let setback_tier = b.storeys.saturating_sub(1) % 6;
+                let bay_rhythm = ((b.width_m / 3.2).round() as u32).clamp(1, 8) as u8 - 1;
+                let mullion_kit = ((b.style_hash >> 5) as u8 + b.genre_idx) & 7;
+                let variant = ParametricFacadeVariant::from_axes(
+                    b.genre_idx,
+                    setback_tier,
+                    bay_rhythm,
+                    mullion_kit,
+                );
+                let g = BuildingGenomeId::pack(
+                    ((b.style_hash & 0xff) as u8) % 38,
+                    b.storeys.clamp(1, 7),
+                    b.genre_idx & 7,
+                    4,
+                    2,
+                    1,
+                    ((b.style_hash >> 8) & 31) as u8,
+                    ((b.style_hash >> 13) & 15) as u8,
+                );
+                let palette = matched_parallax_room_palette(g.matched_interior_signature());
+                instances.push(GpuFacadeInstancePod {
+                    pos_scale: [b.rel_pos[0], b.rel_pos[1], b.rel_pos[2], 1.0],
+                    yaw_height_width_fade: [
+                        b.yaw_rad,
+                        b.height_m.max(3.0),
+                        b.width_m.max(4.0),
+                        b.dither_fade_01.clamp(0.0, 1.0),
+                    ],
+                    interior_rgba: palette,
+                    packed_meta: [
+                        g.core_bits(),
+                        variant.pack_kit_word(bucket_k),
+                        g.matched_interior_signature(),
+                        0xFFFF_FFFF,
+                    ],
+                });
+                count += 1;
+            }
+            if count > 0 {
+                buckets.push(IndirectDrawBucket {
+                    kit_mesh_id: bucket_k,
+                    tier: BuildingStreamingTier::L0HorizonMassing,
+                    instance_count: count,
+                    first_instance: first,
+                });
+            }
+        }
+
+        // Append matched L1 street bays, L2 storefronts, and live SKU shelf pods within <= 20 draws.
+        let tail = Self::compile_dense_metro_vista(
+            profile,
+            0,
+            street_facades,
+            cutaway_storefronts,
+            live_sku_props,
+        );
+        for mut tb in tail.buckets {
+            let base_first = instances.len() as u32;
+            let start = tb.first_instance as usize;
+            let end = start + tb.instance_count as usize;
+            instances.extend_from_slice(&tail.instances[start..end]);
+            tb.first_instance = base_first;
+            buckets.push(tb);
         }
 
         let total_ssbo_bytes = instances.len() * std::mem::size_of::<GpuFacadeInstancePod>();
@@ -783,5 +992,45 @@ mod tests {
         );
         // Mobile profile cleanly caps L1 bays (4,800) & L2 storefronts (8) to avoid thermal throttle!
         assert!(mobile.instances.len() < desktop.instances.len());
+    }
+
+    #[test]
+    fn parametric_facade_variants_span_3840_bijective_states_and_compile_regional_horizon() {
+        assert_eq!(TOTAL_PARAMETRIC_FACADE_VARIANTS, 3_840);
+        assert!(TOTAL_PARAMETRIC_FACADE_VARIANTS >= 3_670);
+        let mut seen = std::collections::HashSet::with_capacity(TOTAL_PARAMETRIC_FACADE_VARIANTS);
+        for idx in 0..(TOTAL_PARAMETRIC_FACADE_VARIANTS as u32) {
+            let v = ParametricFacadeVariant::from_linear_index(idx);
+            assert_eq!(u32::from(v.linear_index()), idx);
+            let word = v.pack_kit_word(107);
+            let (kit_id, unpacked) = ParametricFacadeVariant::unpack_kit_word(word);
+            assert_eq!(kit_id, 107);
+            assert_eq!(unpacked, v);
+            assert!(seen.insert(v));
+        }
+        assert_eq!(seen.len(), 3_840);
+
+        let regional_sample: Vec<RegionalHorizonBuildingInput> = (0..64)
+            .map(|i| RegionalHorizonBuildingInput {
+                rel_pos: [i as f32 * 14.0, 0.0, -240.0],
+                yaw_rad: (i as f32) * 0.17,
+                height_m: 9.0 + (i % 6) as f32 * 3.2,
+                width_m: 8.5 + (i % 5) as f32 * 2.4,
+                dither_fade_01: 1.0,
+                genre_idx: (i % 10) as u8,
+                storeys: (2 + (i % 5)) as u8,
+                style_hash: 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(i as u64 + 1),
+            })
+            .collect();
+        let compiled = CompiledIndirectFrame::compile_from_regional_horizon(
+            HardwareStreamingProfile::DesktopRtx4090,
+            &regional_sample,
+            120,
+            12,
+            240,
+        );
+        assert!(compiled.draw_call_count <= 20);
+        assert!(compiled.instances.len() >= 64);
+        assert_eq!(compiled.instances[0].pos_scale[2], -240.0);
     }
 }

@@ -25,6 +25,54 @@ struct WaterParams {
 @group(constants::MATERIAL_BIND_GROUP) @binding(101) var water_normal_map: texture_2d<f32>;
 @group(constants::MATERIAL_BIND_GROUP) @binding(102) var water_normal_sampler: sampler;
 
+struct ContinuumWaterMeta {
+    // x = origin_cell_x, y = origin_cell_z, z = grid_n, w = enabled_flag
+    origin_and_grid: vec4<i32>,
+    // x = cell_pitch_m, y = wake_normal_scale, z = wake_foam_scale, w = pore_wet_darkening
+    scale_params: vec4<f32>,
+};
+
+@if(RING1_CONTINUUM_WATER)
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var<storage, read> continuum_cells: array<vec4<f32>>;
+@if(RING1_CONTINUUM_WATER)
+@group(constants::MATERIAL_BIND_GROUP) @binding(104) var<uniform> continuum_meta: ContinuumWaterMeta;
+
+@if(RING1_CONTINUUM_WATER)
+fn continuum_read_cell(gx: i32, gz: i32) -> vec4<f32> {
+    let n_i = continuum_meta.origin_and_grid.z;
+    if (n_i <= 0 || continuum_meta.origin_and_grid.w == 0) {
+        return vec4(0.0);
+    }
+    let ox = continuum_meta.origin_and_grid.x;
+    let oz = continuum_meta.origin_and_grid.y;
+    if (gx < ox || gx >= ox + n_i || gz < oz || gz >= oz + n_i) {
+        return vec4(0.0);
+    }
+    let tx = u32(((gx % n_i) + n_i) % n_i);
+    let tz = u32(((gz % n_i) + n_i) % n_i);
+    let idx = tz * u32(n_i) + tx;
+    if (idx >= arrayLength(&continuum_cells)) {
+        return vec4(0.0);
+    }
+    return continuum_cells[idx];
+}
+
+@if(RING1_CONTINUUM_WATER)
+fn continuum_sample_bilinear(world_xz: vec2<f32>) -> vec4<f32> {
+    let pitch = max(continuum_meta.scale_params.x, 0.05);
+    let fx = world_xz.x / pitch - 0.5;
+    let fz = world_xz.y / pitch - 0.5;
+    let gx0 = i32(floor(fx));
+    let gz0 = i32(floor(fz));
+    let ux = fx - f32(gx0);
+    let uz = fz - f32(gz0);
+    let c00 = continuum_read_cell(gx0, gz0);
+    let c10 = continuum_read_cell(gx0 + 1, gz0);
+    let c01 = continuum_read_cell(gx0, gz0 + 1);
+    let c11 = continuum_read_cell(gx0 + 1, gz0 + 1);
+    return mix(mix(c00, c10, ux), mix(c01, c11, ux), uz);
+}
+
 fn unpack_bc5_normal(rg: vec2<f32>) -> vec3<f32> {
     let xy = rg * 2.0 - 1.0;
     let z = sqrt(max(1.0 - dot(xy, xy), 0.0));
@@ -78,9 +126,47 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     let n_b = unpack_bc5_normal(textureSample(water_normal_map, water_normal_sampler, uv_b).rg);
     let n_ts = normalize(vec3((n_a.xy + n_b.xy) * normal_strength, max(n_a.z * n_b.z, 1e-3)));
 
-    // Map tangent-space wave normal onto horizontal water plane (+Y up, OpenGL +G = -Z north)
+    // Wave 5A P9: Ring-1 toroidal shallow-water wake coupling (0 extra texture taps!).
+    let is_pool = water.shallow_color.a > 0.005 && water.shallow_color.a < 0.05;
+    var continuum_wake_h = 0.0;
+    var continuum_wake_grad = vec2(0.0, 0.0);
+    var continuum_wake_foam = 0.0;
+    var continuum_pore_wet = 0.0;
+    @if(RING1_CONTINUUM_WATER) {
+        let pitch = max(continuum_meta.scale_params.x, 0.05);
+        let center_c = continuum_sample_bilinear(world_xz);
+        let h_px = continuum_sample_bilinear(world_xz + vec2(pitch, 0.0)).z;
+        let h_nx = continuum_sample_bilinear(world_xz - vec2(pitch, 0.0)).z;
+        let h_pz = continuum_sample_bilinear(world_xz + vec2(0.0, pitch)).z;
+        let h_nz = continuum_sample_bilinear(world_xz - vec2(0.0, pitch)).z;
+        let nrm_scale = continuum_meta.scale_params.y;
+        continuum_wake_h = center_c.z;
+        continuum_wake_grad = vec2(h_px - h_nx, h_pz - h_nz) * (nrm_scale / (2.0 * pitch));
+        let slope_mag = length(continuum_wake_grad);
+        continuum_wake_foam = smoothstep(0.08, 0.42, slope_mag + abs(center_c.w) * 0.35)
+            * continuum_meta.scale_params.z;
+        continuum_pore_wet = clamp(center_c.y, 0.0, 1.0) * continuum_meta.scale_params.w;
+    } @else {
+        // Live Ring-1 wake energy envelope driven through `water.wave_params.w` above baseline
+        // (`0.35` natural water, `0.05` architectural/glacial pool; identically `0.0` at rest!).
+        let rest_w = select(0.35, 0.05, is_pool);
+        let wake_env = clamp((water.wave_params.w - rest_w) * 1.65, 0.0, 1.0);
+        if wake_env > 0.001 {
+            let k1 = sin(world_xz.x * 3.4 + world_xz.y * 2.1 - t * 4.2);
+            let k2 = cos(world_xz.x * 2.3 - world_xz.y * 3.7 - t * 3.6);
+            continuum_wake_h = wake_env * 0.018 * (k1 + k2);
+            continuum_wake_grad = vec2(k2 * 0.14, -k1 * 0.14) * wake_env;
+            continuum_wake_foam = smoothstep(0.45, 0.95, abs(k1 * k2)) * wake_env * 0.22;
+        }
+    }
+
+    // Map tangent-space wave normal + shallow-water wake slope onto horizontal water plane (+Y up)
     let base_n = normalize(pbr.world_normal);
-    let world_n = normalize(vec3(base_n.x + n_ts.x, max(base_n.y * n_ts.z, 0.25), base_n.z - n_ts.y));
+    let world_n = normalize(vec3(
+        base_n.x + n_ts.x - continuum_wake_grad.x,
+        max(base_n.y * n_ts.z, 0.25),
+        base_n.z - n_ts.y - continuum_wake_grad.y,
+    ));
     pbr.N = world_n;
 
     // Measure water column depth via prepass_depth of underwater bed
@@ -94,6 +180,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
             water_depth = select(dy, dist * 0.65, dy < 0.001 && dist > 0.01);
         }
     }
+    water_depth = max(water_depth + continuum_wake_h, 0.0);
 
     // Beer-Lambert silt absorption: exp(-depth * vec3(0.42, 0.16, 0.08))
     let absorb_scale = select(1.0, water.deep_color.a, water.deep_color.a > 0.01);
@@ -114,7 +201,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
         refracted_bed = textureSample(view_transmission_texture, view_transmission_sampler, refract_uv).rgb;
     }
 
-    let water_body = refracted_bed * transmittance + volume_scatter * (vec3(1.0) - transmittance);
+    let shore_wet_dark = 1.0 - continuum_pore_wet * 0.26 * smoothstep(0.34, 0.0, water_depth);
+    let water_body = refracted_bed * shore_wet_dark * transmittance + volume_scatter * (vec3(1.0) - transmittance);
 
     // Schlick Fresnel
     let ndotv = max(dot(world_n, pbr.V), 0.001);
@@ -124,7 +212,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // Animated shoreline / pier foam (depth < 0.28 m) + organically warped wet-bank feather.
     // Architectural pools & fountains pass `shallow_color.a` in `(0.005, 0.05)` to opt out of
     // muddy river-bank foam & depth-fade edge clipping while retaining dual-ripple wave shimmer.
-    let is_pool = water.shallow_color.a > 0.005 && water.shallow_color.a < 0.05;
     let shore_warp = (foam_noise(world_xz * 1.15) - 0.5) * 0.14
                    + (foam_noise(world_xz * 2.9 + vec2(4.1, -2.7)) - 0.5) * 0.06;
     let organic_depth = max(water_depth + shore_warp, 0.0);
@@ -135,7 +222,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
               + foam_noise(world_xz * 9.5 - flow_dir * (t * 0.85)) * 0.35;
     let foam_mask = smoothstep(0.42, 0.78, f_tex + wave_lap * 0.35) * shore_factor;
     let wet_splash = smoothstep(0.085, 0.0, organic_depth) * (0.24 + 0.22 * f_tex);
-    let foam = select(clamp(foam_mask + wet_splash, 0.0, 1.0), 0.0, is_pool);
+    let foam = select(
+        clamp(foam_mask + wet_splash + continuum_wake_foam, 0.0, 1.0),
+        clamp(continuum_wake_foam * 0.55, 0.0, 0.65),
+        is_pool,
+    );
 
     let caustic_raw = pow(clamp(1.0 - abs(n_ts.x - n_ts.y) * 2.4, 0.0, 1.0), 5.0)
                     * (0.55 + 0.45 * foam_noise(world_xz * 2.4 + flow_dir * (t * 0.42)));

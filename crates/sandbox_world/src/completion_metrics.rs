@@ -298,6 +298,8 @@ pub fn evaluate_honest_project_completion_with_runtime(
     let v53_ogc_dining_ready = crate::zeroclip_v14::HeldPropContactKind::ALL.len() == 5
         && crate::dining_v53::DiningCourseStage::ALL.len() == 4
         && crate::dining_v53::UtensilGripKind::ALL.len() == 4;
+    let v55_full_garment_and_hair_triptych_ready =
+        crate::resident_dna::evaluate_somatotype_fit_triptych_critic().passed;
     let v53_walls_massing_ready = worldgen::ArchitecturalWallSpec::SLIM_DEFAULT
         .is_slim_architectural()
         && worldgen::HighRiseMassingProfile::for_footprint(1, 12, 18.0, 14.0, 7)
@@ -419,7 +421,11 @@ pub fn evaluate_honest_project_completion_with_runtime(
         && v53_ogc_dining_ready
         && dining_sandbox_wired
     {
-        (99.0_f32, 5.5_f32)
+        if v55_full_garment_and_hair_triptych_ready {
+            (99.5_f32, 5.0_f32)
+        } else {
+            (99.0_f32, 5.5_f32)
+        }
     } else if dna_v21_graduated
         && lipsync_handoff_ready
         && cc0_v32_live
@@ -568,8 +574,13 @@ pub fn evaluate_honest_project_completion_with_runtime(
             gap_deduction_pct: t3_gap,
             net_completion_pct: t3_raw - t3_gap,
             status: status_for(t3_raw - t3_gap),
-            verified_delivered: "Sculpted CC0 v3.2, 3-5 actor GroupSocialCircles, dt-invariant OGC cloth XPBD with woven PBR maps, continuous OGC cloth-to-held-prop contact, and seated 4-course SeatedMultiCourseDiningSession with DiningServiceLedger wired & persisted on Sandbox (0 item/cent leaks)",
-            open_gaps: if g4_shaders.ogc_cloth_dt_invariant_ok
+            verified_delivered: "Sculpted CC0 v3.2, 36-garment 2D-sewing-pattern multi-layer OGC cloth (45 deg A-pose, warp/weft/shear/bend + pleated/pencil/A-line skirts), 48 GroomLab helical lock-curl hair guides (layer 3), 243-somatotype x 3-pose --fit-triptych critic (0 layer inversions), 3-5 actor GroupSocialCircles, and seated 4-course SeatedMultiCourseDiningSession persisted on Sandbox (0 item/cent leaks)",
+            open_gaps: if v55_full_garment_and_hair_triptych_ready
+                && g4_shaders.ogc_cloth_dt_invariant_ok
+                && g6_materials.cloth_sim_untextured_count == 0
+            {
+                "Wet-weather fabric anisotropy darkening, multi-actor cloth-to-cloth contact & GPU-skinned desktop soak validation of seated dining choreography in bevy_client"
+            } else if g4_shaders.ogc_cloth_dt_invariant_ok
                 && g6_materials.cloth_sim_untextured_count == 0
             {
                 "Full-garment (beyond apron/coat/cuff strip) cloth simulation and GPU-skinned runtime validation of dining choreography in bevy_client"
@@ -783,5 +794,37 @@ mod tests {
             rep_pass.overall_net_completion_pct > rep_fail.overall_net_completion_pct + 2.0,
             "verified runtime evidence must outscore failed runtime evidence"
         );
+    }
+
+    #[test]
+    fn v55_t3_ledger_probe_verifies_full_garment_and_hair_fit_triptych_critic() {
+        let triptych = crate::resident_dna::evaluate_somatotype_fit_triptych_critic();
+        assert!(
+            triptych.passed,
+            "live T3 triptych probe must pass: {triptych:#?}"
+        );
+        let rep = evaluate_honest_project_completion();
+        let t3 = rep
+            .tracks
+            .iter()
+            .find(|t| t.id == "T3")
+            .expect("T3 track present");
+        println!(
+            "P11_T3_LEDGER: milestone={} T3(raw={:.1}%, gap={:.1}%, net={:.1}%, status={}) OVERALL(raw={:.1}%, gap={:.1}%, net={:.1}%)",
+            rep.milestone,
+            t3.raw_implemented_pct,
+            t3.gap_deduction_pct,
+            t3.net_completion_pct,
+            t3.status,
+            rep.overall_raw_pct,
+            rep.overall_gap_deduction_pct,
+            rep.overall_net_completion_pct
+        );
+        assert!((t3.raw_implemented_pct - 99.5).abs() < 0.01);
+        assert!((t3.gap_deduction_pct - 5.0).abs() < 0.01);
+        assert!(t3.verified_delivered.contains("2D-sewing-pattern"));
+        assert!(t3.verified_delivered.contains("GroomLab"));
+        assert!(rep.overall_gap_deduction_pct >= 5.0);
+        assert!((60.0..=95.0).contains(&rep.overall_net_completion_pct));
     }
 }

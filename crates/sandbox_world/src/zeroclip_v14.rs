@@ -18,6 +18,11 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::biomech_v12::{
+    PhysicalImplementKind, PhysicalImplementSpec, ToolSwingKinematics, ToolSwingStepReport, Vec3f,
+    orthonormalize_edge_forward, step_inertia_bounded_tool_swing,
+};
+
 /// Lightweight 3D vector (`Z`-up biomechanical convention matching `biomech_v12` & `v14/v15` look-dev).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Vec3 {
@@ -81,6 +86,16 @@ impl Vec3 {
     #[inline]
     pub const fn to_y_up(self) -> [f32; 3] {
         [self.x, self.z, self.y]
+    }
+
+    #[inline]
+    pub const fn from_vec3f(v: Vec3f) -> Self {
+        Self::new(v.x, v.y, v.z)
+    }
+
+    #[inline]
+    pub const fn to_vec3f(self) -> Vec3f {
+        Vec3f::new(self.x, self.y, self.z)
     }
 
     #[inline]
@@ -1694,6 +1709,1091 @@ pub fn solve_ogc_cloth_held_prop_contact(
     }
 }
 
+// ============================================================================
+// Wave 5A P10: Swept-Edge CCD, Edge Alignment & Bind/Parry/Strike Impulse Solver
+// ============================================================================
+
+/// Canonical two-bone upper-limb length (`0.30 m` humerus + `0.27 m` forearm) shared by Player & NPCs.
+pub const CANONICAL_ARM_CHAIN_LEN_M: f32 = 0.57;
+/// Reach-preserving `zeroclip_v14` manifold fraction (`0.88 * (l1 + l2)`), identical for Player & NPCs.
+pub const SYMMETRIC_GRIP_REACH_FRACTION: f32 = 0.88;
+
+/// Physical contact regime resolved without QTE prompts from swept-edge geometry and friction cone.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImplementContactKind {
+    #[default]
+    NoContact,
+    /// Well-aligned edge cleave or blunt percussive strike against a target/workpiece capsule.
+    CleanStrike,
+    /// Poorly edge-aligned blade flat/spine slap (`cos(theta_edge) < 0.35` on sharp implements).
+    FlatGrazingSlap,
+    /// Tool-on-tool / blade-on-blade physical parry whose tangential slip lies inside the Coulomb friction cone (`bind`).
+    ParryBind,
+    /// Tool-on-tool / blade-on-blade glancing deflection whose tangential slip exceeds `mu * J_n` (`slide`).
+    ParrySlide,
+}
+
+/// Continuous `4x` sub-stepped 3D sweep of a gripped physical implement over one simulation step.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SweptImplementMotion {
+    pub spec: PhysicalImplementSpec,
+    /// `4x` sub-stepped grip pivot positions (`5` samples at `u = 0.0, 0.25, 0.50, 0.75, 1.0`).
+    pub grip_substeps: [Vec3; 5],
+    /// `4x` sub-stepped distal tip positions (`5` samples at `u = 0.0, 0.25, 0.50, 0.75, 1.0`).
+    pub tip_substeps: [Vec3; 5],
+    /// `4x` sub-stepped unit cutting-edge / striking-face forward vectors (`u = 0.25..=1.0`).
+    pub edge_forward_substeps: [Vec3; 4],
+    /// Translational grip velocity (`m/s`, `Z`-up world frame).
+    pub grip_vel_mps: Vec3,
+    /// Rotational swing angular velocity (`rad/s`, `Z`-up world frame).
+    pub omega_rad_s: Vec3,
+    /// Actor physiological stamina in `[0.0, 1.0]`.
+    pub stamina_01: f32,
+}
+
+impl SweptImplementMotion {
+    /// Construct a `4x` sub-stepped sweep directly from a [`ToolSwingStepReport`] and grip sweep.
+    #[inline]
+    pub fn from_swing_step(
+        spec: PhysicalImplementSpec,
+        prev_grip: Vec3,
+        curr_grip: Vec3,
+        grip_vel_mps: Vec3,
+        omega_rad_s: Vec3,
+        step_report: &ToolSwingStepReport,
+    ) -> Self {
+        let mut grip_substeps = [prev_grip; 5];
+        let mut tip_substeps = [prev_grip; 5];
+        let mut edge_forward_substeps = [Vec3::X; 4];
+
+        let d0 = Vec3::from_vec3f(step_report.prev_dir);
+        tip_substeps[0] = prev_grip.add(d0.scale(spec.length_m));
+        for k in 0..4 {
+            let u = (k + 1) as f32 * 0.25;
+            let g = prev_grip.lerp(curr_grip, u);
+            let d = Vec3::from_vec3f(step_report.substep_dirs[k]);
+            grip_substeps[k + 1] = g;
+            tip_substeps[k + 1] = g.add(d.scale(spec.length_m));
+            edge_forward_substeps[k] = Vec3::from_vec3f(step_report.substep_edge_forwards[k]);
+        }
+
+        Self {
+            spec,
+            grip_substeps,
+            tip_substeps,
+            edge_forward_substeps,
+            grip_vel_mps,
+            omega_rad_s,
+            stamina_01: step_report.stamina_01,
+        }
+    }
+
+    /// Construct a `4x` sub-stepped linear/arc sweep from explicit start/end grip & tip poses.
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_endpoints(
+        spec: PhysicalImplementSpec,
+        grip_0: Vec3,
+        tip_0: Vec3,
+        grip_1: Vec3,
+        tip_1: Vec3,
+        edge_forward: Vec3,
+        dt_s: f32,
+        stamina_01: f32,
+    ) -> Self {
+        let dt = dt_s.max(1.0e-4);
+        let grip_vel_mps = grip_1.sub(grip_0).scale(1.0 / dt);
+        let d0 = tip_0.sub(grip_0).norm_or(Vec3::Z);
+        let d1 = tip_1.sub(grip_1).norm_or(d0);
+        let cross = d0.cross(d1);
+        let sin_th = cross.len();
+        let cos_th = d0.dot(d1).clamp(-1.0, 1.0);
+        let theta = sin_th.atan2(cos_th);
+        let omega_rad_s = if sin_th > 1.0e-6 {
+            cross.scale(theta / (sin_th * dt))
+        } else {
+            Vec3::ZERO
+        };
+
+        let mut grip_substeps = [grip_0; 5];
+        let mut tip_substeps = [tip_0; 5];
+        for k in 1..=4 {
+            let u = k as f32 * 0.25;
+            let g = grip_0.lerp(grip_1, u);
+            let dir_u = d0.lerp(d1, u).norm_or(d1);
+            grip_substeps[k] = g;
+            tip_substeps[k] = g.add(dir_u.scale(spec.length_m));
+        }
+        let ef = edge_forward.norm_or(Vec3::X);
+        Self {
+            spec,
+            grip_substeps,
+            tip_substeps,
+            edge_forward_substeps: [ef; 4],
+            grip_vel_mps,
+            omega_rad_s,
+            stamina_01: stamina_01.clamp(0.0, 1.0),
+        }
+    }
+
+    #[inline]
+    pub fn pose_at(&self, u_01: f32) -> (Vec3, Vec3, Vec3) {
+        let u = u_01.clamp(0.0, 1.0);
+        let scaled = u * 4.0;
+        let idx = (scaled.floor() as usize).min(3);
+        let frac = (scaled - idx as f32).clamp(0.0, 1.0);
+        let g = self.grip_substeps[idx].lerp(self.grip_substeps[idx + 1], frac);
+        let t = self.tip_substeps[idx].lerp(self.tip_substeps[idx + 1], frac);
+        let e = self.edge_forward_substeps[idx];
+        (g, t, e)
+    }
+}
+
+/// Complete impulse, edge-alignment, friction-cone, and lever-arm rebound outcome of a swept step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ImplementContactResolution {
+    pub contact_kind: ImplementContactKind,
+    pub ccd_contact_detected: bool,
+    pub min_ccd_clearance_m: f32,
+    pub toi_01: f32,
+    pub contact_point: Vec3,
+    pub contact_normal: Vec3,
+    /// `cos(theta_edge) = clamp(dot(edge_forward, v_impact_unit), 0.0, 1.0)`.
+    pub edge_alignment_cos: f32,
+    /// Normal collision impulse `J_n` (`N*s`).
+    pub normal_impulse_ns: f32,
+    /// Tangential friction/bind impulse `||J_t||` (`N*s`).
+    pub tangential_impulse_ns: f32,
+    /// Effective delivered cleave / percussive impulse `J_eff` (`N*s`) modulated by edge alignment.
+    pub effective_impulse_ns: f32,
+    /// Effective delivered mechanical work (`J`) transferred into the target/workpiece.
+    pub delivered_work_j: f32,
+    /// True when tangential contact impulse lies inside the Coulomb friction cone (`J_t_stick <= mu * J_n`).
+    pub inside_friction_cone: bool,
+    pub lever_arm_self_m: f32,
+    pub lever_arm_other_m: f32,
+    /// Lever-arm rebound torque impulse `r_self x J` (`N*m*s`).
+    pub rebound_torque_impulse_self_nms: Vec3,
+    /// Opposing lever-arm torque impulse `r_other x (-J)` (`N*m*s`) on parrying/binding implement.
+    pub rebound_torque_impulse_other_nms: Vec3,
+    pub delta_omega_self_rad_s: Vec3,
+    pub delta_omega_other_rad_s: Vec3,
+    pub stamina_shock_self_01: f32,
+    pub stamina_shock_other_01: f32,
+}
+
+impl ImplementContactResolution {
+    #[inline]
+    pub const fn has_contact(&self) -> bool {
+        !matches!(self.contact_kind, ImplementContactKind::NoContact)
+    }
+}
+
+#[inline]
+fn seg_seg_closest_points(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> (f32, f32, Vec3, Vec3, f32) {
+    let d1 = q1.sub(p1);
+    let d2 = q2.sub(p2);
+    let r = p1.sub(p2);
+    let a = d1.dot(d1);
+    let e = d2.dot(d2);
+    let f = d2.dot(r);
+    let (s, t) = if a <= 1.0e-10 && e <= 1.0e-10 {
+        (0.0_f32, 0.0_f32)
+    } else if a <= 1.0e-10 {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = d1.dot(r);
+        if e <= 1.0e-10 {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = d1.dot(d2);
+            let denom = a * e - b * b;
+            let mut s = if denom != 0.0 {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    let c1 = p1.add(d1.scale(s));
+    let c2 = p2.add(d2.scale(t));
+    (s, t, c1, c2, c1.sub(c2).len())
+}
+
+#[inline]
+fn effective_grip_inv_mass_kg(spec: PhysicalImplementSpec, stamina_01: f32) -> f32 {
+    let base_arm_mass_kg = if spec.two_handed { 14.5 } else { 8.5 };
+    let brace_scale = 0.55 + 0.45 * stamina_01.clamp(0.0, 1.0);
+    1.0 / ((base_arm_mass_kg + spec.mass_kg) * brace_scale).max(1.0)
+}
+
+#[inline]
+fn compute_stamina_shock(
+    torque_impulse_nms: Vec3,
+    spec: PhysicalImplementSpec,
+    stamina_01: f32,
+) -> f32 {
+    let tau_cap = spec.max_joint_torque_nm(stamina_01).max(1.0);
+    ((torque_impulse_nms.len() / tau_cap) * 0.085).clamp(0.0, 0.35)
+}
+
+#[inline]
+fn swept_capsule_aabb(a0: Vec3, b0: Vec3, a1: Vec3, b1: Vec3, pad: f32) -> (Vec3, Vec3) {
+    let min_v = Vec3::new(
+        a0.x.min(b0.x).min(a1.x).min(b1.x) - pad,
+        a0.y.min(b0.y).min(a1.y).min(b1.y) - pad,
+        a0.z.min(b0.z).min(a1.z).min(b1.z) - pad,
+    );
+    let max_v = Vec3::new(
+        a0.x.max(b0.x).max(a1.x).max(b1.x) + pad,
+        a0.y.max(b0.y).max(a1.y).max(b1.y) + pad,
+        a0.z.max(b0.z).max(a1.z).max(b1.z) + pad,
+    );
+    (min_v, max_v)
+}
+
+#[inline]
+fn aabb_separation_lower_bound(min_a: Vec3, max_a: Vec3, min_b: Vec3, max_b: Vec3) -> f32 {
+    let gx = (min_b.x - max_a.x).max(min_a.x - max_b.x);
+    let gy = (min_b.y - max_a.y).max(min_a.y - max_b.y);
+    let gz = (min_b.z - max_a.z).max(min_a.z - max_b.z);
+    gx.max(gy).max(gz)
+}
+
+#[inline]
+fn swept_substep_tube_lower_bound(
+    a0: Vec3,
+    b0: Vec3,
+    a1: Vec3,
+    b1: Vec3,
+    r_self: f32,
+    obs: &CapsuleSdf,
+) -> f32 {
+    let (min_a, max_a) = swept_capsule_aabb(a0, b0, a1, b1, r_self);
+    let min_b = Vec3::new(
+        obs.a.x.min(obs.b.x) - obs.radius,
+        obs.a.y.min(obs.b.y) - obs.radius,
+        obs.a.z.min(obs.b.z) - obs.radius,
+    );
+    let max_b = Vec3::new(
+        obs.a.x.max(obs.b.x) + obs.radius,
+        obs.a.y.max(obs.b.y) + obs.radius,
+        obs.a.z.max(obs.b.z) + obs.radius,
+    );
+    let aabb_gap = aabb_separation_lower_bound(min_a, max_a, min_b, max_b);
+    if aabb_gap > 0.002 {
+        return aabb_gap;
+    }
+    let half_move = 0.5 * a1.sub(a0).len_sq().max(b1.sub(b0).len_sq()).sqrt();
+    let am = a0.add(a1).scale(0.5);
+    let bm = b0.add(b1).scale(0.5);
+    seg_seg_dist(am, bm, obs.a, obs.b) - (r_self + obs.radius + half_move)
+}
+
+/// Resolve continuous `4x` sub-stepped blade/tool contact built directly atop [`swept_capsule_ccd`]:
+/// - Evaluates tool-on-tool / blade-on-blade physical parry, bind vs Coulomb slide friction cone,
+///   and symmetric lever-arm rebound (`r x J`) without QTE parry prompts.
+/// - Evaluates target/workpiece strike edge-alignment efficiency
+///   `cos(theta_edge) = clamp(dot(edge_forward, v_impact_unit), 0.0, 1.0)` and effective cleave/work
+///   impulse `J_eff`.
+pub fn resolve_swept_implement_contact(
+    primary: &SweptImplementMotion,
+    opposing_implement: Option<&SweptImplementMotion>,
+    target_capsules: &[CapsuleSdf],
+    target_inv_mass_kg: f32,
+) -> ImplementContactResolution {
+    let r_self = primary.spec.head_radius_m.max(0.005);
+    let mut min_ccd_clr = 1.0e6_f32;
+    let mut parry_hit: Option<(f32, Vec3, Vec3, Vec3, Vec3, Vec3, f32)> = None;
+
+    // 1. Symmetric 4x sub-stepped tool-on-tool / blade-on-blade CCD & earliest Time-Of-Impact.
+    if let Some(other) = opposing_implement {
+        let r_other = other.spec.head_radius_m.max(0.005);
+        for k in 0..4 {
+            let a0 = primary.grip_substeps[k];
+            let b0 = primary.tip_substeps[k];
+            let a1 = primary.grip_substeps[k + 1];
+            let b1 = primary.tip_substeps[k + 1];
+
+            let oa0 = other.grip_substeps[k];
+            let ob0 = other.tip_substeps[k];
+            let oa1 = other.grip_substeps[k + 1];
+            let ob1 = other.tip_substeps[k + 1];
+
+            let (min_a, max_a) = swept_capsule_aabb(a0, b0, a1, b1, r_self);
+            let (min_b, max_b) = swept_capsule_aabb(oa0, ob0, oa1, ob1, r_other);
+            let aabb_gap = aabb_separation_lower_bound(min_a, max_a, min_b, max_b);
+            if aabb_gap > 0.002 {
+                min_ccd_clr = min_ccd_clr.min(aabb_gap);
+                continue;
+            }
+
+            let cap_other_mid = CapsuleSdf {
+                a: oa0.lerp(oa1, 0.5),
+                b: ob0.lerp(ob1, 0.5),
+                radius: r_other,
+            };
+            let cap_self_mid = CapsuleSdf {
+                a: a0.lerp(a1, 0.5),
+                b: b0.lerp(b1, 0.5),
+                radius: r_self,
+            };
+            let half_move_b = 0.5 * oa1.sub(oa0).len_sq().max(ob1.sub(ob0).len_sq()).sqrt();
+            let tube_lb = swept_substep_tube_lower_bound(
+                a0,
+                b0,
+                a1,
+                b1,
+                r_self + half_move_b,
+                &cap_other_mid,
+            );
+            if tube_lb > 0.002 {
+                min_ccd_clr = min_ccd_clr.min(tube_lb);
+                continue;
+            }
+
+            let (_, clr_ab) = swept_capsule_ccd(a0, b0, a1, b1, r_self, &[cap_other_mid], 4);
+            let (_, clr_ba) = swept_capsule_ccd(oa0, ob0, oa1, ob1, r_other, &[cap_self_mid], 4);
+            let sub_clr = clr_ab.min(clr_ba);
+            min_ccd_clr = min_ccd_clr.min(sub_clr);
+
+            if parry_hit.is_none() && sub_clr <= 0.0 {
+                let mut best_sub_u = 1.0_f32;
+                let mut best_pa = b1;
+                let mut best_pb = ob1;
+                let mut best_ga = a1;
+                let mut best_gb = oa1;
+                let mut best_pen = (-sub_clr).max(0.0);
+                let mut found_sample = false;
+
+                for m in 0..=4 {
+                    let fu = m as f32 * 0.25;
+                    let ga = a0.lerp(a1, fu);
+                    let ta = b0.lerp(b1, fu);
+                    let gb = oa0.lerp(oa1, fu);
+                    let tb = ob0.lerp(ob1, fu);
+                    let (_, _, pa, pb, dist) = seg_seg_closest_points(ga, ta, gb, tb);
+                    let clr = dist - (r_self + r_other);
+                    if clr <= 0.002 {
+                        best_sub_u = fu;
+                        best_pa = pa;
+                        best_pb = pb;
+                        best_ga = ga;
+                        best_gb = gb;
+                        best_pen = (-clr).max(best_pen);
+                        found_sample = true;
+                        break;
+                    }
+                }
+                if !found_sample {
+                    let ga = a0.lerp(a1, 0.5);
+                    let ta = b0.lerp(b1, 0.5);
+                    let gb = oa0.lerp(oa1, 0.5);
+                    let tb = ob0.lerp(ob1, 0.5);
+                    let (_, _, pa, pb, _) = seg_seg_closest_points(ga, ta, gb, tb);
+                    best_sub_u = 0.5;
+                    best_pa = pa;
+                    best_pb = pb;
+                    best_ga = ga;
+                    best_gb = gb;
+                }
+                let toi = (k as f32 + best_sub_u) * 0.25;
+                parry_hit = Some((
+                    toi,
+                    best_pa,
+                    best_pb,
+                    best_ga,
+                    best_gb,
+                    primary.edge_forward_substeps[k],
+                    best_pen,
+                ));
+            }
+        }
+    }
+
+    // 2. Continuous 4x sub-stepped blade/head sweep against target/workpiece capsules via `swept_capsule_ccd`.
+    let mut target_hit: Option<(f32, Vec3, Vec3, Vec3, Vec3, f32)> = None;
+    if !target_capsules.is_empty() {
+        for k in 0..4 {
+            let a0 = primary.grip_substeps[k];
+            let b0 = primary.tip_substeps[k];
+            let a1 = primary.grip_substeps[k + 1];
+            let b1 = primary.tip_substeps[k + 1];
+
+            let mut min_tube_lb = f32::INFINITY;
+            for obs in target_capsules {
+                let lb = swept_substep_tube_lower_bound(a0, b0, a1, b1, r_self, obs);
+                if lb < min_tube_lb {
+                    min_tube_lb = lb;
+                }
+            }
+            if min_tube_lb > 0.002 {
+                min_ccd_clr = min_ccd_clr.min(min_tube_lb);
+                continue;
+            }
+
+            let (_, sub_clr) = swept_capsule_ccd(a0, b0, a1, b1, r_self, target_capsules, 4);
+            min_ccd_clr = min_ccd_clr.min(sub_clr);
+
+            if target_hit.is_none() && sub_clr <= 0.0 {
+                let mut best_u = 0.5_f32;
+                let mut best_pa = a0.lerp(a1, 0.5);
+                let mut best_pb = best_pa;
+                let mut best_ga = best_pa;
+                let mut best_pen = (-sub_clr).max(0.0);
+                let mut best_clr = f32::INFINITY;
+
+                for m in 0..=4 {
+                    let fu = m as f32 * 0.25;
+                    let ga = a0.lerp(a1, fu);
+                    let ta = b0.lerp(b1, fu);
+                    for obs in target_capsules {
+                        let (_, _, pa, pb, dist) = seg_seg_closest_points(ga, ta, obs.a, obs.b);
+                        let clr = dist - (r_self + obs.radius);
+                        if clr < best_clr {
+                            best_clr = clr;
+                            best_u = fu;
+                            best_pa = pa;
+                            best_pb = pb;
+                            best_ga = ga;
+                            best_pen = (-clr).max(best_pen);
+                        }
+                    }
+                    if best_clr <= 0.001 {
+                        break;
+                    }
+                }
+                let toi = (k as f32 + best_u) * 0.25;
+                target_hit = Some((
+                    toi,
+                    best_pa,
+                    best_pb,
+                    best_ga,
+                    primary.edge_forward_substeps[k],
+                    best_pen,
+                ));
+            }
+        }
+    }
+
+    // 3. Resolve physical parry/bind if tool-on-tool intercepted before (or without) target contact.
+    if let (Some(other), Some((toi_p, pa, pb, ga, gb, edge_fwd, pen))) =
+        (opposing_implement, parry_hit)
+        && target_hit.is_none_or(|(toi_t, ..)| toi_p <= toi_t)
+    {
+        let r_vec_a = pa.sub(ga);
+        let r_vec_b = pb.sub(gb);
+        let va = primary.grip_vel_mps.add(primary.omega_rad_s.cross(r_vec_a));
+        let vb = other.grip_vel_mps.add(other.omega_rad_s.cross(r_vec_b));
+        let v_rel = va.sub(vb);
+
+        let diff = pa.sub(pb);
+        let normal = if diff.len() > 1.0e-5 {
+            diff.norm_or(Vec3::Z)
+        } else {
+            let da = primary.tip_substeps[4]
+                .sub(primary.grip_substeps[4])
+                .norm_or(Vec3::Z);
+            let db = other.tip_substeps[4]
+                .sub(other.grip_substeps[4])
+                .norm_or(Vec3::X);
+            let cross_n = da.cross(db);
+            let n_raw = if cross_n.len() > 1.0e-5 {
+                cross_n.norm_or(Vec3::Z)
+            } else {
+                v_rel.scale(-1.0).norm_or(Vec3::Z)
+            };
+            if v_rel.dot(n_raw) > 0.0 {
+                n_raw.scale(-1.0)
+            } else {
+                n_raw
+            }
+        };
+
+        let v_impact_unit = v_rel.norm_or(edge_fwd);
+        let edge_alignment_cos = edge_fwd.dot(v_impact_unit).clamp(0.0, 1.0);
+
+        let inv_m_a = effective_grip_inv_mass_kg(primary.spec, primary.stamina_01);
+        let inv_m_b = effective_grip_inv_mass_kg(other.spec, other.stamina_01);
+        let i_a = primary.spec.coupled_swing_inertia_kg_m2().max(0.01);
+        let i_b = other.spec.coupled_swing_inertia_kg_m2().max(0.01);
+
+        let ra_x_n = r_vec_a.cross(normal);
+        let rb_x_n = r_vec_b.cross(normal);
+        // Manifestly commutative sum for 100% A <-> B floating-point symmetry.
+        let k_nn = (inv_m_a + inv_m_b) + (ra_x_n.len_sq() / i_a + rb_x_n.len_sq() / i_b);
+        let v_close = (-v_rel.dot(normal)).max(0.0);
+        let v_bias = (8.0 * pen).min(1.4);
+        let restitution = 0.24_f32;
+        let j_n = ((1.0 + restitution) * v_close + v_bias) / k_nn.max(1.0e-4);
+
+        // Coulomb slide friction cone & physical bind vs slide classification.
+        let v_t = v_rel.sub(normal.scale(v_rel.dot(normal)));
+        let vt_len = v_t.len();
+        let mu = 0.36
+            + 0.22
+                * (primary.spec.edge_sharpness_01.clamp(0.0, 1.0)
+                    * other.spec.edge_sharpness_01.clamp(0.0, 1.0));
+        let (j_t_vec, j_t_mag, inside_cone) = if vt_len > 1.0e-5 {
+            let t_hat = v_t.scale(1.0 / vt_len);
+            let ra_x_t = r_vec_a.cross(t_hat);
+            let rb_x_t = r_vec_b.cross(t_hat);
+            let k_tt = (inv_m_a + inv_m_b) + (ra_x_t.len_sq() / i_a + rb_x_t.len_sq() / i_b);
+            let jt_stick = vt_len / k_tt.max(1.0e-4);
+            let jt_max = mu * j_n;
+            if jt_stick <= jt_max {
+                (t_hat.scale(-jt_stick), jt_stick, true)
+            } else {
+                (t_hat.scale(-jt_max), jt_max, false)
+            }
+        } else {
+            (Vec3::ZERO, 0.0, true)
+        };
+
+        let j_total = normal.scale(j_n).add(j_t_vec);
+        let torque_imp_a = r_vec_a.cross(j_total);
+        let torque_imp_b = r_vec_b.cross(j_total.scale(-1.0));
+        let d_omega_a = torque_imp_a.scale(1.0 / i_a);
+        let d_omega_b = torque_imp_b.scale(1.0 / i_b);
+
+        let contact_kind = if inside_cone {
+            ImplementContactKind::ParryBind
+        } else {
+            ImplementContactKind::ParrySlide
+        };
+
+        return ImplementContactResolution {
+            contact_kind,
+            ccd_contact_detected: true,
+            min_ccd_clearance_m: min_ccd_clr,
+            toi_01: toi_p,
+            contact_point: pa.lerp(pb, 0.5),
+            contact_normal: normal,
+            edge_alignment_cos,
+            normal_impulse_ns: j_n,
+            tangential_impulse_ns: j_t_mag,
+            effective_impulse_ns: 0.0,
+            delivered_work_j: 0.0,
+            inside_friction_cone: inside_cone,
+            lever_arm_self_m: r_vec_a.len(),
+            lever_arm_other_m: r_vec_b.len(),
+            rebound_torque_impulse_self_nms: torque_imp_a,
+            rebound_torque_impulse_other_nms: torque_imp_b,
+            delta_omega_self_rad_s: d_omega_a,
+            delta_omega_other_rad_s: d_omega_b,
+            stamina_shock_self_01: compute_stamina_shock(
+                torque_imp_a,
+                primary.spec,
+                primary.stamina_01,
+            ),
+            stamina_shock_other_01: compute_stamina_shock(
+                torque_imp_b,
+                other.spec,
+                other.stamina_01,
+            ),
+        };
+    }
+
+    // 4. Resolve strike / tool work against target capsule.
+    if let Some((toi_t, pa, pb, ga, edge_fwd, pen)) = target_hit {
+        let r_vec_a = pa.sub(ga);
+        let v_impact = primary.grip_vel_mps.add(primary.omega_rad_s.cross(r_vec_a));
+        let diff = pa.sub(pb);
+        let normal = if diff.len() > 1.0e-5 {
+            diff.norm_or(Vec3::Z)
+        } else {
+            v_impact.scale(-1.0).norm_or(Vec3::Z)
+        };
+
+        let v_impact_len = v_impact.len();
+        let edge_alignment_cos = if v_impact_len > 1.0e-5 {
+            let v_impact_unit = v_impact.scale(1.0 / v_impact_len);
+            edge_fwd.dot(v_impact_unit).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+
+        let sharp = primary.spec.edge_sharpness_01.clamp(0.0, 1.0);
+        let align_eff =
+            (1.0 - sharp) * (0.65 + 0.35 * edge_alignment_cos) + sharp * edge_alignment_cos;
+        // Keen edge-aligned strikes bite inelastically into wood/target; flat slaps rebound elastically.
+        let restitution = (0.38 * (1.0 - 0.74 * sharp * edge_alignment_cos)).clamp(0.08, 0.42);
+
+        let inv_m_a = effective_grip_inv_mass_kg(primary.spec, primary.stamina_01);
+        let inv_m_tgt = target_inv_mass_kg.max(0.0);
+        let i_a = primary.spec.coupled_swing_inertia_kg_m2().max(0.01);
+        let ra_x_n = r_vec_a.cross(normal);
+        let k_nn = inv_m_a + inv_m_tgt + (ra_x_n.len_sq() / i_a);
+
+        let v_close = (-v_impact.dot(normal)).max(0.0);
+        let v_bias = (6.0 * pen).min(1.0);
+        let j_n = ((1.0 + restitution) * v_close + v_bias) / k_nn.max(1.0e-4);
+
+        let v_t = v_impact.sub(normal.scale(v_impact.dot(normal)));
+        let vt_len = v_t.len();
+        let mu_tgt = 0.28 + 0.32 * sharp * edge_alignment_cos;
+        let (j_t_vec, j_t_mag, inside_cone) = if vt_len > 1.0e-5 {
+            let t_hat = v_t.scale(1.0 / vt_len);
+            let ra_x_t = r_vec_a.cross(t_hat);
+            let k_tt = inv_m_a + inv_m_tgt + (ra_x_t.len_sq() / i_a);
+            let jt_stick = vt_len / k_tt.max(1.0e-4);
+            let jt_max = mu_tgt * j_n;
+            if jt_stick <= jt_max {
+                (t_hat.scale(-jt_stick), jt_stick, true)
+            } else {
+                (t_hat.scale(-jt_max), jt_max, false)
+            }
+        } else {
+            (Vec3::ZERO, 0.0, true)
+        };
+
+        let effective_impulse_ns = j_n * align_eff;
+        let delivered_work_j = 0.5 * effective_impulse_ns * v_close * align_eff;
+        let j_rebound = normal
+            .scale(j_n * (1.0 - 0.55 * sharp * edge_alignment_cos))
+            .add(j_t_vec);
+        let torque_imp_a = r_vec_a.cross(j_rebound);
+        let d_omega_a = torque_imp_a.scale(1.0 / i_a);
+
+        let contact_kind = if sharp >= 0.40 && edge_alignment_cos < 0.35 {
+            ImplementContactKind::FlatGrazingSlap
+        } else {
+            ImplementContactKind::CleanStrike
+        };
+
+        return ImplementContactResolution {
+            contact_kind,
+            ccd_contact_detected: true,
+            min_ccd_clearance_m: min_ccd_clr,
+            toi_01: toi_t,
+            contact_point: pa,
+            contact_normal: normal,
+            edge_alignment_cos,
+            normal_impulse_ns: j_n,
+            tangential_impulse_ns: j_t_mag,
+            effective_impulse_ns,
+            delivered_work_j,
+            inside_friction_cone: inside_cone,
+            lever_arm_self_m: r_vec_a.len(),
+            lever_arm_other_m: 0.0,
+            rebound_torque_impulse_self_nms: torque_imp_a,
+            rebound_torque_impulse_other_nms: Vec3::ZERO,
+            delta_omega_self_rad_s: d_omega_a,
+            delta_omega_other_rad_s: Vec3::ZERO,
+            stamina_shock_self_01: compute_stamina_shock(
+                torque_imp_a,
+                primary.spec,
+                primary.stamina_01,
+            ),
+            stamina_shock_other_01: 0.0,
+        };
+    }
+
+    ImplementContactResolution {
+        contact_kind: ImplementContactKind::NoContact,
+        ccd_contact_detected: false,
+        min_ccd_clearance_m: if min_ccd_clr < 1.0e5 {
+            min_ccd_clr
+        } else {
+            1.0
+        },
+        toi_01: 1.0,
+        ..ImplementContactResolution::default()
+    }
+}
+
+/// Embodied actor rig state for physical tool & melee actuation (100% shared by Player & `Tier0` NPCs).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalImplementRigState {
+    pub shoulder_pos: Vec3,
+    pub grip_pos: Vec3,
+    pub grip_vel_mps: Vec3,
+    pub rig_scale: f32,
+    pub swing: ToolSwingKinematics,
+}
+
+impl PhysicalImplementRigState {
+    #[inline]
+    pub fn new(
+        kind: PhysicalImplementKind,
+        shoulder_pos: Vec3,
+        desired_grip_pos: Vec3,
+        initial_dir: Vec3,
+        initial_edge_forward: Vec3,
+        stamina_01: f32,
+        rig_scale: f32,
+    ) -> Self {
+        let scale = rig_scale.clamp(0.82, 1.18);
+        let grip_pos = PhysicalToolAndMeleeSolver::DEFAULT.clamp_grip_to_reach(
+            shoulder_pos,
+            desired_grip_pos,
+            scale,
+        );
+        Self {
+            shoulder_pos,
+            grip_pos,
+            grip_vel_mps: Vec3::ZERO,
+            rig_scale: scale,
+            swing: ToolSwingKinematics::new(
+                kind.spec(),
+                initial_dir.to_vec3f(),
+                initial_edge_forward.to_vec3f(),
+                stamina_01,
+            ),
+        }
+    }
+
+    #[inline]
+    pub fn tip_pos(&self) -> Vec3 {
+        self.grip_pos
+            .add(Vec3::from_vec3f(self.swing.current_dir).scale(self.swing.spec.length_m))
+    }
+}
+
+/// Freeform 3D target grip & blade-orientation command issued identically by Player input or NPC AI.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImplementSwingCommand {
+    pub desired_grip_pos: Vec3,
+    pub target_dir: Vec3,
+    pub target_edge_forward: Vec3,
+}
+
+/// Symmetric two-actor physical tool/melee exchange report (`Player <-> Tier0 NPC` parity).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SymmetricMeleeExchangeReport {
+    pub swing_a: ToolSwingStepReport,
+    pub swing_b: ToolSwingStepReport,
+    pub contact_a: ImplementContactResolution,
+    pub contact_b: ImplementContactResolution,
+}
+
+/// Unified, 100% Player <-> `Tier0` NPC symmetric physical tool & melee solver (`< 1.5 us/step`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalToolAndMeleeSolver {
+    pub arm_chain_len_m: f32,
+    pub reach_fraction: f32,
+    pub actor_body_mass_kg: f32,
+}
+
+impl Default for PhysicalToolAndMeleeSolver {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+impl PhysicalToolAndMeleeSolver {
+    pub const DEFAULT: Self = Self {
+        arm_chain_len_m: CANONICAL_ARM_CHAIN_LEN_M,
+        reach_fraction: SYMMETRIC_GRIP_REACH_FRACTION,
+        actor_body_mass_kg: 75.0,
+    };
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self::DEFAULT
+    }
+
+    /// Maximum anatomical grip distance from shoulder (`0.88 * (l1 + l2) * rig_scale`),
+    /// identical for Player and every `Tier0` NPC.
+    #[inline]
+    pub fn max_grip_reach_m(&self, rig_scale: f32) -> f32 {
+        self.arm_chain_len_m * self.reach_fraction * rig_scale.clamp(0.82, 1.18)
+    }
+
+    /// Enforce identical reach geometry manifold clamp for Player and `Tier0` NPC hands.
+    #[inline]
+    pub fn clamp_grip_to_reach(
+        &self,
+        shoulder_pos: Vec3,
+        desired_grip_pos: Vec3,
+        rig_scale: f32,
+    ) -> Vec3 {
+        let max_r = self.max_grip_reach_m(rig_scale);
+        let rel = desired_grip_pos.sub(shoulder_pos);
+        let d = rel.len();
+        if d > max_r && d > 1.0e-6 {
+            shoulder_pos.add(rel.scale(max_r / d))
+        } else {
+            desired_grip_pos
+        }
+    }
+
+    #[inline]
+    fn apply_rebound_to_rig(
+        rig: &mut PhysicalImplementRigState,
+        sweep: &SweptImplementMotion,
+        toi_01: f32,
+        normal_self: Vec3,
+        delta_omega: Vec3,
+        stamina_shock_01: f32,
+    ) {
+        let u_safe = (toi_01 - 0.02).clamp(0.0, 1.0);
+        let (g_toi, t_toi, _) = sweep.pose_at(u_safe);
+        let dir_retracted = t_toi
+            .add(normal_self.scale(0.003))
+            .sub(g_toi)
+            .norm_or(Vec3::from_vec3f(rig.swing.current_dir))
+            .to_vec3f();
+        rig.grip_pos = g_toi;
+        rig.swing.current_dir = dir_retracted;
+        rig.swing.edge_forward =
+            orthonormalize_edge_forward(rig.swing.current_dir, rig.swing.edge_forward);
+        let w_upd = rig.swing.omega_rad_s + delta_omega.to_vec3f();
+        rig.swing.omega_rad_s = w_upd
+            - rig
+                .swing
+                .current_dir
+                .scale(w_upd.dot(rig.swing.current_dir));
+        rig.swing.stamina_01 = (rig.swing.stamina_01 - stamina_shock_01).clamp(0.0, 1.0);
+    }
+
+    /// Step a single actor's physical tool/blade swing against world workpieces or target capsules.
+    pub fn step_single_implement(
+        &self,
+        actor: &mut PhysicalImplementRigState,
+        cmd: ImplementSwingCommand,
+        target_capsules: &[CapsuleSdf],
+        target_inv_mass_kg: f32,
+        dt_s: f32,
+    ) -> (ToolSwingStepReport, ImplementContactResolution) {
+        let dt = if dt_s.is_finite() && dt_s > 1.0e-5 {
+            dt_s.clamp(1.0e-4, 0.10)
+        } else {
+            1.0 / 60.0
+        };
+        let prev_grip =
+            self.clamp_grip_to_reach(actor.shoulder_pos, actor.grip_pos, actor.rig_scale);
+        let curr_grip =
+            self.clamp_grip_to_reach(actor.shoulder_pos, cmd.desired_grip_pos, actor.rig_scale);
+        let grip_vel = curr_grip.sub(prev_grip).scale(1.0 / dt);
+
+        let swing_rep = step_inertia_bounded_tool_swing(
+            &mut actor.swing,
+            cmd.target_dir.to_vec3f(),
+            cmd.target_edge_forward.to_vec3f(),
+            dt,
+        );
+        actor.grip_pos = curr_grip;
+        actor.grip_vel_mps = grip_vel;
+
+        let sweep = SweptImplementMotion::from_swing_step(
+            actor.swing.spec,
+            prev_grip,
+            curr_grip,
+            grip_vel,
+            Vec3::from_vec3f(actor.swing.omega_rad_s),
+            &swing_rep,
+        );
+        let contact =
+            resolve_swept_implement_contact(&sweep, None, target_capsules, target_inv_mass_kg);
+        if contact.has_contact() {
+            Self::apply_rebound_to_rig(
+                actor,
+                &sweep,
+                contact.toi_01,
+                contact.contact_normal,
+                contact.delta_omega_self_rad_s,
+                contact.stamina_shock_self_01,
+            );
+        }
+        (swing_rep, contact)
+    }
+
+    /// Step two actors simultaneously (`Player <-> Tier0 NPC` or `NPC <-> NPC`) with 100%
+    /// mathematical symmetry across inertia limits, stamina torque decay, reach, parry/bind, and strikes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_symmetric_exchange(
+        &self,
+        actor_a: &mut PhysicalImplementRigState,
+        cmd_a: ImplementSwingCommand,
+        body_a: &[CapsuleSdf],
+        actor_b: &mut PhysicalImplementRigState,
+        cmd_b: ImplementSwingCommand,
+        body_b: &[CapsuleSdf],
+        dt_s: f32,
+    ) -> SymmetricMeleeExchangeReport {
+        let dt = if dt_s.is_finite() && dt_s > 1.0e-5 {
+            dt_s.clamp(1.0e-4, 0.10)
+        } else {
+            1.0 / 60.0
+        };
+
+        let prev_grip_a =
+            self.clamp_grip_to_reach(actor_a.shoulder_pos, actor_a.grip_pos, actor_a.rig_scale);
+        let curr_grip_a = self.clamp_grip_to_reach(
+            actor_a.shoulder_pos,
+            cmd_a.desired_grip_pos,
+            actor_a.rig_scale,
+        );
+        let grip_vel_a = curr_grip_a.sub(prev_grip_a).scale(1.0 / dt);
+
+        let prev_grip_b =
+            self.clamp_grip_to_reach(actor_b.shoulder_pos, actor_b.grip_pos, actor_b.rig_scale);
+        let curr_grip_b = self.clamp_grip_to_reach(
+            actor_b.shoulder_pos,
+            cmd_b.desired_grip_pos,
+            actor_b.rig_scale,
+        );
+        let grip_vel_b = curr_grip_b.sub(prev_grip_b).scale(1.0 / dt);
+
+        let swing_a = step_inertia_bounded_tool_swing(
+            &mut actor_a.swing,
+            cmd_a.target_dir.to_vec3f(),
+            cmd_a.target_edge_forward.to_vec3f(),
+            dt,
+        );
+        let swing_b = step_inertia_bounded_tool_swing(
+            &mut actor_b.swing,
+            cmd_b.target_dir.to_vec3f(),
+            cmd_b.target_edge_forward.to_vec3f(),
+            dt,
+        );
+
+        actor_a.grip_pos = curr_grip_a;
+        actor_a.grip_vel_mps = grip_vel_a;
+        actor_b.grip_pos = curr_grip_b;
+        actor_b.grip_vel_mps = grip_vel_b;
+
+        let sweep_a = SweptImplementMotion::from_swing_step(
+            actor_a.swing.spec,
+            prev_grip_a,
+            curr_grip_a,
+            grip_vel_a,
+            Vec3::from_vec3f(actor_a.swing.omega_rad_s),
+            &swing_a,
+        );
+        let sweep_b = SweptImplementMotion::from_swing_step(
+            actor_b.swing.spec,
+            prev_grip_b,
+            curr_grip_b,
+            grip_vel_b,
+            Vec3::from_vec3f(actor_b.swing.omega_rad_s),
+            &swing_b,
+        );
+
+        let inv_body_mass = 1.0 / self.actor_body_mass_kg.max(20.0);
+
+        // First check symmetric tool-on-tool / blade-on-blade clash before body contact.
+        let clash_ab = resolve_swept_implement_contact(&sweep_a, Some(&sweep_b), &[], 0.0);
+        if matches!(
+            clash_ab.contact_kind,
+            ImplementContactKind::ParryBind | ImplementContactKind::ParrySlide
+        ) {
+            let strike_a_before_parry =
+                resolve_swept_implement_contact(&sweep_a, None, body_b, inv_body_mass);
+            let strike_b_before_parry =
+                resolve_swept_implement_contact(&sweep_b, None, body_a, inv_body_mass);
+            let a_beat_parry = strike_a_before_parry.has_contact()
+                && strike_a_before_parry.toi_01 < clash_ab.toi_01;
+            let b_beat_parry = strike_b_before_parry.has_contact()
+                && strike_b_before_parry.toi_01 < clash_ab.toi_01;
+
+            if !a_beat_parry && !b_beat_parry {
+                Self::apply_rebound_to_rig(
+                    actor_a,
+                    &sweep_a,
+                    clash_ab.toi_01,
+                    clash_ab.contact_normal,
+                    clash_ab.delta_omega_self_rad_s,
+                    clash_ab.stamina_shock_self_01,
+                );
+                Self::apply_rebound_to_rig(
+                    actor_b,
+                    &sweep_b,
+                    clash_ab.toi_01,
+                    clash_ab.contact_normal.scale(-1.0),
+                    clash_ab.delta_omega_other_rad_s,
+                    clash_ab.stamina_shock_other_01,
+                );
+                let contact_b = ImplementContactResolution {
+                    contact_kind: clash_ab.contact_kind,
+                    ccd_contact_detected: true,
+                    min_ccd_clearance_m: clash_ab.min_ccd_clearance_m,
+                    toi_01: clash_ab.toi_01,
+                    contact_point: clash_ab.contact_point,
+                    contact_normal: clash_ab.contact_normal.scale(-1.0),
+                    edge_alignment_cos: {
+                        let (_, _, ef_b) = sweep_b.pose_at(clash_ab.toi_01);
+                        let rb = clash_ab
+                            .contact_point
+                            .sub(sweep_b.pose_at(clash_ab.toi_01).0);
+                        let vb = sweep_b.grip_vel_mps.add(sweep_b.omega_rad_s.cross(rb));
+                        let va = sweep_a.grip_vel_mps.add(
+                            sweep_a.omega_rad_s.cross(
+                                clash_ab
+                                    .contact_point
+                                    .sub(sweep_a.pose_at(clash_ab.toi_01).0),
+                            ),
+                        );
+                        let v_rel_ba = vb.sub(va);
+                        ef_b.dot(v_rel_ba.norm_or(ef_b)).clamp(0.0, 1.0)
+                    },
+                    normal_impulse_ns: clash_ab.normal_impulse_ns,
+                    tangential_impulse_ns: clash_ab.tangential_impulse_ns,
+                    effective_impulse_ns: 0.0,
+                    delivered_work_j: 0.0,
+                    inside_friction_cone: clash_ab.inside_friction_cone,
+                    lever_arm_self_m: clash_ab.lever_arm_other_m,
+                    lever_arm_other_m: clash_ab.lever_arm_self_m,
+                    rebound_torque_impulse_self_nms: clash_ab.rebound_torque_impulse_other_nms,
+                    rebound_torque_impulse_other_nms: clash_ab.rebound_torque_impulse_self_nms,
+                    delta_omega_self_rad_s: clash_ab.delta_omega_other_rad_s,
+                    delta_omega_other_rad_s: clash_ab.delta_omega_self_rad_s,
+                    stamina_shock_self_01: clash_ab.stamina_shock_other_01,
+                    stamina_shock_other_01: clash_ab.stamina_shock_self_01,
+                };
+                return SymmetricMeleeExchangeReport {
+                    swing_a,
+                    swing_b,
+                    contact_a: clash_ab,
+                    contact_b,
+                };
+            }
+        }
+
+        // Unparried strikes resolved identically for A -> body_b and B -> body_a.
+        let contact_a = resolve_swept_implement_contact(&sweep_a, None, body_b, inv_body_mass);
+        let contact_b = resolve_swept_implement_contact(&sweep_b, None, body_a, inv_body_mass);
+        if contact_a.has_contact() {
+            Self::apply_rebound_to_rig(
+                actor_a,
+                &sweep_a,
+                contact_a.toi_01,
+                contact_a.contact_normal,
+                contact_a.delta_omega_self_rad_s,
+                contact_a.stamina_shock_self_01,
+            );
+        }
+        if contact_b.has_contact() {
+            Self::apply_rebound_to_rig(
+                actor_b,
+                &sweep_b,
+                contact_b.toi_01,
+                contact_b.contact_normal,
+                contact_b.delta_omega_self_rad_s,
+                contact_b.stamina_shock_self_01,
+            );
+        }
+
+        SymmetricMeleeExchangeReport {
+            swing_a,
+            swing_b,
+            contact_a,
+            contact_b,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2099,6 +3199,289 @@ mod tests {
         assert!(
             batch_ms <= 0.50,
             "8-actor OGC held-prop batch solve took {batch_ms:.4} ms"
+        );
+    }
+
+    #[test]
+    fn p10_swept_edge_alignment_cleave_vs_flat_slap_and_subframe_ccd_pass() {
+        let log_workpiece = [CapsuleSdf {
+            a: Vec3::new(0.0, 0.72, 0.40),
+            b: Vec3::new(0.0, 0.72, 1.45),
+            radius: 0.14,
+        }];
+        let sword = PhysicalImplementSpec::LONGSWORD_BLADE;
+        let grip = Vec3::new(0.0, 0.0, 1.10);
+        let tip_0 = Vec3::new(-0.75, 0.72, 1.10)
+            .sub(grip)
+            .norm_or(Vec3::Y)
+            .scale(sword.length_m)
+            .add(grip);
+        let tip_1 = Vec3::new(0.75, 0.72, 1.10)
+            .sub(grip)
+            .norm_or(Vec3::Y)
+            .scale(sword.length_m)
+            .add(grip);
+
+        // 1. Edge-aligned cut (`edge_forward = +X` matching `+X` horizontal slash velocity).
+        let aligned_sweep = SweptImplementMotion::from_endpoints(
+            sword,
+            grip,
+            tip_0,
+            grip,
+            tip_1,
+            Vec3::X,
+            1.0 / 60.0,
+            1.0,
+        );
+        let aligned_hit =
+            resolve_swept_implement_contact(&aligned_sweep, None, &log_workpiece, 0.0);
+        assert_eq!(aligned_hit.contact_kind, ImplementContactKind::CleanStrike);
+        assert!(aligned_hit.ccd_contact_detected);
+        assert!(aligned_hit.edge_alignment_cos > 0.92);
+        assert!(aligned_hit.effective_impulse_ns > 8.0);
+        assert!(aligned_hit.delivered_work_j > 20.0);
+
+        // 2. 90-degree twisted wrist flat-of-the-blade slap (`edge_forward = +Z`, perpendicular to `+X` velocity).
+        let flat_sweep = SweptImplementMotion::from_endpoints(
+            sword,
+            grip,
+            tip_0,
+            grip,
+            tip_1,
+            Vec3::Z,
+            1.0 / 60.0,
+            1.0,
+        );
+        let flat_hit = resolve_swept_implement_contact(&flat_sweep, None, &log_workpiece, 0.0);
+        assert_eq!(flat_hit.contact_kind, ImplementContactKind::FlatGrazingSlap);
+        assert!(flat_hit.edge_alignment_cos < 0.05);
+        assert!(
+            aligned_hit.effective_impulse_ns > flat_hit.effective_impulse_ns * 8.0,
+            "edge-aligned cleave ({:.2} Ns) must vastly exceed flat slap ({:.2} Ns)",
+            aligned_hit.effective_impulse_ns,
+            flat_hit.effective_impulse_ns
+        );
+
+        // 3. Back-of-blade / spine impact (`edge_forward = -X`) clamps `cos(theta_edge)` to 0.0.
+        let spine_sweep = SweptImplementMotion::from_endpoints(
+            sword,
+            grip,
+            tip_0,
+            grip,
+            tip_1,
+            Vec3::new(-1.0, 0.0, 0.0),
+            1.0 / 60.0,
+            1.0,
+        );
+        let spine_hit = resolve_swept_implement_contact(&spine_sweep, None, &log_workpiece, 0.0);
+        assert_eq!(spine_hit.edge_alignment_cos, 0.0);
+    }
+
+    #[test]
+    fn p10_parry_bind_vs_slide_forte_leverage_player_npc_symmetry_and_sub_1_5us_budget() {
+        let sword = PhysicalImplementSpec::LONGSWORD_BLADE;
+
+        // 1. Square blade-on-blade parry -> `ParryBind` (`inside_friction_cone == true`) + Forte vs Debole leverage!
+        //    Attacker strikes near distal tip (debole, r ~ 0.92 m); Defender catches near hilt/crossguard (forte, r ~ 0.24 m).
+        let atk_grip = Vec3::new(-0.88, 0.0, 1.15);
+        let atk_sweep = SweptImplementMotion::from_endpoints(
+            sword,
+            atk_grip,
+            atk_grip.add(
+                Vec3::new(0.85, -0.45, 0.0)
+                    .norm_or(Vec3::X)
+                    .scale(sword.length_m),
+            ),
+            atk_grip,
+            atk_grip.add(
+                Vec3::new(0.85, 0.45, 0.0)
+                    .norm_or(Vec3::X)
+                    .scale(sword.length_m),
+            ),
+            Vec3::Y,
+            1.0 / 60.0,
+            1.0,
+        );
+        let def_grip = Vec3::new(0.04, 0.06, 0.94);
+        let def_tip = def_grip.add(Vec3::Z.scale(sword.length_m));
+        let def_guard = SweptImplementMotion::from_endpoints(
+            sword,
+            def_grip,
+            def_tip,
+            def_grip,
+            def_tip,
+            Vec3::new(0.0, -1.0, 0.0),
+            1.0 / 60.0,
+            1.0,
+        );
+
+        let parry_bind = resolve_swept_implement_contact(&atk_sweep, Some(&def_guard), &[], 0.0);
+        assert_eq!(parry_bind.contact_kind, ImplementContactKind::ParryBind);
+        assert!(parry_bind.inside_friction_cone);
+        assert!(
+            parry_bind.lever_arm_self_m > parry_bind.lever_arm_other_m * 2.5,
+            "expected debole ({:.2}m) vs forte ({:.2}m) lever ratio",
+            parry_bind.lever_arm_self_m,
+            parry_bind.lever_arm_other_m
+        );
+        assert!(
+            parry_bind.delta_omega_self_rad_s.len()
+                > parry_bind.delta_omega_other_rad_s.len() * 2.5,
+            "forte guard must suffer far less angular deflection ({:.2}) than attacker's debole ({:.2})",
+            parry_bind.delta_omega_other_rad_s.len(),
+            parry_bind.delta_omega_self_rad_s.len()
+        );
+
+        // 2. Acute high-tangential-slip angled deflection -> `ParrySlide` (`inside_friction_cone == false`).
+        let glancing_atk = SweptImplementMotion::from_endpoints(
+            PhysicalImplementSpec::QUARTERSTAFF,
+            Vec3::new(-0.30, -0.35, 0.80),
+            Vec3::new(0.10, -0.10, 0.85),
+            Vec3::new(-0.30, -0.05, 1.55),
+            Vec3::new(0.10, 0.12, 1.65),
+            Vec3::Y,
+            1.0 / 60.0,
+            1.0,
+        );
+        let angled_def_grip = Vec3::new(0.04, 0.02, 0.70);
+        let angled_def_tip = angled_def_grip.add(
+            Vec3::new(0.0, -0.15, 0.99)
+                .norm_or(Vec3::Z)
+                .scale(sword.length_m),
+        );
+        let angled_def = SweptImplementMotion::from_endpoints(
+            sword,
+            angled_def_grip,
+            angled_def_tip,
+            angled_def_grip,
+            angled_def_tip,
+            Vec3::new(0.0, -1.0, 0.0),
+            1.0 / 60.0,
+            1.0,
+        );
+        let parry_slide =
+            resolve_swept_implement_contact(&glancing_atk, Some(&angled_def), &[], 0.0);
+        assert_eq!(parry_slide.contact_kind, ImplementContactKind::ParrySlide);
+        assert!(!parry_slide.inside_friction_cone);
+
+        // 3. 100% Player <-> Tier0 NPC mirror symmetry across `PhysicalToolAndMeleeSolver::step_symmetric_exchange`.
+        let solver = PhysicalToolAndMeleeSolver::DEFAULT;
+        let mk_pair = || {
+            let player = PhysicalImplementRigState::new(
+                PhysicalImplementKind::LongswordBlade,
+                Vec3::new(0.0, -0.65, 1.38),
+                Vec3::new(0.0, -0.28, 1.25),
+                Vec3::new(-0.65, 0.55, 0.52).norm_or(Vec3::Y),
+                Vec3::X,
+                0.82,
+                1.0,
+            );
+            let npc = PhysicalImplementRigState::new(
+                PhysicalImplementKind::LongswordBlade,
+                Vec3::new(0.0, 0.65, 1.38),
+                Vec3::new(0.0, 0.28, 1.25),
+                Vec3::new(0.65, -0.55, 0.52).norm_or(Vec3::Y),
+                Vec3::new(-1.0, 0.0, 0.0),
+                0.82,
+                1.0,
+            );
+            let cmd_p = ImplementSwingCommand {
+                desired_grip_pos: Vec3::new(0.0, -0.22, 1.22),
+                target_dir: Vec3::new(0.65, 0.68, -0.34).norm_or(Vec3::Y),
+                target_edge_forward: Vec3::X,
+            };
+            let cmd_n = ImplementSwingCommand {
+                desired_grip_pos: Vec3::new(0.0, 0.22, 1.22),
+                target_dir: Vec3::new(-0.65, -0.68, -0.34).norm_or(Vec3::Y),
+                target_edge_forward: Vec3::new(-1.0, 0.0, 0.0),
+            };
+            let body_p = [CapsuleSdf {
+                a: Vec3::new(0.0, -0.65, 0.56),
+                b: Vec3::new(0.0, -0.65, 1.54),
+                radius: 0.18,
+            }];
+            let body_n = [CapsuleSdf {
+                a: Vec3::new(0.0, 0.65, 0.56),
+                b: Vec3::new(0.0, 0.65, 1.54),
+                radius: 0.18,
+            }];
+            (player, cmd_p, body_p, npc, cmd_n, body_n)
+        };
+
+        let (mut p1, cp1, bp1, mut n1, cn1, bn1) = mk_pair();
+        let (mut p2, cp2, bp2, mut n2, cn2, bn2) = mk_pair();
+        let mut clashed = false;
+        for _ in 0..12 {
+            let r_pn =
+                solver.step_symmetric_exchange(&mut p1, cp1, &bp1, &mut n1, cn1, &bn1, 1.0 / 60.0);
+            // Swap argument order (NPC as actor_a, Player as actor_b)!
+            let r_np =
+                solver.step_symmetric_exchange(&mut n2, cn2, &bn2, &mut p2, cp2, &bp2, 1.0 / 60.0);
+            assert!((p1.swing.stamina_01 - n1.swing.stamina_01).abs() < 1.0e-5);
+            assert!((p1.swing.stamina_01 - p2.swing.stamina_01).abs() < 1.0e-5);
+            assert!(
+                (r_pn.contact_a.normal_impulse_ns - r_np.contact_a.normal_impulse_ns).abs()
+                    < 1.0e-4
+            );
+            if r_pn.contact_a.has_contact() {
+                clashed = true;
+            }
+        }
+        assert!(
+            clashed,
+            "mirrored Player <-> Tier0 NPC duel must clash symmetrically"
+        );
+
+        // 4. Performance gate: < 1.5 us per step across 4,000 steps.
+        let mut bench_rig = PhysicalImplementRigState::new(
+            PhysicalImplementKind::FellingAxe,
+            Vec3::new(0.0, 0.0, 1.38),
+            Vec3::new(0.0, 0.36, 1.24),
+            Vec3::Z,
+            Vec3::Y,
+            1.0,
+            1.0,
+        );
+        let bench_cmd = ImplementSwingCommand {
+            desired_grip_pos: Vec3::new(0.0, 0.40, 1.20),
+            target_dir: Vec3::new(0.0, 0.92, -0.39),
+            target_edge_forward: Vec3::new(0.0, -0.39, -0.92),
+        };
+        let bench_obs = [CapsuleSdf {
+            a: Vec3::new(0.0, 1.10, 0.10),
+            b: Vec3::new(0.0, 1.10, 1.40),
+            radius: 0.16,
+        }];
+        for _ in 0..64 {
+            let _ = solver.step_single_implement(
+                &mut bench_rig,
+                bench_cmd,
+                &bench_obs,
+                0.0,
+                1.0 / 60.0,
+            );
+        }
+        let iters = 4_000_usize;
+        let t0 = std::time::Instant::now();
+        for i in 0..iters {
+            if i % 16 == 0 {
+                bench_rig.swing.current_dir = Vec3f::Z;
+                bench_rig.swing.omega_rad_s = Vec3f::ZERO;
+                bench_rig.swing.stamina_01 = 1.0;
+            }
+            let _ = solver.step_single_implement(
+                &mut bench_rig,
+                bench_cmd,
+                &bench_obs,
+                0.0,
+                1.0 / 60.0,
+            );
+        }
+        let us_per_step = (t0.elapsed().as_secs_f64() * 1_000_000.0) / (iters as f64);
+        println!("P10_SOLVER_US_PER_STEP={us_per_step:.3}");
+        assert!(
+            us_per_step < 1.5,
+            "PhysicalToolAndMeleeSolver exceeded 1.5 us/step budget: {us_per_step:.3} us/step"
         );
     }
 }

@@ -438,6 +438,132 @@ def check_v3_character_and_vat_parity(assets_dir: pathlib.Path) -> list[str]:
     return errors
 
 
+REQUIRED_DEDICATED_SEMANTIC_FAMILIES: dict[str, bool] = {
+    "clear-glass": False,
+    "mirror-glass": True,
+    "emissive-optic": False,
+    "ceramic-glaze": False,
+    "painted-metal": False,
+    "bare-steel": True,
+    "brushed-aluminum": True,
+    "copper": True,
+    "brass": True,
+    "oak-timber": False,
+    "aged-wood": False,
+    "foliage-matte": False,
+    "soil-loam": False,
+    "matte-polymer": False,
+}
+
+_ONTOLOGY_SPEC_RE = re.compile(
+    r'spec\(\s*"([^"]+)"\s*,\s*(true|false)\s*,\s*([0-9.]+)\s*,\s*'
+    r"\[\s*([0-9.]+)\s*,\s*([0-9.]+)\s*\]\s*,\s*([0-9.]+)\s*,\s*"
+    r"AcousticClass::([A-Za-z]+)\s*,\s*([0-9.]+)\s*,\s*([0-9.]+)\s*,\s*"
+    r"([0-9.]+)\s*,\s*FootfallTimbre::([A-Za-z]+)\s*,?\s*\)",
+    re.S,
+)
+
+
+def check_material_ontology_parity(
+    repo: pathlib.Path,
+    assets_dir: pathlib.Path,
+    glb_referenced_ktx2: set[str],
+) -> tuple[int, list[str]]:
+    """Read-only parity audit between crates/art_baker/src/material_ontology.rs and assets/kits/shared_pbr."""
+    ontology_rs = repo / "crates" / "art_baker" / "src" / "material_ontology.rs"
+    shared_dir = assets_dir / "kits" / "shared_pbr"
+    errors: list[str] = []
+    if not ontology_rs.is_file():
+        return 0, [f"missing unified material ontology source: {ontology_rs}"]
+    if not shared_dir.is_dir():
+        return 0, [f"missing shared_pbr directory: {shared_dir}"]
+
+    src = ontology_rs.read_text(encoding="utf-8")
+    specs: dict[str, dict] = {}
+    valid_acoustics = {"stone", "wood", "velvet", "glass"}
+    valid_footfalls = {"paved", "wood", "metal", "ceramic", "carpet", "earth", "gravel"}
+
+    for m in _ONTOLOGY_SPEC_RE.finditer(src):
+        fam = m.group(1)
+        is_cond = m.group(2) == "true"
+        mf = float(m.group(3))
+        r_lo, r_hi = float(m.group(4)), float(m.group(5))
+        f0_ior = float(m.group(6))
+        ac_cls = m.group(7).lower()
+        sab_mid = float(m.group(8))
+        sab_hi = float(m.group(9))
+        tl_db = float(m.group(10))
+        footfall = m.group(11).lower()
+
+        if fam in specs:
+            errors.append(f"duplicate ontology family_id `{fam}`")
+        specs[fam] = {
+            "is_conductor": is_cond,
+            "metallic_factor": mf,
+            "roughness_range": (r_lo, r_hi),
+            "f0_ior": f0_ior,
+            "acoustic_class": ac_cls,
+            "sabine_absorption_mid": sab_mid,
+            "sabine_absorption_hi": sab_hi,
+            "transmission_loss_db": tl_db,
+            "footfall_timbre": footfall,
+        }
+
+        if not is_cond:
+            if mf != 0.0:
+                errors.append(f"ontology `{fam}` dielectric metallic_factor={mf} != 0.0")
+            if not (1.30 <= f0_ior <= 2.42):
+                errors.append(f"ontology `{fam}` dielectric f0_ior={f0_ior} outside [1.30, 2.42]")
+        else:
+            if not (0.90 <= mf <= 1.0):
+                errors.append(f"ontology `{fam}` conductor metallic_factor={mf} outside [0.90, 1.0]")
+            if f0_ior < 5.0:
+                errors.append(f"ontology `{fam}` conductor f0_ior={f0_ior} < 5.0")
+        if not (0.01 <= r_lo < r_hi <= 1.0):
+            errors.append(f"ontology `{fam}` invalid roughness_range=[{r_lo}, {r_hi}]")
+        if ac_cls not in valid_acoustics:
+            errors.append(f"ontology `{fam}` invalid acoustic_class={ac_cls}")
+        if footfall not in valid_footfalls:
+            errors.append(f"ontology `{fam}` invalid footfall_timbre={footfall}")
+        if not (0.005 <= sab_mid <= 0.98 and 0.005 <= sab_hi <= 0.98):
+            errors.append(f"ontology `{fam}` invalid sabine absorption ({sab_mid}, {sab_hi})")
+        if not (1.0 <= tl_db <= 60.0):
+            errors.append(f"ontology `{fam}` invalid transmission_loss_db={tl_db}")
+
+    disk_families = {
+        re.sub(r"-(?:Diffuse|nor_gl|normal|arm|depth|bark|spray)\.ktx2$", "", p.name)
+        for p in shared_dir.glob("*.ktx2")
+        if not p.name.startswith(("char_", "emb_"))
+    }
+    missing_from_ontology = sorted(disk_families - specs.keys())
+    if missing_from_ontology:
+        errors.append(f"shared_pbr families missing from material_ontology.rs: {missing_from_ontology}")
+    missing_on_disk = sorted(specs.keys() - disk_families)
+    if missing_on_disk:
+        errors.append(f"ontology families missing from assets/kits/shared_pbr: {missing_on_disk}")
+
+    for req_fam, exp_cond in sorted(REQUIRED_DEDICATED_SEMANTIC_FAMILIES.items()):
+        entry = specs.get(req_fam)
+        if entry is None:
+            errors.append(f"missing required dedicated semantic family `{req_fam}`")
+        elif entry["is_conductor"] != exp_cond:
+            errors.append(
+                f"dedicated family `{req_fam}` is_conductor={entry['is_conductor']} != {exp_cond}"
+            )
+
+    for rel_ktx in sorted(glb_referenced_ktx2):
+        if not rel_ktx.startswith("kits/shared_pbr/"):
+            continue
+        fname = pathlib.Path(rel_ktx).name
+        if fname.startswith(("char_", "emb_")):
+            continue
+        stem = re.sub(r"-(?:Diffuse|nor_gl|normal|arm|depth|bark|spray)\.ktx2$", "", fname)
+        if stem not in specs:
+            errors.append(f"GLB-referenced shared_pbr family `{stem}` ({rel_ktx}) missing from ontology")
+
+    return len(specs), errors
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Validate recursive GLB & KTX2 asset library against 8 hard CI gates.")
     ap.add_argument("--repo", type=pathlib.Path, default=pathlib.Path("."))
@@ -852,6 +978,11 @@ def main() -> int:
         )
 
     v3_char_vat_errors = check_v3_character_and_vat_parity(assets_dir)
+    ontology_family_count, ontology_errors = (
+        (0, [])
+        if args.skip_rust_check
+        else check_material_ontology_parity(repo, assets_dir, glb_referenced_ktx2)
+    )
 
     if oversize:
         errors.append(f"oversize >=10MiB: {len(oversize)} ({oversize[:3]})")
@@ -915,6 +1046,8 @@ def main() -> int:
         errors.append(f"stray unmipmapped PNG/JPG files under assets/kits/: {stray_raw_images[:5]}")
     if v3_char_vat_errors:
         errors.append(f"v3 character / VAT parity violations: {len(v3_char_vat_errors)} ({v3_char_vat_errors[:5]})")
+    if ontology_errors:
+        errors.append(f"material ontology parity violations: {len(ontology_errors)} ({ontology_errors[:5]})")
 
     outliers.sort(key=lambda kv: -kv[1])
     report = {
@@ -945,6 +1078,8 @@ def main() -> int:
         "gitkeeps": len(gitkeeps),
         "stray_raw_images": len(stray_raw_images),
         "v3_char_vat_errors": len(v3_char_vat_errors),
+        "ontology_families": ontology_family_count,
+        "ontology_errors": len(ontology_errors),
         "scene0_tris_total": sum(scene0_tris_list),
         "scene0_tris_median": statistics.median(scene0_tris_list),
         "orphan_lod_meshes": orphan_lod_meshes,
@@ -967,6 +1102,7 @@ def main() -> int:
         f"flipped_nrm={len(flipped_normal_prims)} bad_tan={len(bad_tangents)} col12={len(unsupported_color_attrs)} "
         f"double_ao={len(double_ao_prims)} floating={len(floating_floor_assets)} aabb_err={len(manifest_aabb_errors)} "
         f"orphan_ktx2={len(orphan_ktx2)} stray_raw={len(stray_raw_images)} v3_vat_err={len(v3_char_vat_errors)} "
+        f"ontology_fams={ontology_family_count} ontology_err={len(ontology_errors)} "
         f"rust_refs={rust_glb_refs_count} missing_rust_refs={len(missing_rust_glb_refs)} "
         f"scene0_tris={report['scene0_tris_total']}"
     )

@@ -41,6 +41,133 @@ import numpy as np
 from PIL import Image
 
 DEFAULT_FRAME_BUDGET_MS: float = 16.7
+# Shading/normal-mapped normals legitimately deviate up to ~10 deg from geometric normals at grazing road views.
+GRAZING_SIN_10_DEG: float = math.sin(math.radians(10.0))
+SEMANTIC_CLASS_SKY: int = 1
+SEMANTIC_CLASS_PERSON_VAT: int = 2
+SEMANTIC_CLASS_GLASS: int = 3
+
+
+def evaluate_prepass_pixel_truth(
+    prepass_npz_path: Path,
+    *,
+    min_static_front_facing: float = 0.98,
+    min_person_front_facing: float = 0.97,
+    max_static_flow_median_px: float = 0.05,
+    max_dynamic_flow_median_px: float = 0.25,
+) -> tuple[dict[str, Any], list[str]]:
+    """Evaluate 3D G-buffer/prepass geometric & kinematic pixel truth (P1 Truth-Tracks QA Policy v2).
+
+    Validates unjittered mid-exposure prepass dumps (`.npz` containing `depth_m`, `normal_world`,
+    `view_dir_to_cam`, `semantic`, plus optional `gpu_flow_px`, `analytic_flow_px`, `wet_puddle_snow`,
+    and `rgb_luma`):
+      1. Front-facing normal invariant (`dot(V, N) > -sin(10 deg)`): audited separately on static
+         world geometry (`>= 0.98`) and deforming VAT/skinned crowd (`>= 0.97`) so back-facing VAT
+         normal-frame bugs never hide behind large building/ground pixel counts.
+      2. Kinematic motion-vector agreement: `|gpu_flow_px - analytic_flow_px|` median `<= 0.05 px`
+         on static pixels and `<= 0.25 px` on moving rigid/VAT instances.
+      3. Glazing & weather-surface mask purity: `wet`, `puddle`, `snow` in `[0, 1]`, strictly `0`
+         on `sky`, `person_vat`, and `glass`, with physical RGB luminance polarity (`puddle` darker
+         and `snow` brighter than adjacent dry ground).
+    """
+    if not prepass_npz_path.is_file():
+        raise FileNotFoundError(f"Missing prepass pixel-truth NPZ: {prepass_npz_path}")
+
+    failures: list[str] = []
+    with np.load(prepass_npz_path) as data:
+        depth = np.asarray(data["depth_m"], dtype=np.float64)
+        normals = np.asarray(data["normal_world"], dtype=np.float64)
+        view_vec = np.asarray(data["view_dir_to_cam"], dtype=np.float64)
+        sem = np.asarray(data["semantic"], dtype=np.int32)
+
+        non_sky = (sem != SEMANTIC_CLASS_SKY) & np.isfinite(depth) & (depth > 0.0)
+        invalid_depth_px = int(np.sum((sem != SEMANTIC_CLASS_SKY) & (~np.isfinite(depth) | (depth <= 0.0))))
+        if invalid_depth_px > 0:
+            failures.append(f"G7 prepass invalid_depth_pixels={invalid_depth_px} on non-sky geometry")
+
+        n_len = np.linalg.norm(normals, axis=-1)
+        v_len = np.maximum(np.linalg.norm(view_vec, axis=-1), 1e-8)
+        non_unit_frac = float(np.mean(np.abs(n_len[non_sky] - 1.0) > 0.03)) if np.any(non_sky) else 0.0
+        if non_unit_frac > 0.01:
+            failures.append(f"G7 prepass non_unit_normal_fraction={non_unit_frac:.4f} > 0.01")
+
+        v_unit = view_vec / v_len[..., None]
+        n_unit = normals / np.maximum(n_len[..., None], 1e-8)
+        front_ok = np.sum(v_unit * n_unit, axis=-1) > -GRAZING_SIN_10_DEG
+
+        person_mask = non_sky & (sem == SEMANTIC_CLASS_PERSON_VAT)
+        static_mask = non_sky & (sem != SEMANTIC_CLASS_PERSON_VAT)
+        static_front = float(np.mean(front_ok[static_mask])) if np.any(static_mask) else 1.0
+        person_px = int(np.sum(person_mask))
+        person_front = float(np.mean(front_ok[person_mask])) if person_px >= 32 else None
+
+        if static_front < min_static_front_facing:
+            failures.append(
+                f"G7 prepass static_front_facing={static_front:.4f} < {min_static_front_facing:.3f}"
+            )
+        if person_front is not None and person_front < min_person_front_facing:
+            failures.append(
+                f"G7 prepass crowd_vat_normals_back_facing: person_front_facing={person_front:.4f} < {min_person_front_facing:.3f}"
+            )
+
+        static_flow_med = 0.0
+        dynamic_flow_med = 0.0
+        if "gpu_flow_px" in data and "analytic_flow_px" in data:
+            gpu_flow = np.asarray(data["gpu_flow_px"], dtype=np.float64)
+            ana_flow = np.asarray(data["analytic_flow_px"], dtype=np.float64)
+            flow_err = np.linalg.norm(gpu_flow - ana_flow, axis=-1)
+            valid_flow = non_sky & (sem != SEMANTIC_CLASS_GLASS) & np.isfinite(flow_err)
+            st_flow = valid_flow & (sem != SEMANTIC_CLASS_PERSON_VAT)
+            dy_flow = valid_flow & (sem == SEMANTIC_CLASS_PERSON_VAT)
+            if np.any(st_flow):
+                static_flow_med = float(np.median(flow_err[st_flow]))
+                if static_flow_med > max_static_flow_median_px:
+                    failures.append(
+                        f"G7 prepass static_flow_median_px={static_flow_med:.4f} > {max_static_flow_median_px:.3f}"
+                    )
+            if np.any(dy_flow):
+                dynamic_flow_med = float(np.median(flow_err[dy_flow]))
+                if dynamic_flow_med > max_dynamic_flow_median_px:
+                    failures.append(
+                        f"G7 prepass dynamic_vat_flow_median_px={dynamic_flow_med:.4f} > {max_dynamic_flow_median_px:.3f}"
+                    )
+
+        weather_leak_px = 0
+        if "wet_puddle_snow" in data:
+            wps = np.asarray(data["wet_puddle_snow"], dtype=np.float64)
+            if bool(np.any((wps < -1e-5) | (wps > 1.0 + 1e-5) | ~np.isfinite(wps))):
+                failures.append("G7 prepass wet_puddle_snow mask values outside [0, 1]")
+            forbidden = np.isin(sem, [SEMANTIC_CLASS_SKY, SEMANTIC_CLASS_PERSON_VAT, SEMANTIC_CLASS_GLASS])
+            weather_leak_px = int(np.sum(np.max(wps, axis=-1)[forbidden] > 1e-3))
+            if weather_leak_px > 0:
+                failures.append(
+                    f"G7 prepass weather_mask_leak_pixels={weather_leak_px} on sky/person/glass"
+                )
+            if "rgb_luma" in data:
+                luma = np.asarray(data["rgb_luma"], dtype=np.float64)
+                ground_dry = static_mask & (sem != SEMANTIC_CLASS_GLASS) & (np.max(wps, axis=-1) < 0.05)
+                puddle_px = static_mask & (wps[..., 1] > 0.5)
+                snow_px = static_mask & (wps[..., 2] > 0.5)
+                if np.any(ground_dry) and np.any(puddle_px):
+                    if float(np.mean(luma[puddle_px])) >= float(np.mean(luma[ground_dry])):
+                        failures.append("G7 prepass puddle_luma >= dry_ground_luma (expected wet darkening)")
+                if np.any(ground_dry) and np.any(snow_px):
+                    if float(np.mean(luma[snow_px])) <= float(np.mean(luma[ground_dry])):
+                        failures.append("G7 prepass snow_luma <= dry_ground_luma (expected snow brightening)")
+
+    summary = {
+        "source": str(prepass_npz_path),
+        "passed": len(failures) == 0,
+        "invalid_depth_pixels": invalid_depth_px,
+        "non_unit_normal_fraction": round(non_unit_frac, 6),
+        "static_front_facing": round(static_front, 5),
+        "person_vat_pixels": person_px,
+        "person_front_facing": None if person_front is None else round(person_front, 5),
+        "static_flow_median_px": round(static_flow_med, 5),
+        "dynamic_flow_median_px": round(dynamic_flow_med, 5),
+        "weather_leak_pixels": weather_leak_px,
+    }
+    return summary, failures
 
 # Per-biome CIE 1976 L*a*b* (D65) mean b* color-cast envelopes [min_b, max_b].
 # Positive b* shifts toward yellow/amber wash; negative b* shifts toward blue/cyan wash.
@@ -735,6 +862,65 @@ def run_self_test() -> None:
         rep_with_bad_fb = evaluate_dual_gpu_parity(gray_a, gray_b, frame_times_path=bad_fb, biome="urban")
         assert not rep_with_bad_fb["ok"] and any("frame_budget" in f for f in rep_with_bad_fb["failures"])
 
+        # 6. P1 3D Prepass Geometric & Kinematic Pixel-Truth Gate (VAT normals, motion flow, weather masks).
+        h_p, w_p = 32, 32
+        depth_p = np.full((h_p, w_p), 14.0, dtype=np.float32)
+        sem_p = np.zeros((h_p, w_p), dtype=np.int32)
+        sem_p[:4, :] = SEMANTIC_CLASS_SKY
+        sem_p[8:16, 8:16] = SEMANTIC_CLASS_PERSON_VAT
+        sem_p[16:20, 20:28] = SEMANTIC_CLASS_GLASS
+        view_p = np.broadcast_to(np.array([0.0, 0.0, 1.0], dtype=np.float32), (h_p, w_p, 3)).copy()
+        nrm_good = np.broadcast_to(np.array([0.0, 0.0, 1.0], dtype=np.float32), (h_p, w_p, 3)).copy()
+        ana_flow = np.full((h_p, w_p, 2), 1.25, dtype=np.float32)
+        gpu_flow_good = ana_flow.copy()
+        gpu_flow_good[sem_p == SEMANTIC_CLASS_PERSON_VAT] += 0.03
+        wps_good = np.zeros((h_p, w_p, 3), dtype=np.float32)
+        wps_good[22:26, 2:10, 1] = 0.85  # puddle patch on ground
+        wps_good[26:30, 2:10, 2] = 0.90  # snow patch on ground
+        luma_good = np.full((h_p, w_p), 110.0, dtype=np.float32)
+        luma_good[22:26, 2:10] = 68.0
+        luma_good[26:30, 2:10] = 195.0
+
+        good_npz = tmp / "prepass_good.npz"
+        np.savez(
+            good_npz,
+            depth_m=depth_p,
+            normal_world=nrm_good,
+            view_dir_to_cam=view_p,
+            semantic=sem_p,
+            gpu_flow_px=gpu_flow_good,
+            analytic_flow_px=ana_flow,
+            wet_puddle_snow=wps_good,
+            rgb_luma=luma_good,
+        )
+        pp_ok, pp_errs = evaluate_prepass_pixel_truth(good_npz)
+        assert pp_ok["passed"] and not pp_errs
+
+        # Back-facing VAT normals + unscaled limb velocity drift + puddle leak on glass must fail.
+        nrm_bad = nrm_good.copy()
+        nrm_bad[8:14, 8:16] = np.array([0.0, 0.0, -1.0], dtype=np.float32)
+        gpu_flow_bad = gpu_flow_good.copy()
+        gpu_flow_bad[sem_p == SEMANTIC_CLASS_PERSON_VAT] += 2.4
+        wps_bad = wps_good.copy()
+        wps_bad[16:18, 20:24, 1] = 0.6
+        bad_npz = tmp / "prepass_bad.npz"
+        np.savez(
+            bad_npz,
+            depth_m=depth_p,
+            normal_world=nrm_bad,
+            view_dir_to_cam=view_p,
+            semantic=sem_p,
+            gpu_flow_px=gpu_flow_bad,
+            analytic_flow_px=ana_flow,
+            wet_puddle_snow=wps_bad,
+            rgb_luma=luma_good,
+        )
+        pp_bad, pp_bad_errs = evaluate_prepass_pixel_truth(bad_npz)
+        assert not pp_bad["passed"]
+        assert any("crowd_vat_normals_back_facing" in e for e in pp_bad_errs)
+        assert any("dynamic_vat_flow_median_px" in e for e in pp_bad_errs)
+        assert any("weather_mask_leak_pixels" in e for e in pp_bad_errs)
+
 
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
@@ -749,6 +935,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=Path,
         default=None,
         help="Optional path to frame-time JSON/CSV for G7 p95/p99 <= 16.7 ms budget gate",
+    )
+    ap.add_argument(
+        "--prepass-npz",
+        type=Path,
+        default=None,
+        help="Optional path to unjittered G-buffer prepass .npz for P1/G7 3D normal, motion-vector & mask truth gate",
     )
     ap.add_argument(
         "--biome",
@@ -807,6 +999,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.strict and report["warnings"]:
         report["failures"].extend(f"strict_warning: {w}" for w in report["warnings"])
         report["ok"] = False
+    if args.prepass_npz is not None:
+        pp_summary, pp_failures = evaluate_prepass_pixel_truth(args.prepass_npz)
+        report["prepass_truth"] = pp_summary
+        report["failures"].extend(pp_failures)
+        if pp_failures:
+            report["ok"] = False
 
     if args.out_json is not None:
         args.out_json.parent.mkdir(parents=True, exist_ok=True)

@@ -3,12 +3,12 @@
   <g transform="translate(12,8)">
     <rect width="214" height="134" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
     <rect x="16" y="1" width="42" height="3" rx="1.5" fill="#0969da"/>
-    <text x="16" y="28" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.6" fill="#0969da">01 · GENERATION</text>
+    <text x="16" y="28" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.6" fill="#0969da">01 · WORLDGEN</text>
     <text x="16" y="51" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#1f2328">worldgen</text>
     <line x1="16" y1="63" x2="198" y2="63" stroke="#d8dee4" stroke-width="1"/>
-    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">144K km² · 8.57 s cold v300</text>
-    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">48 cellars · 856 slim walls</text>
-    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">3-part towers · 404 1-draw SKUs</text>
+    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">144,000 km² from a single seed</text>
+    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">24 towns, roads &amp; rail lines</text>
+    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">48 cellars &amp; 3,840 facades</text>
   </g>
   <line x1="230" y1="75" x2="243" y2="75" stroke="#d0d7de" stroke-width="1.6"/>
   <polygon points="247,75 241,71 241,79" fill="#57606a"/>
@@ -18,34 +18,34 @@
     <text x="16" y="28" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.6" fill="#8250df">02 · SIMULATION</text>
     <text x="16" y="51" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#1f2328">sandbox_world</text>
     <line x1="16" y1="63" x2="198" y2="63" stroke="#d8dee4" stroke-width="1"/>
-    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Interactive driving &amp; rail/ferry</text>
-    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Unified SLSAVE01 + JSON save</text>
-    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">24-cap HRTF, cocktail &amp; Doppler</text>
+    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Daily routines &amp; trade custody</text>
+    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Driving, rail, bus &amp; ferry trips</text>
+    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Granular tracks &amp; water wakes</text>
   </g>
   <line x1="470" y1="75" x2="483" y2="75" stroke="#d0d7de" stroke-width="1.6"/>
   <polygon points="487,75 481,71 481,79" fill="#57606a"/>
   <g transform="translate(492,8)">
     <rect width="214" height="134" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
     <rect x="16" y="1" width="42" height="3" rx="1.5" fill="#9a6700"/>
-    <text x="16" y="28" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.6" fill="#9a6700">03 · RENDERING</text>
+    <text x="16" y="28" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.6" fill="#9a6700">03 · CLIENT</text>
     <text x="16" y="51" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#1f2328">bevy_client</text>
     <line x1="16" y1="63" x2="198" y2="63" stroke="#d8dee4" stroke-width="1"/>
-    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Cutaway rail/bus/car &amp; puddles</text>
-    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">dt-invariant cam, cloth &amp; VFX</text>
-    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">622/622 PBR · 56.8 FPS 4K-crowd</text>
+    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">ISO &amp; street-level camera toggle</text>
+    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Cutaway interiors &amp; 1-draw shops</text>
+    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">24-voice 3D HRTF &amp; Doppler audio</text>
   </g>
   <line x1="710" y1="75" x2="723" y2="75" stroke="#d0d7de" stroke-width="1.6"/>
   <polygon points="727,75 721,71 721,79" fill="#57606a"/>
   <g transform="translate(732,8)">
     <rect width="214" height="134" rx="12" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
     <rect x="16" y="1" width="42" height="3" rx="1.5" fill="#1a7f37"/>
-    <text x="16" y="28" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.6" fill="#1a7f37">04 · VERIFICATION</text>
-    <text x="16" y="51" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#1f2328">152-Gate Critics</text>
+    <text x="16" y="28" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" letter-spacing="0.6" fill="#1a7f37">04 · ASSETS</text>
+    <text x="16" y="51" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="15" font-weight="700" fill="#1f2328">art_baker</text>
     <line x1="16" y1="63" x2="198" y2="63" stroke="#d8dee4" stroke-width="1"/>
-    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">144/144 Master + 8/8 G1–G8</text>
-    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">8 permanent asset CI gates</text>
-    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">1,795 tests · WCAG AAA · 93.6%</text>
+    <text x="16" y="83" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">622 procedural CC0 PBR models</text>
+    <text x="16" y="101" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Content-addressed synth cache</text>
+    <text x="16" y="119" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="11.5" fill="#57606a">Visual-acoustic material graph</text>
   </g>
   <rect x="12" y="152" width="936" height="26" rx="8" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
-  <text x="480" y="169" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#57606a">100% Native Rust 1.97.1 (Edition 2024)  ·  Bevy 0.20.1 Vulkan/DX12  ·  100% CC0 Zero Paid Assets  ·  Deterministic Seed</text>
+  <text x="480" y="169" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11" fill="#57606a">Pure Rust 1.97 (Edition 2024)  ·  Bevy 0.20 Vulkan &amp; DX12  ·  100% CC0 Assets  ·  Deterministic Single-Seed</text>
 </svg>

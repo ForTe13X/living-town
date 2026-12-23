@@ -1525,7 +1525,25 @@ fn decimate_cluster(
     (compacted, out_indices)
 }
 
-fn bake_vertical_ao(verts: &mut [Vertex], mode: AoBakeMode) {
+type QuantPosKey = [i64; 3];
+type QuantEdgeKey = (QuantPosKey, QuantPosKey);
+type FaceNrmCentroid = ([f32; 3], [f32; 3]);
+
+#[inline]
+fn quantize_pos_key_tenth_mm(p: [f32; 3]) -> QuantPosKey {
+    [
+        (f64::from(p[0]) * 10_000.0).round() as i64,
+        (f64::from(p[1]) * 10_000.0).round() as i64,
+        (f64::from(p[2]) * 10_000.0).round() as i64,
+    ]
+}
+
+/// Technouveau (`T0047`) discrete 3D signed dihedral curvature + concave cavity & vertical AO baker.
+///
+/// Evaluates shared spatial edges across crease-split (`<= 30 deg`) triangles using `0.1 mm`
+/// quantized vertex keys so hard `90 deg` joinery recesses darken naturally (`concave_01`) while
+/// exposed outer bevel ridges retain crisp burnish contrast (`convex_01`) within `[0.60, 1.0]`.
+fn bake_curvature_and_cavity_ao(verts: &mut [Vertex], indices: &[u32], mode: AoBakeMode) {
     if verts.is_empty() || mode == AoBakeMode::Skip {
         return;
     }
@@ -1533,11 +1551,82 @@ fn bake_vertical_ao(verts: &mut [Vertex], mode: AoBakeMode) {
     for v in verts.iter() {
         min_y = min_y.min(v.pos[1]);
     }
+
+    // Build topological edge adjacency keyed by unordered quantized 3D endpoint pairs so
+    // crease-split hard corners still discover their true opposing face across the edge.
+    let mut edge_first_face: HashMap<QuantEdgeKey, FaceNrmCentroid> = HashMap::new();
+    let mut pos_curv: HashMap<QuantPosKey, (f32, f32)> = HashMap::new();
+
+    for tri in indices.chunks_exact(3) {
+        let (ia, ib, ic) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
+        if ia >= verts.len() || ib >= verts.len() || ic >= verts.len() {
+            continue;
+        }
+        let (pa, pb, pc) = (verts[ia].pos, verts[ib].pos, verts[ic].pos);
+        let e1 = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+        let e2 = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+        let nx = e1[1] * e2[2] - e1[2] * e2[1];
+        let ny = e1[2] * e2[0] - e1[0] * e2[2];
+        let nz = e1[0] * e2[1] - e1[1] * e2[0];
+        let n_len = (nx * nx + ny * ny + nz * nz).sqrt();
+        if n_len <= 1.0e-9 {
+            continue;
+        }
+        let fnrm = [nx / n_len, ny / n_len, nz / n_len];
+        let fcent = [
+            (pa[0] + pb[0] + pc[0]) / 3.0,
+            (pa[1] + pb[1] + pc[1]) / 3.0,
+            (pa[2] + pb[2] + pc[2]) / 3.0,
+        ];
+        let keys = [
+            quantize_pos_key_tenth_mm(pa),
+            quantize_pos_key_tenth_mm(pb),
+            quantize_pos_key_tenth_mm(pc),
+        ];
+        for &(u, w) in &[(0usize, 1usize), (1, 2), (2, 0)] {
+            let (ku, kw) = (keys[u], keys[w]);
+            if ku == kw {
+                continue;
+            }
+            let edge_key = if ku <= kw { (ku, kw) } else { (kw, ku) };
+            if let Some(&(n1, c1)) = edge_first_face.get(&edge_key) {
+                let dx = fcent[0] - c1[0];
+                let dy = fcent[1] - c1[1];
+                let dz = fcent[2] - c1[2];
+                let d_len = (dx * dx + dy * dy + dz * dz).sqrt();
+                if d_len > 1.0e-7 {
+                    // Symmetric signed dihedral convexity: > 0 on outer convex ridges, < 0 in concave seams.
+                    let sigma =
+                        ((fnrm[0] - n1[0]) * dx + (fnrm[1] - n1[1]) * dy + (fnrm[2] - n1[2]) * dz)
+                            / d_len;
+                    if sigma.abs() > 0.08 {
+                        let concave = (-sigma).max(0.0);
+                        let convex = sigma.max(0.0);
+                        for endpoint in [ku, kw] {
+                            let entry = pos_curv.entry(endpoint).or_insert((0.0, 0.0));
+                            entry.0 += concave;
+                            entry.1 += convex;
+                        }
+                    }
+                }
+            } else {
+                edge_first_face.insert(edge_key, (fnrm, fcent));
+            }
+        }
+    }
+
     for v in verts.iter_mut() {
         let h = ((v.pos[1] - min_y) / 0.25).clamp(0.0, 1.0);
         let h_ao = 0.68 + 0.32 * h;
-        let cavity = 0.90 + 0.10 * v.nrm[1].clamp(-1.0, 1.0);
-        let ao = (h_ao * cavity).clamp(0.60, 1.0);
+        let sky_cavity = 0.90 + 0.10 * v.nrm[1].clamp(-1.0, 1.0);
+        let (concave_sum, convex_sum) = pos_curv
+            .get(&quantize_pos_key_tenth_mm(v.pos))
+            .copied()
+            .unwrap_or((0.0, 0.0));
+        let concave_01 = (concave_sum / 1.35).clamp(0.0, 1.0);
+        let convex_01 = (convex_sum / 1.35).clamp(0.0, 1.0);
+        let ao =
+            (h_ao * sky_cavity * (1.0 - 0.16 * concave_01) + 0.045 * convex_01).clamp(0.60, 1.0);
         match mode {
             AoBakeMode::Skip => {}
             AoBakeMode::MultiplyExisting => {
@@ -2349,9 +2438,9 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
             }
         }
 
-        // Bake vertical + cavity AO into COLOR_0 idempotently on final LOD0 geometry
+        // Bake 3D dihedral curvature + concave cavity + vertical AO into COLOR_0 idempotently on LOD0 geometry
         for bp in &mut lod0_prims_built {
-            bake_vertical_ao(&mut bp.verts, bp.ao_mode);
+            bake_curvature_and_cavity_ao(&mut bp.verts, &bp.indices, bp.ao_mode);
         }
 
         verts_after_lod0 += mesh_lod0_verts;
@@ -3481,5 +3570,104 @@ mod tests {
             "extensions": {"KHR_materials_unlit": {}}
         });
         assert!(classify_material(&unlit, &cfg).is_none());
+    }
+
+    #[test]
+    fn bake_curvature_and_cavity_ao_darkens_concave_seams_relative_to_convex_ridges_at_equal_height()
+     {
+        // Construct a stepped L-ledge at identical vertex elevation y = 0.40 m (above min_y = 0.0):
+        // - Concave inside vertical corner at (0.0, y, 0.0): horizontal shelf [0..1] (+Y normal)
+        //   meeting vertical riser x = 0, y in [0.40..1.0] (+X normal).
+        // - Convex outer vertical drop ridge at (1.0, y, 0.0): horizontal shelf [0..1] (+Y normal)
+        //   meeting outer front fascia x = 1.0, y in [0.0..0.40] (+X normal).
+        let mut verts = vec![
+            // Base anchor at y = 0.0 so min_y = 0.0 and y = 0.40 saturates vertical h_ao = 1.0.
+            Vertex {
+                pos: [1.0, 0.0, 0.0],
+                nrm: [1.0, 0.0, 0.0],
+                ..Vertex::default()
+            },
+            Vertex {
+                pos: [1.0, 0.0, 1.0],
+                nrm: [1.0, 0.0, 0.0],
+                ..Vertex::default()
+            },
+            // Outer front fascia top edge at x = 1.0, y = 0.40 (convex ridge!)
+            Vertex {
+                pos: [1.0, 0.40, 0.0],
+                nrm: [1.0, 0.0, 0.0],
+                ..Vertex::default()
+            },
+            Vertex {
+                pos: [1.0, 0.40, 1.0],
+                nrm: [1.0, 0.0, 0.0],
+                ..Vertex::default()
+            },
+            // Horizontal shelf at y = 0.40 spanning x in [0..1], z in [0..1] (+Y normal)
+            Vertex {
+                pos: [0.0, 0.40, 0.0],
+                nrm: [0.0, 1.0, 0.0],
+                ..Vertex::default()
+            },
+            Vertex {
+                pos: [0.0, 0.40, 1.0],
+                nrm: [0.0, 1.0, 0.0],
+                ..Vertex::default()
+            },
+            Vertex {
+                pos: [1.0, 0.40, 0.0],
+                nrm: [0.0, 1.0, 0.0],
+                ..Vertex::default()
+            },
+            Vertex {
+                pos: [1.0, 0.40, 1.0],
+                nrm: [0.0, 1.0, 0.0],
+                ..Vertex::default()
+            },
+            // Inner vertical back-riser at x = 0.0, y in [0.40..1.0] (+X normal -> concave seam at y=0.40!)
+            Vertex {
+                pos: [0.0, 0.40, 0.0],
+                nrm: [1.0, 0.0, 0.0],
+                ..Vertex::default()
+            },
+            Vertex {
+                pos: [0.0, 0.40, 1.0],
+                nrm: [1.0, 0.0, 0.0],
+                ..Vertex::default()
+            },
+            Vertex {
+                pos: [0.0, 1.0, 0.0],
+                nrm: [1.0, 0.0, 0.0],
+                ..Vertex::default()
+            },
+            Vertex {
+                pos: [0.0, 1.0, 1.0],
+                nrm: [1.0, 0.0, 0.0],
+                ..Vertex::default()
+            },
+        ];
+        // Outward-facing CCW winding so geometric normals match vertex normals (+X, +Y, +X).
+        let indices: Vec<u32> = vec![
+            // Front fascia (+X normal): (1,0,1)->(1,0,0)->(1,0.4,0) and (1,0,1)->(1,0.4,0)->(1,0.4,1)
+            1, 0, 2, 1, 2, 3,
+            // Horizontal shelf (+Y normal): (0,0.4,0)->(0,0.4,1)->(1,0.4,1) and (0,0.4,0)->(1,0.4,1)->(1,0.4,0)
+            4, 5, 7, 4, 7, 6,
+            // Inner vertical riser (+X normal): (0,0.4,1)->(0,0.4,0)->(0,1.0,0) and (0,0.4,1)->(0,1.0,0)->(0,1.0,1)
+            9, 8, 10, 9, 10, 11,
+        ];
+        bake_curvature_and_cavity_ao(&mut verts, &indices, AoBakeMode::FreshFromWhite);
+
+        // Compare shelf vertices at identical y = 0.40 and identical +Y normal:
+        // v[4] sits on the concave inside seam (x = 0.0), v[6] sits on the convex outer ridge (x = 1.0).
+        let concave_shelf_ao = verts[4].col[0];
+        let convex_shelf_ao = verts[6].col[0];
+        assert!(
+            concave_shelf_ao >= 0.60 && convex_shelf_ao <= 1.0,
+            "baked AO must respect Gate 6 bounds [0.60, 1.0], got ({concave_shelf_ao}, {convex_shelf_ao})"
+        );
+        assert!(
+            concave_shelf_ao + 0.08 < convex_shelf_ao,
+            "concave joinery seam ({concave_shelf_ao:.3}) must bake noticeably darker than convex bevel ridge ({convex_shelf_ao:.3}) at identical height y=0.40"
+        );
     }
 }

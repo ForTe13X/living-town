@@ -1,0 +1,1159 @@
+//! Wave 5A P9 — Live Ring-1 Toroidal Continuum Granular & Shallow-Water Wake Plugin
+//! (`bevy_client::assembly_view::continuum_field`).
+//!
+//! Couples [`sandbox_world::physics_kinetics::ToroidalContinuumField`] (`128 × 128 m` Ring-1
+//! sliding toroidal grid, zero heap reallocation on camera shift) with:
+//! 1. **WGPU Compute Pipeline (`assets/shaders/ring1_continuum.wesl`):** `@workgroup_size(8, 8, 1)`
+//!    two-pass race-free GPU solver stepping exponential granular track healing, pore-water
+//!    relaxation, and 9-point isotropic 2D damped shallow-water wakes on persistent `ShaderBuffer`s.
+//! 2. **Zero-Readback [`ContinuumWaterMaterial`] + Live `WaterMaterial` Wake Sync:** Binds the
+//!    GPU `continuum_cells` storage buffer directly into `assets/shaders/water.wesl` under
+//!    `RING1_CONTINUUM_WATER` (`<= 3` fragment texture taps, `0` unwrapped `globals.time`) while
+//!    also feeding live Ring-1 wake energy into existing `surfaces::WaterMaterial` handles.
+//! 3. **Live Player Footfall, Vehicle Tire & Two-Way Boat Coupling:** Stamps `FootwearSpecV12`
+//!    footfalls, `Car`/`Rv`/`Bicycle` tire ruts, ferry/wading wakes, and two-way
+//!    `ArchimedeanBoatBody` (`LakeBobbingProp`) hull displacement wakes with `0` per-frame
+//!    `Assets<Mesh>` or `Assets<StandardMaterial>` allocations (`G5`) and `0` untextured
+//!    `StandardMaterial` struct literals (`G6`).
+#![warn(clippy::unwrap_used)]
+
+use std::mem::size_of;
+use std::num::NonZeroU64;
+
+use bevy::{
+    asset::RenderAssetUsages,
+    core_pipeline::schedule::{Core3d, Core3dSystems},
+    mesh::MeshVertexBufferLayoutRef,
+    pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline},
+    prelude::*,
+    render::{
+        Extract, ExtractSchedule, Render, RenderApp, RenderStartup, RenderSystems,
+        render_asset::RenderAssets,
+        render_resource::{
+            AsBindGroup, BindGroup, BindGroupEntries, BindGroupLayoutDescriptor,
+            BindGroupLayoutEntries, BindingResource, Buffer, BufferBinding, BufferInitDescriptor,
+            BufferUsages, CachedComputePipelineId, ComputePassDescriptor,
+            ComputePipelineDescriptor, PipelineCache, RenderPipelineDescriptor, ShaderStages,
+            ShaderType, SpecializedMeshPipelineError, binding_types,
+        },
+        renderer::{RenderContext, RenderDevice, RenderQueue},
+        storage::{GpuShaderBuffer, ShaderBuffer},
+    },
+    shader::ShaderRef,
+};
+use sandbox_world::{
+    PrecipitationState, WeatherKind, WeatherState,
+    biomech_v12::FootwearSpecV12,
+    nav::VehicleKind,
+    physics_kinetics::{
+        GranularContactStamp, GranularMedium, RING1_CONTINUUM_GRID_N, RING1_CONTINUUM_PITCH_M,
+        RING1_CONTINUUM_TIME_WRAP_SECS, RING1_WAVE_MAX_SUBSTEP_DT, ToroidalContinuumField,
+    },
+};
+use worldgen::{Point, Terrain};
+
+use super::alpine_sanctuary::LakeBobbingProp;
+use super::surfaces::WaterMaterial;
+use super::{LiveMovingVehicles, MovingVehicleKind, ViewAssets};
+
+pub const RING1_WORKGROUP_SIDE: u32 = 8;
+pub const MAX_CONTINUUM_GPU_STAMPS: usize = 32;
+
+/// Exact 16-byte GPU continuum cell pod matching `ContinuumCellGpu` in `ring1_continuum.wesl`.
+#[repr(C)]
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContinuumCellGpu {
+    pub granular_h: f32,
+    pub pore_wetness: f32,
+    pub wave_h: f32,
+    pub wave_vel: f32,
+}
+
+const _: () = assert!(size_of::<ContinuumCellGpu>() == 16);
+
+/// Exact 64-byte GPU contact & wake stamp pod matching `ContinuumStampGpu` in `ring1_continuum.wesl`.
+#[repr(C)]
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContinuumStampGpu {
+    pub pose_trig: [f32; 4],
+    pub footprint: [f32; 4],
+    pub response: [f32; 4],
+    pub rheology: [f32; 4],
+}
+
+const _: () = assert!(size_of::<ContinuumStampGpu>() == 64);
+
+impl ContinuumStampGpu {
+    pub fn write_bytes(self, dst: &mut [u8]) {
+        let mut off = 0usize;
+        for arr in [self.pose_trig, self.footprint, self.response, self.rheology] {
+            for f in arr {
+                dst[off..off + 4].copy_from_slice(&f.to_le_bytes());
+                off += 4;
+            }
+        }
+    }
+
+    /// Encode a mass-conserving granular contact stamp for GPU execution (`ring1_continuum.wesl`).
+    pub fn from_granular_stamp(
+        stamp: &GranularContactStamp,
+        medium: GranularMedium,
+        pitch_m: f32,
+        dep_delta_m: f32,
+        rim_delta_m: f32,
+    ) -> Self {
+        let (sy, cy) = stamp.yaw_rad.sin_cos();
+        let eff_hw = stamp.half_width_m.max(0.025).hypot(0.78 * pitch_m);
+        let eff_hl = stamp.half_length_m.max(0.05).hypot(0.85 * pitch_m);
+        let rim_span = (stamp.rim_width_m.max(0.85 * pitch_m) / eff_hw.max(1e-4)).clamp(0.85, 1.85);
+        let phys_area =
+            (4.0 * stamp.half_width_m.max(0.025) * stamp.half_length_m.max(0.05) * 0.78).max(1e-4);
+        let pressure_kpa = (stamp.normal_load_n.max(0.0) / phys_area)
+            * 1e-3
+            * (1.0 + 0.55 * stamp.heel_concentration.max(0.0));
+        let pore_gain = medium.pore_water_squeeze_gain() * (pressure_kpa / 45.0).clamp(0.20, 1.35);
+
+        Self {
+            pose_trig: [stamp.world_xz[0], stamp.world_xz[1], cy, sy],
+            footprint: [eff_hw, eff_hl, rim_span, dep_delta_m],
+            response: [rim_delta_m, pore_gain, 0.0, 0.0],
+            rheology: [
+                0.5 * (stamp.rim_lateral_bias + medium.rim_lateral_bias()),
+                stamp.heel_concentration,
+                0.0,
+                medium.max_rut_depth_m(),
+            ],
+        }
+    }
+
+    /// Encode a radial zero-mean shallow-water wake velocity impulse for GPU execution.
+    pub fn from_wake_impulse(world_xz: [f32; 2], radius_m: f32, impulse_mps: f32) -> Self {
+        Self {
+            pose_trig: [world_xz[0], world_xz[1], 1.0, 0.0],
+            footprint: [0.0; 4],
+            response: [0.0, 0.0, impulse_mps, radius_m],
+            rheology: [0.0, 0.0, impulse_mps * 0.36, 0.0],
+        }
+    }
+}
+
+/// Exact 64-byte uniform buffer pod matching `Ring1ContinuumUniforms` in `ring1_continuum.wesl`.
+#[repr(C)]
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ring1ContinuumUniforms {
+    pub origin_cells: [i32; 4],
+    pub counts: [u32; 4],
+    pub timing_and_heal: [f32; 4],
+    pub water_and_wetness: [f32; 4],
+}
+
+const _: () = assert!(size_of::<Ring1ContinuumUniforms>() == 64);
+
+impl Ring1ContinuumUniforms {
+    pub fn to_bytes(self) -> [u8; 64] {
+        let mut out = [0u8; 64];
+        let mut off = 0usize;
+        for v in self.origin_cells {
+            out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        }
+        for v in self.counts {
+            out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        }
+        for v in self.timing_and_heal {
+            out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        }
+        for v in self.water_and_wetness {
+            out[off..off + 4].copy_from_slice(&v.to_le_bytes());
+            off += 4;
+        }
+        out
+    }
+}
+
+/// Uniforms matching `WaterParams` (`@binding(100)`) in `assets/shaders/water.wesl`.
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContinuumWaterParams {
+    pub deep_color: Vec4,
+    pub shallow_color: Vec4,
+    pub flow_params: Vec4,
+    pub wave_params: Vec4,
+}
+
+/// Uniforms matching `ContinuumWaterMeta` (`@binding(104)`) in `assets/shaders/water.wesl`.
+#[repr(C)]
+#[derive(ShaderType, Clone, Copy, Debug, Default, PartialEq)]
+pub struct ContinuumWaterMeta {
+    pub origin_and_grid: IVec4,
+    pub scale_params: Vec4,
+}
+
+const _: () = assert!(size_of::<ContinuumWaterMeta>() == 32);
+
+/// Zero-readback GPU continuum water material extension binding `continuum_cells` directly into
+/// `assets/shaders/water.wesl` under `@if(RING1_CONTINUUM_WATER)`.
+#[derive(Asset, TypePath, AsBindGroup, Clone, Debug)]
+pub struct ContinuumWaterExt {
+    #[uniform(100)]
+    pub water: ContinuumWaterParams,
+    #[texture(101)]
+    #[sampler(102)]
+    pub water_normal_map: Handle<Image>,
+    #[storage(103, read_only)]
+    pub continuum_cells: Handle<ShaderBuffer>,
+    #[uniform(104)]
+    pub continuum_meta: ContinuumWaterMeta,
+}
+
+impl MaterialExtension for ContinuumWaterExt {
+    fn fragment_shader() -> ShaderRef {
+        "shaders/water.wesl".into()
+    }
+
+    fn specialize(
+        _pipeline: &MaterialExtensionPipeline,
+        descriptor: &mut RenderPipelineDescriptor,
+        _layout: &MeshVertexBufferLayoutRef,
+        _key: MaterialExtensionKey<Self>,
+    ) -> Result<(), SpecializedMeshPipelineError> {
+        if let Some(fragment) = descriptor.fragment.as_mut() {
+            fragment.shader_defs.push("RING1_CONTINUUM_WATER".into());
+        }
+        Ok(())
+    }
+}
+
+pub type ContinuumWaterMaterial = ExtendedMaterial<StandardMaterial, ContinuumWaterExt>;
+
+/// Live telemetry snapshot exposed by [`Ring1ContinuumState`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Ring1ContinuumTelemetry {
+    pub origin_cell_xz: [i32; 2],
+    pub active_macro_tiles: u32,
+    pub footfall_stamps_total: u64,
+    pub vehicle_tire_stamps_total: u64,
+    pub wake_impulses_total: u64,
+    pub net_granular_height_sum_m: f32,
+    pub peak_wave_amplitude_m: f32,
+}
+
+/// Persistent Ring-1 continuum simulation resource (allocated once at startup; zero per-frame
+/// `Assets<Mesh>`, `Assets<StandardMaterial>`, or `Vec` heap reallocations!).
+#[derive(Resource)]
+pub struct Ring1ContinuumState {
+    pub field: ToroidalContinuumField,
+    pub cells_buffer: Handle<ShaderBuffer>,
+    pub wave_prev_buffer: Handle<ShaderBuffer>,
+    pub stamps_buffer: Handle<ShaderBuffer>,
+    pub prev_origin_cell_xz: [i32; 2],
+    pub pending_gpu_stamps: Vec<ContinuumStampGpu>,
+    pub telemetry: Ring1ContinuumTelemetry,
+    last_player_tile: Option<Point>,
+    foot_chirality_right: bool,
+    vehicle_last_stamp_xz: [([u64; 1], [f32; 2]); 8],
+    vehicle_slot_cursor: usize,
+}
+
+impl FromWorld for Ring1ContinuumState {
+    fn from_world(world: &mut World) -> Self {
+        let field = ToroidalContinuumField::new_ring1([0.0, 0.0]);
+        let n = field.grid_n();
+        let ambient = field.ambient_wetness_01();
+        let origin = field.origin_cell_xz();
+
+        let mut init_cells_bytes = vec![0u8; n * n * size_of::<ContinuumCellGpu>()];
+        let amb_bytes = ambient.to_le_bytes();
+        for slot in init_cells_bytes.chunks_exact_mut(16) {
+            slot[4..8].copy_from_slice(&amb_bytes);
+        }
+
+        let mut buffers = world.resource_mut::<Assets<ShaderBuffer>>();
+
+        let mut cells_sb = ShaderBuffer::new(init_cells_bytes, RenderAssetUsages::RENDER_WORLD);
+        cells_sb.label = "ring1_continuum_cells".into();
+        let cells_buffer = buffers.add(cells_sb);
+
+        let mut wave_sb = ShaderBuffer::new(
+            vec![0u8; n * n * size_of::<f32>()],
+            RenderAssetUsages::RENDER_WORLD,
+        );
+        wave_sb.label = "ring1_continuum_wave_prev".into();
+        let wave_prev_buffer = buffers.add(wave_sb);
+
+        let mut stamps_sb = ShaderBuffer::new(
+            vec![0u8; MAX_CONTINUUM_GPU_STAMPS * size_of::<ContinuumStampGpu>()],
+            RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD,
+        );
+        stamps_sb.label = "ring1_continuum_stamps".into();
+        let stamps_buffer = buffers.add(stamps_sb);
+
+        Self {
+            field,
+            cells_buffer,
+            wave_prev_buffer,
+            stamps_buffer,
+            prev_origin_cell_xz: origin,
+            pending_gpu_stamps: Vec::with_capacity(MAX_CONTINUUM_GPU_STAMPS),
+            telemetry: Ring1ContinuumTelemetry {
+                origin_cell_xz: origin,
+                ..Default::default()
+            },
+            last_player_tile: None,
+            foot_chirality_right: false,
+            vehicle_last_stamp_xz: [([0], [f32::INFINITY; 2]); 8],
+            vehicle_slot_cursor: 0,
+        }
+    }
+}
+
+impl Ring1ContinuumState {
+    #[inline]
+    fn push_gpu_stamp(&mut self, stamp: ContinuumStampGpu) {
+        if self.pending_gpu_stamps.len() < MAX_CONTINUUM_GPU_STAMPS {
+            self.pending_gpu_stamps.push(stamp);
+        }
+    }
+}
+
+fn select_medium_and_weather(
+    terrain: Terrain,
+    weather: WeatherState,
+) -> (GranularMedium, f32, f32, bool) {
+    let base_precip = (f32::from(weather.precipitation) * 0.001).clamp(0.0, 1.0);
+    let base_wind = (f32::from(weather.wind_exposure) * 0.016).clamp(0.8, 22.0);
+    let (precip, wind) = match weather.kind {
+        WeatherKind::Storm => (base_precip.max(0.88), base_wind.max(13.5)),
+        WeatherKind::Rain => (base_precip.max(0.58), base_wind.max(5.8)),
+        WeatherKind::Fog => (base_precip.max(0.16), base_wind.min(4.0)),
+        WeatherKind::ColdSnap => (base_precip.max(0.22), base_wind.max(6.5)),
+        WeatherKind::Overcast | WeatherKind::Clear => (base_precip, base_wind),
+    };
+    let snow_cover = weather.precipitation_state == PrecipitationState::Snow
+        || weather.kind == WeatherKind::ColdSnap
+        || weather.ambient_temp_c() <= 0.5;
+    let deformable = snow_cover
+        || matches!(
+            terrain,
+            Terrain::Sand | Terrain::Field | Terrain::Grass | Terrain::Forest
+        );
+    let medium = if snow_cover {
+        if terrain == Terrain::Rock {
+            GranularMedium::AlpineNeve
+        } else {
+            GranularMedium::FreshSnow
+        }
+    } else {
+        match terrain {
+            Terrain::Sand => {
+                if precip > 0.20 {
+                    GranularMedium::WetTidalSand
+                } else {
+                    GranularMedium::DryBeachSand
+                }
+            }
+            Terrain::Field => {
+                if precip > 0.15 {
+                    GranularMedium::LoamMud
+                } else {
+                    GranularMedium::DryBeachSand
+                }
+            }
+            Terrain::Grass | Terrain::Forest => {
+                if precip > 0.35 {
+                    GranularMedium::LoamMud
+                } else {
+                    GranularMedium::WetTidalSand
+                }
+            }
+            _ => GranularMedium::WetTidalSand,
+        }
+    };
+    (medium, precip, wind, deformable)
+}
+
+fn map_moving_vehicle_kind(kind: MovingVehicleKind) -> Option<VehicleKind> {
+    match kind {
+        MovingVehicleKind::PlayerBicycle => Some(VehicleKind::Bicycle),
+        MovingVehicleKind::PlayerCar => Some(VehicleKind::Car),
+        MovingVehicleKind::PlayerRv
+        | MovingVehicleKind::LocalBus
+        | MovingVehicleKind::AirportShuttle
+        | MovingVehicleKind::RegionalCoach => Some(VehicleKind::Rv),
+        MovingVehicleKind::Ferry => Some(VehicleKind::Ferry),
+        MovingVehicleKind::SurfaceRail => None,
+    }
+}
+
+/// Pack dynamic uniform buffer slots (`slot 0` for first substep scroll+stamp, `slot 1` for
+/// subsequent wave/heal substeps) aligned to `align.max(256)` bytes.
+#[allow(clippy::too_many_arguments)]
+pub fn pack_ring1_dynamic_uniform_slots(
+    curr_origin: [i32; 2],
+    prev_origin: [i32; 2],
+    grid_n: u32,
+    stamp_count: u32,
+    substeps: u32,
+    sub_dt: f32,
+    elapsed_s: f32,
+    pitch_m: f32,
+    heal_rate: f32,
+    wet_relax_rate: f32,
+    ambient_wet: f32,
+    wave_speed_mps: f32,
+    wave_damping: f32,
+    align: usize,
+) -> ([u8; 512], u32) {
+    let stride = align.clamp(256, 256);
+    let mut bytes = [0u8; 512];
+    let wrapped_elapsed = elapsed_s.max(0.0) % RING1_CONTINUUM_TIME_WRAP_SECS;
+    let c_sq = wave_speed_mps * wave_speed_mps;
+
+    let first_u = Ring1ContinuumUniforms {
+        origin_cells: [
+            curr_origin[0],
+            curr_origin[1],
+            prev_origin[0],
+            prev_origin[1],
+        ],
+        counts: [grid_n, stamp_count, substeps, 1],
+        timing_and_heal: [sub_dt, wrapped_elapsed, pitch_m, heal_rate],
+        water_and_wetness: [wet_relax_rate, ambient_wet, c_sq, wave_damping],
+    };
+    let rest_u = Ring1ContinuumUniforms {
+        counts: [grid_n, 0, substeps, 0],
+        ..first_u
+    };
+
+    bytes[..64].copy_from_slice(&first_u.to_bytes());
+    bytes[stride..stride + 64].copy_from_slice(&rest_u.to_bytes());
+    (bytes, stride as u32)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_ring1_continuum_field(
+    expedition: Res<crate::Expedition>,
+    time: Res<Time>,
+    moving_vehicles: Option<Res<LiveMovingVehicles>>,
+    view_assets: Option<Res<ViewAssets>>,
+    mut water_materials: Option<ResMut<Assets<WaterMaterial>>>,
+    mut continuum_water_materials: Option<ResMut<Assets<ContinuumWaterMaterial>>>,
+    mut boats: Query<(&mut LakeBobbingProp, &mut Transform)>,
+    mut state: ResMut<Ring1ContinuumState>,
+) {
+    let dt = time.delta_secs().clamp(0.0, 0.05);
+    let elapsed_s = time
+        .elapsed_secs()
+        .rem_euclid(RING1_CONTINUUM_TIME_WRAP_SECS);
+    state.prev_origin_cell_xz = state.field.origin_cell_xz();
+    state.pending_gpu_stamps.clear();
+
+    let world = &expedition.world;
+    let player_pt = world.player();
+    let player_xz = [player_pt.x as f32, player_pt.y as f32];
+    let _ = state.field.shift_window_center(player_xz);
+
+    let tile = world.tile(player_pt);
+    let weather = world.weather();
+    let (medium, precip, wind, player_on_deformable) =
+        select_medium_and_weather(tile.terrain, weather);
+    state.field.set_weather_and_medium(medium, precip, wind);
+    let pitch = state.field.cell_pitch_m();
+
+    // 1. Player FootwearSpecV12 footfalls & wet shoreline / rain puddle wake splashes.
+    if state.last_player_tile != Some(player_pt) {
+        let prev_pt = state.last_player_tile.replace(player_pt);
+        if let Some(prev) = prev_pt
+            && world.player_level() == 0
+            && world.driven_vehicle().is_none()
+        {
+            let step_dx = (player_pt.x - prev.x) as f32;
+            let step_dz = (player_pt.y - prev.y) as f32;
+            let step_dist = (step_dx * step_dx + step_dz * step_dz).sqrt();
+            if (0.25..=4.5).contains(&step_dist) {
+                let yaw = step_dx.atan2(step_dz);
+                let side_sign = if state.foot_chirality_right {
+                    1.0
+                } else {
+                    -1.0
+                };
+                state.foot_chirality_right = !state.foot_chirality_right;
+                let (sy, cy) = yaw.sin_cos();
+                let foot_xz = [
+                    player_xz[0] + side_sign * 0.11 * cy,
+                    player_xz[1] - side_sign * 0.11 * sy,
+                ];
+
+                if player_on_deformable {
+                    let boot = &FootwearSpecV12::CATALOG_16[4];
+                    let stamp = GranularContactStamp::from_footwear(boot, foot_xz, yaw, 76.0, 1.45);
+                    let rep = state.field.stamp_granular_contact(&stamp);
+                    if rep.cells_depressed > 0 {
+                        state.telemetry.footfall_stamps_total += 1;
+                        let gpu_stamp = ContinuumStampGpu::from_granular_stamp(
+                            &stamp,
+                            medium,
+                            pitch,
+                            rep.max_depression_m,
+                            rep.max_rim_m,
+                        );
+                        state.push_gpu_stamp(gpu_stamp);
+                    }
+                }
+
+                if tile.terrain == Terrain::Water || precip >= 0.55 {
+                    let imp = if tile.terrain == Terrain::Water {
+                        -0.42
+                    } else {
+                        -0.16
+                    };
+                    state.field.inject_wake_impulse(foot_xz, 0.55, imp);
+                    state.telemetry.wake_impulses_total += 1;
+                    state.push_gpu_stamp(ContinuumStampGpu::from_wake_impulse(foot_xz, 0.55, imp));
+                }
+            }
+        }
+    }
+
+    // 2. Live moving vehicle tire ruts (`Car`, `Rv`, `Bicycle`) & ferry hull wakes.
+    if let Some(vehicles) = moving_vehicles.as_deref() {
+        for mv in &vehicles.vehicles {
+            if mv.speed_mps < 0.35 {
+                continue;
+            }
+            let Some(vkind) = map_moving_vehicle_kind(mv.kind) else {
+                continue;
+            };
+            let v_xz = [mv.world_pos.x, mv.world_pos.z];
+            let v_pt = Point::new(mv.world_pos.x.round() as i32, mv.world_pos.z.round() as i32);
+            let v_terrain = world.tile(v_pt).terrain;
+
+            // Rate-limit wheel stamps by travel distance (`>= 0.55 m`) per vehicle ID.
+            let mut existing_slot = None;
+            for (slot_idx, &(id_arr, last_xz)) in state.vehicle_last_stamp_xz.iter().enumerate() {
+                if id_arr[0] == mv.id {
+                    let d2 = (v_xz[0] - last_xz[0]).powi(2) + (v_xz[1] - last_xz[1]).powi(2);
+                    if d2 < 0.30 {
+                        existing_slot = Some((slot_idx, false));
+                    } else {
+                        existing_slot = Some((slot_idx, true));
+                    }
+                    break;
+                }
+            }
+            let should_stamp = match existing_slot {
+                Some((_, false)) => false,
+                Some((idx, true)) => {
+                    state.vehicle_last_stamp_xz[idx].1 = v_xz;
+                    true
+                }
+                None => {
+                    let idx = state.vehicle_slot_cursor & 7;
+                    state.vehicle_slot_cursor = state.vehicle_slot_cursor.wrapping_add(1);
+                    state.vehicle_last_stamp_xz[idx] = ([mv.id], v_xz);
+                    true
+                }
+            };
+            if !should_stamp {
+                continue;
+            }
+
+            let yaw = mv.velocity_mps.x.atan2(mv.velocity_mps.z);
+            if vkind == VehicleKind::Ferry || v_terrain == Terrain::Water {
+                let imp = (-0.22 * (mv.speed_mps / 4.0).clamp(0.3, 1.8)).clamp(-0.65, -0.05);
+                state.field.inject_wake_impulse(v_xz, 1.10, imp);
+                state.telemetry.wake_impulses_total += 1;
+                state.push_gpu_stamp(ContinuumStampGpu::from_wake_impulse(v_xz, 1.10, imp));
+            } else if matches!(
+                v_terrain,
+                Terrain::Sand | Terrain::Field | Terrain::Grass | Terrain::Forest
+            ) {
+                for wheel in
+                    GranularContactStamp::vehicle_wheel_stamps(vkind, v_xz, yaw, mv.speed_mps)
+                {
+                    let rep = state.field.stamp_granular_contact(&wheel);
+                    if rep.cells_depressed > 0 {
+                        state.telemetry.vehicle_tire_stamps_total += 1;
+                        let gpu_stamp = ContinuumStampGpu::from_granular_stamp(
+                            &wheel,
+                            medium,
+                            pitch,
+                            rep.max_depression_m,
+                            rep.max_rim_m,
+                        );
+                        state.push_gpu_stamp(gpu_stamp);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Two-way ArchimedeanBoatBody (`LakeBobbingProp`) <-> Shallow-Water Wake Coupling.
+    let render_origin = expedition.render_origin;
+    let mut active_boat_present = false;
+    if dt > 1e-5 {
+        for (mut bob, mut tf) in &mut boats {
+            active_boat_present = true;
+            let orig_anchor = bob.body.anchor_xz;
+            bob.body.anchor_xz = [
+                orig_anchor[0] + render_origin.x as f32,
+                orig_anchor[1] + render_origin.y as f32,
+            ];
+
+            // Inject hull vertical heave/pitch/roll displacement wakes & sample local wave feedback.
+            let hull_wake_r = (pitch * 1.45).max(0.45);
+            if bob.body.vy.abs() > 1e-3
+                || bob.body.v_pitch.abs() > 1e-3
+                || bob.body.v_roll.abs() > 1e-3
+            {
+                let imp = (-bob.body.vy * 1.45 * dt).clamp(-0.16, 0.16);
+                if imp.abs() > 1e-6 {
+                    let b_xz = bob.body.anchor_xz;
+                    state.field.inject_wake_impulse(b_xz, hull_wake_r, imp);
+                    state.telemetry.wake_impulses_total += 1;
+                    state.push_gpu_stamp(ContinuumStampGpu::from_wake_impulse(
+                        b_xz,
+                        hull_wake_r,
+                        imp,
+                    ));
+                }
+            }
+
+            let wake_h = state
+                .field
+                .sample_wave_height(bob.body.anchor_xz[0], bob.body.anchor_xz[1]);
+            let wake_grad = state
+                .field
+                .sample_wave_gradient(bob.body.anchor_xz[0], bob.body.anchor_xz[1]);
+            bob.body.anchor_xz = orig_anchor;
+
+            if wake_h.abs() > 1e-5 || wake_grad[0].abs() > 1e-5 || wake_grad[1].abs() > 1e-5 {
+                let blend = 1.0 - (-6.0 * dt).exp();
+                bob.body.y = (bob.body.y + wake_h * blend * 0.65).clamp(-0.35, 0.55);
+                bob.body.roll_rad =
+                    (bob.body.roll_rad - wake_grad[0] * blend * 0.35).clamp(-0.35, 0.35);
+                bob.body.pitch_rad =
+                    (bob.body.pitch_rad - wake_grad[1] * blend * 0.35).clamp(-0.35, 0.35);
+                tf.translation.y = bob.body.y + bob.visual_y_offset;
+                tf.rotation = Quat::from_rotation_y(bob.base_yaw)
+                    * Quat::from_rotation_z(bob.body.roll_rad)
+                    * Quat::from_rotation_x(bob.body.pitch_rad);
+            }
+        }
+    }
+
+    // 4. Step deterministic CPU Ring-1 continuum solver.
+    if dt > 0.0 {
+        state.field.step_continuum(dt);
+    }
+
+    let peak_wave = state.field.peak_wave_amplitude_m();
+    let curr_origin = state.field.origin_cell_xz();
+    state.telemetry.origin_cell_xz = curr_origin;
+    state.telemetry.active_macro_tiles = state.field.active_macro_tile_count();
+    state.telemetry.net_granular_height_sum_m = state.field.net_granular_height_sum();
+    state.telemetry.peak_wave_amplitude_m = peak_wave;
+
+    // 5. Update `ContinuumWaterMaterial` uniform metadata & existing `WaterMaterial` wake envelope
+    //    in-place (ZERO material asset allocations!).
+    if let Some(c_mats) = continuum_water_materials.as_deref_mut() {
+        let grid_n_i = state.field.grid_n() as i32;
+        for (_, mat) in c_mats.iter_mut() {
+            let next_orig = IVec4::new(curr_origin[0], curr_origin[1], grid_n_i, 1);
+            if mat.extension.continuum_meta.origin_and_grid != next_orig {
+                mat.extension.continuum_meta.origin_and_grid = next_orig;
+            }
+            mat.extension.continuum_meta.scale_params = Vec4::new(pitch, 1.35, 0.65, 1.0);
+        }
+    }
+
+    if let (Some(view), Some(w_mats)) = (view_assets.as_deref(), water_materials.as_deref_mut())
+        && let Some(live) = &view.live
+    {
+        let wake_01 = (peak_wave / 0.08).clamp(0.0, 1.0);
+        let desired_water_w = 0.35 + wake_01 * 0.55;
+        if let Some(mut w_mat) = w_mats.get_mut(&live.surfaces.water)
+            && (w_mat.extension.water.wave_params.w - desired_water_w).abs() > 1e-3
+        {
+            w_mat.extension.water.wave_params.w = desired_water_w;
+        }
+        let pool_wake_01 = if active_boat_present {
+            (wake_01 + 0.08 * (elapsed_s * 0.5).sin().abs()).clamp(0.0, 1.0)
+        } else {
+            wake_01
+        };
+        let desired_pool_w = 0.05 + pool_wake_01 * 0.25;
+        if let Some(mut p_mat) = w_mats.get_mut(&live.surfaces.pool_water)
+            && (p_mat.extension.water.wave_params.w - desired_pool_w).abs() > 1e-3
+        {
+            p_mat.extension.water.wave_params.w = desired_pool_w;
+        }
+    }
+}
+
+// ============================================================================
+// WGPU RenderApp Compute Pipeline (`assets/shaders/ring1_continuum.wesl`)
+// ============================================================================
+
+#[derive(Resource, Default, Clone)]
+struct ExtractedRing1ContinuumFrame {
+    active: bool,
+    cells_id: Option<AssetId<ShaderBuffer>>,
+    wave_prev_id: Option<AssetId<ShaderBuffer>>,
+    stamps_id: Option<AssetId<ShaderBuffer>>,
+    curr_origin: [i32; 2],
+    prev_origin: [i32; 2],
+    grid_n: u32,
+    dt: f32,
+    elapsed_s: f32,
+    pitch_m: f32,
+    heal_rate: f32,
+    wet_relax_rate: f32,
+    ambient_wet: f32,
+    wave_speed_mps: f32,
+    wave_damping: f32,
+    stamps: Vec<ContinuumStampGpu>,
+}
+
+#[derive(Resource)]
+struct Ring1ContinuumPipelines {
+    layout: BindGroupLayoutDescriptor,
+    prepare_and_stamp: CachedComputePipelineId,
+    step_grid: CachedComputePipelineId,
+}
+
+impl FromWorld for Ring1ContinuumPipelines {
+    fn from_world(world: &mut World) -> Self {
+        let layout = BindGroupLayoutDescriptor::new(
+            "ring1_continuum_compute_layout",
+            &BindGroupLayoutEntries::with_indices(
+                ShaderStages::COMPUTE,
+                (
+                    (
+                        0,
+                        binding_types::uniform_buffer::<Ring1ContinuumUniforms>(true),
+                    ),
+                    (1, binding_types::storage_buffer::<ContinuumCellGpu>(false)),
+                    (2, binding_types::storage_buffer::<f32>(false)),
+                    (
+                        3,
+                        binding_types::storage_buffer_read_only::<ContinuumStampGpu>(false),
+                    ),
+                ),
+            ),
+        );
+        let shader = world
+            .resource::<AssetServer>()
+            .load("shaders/ring1_continuum.wesl");
+        let cache = world.resource::<PipelineCache>();
+        let prepare_and_stamp = cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("ring1_continuum_prepare_and_stamp".into()),
+            layout: vec![layout.clone()],
+            shader: shader.clone(),
+            entry_point: Some("continuum_prepare_and_stamp".into()),
+            ..default()
+        });
+        let step_grid = cache.queue_compute_pipeline(ComputePipelineDescriptor {
+            label: Some("ring1_continuum_step_grid".into()),
+            layout: vec![layout.clone()],
+            shader,
+            entry_point: Some("continuum_step_grid".into()),
+            ..default()
+        });
+        Self {
+            layout,
+            prepare_and_stamp,
+            step_grid,
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+struct PreparedRing1ContinuumFrame {
+    dispatched_this_frame: bool,
+    bind_group: Option<BindGroup>,
+    grid_n: u32,
+    substeps: u32,
+    rest_uniform_offset: u32,
+    _uniform_buf: Option<Buffer>,
+}
+
+fn init_ring1_continuum_pipelines(world: &mut World) {
+    if !world.contains_resource::<Ring1ContinuumPipelines>() {
+        let pipelines = Ring1ContinuumPipelines::from_world(world);
+        world.insert_resource(pipelines);
+    }
+}
+
+fn extract_ring1_continuum(
+    time: Extract<Res<Time>>,
+    state: Extract<Option<Res<Ring1ContinuumState>>>,
+    mut extracted: ResMut<ExtractedRing1ContinuumFrame>,
+) {
+    let Some(state) = state.as_deref() else {
+        extracted.active = false;
+        return;
+    };
+    let scrolled = state.field.origin_cell_xz() != state.prev_origin_cell_xz;
+    let has_work =
+        scrolled || !state.pending_gpu_stamps.is_empty() || state.telemetry.active_macro_tiles > 0;
+    extracted.active = has_work;
+    if !has_work {
+        return;
+    }
+
+    extracted.cells_id = Some(state.cells_buffer.id());
+    extracted.wave_prev_id = Some(state.wave_prev_buffer.id());
+    extracted.stamps_id = Some(state.stamps_buffer.id());
+    extracted.curr_origin = state.field.origin_cell_xz();
+    extracted.prev_origin = state.prev_origin_cell_xz;
+    extracted.grid_n = state.field.grid_n() as u32;
+    extracted.dt = time.delta_secs().clamp(1.0 / 240.0, 0.05);
+    extracted.elapsed_s = time
+        .elapsed_secs()
+        .rem_euclid(RING1_CONTINUUM_TIME_WRAP_SECS);
+    extracted.pitch_m = state.field.cell_pitch_m();
+    extracted.heal_rate = state.field.heal_rate_per_s();
+    extracted.wet_relax_rate = state.field.wetness_relax_rate_per_s();
+    extracted.ambient_wet = state.field.ambient_wetness_01();
+    extracted.wave_speed_mps = state.field.wave_speed_mps();
+    extracted.wave_damping = state.field.wave_damping_per_s();
+    extracted.stamps.clear();
+    extracted
+        .stamps
+        .extend_from_slice(&state.pending_gpu_stamps);
+}
+
+fn prepare_ring1_continuum_buffers(
+    render_device: Res<RenderDevice>,
+    render_queue: Res<RenderQueue>,
+    pipeline_cache: Res<PipelineCache>,
+    pipelines: Res<Ring1ContinuumPipelines>,
+    shader_buffers: Res<RenderAssets<GpuShaderBuffer>>,
+    extracted: Res<ExtractedRing1ContinuumFrame>,
+    mut prepared: ResMut<PreparedRing1ContinuumFrame>,
+) {
+    prepared.dispatched_this_frame = false;
+    prepared.bind_group = None;
+    prepared._uniform_buf = None;
+
+    if !extracted.active || extracted.grid_n == 0 {
+        return;
+    }
+    let (Some(c_id), Some(w_id), Some(s_id)) = (
+        extracted.cells_id,
+        extracted.wave_prev_id,
+        extracted.stamps_id,
+    ) else {
+        return;
+    };
+    let (Some(c_gpu), Some(w_gpu), Some(s_gpu)) = (
+        shader_buffers.get(c_id),
+        shader_buffers.get(w_id),
+        shader_buffers.get(s_id),
+    ) else {
+        return;
+    };
+
+    if !extracted.stamps.is_empty() {
+        let count = extracted.stamps.len().min(MAX_CONTINUUM_GPU_STAMPS);
+        let mut stamp_bytes = vec![0u8; count * size_of::<ContinuumStampGpu>()];
+        for (i, st) in extracted.stamps.iter().take(count).enumerate() {
+            let s = i * size_of::<ContinuumStampGpu>();
+            st.write_bytes(&mut stamp_bytes[s..s + size_of::<ContinuumStampGpu>()]);
+        }
+        if stamp_bytes.len() as u64 <= s_gpu.buffer.size() {
+            render_queue.write_buffer(&s_gpu.buffer, 0, &stamp_bytes);
+        }
+    }
+
+    let substeps = ((extracted.dt / RING1_WAVE_MAX_SUBSTEP_DT).ceil() as u32).clamp(1, 24);
+    let sub_dt = extracted.dt / substeps as f32;
+    let align = (render_device.limits().min_uniform_buffer_offset_alignment as usize).max(256);
+
+    let (dyn_bytes, rest_off) = pack_ring1_dynamic_uniform_slots(
+        extracted.curr_origin,
+        extracted.prev_origin,
+        extracted.grid_n,
+        extracted.stamps.len().min(MAX_CONTINUUM_GPU_STAMPS) as u32,
+        substeps,
+        sub_dt,
+        extracted.elapsed_s,
+        extracted.pitch_m,
+        extracted.heal_rate,
+        extracted.wet_relax_rate,
+        extracted.ambient_wet,
+        extracted.wave_speed_mps,
+        extracted.wave_damping,
+        align,
+    );
+
+    let uniform_buf = render_device.create_buffer_with_data(&BufferInitDescriptor {
+        label: Some("ring1_continuum_uniforms_dyn"),
+        contents: &dyn_bytes,
+        usage: BufferUsages::UNIFORM,
+    });
+
+    let bgl = pipeline_cache.get_bind_group_layout(&pipelines.layout);
+    let uniform_size = NonZeroU64::new(size_of::<Ring1ContinuumUniforms>() as u64);
+    let bind_group = render_device.create_bind_group(
+        Some("ring1_continuum_bind_group"),
+        &bgl,
+        &BindGroupEntries::sequential((
+            BindingResource::Buffer(BufferBinding {
+                buffer: &uniform_buf,
+                offset: 0,
+                size: uniform_size,
+            }),
+            c_gpu.buffer.as_entire_binding(),
+            w_gpu.buffer.as_entire_binding(),
+            s_gpu.buffer.as_entire_binding(),
+        )),
+    );
+
+    prepared.bind_group = Some(bind_group);
+    prepared.grid_n = extracted.grid_n;
+    prepared.substeps = substeps;
+    prepared.rest_uniform_offset = rest_off;
+    prepared._uniform_buf = Some(uniform_buf);
+}
+
+fn dispatch_ring1_continuum_compute(
+    pipelines: Res<Ring1ContinuumPipelines>,
+    pipeline_cache: Res<PipelineCache>,
+    mut prepared: ResMut<PreparedRing1ContinuumFrame>,
+    mut ctx: RenderContext,
+) {
+    if prepared.dispatched_this_frame || prepared.bind_group.is_none() {
+        return;
+    }
+    let (Some(p_prep), Some(p_step)) = (
+        pipeline_cache.get_compute_pipeline(pipelines.prepare_and_stamp),
+        pipeline_cache.get_compute_pipeline(pipelines.step_grid),
+    ) else {
+        return;
+    };
+    prepared.dispatched_this_frame = true;
+    let grid_n = prepared.grid_n;
+    let substeps = prepared.substeps.max(1);
+    let rest_uniform_offset = prepared.rest_uniform_offset;
+    let Some(bind_group) = prepared.bind_group.as_ref() else {
+        return;
+    };
+
+    let groups = grid_n.div_ceil(RING1_WORKGROUP_SIDE);
+    if groups == 0 {
+        return;
+    }
+    let encoder = ctx.command_encoder();
+    for sub in 0..substeps {
+        let dyn_off = if sub == 0 { 0 } else { rest_uniform_offset };
+        {
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("ring1_continuum_prepare_and_stamp"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(p_prep);
+            pass.set_bind_group(0, bind_group, &[dyn_off]);
+            pass.dispatch_workgroups(groups, groups, 1);
+        }
+        {
+            let mut pass = encoder.begin_compute_pass(&ComputePassDescriptor {
+                label: Some("ring1_continuum_step_grid"),
+                timestamp_writes: None,
+            });
+            pass.set_pipeline(p_step);
+            pass.set_bind_group(0, bind_group, &[dyn_off]);
+            pass.dispatch_workgroups(groups, groups, 1);
+        }
+    }
+}
+
+fn reset_ring1_continuum_frame_flag(mut prepared: ResMut<PreparedRing1ContinuumFrame>) {
+    prepared.dispatched_this_frame = false;
+}
+
+/// Bevy plugin registering [`Ring1ContinuumState`], [`ContinuumWaterMaterial`], and the WGPU
+/// `ring1_continuum.wesl` (`@workgroup_size(8, 8, 1)`) compute pipeline.
+#[derive(Default)]
+pub struct Ring1ContinuumPlugin;
+
+impl Plugin for Ring1ContinuumPlugin {
+    fn build(&self, app: &mut App) {
+        if !app.world().contains_resource::<Assets<ShaderBuffer>>() {
+            app.init_asset::<ShaderBuffer>();
+        }
+        if !app.is_plugin_added::<MaterialPlugin<ContinuumWaterMaterial>>() {
+            app.add_plugins(MaterialPlugin::<ContinuumWaterMaterial>::default());
+        }
+        app.init_resource::<Ring1ContinuumState>()
+            .allow_ambiguous_resource::<Assets<ContinuumWaterMaterial>>()
+            .allow_ambiguous_resource::<Assets<WaterMaterial>>()
+            .allow_ambiguous_resource::<LiveMovingVehicles>()
+            .allow_ambiguous_component::<LakeBobbingProp>()
+            .add_systems(
+                PostUpdate,
+                sync_ring1_continuum_field
+                    .before(bevy::transform::TransformSystems::Propagate)
+                    .run_if(resource_exists::<crate::Expedition>),
+            );
+
+        let _ = (RING1_CONTINUUM_GRID_N, RING1_CONTINUUM_PITCH_M);
+
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app
+                .init_resource::<ExtractedRing1ContinuumFrame>()
+                .init_resource::<PreparedRing1ContinuumFrame>()
+                .add_systems(RenderStartup, init_ring1_continuum_pipelines)
+                .add_systems(ExtractSchedule, extract_ring1_continuum)
+                .add_systems(
+                    Render,
+                    prepare_ring1_continuum_buffers.in_set(RenderSystems::PrepareResources),
+                )
+                .add_systems(
+                    Render,
+                    reset_ring1_continuum_frame_flag.in_set(RenderSystems::Cleanup),
+                )
+                .add_systems(
+                    Core3d,
+                    dispatch_ring1_continuum_compute
+                        .before(Core3dSystems::Prepass)
+                        .before(Core3dSystems::MainPass),
+                );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+
+    use bevy::asset::uuid::Uuid;
+    use bevy::shader::{Shader, ShaderCache, ShaderCacheError, ShaderCacheSource, ShaderDefVal};
+
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    }
+
+    #[test]
+    fn ring1_continuum_and_water_wesl_shaders_compile_cleanly_in_both_modes() {
+        let root = repo_root();
+        let compute_src = fs::read_to_string(root.join("assets/shaders/ring1_continuum.wesl"))
+            .expect("read ring1_continuum.wesl");
+        let water_src =
+            fs::read_to_string(root.join("assets/shaders/water.wesl")).expect("read water.wesl");
+
+        let mut cache: ShaderCache<String, ()> =
+            ShaderCache::new((), |_, source, _| match source {
+                ShaderCacheSource::Wgsl(wgsl) => Ok(wgsl),
+                _ => Err(ShaderCacheError::CreateShaderModule(
+                    "expected wgsl output".into(),
+                )),
+            });
+
+        let compute_id = AssetId::Uuid {
+            uuid: Uuid::from_u128(0x905a_0001),
+        };
+        cache.set_shader(
+            compute_id,
+            Shader::from_wesl(compute_src.clone(), "shaders/ring1_continuum.wesl"),
+        );
+        let compute_wgsl = cache
+            .get(0, compute_id, &[])
+            .expect("ring1_continuum.wesl must compile cleanly");
+        assert!(compute_wgsl.contains("continuum_prepare_and_stamp"));
+        assert!(compute_wgsl.contains("continuum_step_grid"));
+
+        let (compute_taps, compute_time_viols) =
+            sandbox_world::frontier_critic_engine::audit_shader_source_g4(
+                "ring1_continuum.wesl",
+                &compute_src,
+            );
+        assert_eq!(compute_taps, 0);
+        assert!(compute_time_viols.is_empty());
+
+        let (water_taps, water_time_viols) =
+            sandbox_world::frontier_critic_engine::audit_shader_source_g4("water.wesl", &water_src);
+        assert!(
+            water_taps <= 20,
+            "water.wesl exceeded 20-tap budget: {water_taps}"
+        );
+        assert!(water_time_viols.is_empty());
+
+        // Compile `water.wesl` in BOTH `WaterMaterial` (default) and `ContinuumWaterMaterial`
+        // (`RING1_CONTINUUM_WATER`) modes against minimal `bevy_pbr` type stubs in `ShaderCache`.
+        let pbr_stub = r#"
+struct VertexOutput { position: vec4<f32>, world_position: vec4<f32> };
+struct FragmentOutput { @location(0) color: vec4<f32> };
+struct StdMat { base_color: vec4<f32>, perceptual_roughness: f32, reflectance: vec3<f32> };
+struct PbrInput { material: StdMat, world_normal: vec3<f32>, N: vec3<f32>, V: vec3<f32> };
+struct ViewStub { viewport: vec4<f32> };
+struct GlobalsStub { time: f32 };
+var<private> view: ViewStub;
+var<private> globals: GlobalsStub;
+fn pbr_input_from_standard_material(_in: VertexOutput, _front: bool) -> PbrInput {
+    var p: PbrInput;
+    return p;
+}
+fn apply_pbr_lighting(p: PbrInput) -> vec4<f32> { return p.material.base_color; }
+fn main_pass_post_lighting_processing(_p: PbrInput, c: vec4<f32>) -> vec4<f32> { return c; }
+fn frag_coord_to_ndc(v: vec4<f32>) -> vec3<f32> { return v.xyz; }
+fn position_ndc_to_world(v: vec3<f32>) -> vec3<f32> { return v; }
+"#;
+        let body_idx = water_src
+            .find("struct WaterParams")
+            .expect("WaterParams struct in water.wesl");
+        let standalone_water_wesl = format!(
+            "{pbr_stub}\n{}",
+            water_src[body_idx..].replace("constants::MATERIAL_BIND_GROUP", "3u")
+        );
+
+        let water_id = AssetId::Uuid {
+            uuid: Uuid::from_u128(0x905a_0002),
+        };
+        cache.set_shader(
+            water_id,
+            Shader::from_wesl(standalone_water_wesl, "shaders/water.wesl"),
+        );
+        let base_wgsl = cache
+            .get(0, water_id, &[])
+            .expect("water.wesl default WaterMaterial variant must compile");
+        assert!(!base_wgsl.contains("continuum_cells"));
+
+        let continuum_defs = [ShaderDefVal::Bool("RING1_CONTINUUM_WATER".into(), true)];
+        let continuum_wgsl = cache
+            .get(0, water_id, &continuum_defs)
+            .expect("water.wesl RING1_CONTINUUM_WATER variant must compile");
+        assert!(continuum_wgsl.contains("continuum_cells"));
+    }
+
+    #[test]
+    fn ring1_continuum_plugin_allocates_zero_meshes_or_standard_materials_across_ticks() {
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins);
+        crate::ensure_headless_primitives(&mut app);
+        let exp = crate::Expedition::test_instance(sandbox_world::Sandbox::new(42));
+        app.insert_resource(exp);
+        app.add_plugins(Ring1ContinuumPlugin);
+
+        app.update();
+        let meshes_0 = app.world().resource::<Assets<Mesh>>().len();
+        let mats_0 = app.world().resource::<Assets<StandardMaterial>>().len();
+        let bufs_0 = app.world().resource::<Assets<ShaderBuffer>>().len();
+        assert_eq!(bufs_0, 3, "expected 3 persistent continuum ShaderBuffers");
+
+        for _ in 0..16 {
+            app.update();
+        }
+
+        assert_eq!(app.world().resource::<Assets<Mesh>>().len(), meshes_0);
+        assert_eq!(
+            app.world().resource::<Assets<StandardMaterial>>().len(),
+            mats_0
+        );
+        assert_eq!(app.world().resource::<Assets<ShaderBuffer>>().len(), bufs_0);
+    }
+}

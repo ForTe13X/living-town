@@ -23,7 +23,7 @@ use sandbox_world::{
     WeatherKind, WorldSource,
     city_block_slice::{
         CompiledIndirectFrame, GpuFacadeInstancePod, HardwareStreamingProfile, InteriorLruCache,
-        RealCityBlockSlice, evaluate_lod_transition,
+        RealCityBlockSlice, RegionalHorizonBuildingInput, evaluate_lod_transition,
     },
     supply_network::{RegionalSupplyEngine, SupplyShockConfig, TradeGatewayKind},
 };
@@ -273,6 +273,17 @@ impl CityBlockStreamingState {
     /// Recompile the GPU indirect SSBO batch when the camera crosses a streaming cell or the
     /// hardware profile changes (zero ECS entity churn!).
     pub fn refresh_for_camera(&mut self, camera_pos_xz: Vec2) -> bool {
+        self.refresh_for_camera_with_region(camera_pos_xz, None)
+    }
+
+    /// Recompile the GPU indirect SSBO batch using real streamed Ring-2/3 `NonGridBuilding`
+    /// envelopes when running over a regional world, falling back to `compile_dense_metro_vista`
+    /// in standalone city-block slice mode.
+    pub fn refresh_for_camera_with_region(
+        &mut self,
+        camera_pos_xz: Vec2,
+        regional_horizon: Option<&[RegionalHorizonBuildingInput]>,
+    ) -> bool {
         let cell = IVec2::new(
             (camera_pos_xz.x / 24.0).floor() as i32,
             (camera_pos_xz.y / 24.0).floor() as i32,
@@ -290,8 +301,22 @@ impl CityBlockStreamingState {
                 .get_or_synthesize(self.block.konbini_24h, true, true);
         }
 
-        self.indirect_frame =
-            CompiledIndirectFrame::compile_dense_metro_vista(self.profile, 50_000, 800, 24, 1_000);
+        self.indirect_frame = match regional_horizon.filter(|b| !b.is_empty()) {
+            Some(real_buildings) => CompiledIndirectFrame::compile_from_regional_horizon(
+                self.profile,
+                real_buildings,
+                800,
+                24,
+                1_000,
+            ),
+            None => CompiledIndirectFrame::compile_dense_metro_vista(
+                self.profile,
+                50_000,
+                800,
+                24,
+                1_000,
+            ),
+        };
         true
     }
 }
@@ -432,7 +457,63 @@ fn sync_city_block_metrics(
 ) {
     let mut rebuilt = false;
     if let Some(tf) = cameras.iter().next() {
-        rebuilt = state.refresh_for_camera(Vec2::new(tf.translation.x, tf.translation.z));
+        let cam_xz = Vec2::new(tf.translation.x, tf.translation.z);
+        let next_cell = IVec2::new(
+            (cam_xz.x / 24.0).floor() as i32,
+            (cam_xz.y / 24.0).floor() as i32,
+        );
+        if next_cell != state.last_camera_cell || state.dirty {
+            let regional_buildings: Option<Vec<RegionalHorizonBuildingInput>> =
+                expedition.as_deref().and_then(|exp| {
+                    let WorldSource::Region(region) = exp.world.worldgen() else {
+                        return None;
+                    };
+                    let player = exp.world.player();
+                    let p_chunk = player.chunk();
+                    let ox = f64::from(exp.render_origin.x);
+                    let oz = f64::from(exp.render_origin.y);
+                    let mut out = Vec::with_capacity(256);
+                    // Gather real Ring-2/3 NonGridBuilding envelopes (`120 m .. 480 m`, chunk ring 5..=16)
+                    for cdz in -16..=16_i32 {
+                        for cdx in -16..=16_i32 {
+                            if cdx.abs().max(cdz.abs()) < 5 {
+                                continue;
+                            }
+                            let c = worldgen::ChunkCoord::new(p_chunk.x + cdx, p_chunk.y + cdz);
+                            for b in region.non_grid_buildings_in_chunk(c) {
+                                if b.storeys == 0 {
+                                    continue;
+                                }
+                                let genre_idx = b.identity.genre as u8;
+                                let dist = ((b.obb.center[0] - f64::from(player.x))
+                                    .hypot(b.obb.center[1] - f64::from(player.y)))
+                                    as f32;
+                                let fade = (1.0 - ((dist - 420.0) / 140.0).clamp(0.0, 1.0))
+                                    .clamp(0.15, 1.0);
+                                out.push(RegionalHorizonBuildingInput {
+                                    rel_pos: [
+                                        (b.obb.center[0] - ox) as f32,
+                                        0.0,
+                                        (b.obb.center[1] - oz) as f32,
+                                    ],
+                                    yaw_rad: -(b.obb.angle_rad as f32),
+                                    height_m: f32::from(b.storeys.max(1)) * 3.1,
+                                    width_m: (b.obb.half_extents[0] * 2.0) as f32,
+                                    dither_fade_01: fade,
+                                    genre_idx,
+                                    storeys: b.storeys,
+                                    style_hash: b.style_hash,
+                                });
+                                if out.len() >= 1_024 {
+                                    return Some(out);
+                                }
+                            }
+                        }
+                    }
+                    Some(out)
+                });
+            rebuilt = state.refresh_for_camera_with_region(cam_xz, regional_buildings.as_deref());
+        }
     }
 
     // Never allocate or upload the ~4.5 MB GPU SSBO when entries are empty or in headless/no-material mode.

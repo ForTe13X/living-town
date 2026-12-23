@@ -3,7 +3,9 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
-use crate::{BuildingPlan, ChunkCoord, Point, Terrain, Tile};
+use crate::{
+    BuildingPlan, ChunkCoord, Point, Terrain, Tile, geom::distance_squared, region::Settlement,
+};
 
 use super::{
     PARK_FIELDHOUSE_REGION_GENERATOR_VERSION, RegionalWorld, airport::AirportSurface,
@@ -127,10 +129,232 @@ impl StageDag {
             .unwrap_or(0)
     }
 
+    /// Groups DAG stages into earliest-execution parallel topological waves (`level 0..depth`).
+    ///
+    /// Every stage in wave `w > 0` has all of its dependencies in waves `< w` (and at least one
+    /// dependency in wave `w - 1`), and no two stages in the same wave depend on one another.
+    pub fn parallel_waves(&self) -> Vec<Vec<StageSpec>> {
+        if self.ordered.is_empty() {
+            return Vec::new();
+        }
+        let mut levels: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let mut waves: Vec<Vec<StageSpec>> = Vec::new();
+        for &spec in &self.ordered {
+            let level = spec
+                .depends_on
+                .iter()
+                .filter_map(|dep| levels.get(dep).copied())
+                .max()
+                .map_or(0, |max_dep| max_dep + 1);
+            levels.insert(spec.name, level);
+            if waves.len() <= level {
+                waves.resize_with(level + 1, Vec::new);
+            }
+            waves[level].push(spec);
+        }
+        waves
+    }
+
+    /// Returns the zero-based parallel execution wave index for `stage_name`, if present.
+    pub fn stage_wave(&self, stage_name: &str) -> Option<usize> {
+        self.parallel_waves()
+            .iter()
+            .position(|wave| wave.iter().any(|spec| spec.name == stage_name))
+    }
+
+    /// Computes Voronoi settlement ownership for `bin`, padded by `self.max_input_halo_m()` (`240 m`).
+    pub fn macro_bin_voronoi_owners(
+        &self,
+        settlements: &[Settlement],
+        bin: Point,
+    ) -> Option<SettlementMacroBinOwnership> {
+        voronoi_macro_bin_settlement_owners(settlements, bin, self.max_input_halo_m())
+    }
+
     /// Canonical regional siting DAG encoding every dependency edge from roads & base districts
     /// through venues, transit, rail, rural parcels, street utilities, and canopy.
     pub fn regional_siting() -> Result<Self, StageDagError> {
         Self::build(REGIONAL_STAGE_SPECS)
+    }
+}
+
+/// Canonical regional macro-bin width/height in metres (matches `RegionAtlas` 6 km spatial index).
+pub const SETTLEMENT_MACRO_BIN_METRES: i32 = 6_000;
+
+/// Voronoi settlement ownership descriptor for a `6 km` macro-bin padded by `halo_m` (`240 m`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SettlementMacroBinOwnership {
+    pub bin: Point,
+    pub min: Point,
+    pub max: Point,
+    pub halo_m: i32,
+    pub padded_min: Point,
+    pub padded_max: Point,
+    /// Settlement ID owning the macro-bin center under Euclidean Voronoi partitioning.
+    pub primary_owner_id: u32,
+    /// Sorted unique IDs of all settlements whose Voronoi cell intersects `[padded_min, padded_max]`.
+    pub halo_owner_ids: Vec<u32>,
+}
+
+/// Maps a world-space `Point` (metres) to its `6 km` settlement macro-bin coordinate.
+#[inline]
+pub fn settlement_macro_bin_at(point: Point) -> Point {
+    Point::new(
+        point.x.div_euclid(SETTLEMENT_MACRO_BIN_METRES),
+        point.y.div_euclid(SETTLEMENT_MACRO_BIN_METRES),
+    )
+}
+
+/// Nearest settlement Voronoi owner for `point`, breaking equidistant ties deterministically by `id`.
+pub fn voronoi_nearest_settlement_owner(
+    settlements: &[Settlement],
+    point: Point,
+) -> Option<Settlement> {
+    settlements
+        .iter()
+        .copied()
+        .min_by_key(|s| (distance_squared(s.center, point), s.id))
+}
+
+/// Computes exact Voronoi settlement ownership across a `6 km` macro-bin padded by `halo_m`
+/// (typically `StageDag::max_input_halo_m()` = `240 m`).
+pub fn voronoi_macro_bin_settlement_owners(
+    settlements: &[Settlement],
+    bin: Point,
+    halo_m: i32,
+) -> Option<SettlementMacroBinOwnership> {
+    if settlements.is_empty() {
+        return None;
+    }
+    let halo = halo_m.max(0);
+    let min = Point::new(
+        bin.x.saturating_mul(SETTLEMENT_MACRO_BIN_METRES),
+        bin.y.saturating_mul(SETTLEMENT_MACRO_BIN_METRES),
+    );
+    let max = Point::new(
+        min.x.saturating_add(SETTLEMENT_MACRO_BIN_METRES),
+        min.y.saturating_add(SETTLEMENT_MACRO_BIN_METRES),
+    );
+    let padded_min = Point::new(min.x.saturating_sub(halo), min.y.saturating_sub(halo));
+    let padded_max = Point::new(max.x.saturating_add(halo), max.y.saturating_add(halo));
+    let center = Point::new(
+        min.x + SETTLEMENT_MACRO_BIN_METRES / 2,
+        min.y + SETTLEMENT_MACRO_BIN_METRES / 2,
+    );
+    let primary = voronoi_nearest_settlement_owner(settlements, center)?;
+
+    let x0 = f64::from(padded_min.x);
+    let y0 = f64::from(padded_min.y);
+    let x1 = f64::from(padded_max.x);
+    let y1 = f64::from(padded_max.y);
+    let rect_poly = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+
+    let mut halo_owner_ids = Vec::new();
+    let mut poly = Vec::with_capacity(12);
+    let mut next_poly = Vec::with_capacity(12);
+
+    for s in settlements {
+        poly.clear();
+        poly.extend_from_slice(&rect_poly);
+        let sx = f64::from(s.center.x);
+        let sy = f64::from(s.center.y);
+        let s_norm2 = sx * sx + sy * sy;
+
+        for t in settlements {
+            if t.id == s.id {
+                continue;
+            }
+            if t.center == s.center {
+                if t.id < s.id {
+                    poly.clear();
+                    break;
+                }
+                continue;
+            }
+            let tx = f64::from(t.center.x);
+            let ty = f64::from(t.center.y);
+            let nx = tx - sx;
+            let ny = ty - sy;
+            // Conservative tie-preserving epsilon so bisector boundary ties are never missed.
+            let rhs = 0.5 * ((tx * tx + ty * ty) - s_norm2) + 1.0e-5;
+
+            // Fast AABB reject/accept before clipping polygon vertices.
+            let min_x = if nx >= 0.0 { x0 } else { x1 };
+            let max_x = if nx >= 0.0 { x1 } else { x0 };
+            let min_y = if ny >= 0.0 { y0 } else { y1 };
+            let max_y = if ny >= 0.0 { y1 } else { y0 };
+            if nx * min_x + ny * min_y > rhs {
+                poly.clear();
+                break;
+            }
+            if nx * max_x + ny * max_y <= rhs {
+                continue;
+            }
+
+            clip_convex_polygon_halfplane(&poly, nx, ny, rhs, &mut next_poly);
+            std::mem::swap(&mut poly, &mut next_poly);
+            if poly.is_empty() {
+                break;
+            }
+        }
+
+        if !poly.is_empty() {
+            halo_owner_ids.push(s.id);
+        }
+    }
+
+    if !halo_owner_ids.contains(&primary.id) {
+        halo_owner_ids.push(primary.id);
+    }
+    halo_owner_ids.sort_unstable();
+    halo_owner_ids.dedup();
+
+    Some(SettlementMacroBinOwnership {
+        bin,
+        min,
+        max,
+        halo_m: halo,
+        padded_min,
+        padded_max,
+        primary_owner_id: primary.id,
+        halo_owner_ids,
+    })
+}
+
+fn clip_convex_polygon_halfplane(
+    poly: &[[f64; 2]],
+    nx: f64,
+    ny: f64,
+    rhs: f64,
+    out: &mut Vec<[f64; 2]>,
+) {
+    out.clear();
+    if poly.is_empty() {
+        return;
+    }
+    let mut prev = poly[poly.len() - 1];
+    let mut prev_val = nx * prev[0] + ny * prev[1] - rhs;
+    let mut prev_in = prev_val <= 0.0;
+
+    for &curr in poly {
+        let curr_val = nx * curr[0] + ny * curr[1] - rhs;
+        let curr_in = curr_val <= 0.0;
+        if curr_in != prev_in {
+            let denom = prev_val - curr_val;
+            if denom.abs() > 1.0e-15 {
+                let t = (prev_val / denom).clamp(0.0, 1.0);
+                out.push([
+                    prev[0] + (curr[0] - prev[0]) * t,
+                    prev[1] + (curr[1] - prev[1]) * t,
+                ]);
+            }
+        }
+        if curr_in {
+            out.push(curr);
+        }
+        prev = curr;
+        prev_val = curr_val;
+        prev_in = curr_in;
     }
 }
 
@@ -1427,5 +1651,150 @@ mod tests {
                 dependency: "missing"
             })
         ));
+    }
+
+    #[test]
+    fn stage_dag_parallel_waves_group_independent_stages_by_longest_dependency_depth() {
+        let dag = StageDag::regional_siting().expect("canonical DAG must be valid");
+        assert_eq!(dag.max_input_halo_m(), 240);
+
+        let waves = dag.parallel_waves();
+        assert!(!waves.is_empty());
+        let total_grouped: usize = waves.iter().map(Vec::len).sum();
+        assert_eq!(total_grouped, REGIONAL_STAGE_SPECS.len());
+
+        // Wave 0 contains strictly root stages (`stitched_roads`).
+        assert_eq!(waves[0].len(), 1);
+        assert_eq!(waves[0][0].name, "stitched_roads");
+
+        // Wave 1 must group `county_joins` and `downtown_landmarks` together in parallel.
+        let wave1_names: Vec<_> = waves[1].iter().map(|s| s.name).collect();
+        assert_eq!(wave1_names, vec!["county_joins", "downtown_landmarks"]);
+
+        let mut wave_of = BTreeMap::new();
+        for (w_idx, wave) in waves.iter().enumerate() {
+            for spec in wave {
+                assert_eq!(dag.stage_wave(spec.name), Some(w_idx));
+                assert!(wave_of.insert(spec.name, w_idx).is_none());
+            }
+        }
+        // Every stage's wave index must equal `1 + max(dep waves)` (0 for roots),
+        // proving both topological safety and no intra-wave dependencies.
+        for (w_idx, wave) in waves.iter().enumerate() {
+            for spec in wave {
+                if spec.depends_on.is_empty() {
+                    assert_eq!(w_idx, 0);
+                } else {
+                    let max_dep = spec
+                        .depends_on
+                        .iter()
+                        .map(|dep| wave_of[dep])
+                        .max()
+                        .expect("non-empty deps");
+                    assert_eq!(
+                        w_idx,
+                        max_dep + 1,
+                        "stage {} placed in wave {w_idx}, expected {}",
+                        spec.name,
+                        max_dep + 1
+                    );
+                }
+            }
+        }
+        // Verify downstream fan-out stages co-schedule into parallel waves.
+        assert_eq!(wave_of["surface_rail"], wave_of["venues_v2"]);
+        assert_eq!(wave_of["rural_parcels"], wave_of["utilities"]);
+        assert_eq!(wave_of["district_canopy"], waves.len() - 1);
+    }
+
+    #[test]
+    fn voronoi_settlement_macro_bin_ownership_captures_240m_halo_crossings() {
+        use crate::region::SettlementKind;
+
+        let dag = StageDag::regional_siting().expect("canonical DAG");
+        assert_eq!(dag.max_input_halo_m(), 240);
+
+        // Construct two settlements whose Voronoi perpendicular bisector lies at `x = 6_120`,
+        // i.e. 120 m outside bin `(0, 0)` `[0..6000]` but strictly inside its `+240 m` halo `[..6240]`.
+        let settlements = [
+            Settlement {
+                id: 10,
+                center: Point::new(3_000, 3_000),
+                kind: SettlementKind::Town,
+                radius: 800,
+            },
+            Settlement {
+                id: 20,
+                center: Point::new(9_240, 3_000),
+                kind: SettlementKind::Town,
+                radius: 800,
+            },
+        ];
+
+        assert_eq!(
+            voronoi_nearest_settlement_owner(&settlements, Point::new(6_050, 3_000)).map(|s| s.id),
+            Some(10)
+        );
+        assert_eq!(
+            voronoi_nearest_settlement_owner(&settlements, Point::new(6_200, 3_000)).map(|s| s.id),
+            Some(20)
+        );
+        // Exact bisector tie at x = 6_120 breaks deterministically toward lower settlement ID (10).
+        assert_eq!(
+            voronoi_nearest_settlement_owner(&settlements, Point::new(6_120, 3_000)).map(|s| s.id),
+            Some(10)
+        );
+
+        let bin0 = settlement_macro_bin_at(Point::new(3_000, 3_000));
+        assert_eq!(bin0, Point::new(0, 0));
+
+        // Without halo (`0 m`), bin (0, 0) `[0..6000]` lies purely in settlement 10's Voronoi cell.
+        let unpadded =
+            voronoi_macro_bin_settlement_owners(&settlements, bin0, 0).expect("unpadded");
+        assert_eq!(unpadded.primary_owner_id, 10);
+        assert_eq!(unpadded.halo_owner_ids, vec![10]);
+
+        // With StageDag's `240 m` input halo, `[−240..6240]` crosses `x = 6_120` into settlement 20!
+        let padded = dag
+            .macro_bin_voronoi_owners(&settlements, bin0)
+            .expect("240m halo padded");
+        assert_eq!(padded.halo_m, 240);
+        assert_eq!(padded.padded_min, Point::new(-240, -240));
+        assert_eq!(padded.padded_max, Point::new(6_240, 6_240));
+        assert_eq!(padded.primary_owner_id, 10);
+        assert_eq!(padded.halo_owner_ids, vec![10, 20]);
+
+        // Verify against a real seeded RegionAtlas across sampled macro-bins that every point
+        // inside `[padded_min, padded_max]` belongs to `halo_owner_ids`.
+        let world = RegionalWorld::new_v2(42).expect("v300 world");
+        let real_settlements = world.atlas().settlements();
+        for by in (-20..20).step_by(7) {
+            for bx in (-15..15).step_by(5) {
+                let bin = Point::new(bx, by);
+                let own = dag
+                    .macro_bin_voronoi_owners(real_settlements, bin)
+                    .expect("real bin ownership");
+                for &sy in &[
+                    own.padded_min.y,
+                    (own.min.y + own.max.y) / 2,
+                    own.padded_max.y,
+                ] {
+                    for &sx in &[
+                        own.padded_min.x,
+                        (own.min.x + own.max.x) / 2,
+                        own.padded_max.x,
+                    ] {
+                        let winner =
+                            voronoi_nearest_settlement_owner(real_settlements, Point::new(sx, sy))
+                                .expect("winner");
+                        assert!(
+                            own.halo_owner_ids.contains(&winner.id),
+                            "bin {bin:?} missing halo Voronoi owner {} at ({sx}, {sy})",
+                            winner.id
+                        );
+                    }
+                }
+            }
+        }
     }
 }

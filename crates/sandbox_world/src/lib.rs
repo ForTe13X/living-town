@@ -41,7 +41,11 @@ pub use pso_soak_v53::{
     validate_or_invalidate_driver_pso_manifest,
 };
 pub mod actions;
-pub use actions::{DriveStepResult, DrivenVehicleState, VehicleBoardAction};
+pub use actions::{
+    DriveStepResult, DrivenVehicleState, PhysicalImplementSwingOutcome,
+    PhysicalImplementSwingRequest, PhysicalSwingOpponentInput, VehicleBoardAction,
+    item_to_physical_implement, physical_implement_to_assemblage_item,
+};
 pub mod agents;
 pub mod ai;
 pub use ai::social_acting::{
@@ -59,6 +63,10 @@ pub mod anthropological_critic;
 pub mod autonomous_life;
 pub mod axiomatic_ontology;
 pub mod biomech_v12;
+pub use biomech_v12::{
+    PhysicalImplementKind, PhysicalImplementSpec, ToolSwingKinematics, ToolSwingStepReport,
+    clamp_pd_joint_torque, step_inertia_bounded_tool_swing,
+};
 pub mod city_planner_critic;
 pub mod frontier_critic_engine;
 pub use airport::{AirportAction, AirportContactKind, AirportTrip, AirportTripPhase};
@@ -131,11 +139,22 @@ pub mod ontology;
 pub mod ownership;
 pub mod perception;
 pub mod physics_kinetics;
+pub use physics_kinetics::{
+    ContinuumCell, GranularContactStamp, GranularMedium, GranularStampReport,
+    RING1_CONTINUUM_GRID_N, RING1_CONTINUUM_PITCH_M, RING1_WINDOW_SPAN_M, ToroidalContinuumField,
+    continuum_healing_alpha,
+};
 pub mod postal;
 pub mod pottery;
 pub mod preserves_market;
 pub mod relations;
 pub mod resident_dna;
+pub use resident_dna::{
+    CompiledFullGarmentPattern, CompiledHairLockGuides, FitTriptychPose, FitTriptychView,
+    GarmentSewingPatternSpec, HairLockGuideSpec, SomatotypeFitTriptychReport,
+    compile_full_garment_pattern, compile_hair_lock_guides,
+    evaluate_somatotype_fit_triptych_critic,
+};
 mod save;
 mod save_binary;
 mod town_actions;
@@ -186,8 +205,11 @@ mod p0_tests;
 mod tests;
 pub mod zeroclip_v14;
 pub use zeroclip_v14::{
-    HeldPropClothCapsule, HeldPropContactKind, OGC_HELD_PROP_MAX_SOLVE_MS,
-    OGC_HELD_PROP_MIN_CLEARANCE_M, OgcHeldPropContactReport, solve_ogc_cloth_held_prop_contact,
+    HeldPropClothCapsule, HeldPropContactKind, ImplementContactKind, ImplementContactResolution,
+    ImplementSwingCommand, OGC_HELD_PROP_MAX_SOLVE_MS, OGC_HELD_PROP_MIN_CLEARANCE_M,
+    OgcHeldPropContactReport, PhysicalImplementRigState, PhysicalToolAndMeleeSolver,
+    SweptImplementMotion, SymmetricMeleeExchangeReport, resolve_swept_implement_contact,
+    solve_ogc_cloth_held_prop_contact,
 };
 
 pub use save::{SAVE_SCHEMA_VERSION, SaveError};

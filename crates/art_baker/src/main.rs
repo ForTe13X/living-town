@@ -2,6 +2,8 @@
 
 mod glb_opt;
 mod ktx2_codec;
+mod material_ontology;
+mod synth_cache;
 
 use std::collections::HashMap;
 use std::fs;
@@ -13,6 +15,8 @@ use serde::{Deserialize, Serialize};
 
 use glb_opt::{GlbOptConfig, extract_unique_embedded_images, optimize_glb_file};
 use ktx2_codec::{TargetFormat, decode_ktx2_to_rgba8, encode_single_png, run_raw_mips_manifest};
+use material_ontology::{build_ontology_manifest, verify_shared_pbr_directory_parity};
+use synth_cache::run_synth_cache_benchmark;
 
 #[derive(Debug, Deserialize)]
 struct DecodeBatchJob {
@@ -58,7 +62,9 @@ fn print_help() {
            decode-ktx2 --input <ktx2> [--output-png <png>] [--output-raw <bin>] [--level <n>]\n\
            decode-ktx2-batch --manifest <json>\n\
            extract-glb-images --models-dir <dir> --out-dir <dir> --manifest-out <json>\n\
-           optimize-glb-batch --manifest <json> [--report-out <json>] [--rebake-ao]",
+           optimize-glb-batch --manifest <json> [--report-out <json>] [--rebake-ao]\n\
+           dump-material-ontology [--output <json>] [--verify-shared-pbr <dir>]\n\
+           synth-cache-bench [--cache-dir <dir>] [--tex-size <n>] [--unpack-dir <dir>] [--report-out <json>]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -252,6 +258,84 @@ fn run(args: &[String]) -> Result<(), String> {
                 "optimized {} GLBs: verts {vb} -> {va0} LOD0 ({vaa} incl LOD1/2), untextured {ub}/{tm} -> {ua}/{tm}, stripped_attrs={stripped}",
                 reports.len()
             );
+            Ok(())
+        }
+        "dump-material-ontology" => {
+            if let Some(shared_dir) = flag_value(args, "--verify-shared-pbr") {
+                verify_shared_pbr_directory_parity(Path::new(shared_dir))?;
+            }
+            let manifest = build_ontology_manifest()?;
+            let json_str = serde_json::to_string_pretty(&manifest)
+                .map_err(|e| format!("json serialize ontology: {e}"))?;
+            if let Some(out_path) = flag_value(args, "--output") {
+                let p = Path::new(out_path);
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+                }
+                fs::write(p, &json_str).map_err(|e| format!("write {out_path}: {e}"))?;
+                println!(
+                    "dumped {} unified physical/acoustic material specs -> {}",
+                    manifest.family_count, out_path
+                );
+            } else {
+                println!("{json_str}");
+            }
+            Ok(())
+        }
+        "synth-cache-bench" => {
+            let cache_dir = flag_value(args, "--cache-dir").map(Path::new);
+            let unpack_dir = flag_value(args, "--unpack-dir").map(Path::new);
+            let tex_size = flag_value(args, "--tex-size")
+                .map(|s| s.parse::<u32>())
+                .transpose()
+                .map_err(|e| format!("invalid --tex-size: {e}"))?
+                .unwrap_or(128);
+            let report = run_synth_cache_benchmark(cache_dir, tex_size, unpack_dir)?;
+            if let Some(report_out) = flag_value(args, "--report-out") {
+                let p = Path::new(report_out);
+                if let Some(parent) = p.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    fs::create_dir_all(parent)
+                        .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+                }
+                let json_str = serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("json serialize report: {e}"))?;
+                fs::write(p, json_str).map_err(|e| format!("write {report_out}: {e}"))?;
+            }
+            println!(
+                "SYNTH_CACHE_BENCH recipes={} cache_dir={} raw_f32_bcn={}B raw_f32_rgba8={}B slsynth1={}B reduction_vs_f32_bcn={:.2}% reduction_vs_f32_rgba8={:.2}% o1_hits={}",
+                report.recipe_count,
+                report.cache_dir,
+                report.total_raw_f32_plus_bcn_ktx2_bytes,
+                report.total_raw_f32_plus_rgba8_ktx2_bytes,
+                report.total_slsynth_bundle_bytes,
+                report.aggregate_reduction_vs_f32_bcn_pct,
+                report.aggregate_reduction_vs_f32_rgba8_pct,
+                report.all_o1_hits_verified
+            );
+            for entry in &report.entries {
+                println!(
+                    "  [{}] family={} acoustic={} verts={} tex={}x{} ({} mips) raw_f32_bcn={}B -> slsynth1={}B (-{:.2}% vs f32+BCn, -{:.2}% vs f32+RGBA8) cold={:.1}ms warm_o1={:.1}us ({}B)",
+                    entry.recipe_id,
+                    entry.material_family,
+                    entry.acoustic_class,
+                    entry.vertex_count,
+                    entry.tex_size,
+                    entry.tex_size,
+                    entry.mip_count,
+                    entry.raw_f32_plus_bcn_ktx2_bytes,
+                    entry.slsynth_bundle_bytes,
+                    entry.reduction_vs_f32_bcn_pct,
+                    entry.reduction_vs_f32_rgba8_pct,
+                    entry.cold_synth_ms,
+                    entry.warm_o1_probe_us,
+                    entry.warm_probe_bytes_read
+                );
+            }
             Ok(())
         }
         other => Err(format!("unknown subcommand `{other}`")),

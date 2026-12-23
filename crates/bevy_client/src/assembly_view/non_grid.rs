@@ -4382,6 +4382,43 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                 gravel_tint,
                 Surface::Concrete,
             );
+            if lod != Lod::Far {
+                let u_mid = 0.5 * (s0.u_along_m + s1.u_along_m);
+                let lane_lat = if lane.tier == worldgen::RoadTier::Alley {
+                    0.0_f32
+                } else {
+                    (lane.curb.half_width_m * 0.50).max(1.2)
+                };
+                let wear = lane.evaluate_lane_wear(u_mid, lane_lat, false);
+                if wear.lane_drip_01 > 0.08 {
+                    let dark = (1.0 - 0.30 * wear.lane_drip_01).clamp(0.62, 0.96);
+                    let drip_tint =
+                        color([0.70 * dark, 0.66 * dark * 0.98, 0.58 * dark * 0.95], 1.0);
+                    let offsets: &[f32] = if lane.tier == worldgen::RoadTier::Alley {
+                        &[0.0]
+                    } else {
+                        &[-lane_lat, lane_lat]
+                    };
+                    for &lat in offsets {
+                        if lat.abs() + 0.25 <= lane_w * 0.5 {
+                            let band_center = Vec3::new(lx, base_y + 0.056, lz)
+                                + seg_rot * Vec3::new(0.0, 0.0, lat);
+                            draw_box_projected(
+                                &mut geom.foundation,
+                                band_center,
+                                seg_rot,
+                                Vec3::new(
+                                    seg_len + 0.20,
+                                    0.080,
+                                    worldgen::SPLINE_LANE_DRIP_WIDTH_M,
+                                ),
+                                drip_tint,
+                                Surface::Concrete,
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -4410,6 +4447,14 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
             let px = (p_obb.center[0] - ox) as f32;
             let pz = (p_obb.center[1] - oz) as f32;
             let py = sample_terrain_y(p_obb.center[0], p_obb.center[1]);
+            let joint = region
+                .urban_ribbon_atlas()
+                .sample_paving_joint_mod90(p_obb.center);
+            let slab_angle = if joint.covered {
+                joint.angle_mod_90_rad
+            } else {
+                p_obb.angle_rad as f32
+            };
             let prot = Quat::from_rotation_y(-(p_obb.angle_rad as f32));
             draw_box_projected(
                 &mut geom.foundation,
@@ -4423,6 +4468,20 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                 color([0.78, 0.74, 0.67], 1.0),
                 Surface::ResidentialLimestone,
             );
+            if lod == Lod::Near && joint.covered {
+                // C4-symmetric (`mod 90 deg`) kerb/facade-aligned cast-concrete control joint inlay.
+                let jrot = Quat::from_rotation_y(-slab_angle);
+                let span_min =
+                    (p_obb.half_extents[0].min(p_obb.half_extents[1]) as f32 * 1.72).max(1.2);
+                draw_box_projected(
+                    &mut geom.foundation,
+                    Vec3::new(px, py + 0.092, pz),
+                    jrot,
+                    Vec3::new(span_min, 0.178, 0.045),
+                    color([0.66, 0.63, 0.57], 1.0),
+                    Surface::Concrete,
+                );
+            }
         }
         if urb_cutaway {
             let cx = (urb.frame.obb.center[0] - ox) as f32;

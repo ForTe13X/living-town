@@ -1,31 +1,31 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="960" height="126" viewBox="0 0 960 126" role="img" aria-label="Living Town v54 Wave-3 key metrics">
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="126" viewBox="0 0 960 126" role="img" aria-label="Living Town key capabilities and performance metrics">
   <rect width="960" height="126" fill="none"/>
   <g transform="translate(12,8)">
     <rect width="222" height="110" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-    <rect x="16" y="1" width="44" height="3" rx="1.5" fill="#3fb950"/>
-    <text x="18" y="30" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5" fill="#8b949e">CRITIC + G1–G8 · V54</text>
-    <text x="18" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" letter-spacing="-0.5" fill="#e6edf3">152 / 152</text>
-    <text x="18" y="92" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">96.21/100 · R70 93.6% Net</text>
+    <rect x="16" y="1" width="44" height="3" rx="1.5" fill="#58a6ff"/>
+    <text x="18" y="30" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5" fill="#8b949e">WORLD SCALE</text>
+    <text x="18" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" letter-spacing="-0.5" fill="#e6edf3">144,000 km²</text>
+    <text x="18" y="92" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">Single seed · 24 towns · 404 shops</text>
   </g>
   <g transform="translate(250,8)">
     <rect width="222" height="110" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-    <rect x="16" y="1" width="44" height="3" rx="1.5" fill="#58a6ff"/>
-    <text x="18" y="30" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5" fill="#8b949e">RTX 4090 CROWD-4000</text>
+    <rect x="16" y="1" width="44" height="3" rx="1.5" fill="#3fb950"/>
+    <text x="18" y="30" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5" fill="#8b949e">CROWD PERF</text>
     <text x="18" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" letter-spacing="-0.5" fill="#e6edf3">56.8 FPS</text>
-    <text x="18" y="92" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">Driving, rail &amp; bus cutaways</text>
+    <text x="18" y="92" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">4,000 citizens on RTX 4090</text>
   </g>
   <g transform="translate(488,8)">
     <rect width="222" height="110" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
     <rect x="16" y="1" width="44" height="3" rx="1.5" fill="#a371f7"/>
-    <text x="18" y="30" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5" fill="#8b949e">FULL-PBR · 8 CI GATES</text>
-    <text x="18" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" letter-spacing="-0.5" fill="#e6edf3">622 / 622</text>
-    <text x="18" y="92" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">0 orphan KTX2 · &lt;=20 taps</text>
+    <text x="18" y="30" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5" fill="#8b949e">ASSETS &amp; AUDIO</text>
+    <text x="18" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" letter-spacing="-0.5" fill="#e6edf3">622 Models</text>
+    <text x="18" y="92" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">100% CC0 PBR · 3D HRTF audio</text>
   </g>
   <g transform="translate(726,8)">
     <rect width="222" height="110" rx="12" fill="#161b22" stroke="#30363d" stroke-width="1"/>
     <rect x="16" y="1" width="44" height="3" rx="1.5" fill="#d29922"/>
-    <text x="18" y="30" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5" fill="#8b949e">COLD V300 &amp; TESTS</text>
-    <text x="18" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" letter-spacing="-0.5" fill="#e6edf3">8.57 s</text>
-    <text x="18" y="92" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">1,795 tests · 48 cellars · 0 drift</text>
+    <text x="18" y="30" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10.5" font-weight="600" letter-spacing="0.5" fill="#8b949e">CODEBASE</text>
+    <text x="18" y="68" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="27" font-weight="700" letter-spacing="-0.5" fill="#e6edf3">1,826 Tests</text>
+    <text x="18" y="92" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#8b949e">Pure Rust + Bevy · Vulkan/DX12</text>
   </g>
 </svg>

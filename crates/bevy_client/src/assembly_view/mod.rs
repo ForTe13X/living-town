@@ -62,6 +62,7 @@ pub(crate) mod alpine_sanctuary;
 pub mod ambient_vfx;
 pub(crate) mod biopic_setpieces;
 pub mod cloth_sim;
+pub mod continuum_field;
 pub(crate) mod curtains;
 mod design;
 mod detached;
@@ -1108,6 +1109,7 @@ impl Plugin for AssemblyViewPlugin {
             weathering::WeatheringPlugin,
             distant_lod::DistantLodPlugin,
             crowd::CrowdPlugin,
+            continuum_field::Ring1ContinuumPlugin,
         ));
         #[cfg(feature = "solari")]
         app.add_plugins(solari::SolariQualityPlugin);

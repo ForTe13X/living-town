@@ -4,18 +4,20 @@
 #![warn(clippy::unwrap_used)]
 
 use crate::agents::{
-    AgentId, AgentKinematic, AgentWarm, FLAG_ALIVE, FLAG_IN_TRANSIT, FLAG_SEATED,
+    AgentId, AgentKinematic, AgentWarm, FLAG_ALIVE, FLAG_IN_TRANSIT, FLAG_SEATED, FLAG_SLEEPING,
     WARM_FLAG_VEHICLE_BICYCLE, WARM_FLAG_VEHICLE_CAR, WARM_FLAG_VEHICLE_FERRY,
     WARM_FLAG_VEHICLE_RV, item_to_u16,
 };
 use crate::ai::affordances::AffordanceKind;
 use crate::airport::{AirportAction, AirportTrip};
+use crate::biomech_v12::{PhysicalImplementKind, PhysicalImplementSpec, ToolSwingStepReport};
 use crate::ferry::{FerryAction, FerryRide};
 use crate::hospital_lift::LiftAction;
 use crate::hotel_escalator::EscalatorRide;
 use crate::laundry::{LaundryAction, LaundryLoad};
 use crate::library_print::LibraryPrintAction;
 use crate::nav::{ParkedVehicle, VehicleKind};
+use crate::needs::ConditionFlags;
 use crate::ontology::{ActorObjectAssemblage, AssemblageObject, IcatusDivision, IsicSection};
 use crate::postal::{PostalAction, PostalParcel};
 use crate::radio::RadioControl;
@@ -25,6 +27,10 @@ use crate::stretcher::StretcherMove;
 use crate::surface_rail::{SurfaceRailAction, SurfaceRailRide};
 use crate::television::TelevisionControl;
 use crate::transit::{BusAction, BusRide};
+use crate::zeroclip_v14::{
+    CapsuleSdf, ImplementContactKind, ImplementContactResolution, ImplementSwingCommand,
+    PhysicalImplementRigState, PhysicalToolAndMeleeSolver, Vec3 as ZVec3,
+};
 use crate::{
     AirportCoachRide, AirportLinkRide, PlayerActivity, Sandbox, VehicleCutawayKind, VehicleId,
     WorldSource,
@@ -2150,5 +2156,696 @@ fn facing_from_vec(f: [f32; 2]) -> u8 {
         2
     } else {
         0
+    }
+}
+
+// ============================================================================
+// Wave 5A P10: Live Gameplay Action Wiring (`PhysicalToolAndMeleeSolver`, G3)
+// ============================================================================
+
+/// Map a carried [`ItemKind`] to its closest physical tool/implement specification.
+#[inline]
+pub const fn item_to_physical_implement(item: ItemKind) -> PhysicalImplementKind {
+    match item {
+        ItemKind::Wrench => PhysicalImplementKind::BlacksmithHammer,
+        ItemKind::Timber => PhysicalImplementKind::FellingAxe,
+        ItemKind::SteelStock => PhysicalImplementKind::MasonrySledge,
+        ItemKind::SteelBlank | ItemKind::TurnedSleeve | ItemKind::BearingSleeve => {
+            PhysicalImplementKind::LongswordBlade
+        }
+        ItemKind::RoughBoard | ItemKind::Board => PhysicalImplementKind::Quarterstaff,
+        _ => PhysicalImplementKind::UtilityKnife,
+    }
+}
+
+/// Representative [`ItemKind`] used for observer-only UN ISIC/ICATUS assemblage telemetry.
+#[inline]
+pub const fn physical_implement_to_assemblage_item(kind: PhysicalImplementKind) -> ItemKind {
+    match kind {
+        PhysicalImplementKind::FellingAxe => ItemKind::Timber,
+        PhysicalImplementKind::MasonrySledge => ItemKind::SteelStock,
+        PhysicalImplementKind::LongswordBlade => ItemKind::SteelBlank,
+        PhysicalImplementKind::Quarterstaff => ItemKind::Board,
+        PhysicalImplementKind::BlacksmithHammer => ItemKind::Wrench,
+        PhysicalImplementKind::UtilityKnife => ItemKind::Igniter,
+    }
+}
+
+/// Symmetric defense or counter-swing posture of an engaged `Tier0` opponent (`Player` or `NPC`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalSwingOpponentInput {
+    pub agent: AgentId,
+    pub implement: Option<PhysicalImplementKind>,
+    pub guard_start_dir: [f32; 3],
+    pub guard_target_dir: [f32; 3],
+    pub guard_edge_forward: [f32; 3],
+    pub desired_grip_offset_m: Option<[f32; 3]>,
+    /// When `true`, opponent actively presents/swings their implement for physical parry/bind/counter;
+    /// when `false`, only opponent's body capsule is present.
+    pub active_guard: bool,
+}
+
+/// Live gameplay request driving [`Sandbox::execute_physical_implement_swing`] identically for
+/// `AgentId(0)` (Player) and any autonomous `Tier0` NPC (`AgentId(k)`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalImplementSwingRequest {
+    pub implement: Option<PhysicalImplementKind>,
+    pub start_dir: [f32; 3],
+    pub target_dir: [f32; 3],
+    pub target_edge_forward: [f32; 3],
+    pub desired_grip_offset_m: Option<[f32; 3]>,
+    pub opponent: Option<PhysicalSwingOpponentInput>,
+    pub workpiece_capsule: Option<CapsuleSdf>,
+    pub dt_s: f32,
+    pub steps: u16,
+}
+
+impl PhysicalImplementSwingRequest {
+    /// Ergonomic builder for a single-target artisan or survival tool swing (`FellingAxe`, `MasonrySledge`, etc.).
+    pub fn tool_work(
+        implement: PhysicalImplementKind,
+        start_dir: [f32; 3],
+        target_dir: [f32; 3],
+        target_edge_forward: [f32; 3],
+        workpiece_capsule: Option<CapsuleSdf>,
+    ) -> Self {
+        Self {
+            implement: Some(implement),
+            start_dir,
+            target_dir,
+            target_edge_forward,
+            desired_grip_offset_m: None,
+            opponent: None,
+            workpiece_capsule,
+            dt_s: 1.0 / 60.0,
+            steps: 14,
+        }
+    }
+}
+
+/// Telemetry & authoritative world-mutation summary emitted by [`Sandbox::execute_physical_implement_swing`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PhysicalImplementSwingOutcome {
+    pub actor: AgentId,
+    pub implement: PhysicalImplementSpec,
+    pub steps_executed: u16,
+    pub peak_angular_speed_rad_s: f32,
+    pub peak_tip_speed_mps: f32,
+    pub final_swing: ToolSwingStepReport,
+    pub primary_contact: ImplementContactResolution,
+    pub opponent_contact: Option<ImplementContactResolution>,
+    pub actor_initial_stamina_01: f32,
+    pub actor_final_stamina_01: f32,
+    pub opponent_final_stamina_01: Option<f32>,
+}
+
+impl Sandbox {
+    /// Resolve an actor's active [`PhysicalImplementKind`] symmetrically across Player and NPCs.
+    pub fn agent_physical_implement(&self, agent: AgentId) -> PhysicalImplementKind {
+        let profile = self.agent_inventory_profile(agent);
+        if let Some(two) = profile.carry.two_handed {
+            return item_to_physical_implement(two);
+        }
+        if let Some(rh) = profile.carry.right_hand {
+            return item_to_physical_implement(rh);
+        }
+        if let Some(lh) = profile.carry.left_hand {
+            return item_to_physical_implement(lh);
+        }
+        if let Some(item) = self.agents.get_warm(agent).and_then(|w| w.carrying_item()) {
+            return item_to_physical_implement(item);
+        }
+        PhysicalImplementKind::UtilityKnife
+    }
+
+    /// Compute normalized `[0.0, 1.0]` physiological stamina identically for Player (`AgentId(0)`)
+    /// and `Tier0` NPCs from [`crate::needs::NeedsPacked::fatigue`] and [`ConditionFlags`].
+    pub fn agent_physical_stamina_01(&self, agent: AgentId) -> f32 {
+        let needs = self.agents.needs_of(agent);
+        let conds = self.agents.conditions_of(agent);
+        let rest_frac = (100_u8.saturating_sub(needs.fatigue.min(100))) as f32 / 100.0;
+        let penalty_frac = (conds.movement_penalty_pct().min(75) as f32) / 100.0;
+        (rest_frac * (1.0 - 0.55 * penalty_frac)).clamp(0.0, 1.0)
+    }
+
+    fn write_back_stamina_delta(
+        &mut self,
+        agent: AgentId,
+        initial_stamina_01: f32,
+        final_stamina_01: f32,
+    ) {
+        let drop = (initial_stamina_01 - final_stamina_01).max(0.0);
+        if drop <= 1.0e-5 {
+            return;
+        }
+        let fatigue_add = ((drop * 100.0).round() as u8).max(1);
+        let mut needs = self.agents.needs_of(agent);
+        needs.fatigue = needs.fatigue.saturating_add(fatigue_add).min(100);
+        self.agents.set_needs(agent, needs);
+    }
+
+    /// Construct identical `Z`-up world shoulder anchor, torso body [`CapsuleSdf`], and `rig_scale`
+    /// for Player (`AgentId(0)`) and any `Tier0` NPC (`AgentId(k)`).
+    fn agent_embodied_melee_frame(&self, agent: AgentId) -> (ZVec3, CapsuleSdf, f32) {
+        let pos = self.agent_position(agent);
+        let rig_scale = self.agents.dnas.get(&agent).map_or(1.0_f32, |dna| {
+            (1.0 + (dna.somatotype[0] as f32 / 127.0) * 0.08).clamp(0.88, 1.12)
+        });
+        let base_z = (pos.level as f32) * 3.2;
+        let cx = pos.point.x as f32;
+        let cy = pos.point.y as f32;
+        let shoulder = ZVec3::new(cx, cy, base_z + 1.38 * rig_scale);
+        let body_cap = CapsuleSdf {
+            a: ZVec3::new(cx, cy, base_z + 0.56 * rig_scale),
+            b: ZVec3::new(cx, cy, base_z + 1.54 * rig_scale),
+            radius: 0.18 * rig_scale,
+        };
+        (shoulder, body_cap, rig_scale)
+    }
+
+    fn validate_tier0_swing_actor(&mut self, actor: AgentId) -> Result<(), ActionRejectReason> {
+        if actor == AgentId(0) {
+            self.ensure_player_agent();
+            if !self.activity().can_interact_with_world() || self.driving_vehicle().is_some() {
+                return Err(ActionRejectReason::Occupied);
+            }
+            return Ok(());
+        }
+        let Some(k) = self.agents.get_kinematic(actor) else {
+            return Err(ActionRejectReason::InvalidAgent);
+        };
+        if (k.flags & FLAG_ALIVE) == 0 {
+            return Err(ActionRejectReason::InvalidAgent);
+        }
+        if (k.flags & (FLAG_IN_TRANSIT | FLAG_SLEEPING)) != 0
+            || self.npc_custody.boarded_vehicles.contains_key(&actor)
+        {
+            return Err(ActionRejectReason::Occupied);
+        }
+        if k.tier != 0 {
+            return Err(ActionRejectReason::OutOfReach);
+        }
+        Ok(())
+    }
+
+    fn discover_front_workpiece_capsule(
+        &self,
+        actor_pos: StoreyPosition,
+        swing_dir_xy: [f32; 2],
+    ) -> Option<CapsuleSdf> {
+        let len_xy = swing_dir_xy[0].hypot(swing_dir_xy[1]);
+        let (dx, dy) = if len_xy > 1.0e-4 {
+            (
+                (swing_dir_xy[0] / len_xy).round() as i32,
+                (swing_dir_xy[1] / len_xy).round() as i32,
+            )
+        } else {
+            (0, 1)
+        };
+        let front = Point::new(actor_pos.point.x + dx, actor_pos.point.y + dy);
+        if !front.in_bounds() {
+            return None;
+        }
+        let front_sp = StoreyPosition {
+            point: front,
+            level: actor_pos.level,
+        };
+        let base_tile = self.base_tile(front);
+        let has_world_workpiece = base_tile.feature.is_some()
+            || self.outdoor_fixture_at(front_sp).is_some()
+            || self
+                .floor_edge(actor_pos.point, front, actor_pos.level)
+                .is_some()
+            || (actor_pos.level == 0 && !self.ground_is_walkable_without_stretcher(front));
+        if !has_world_workpiece {
+            return None;
+        }
+        let base_z = (actor_pos.level as f32) * 3.2;
+        Some(CapsuleSdf {
+            a: ZVec3::new(front.x as f32, front.y as f32, base_z + 0.10),
+            b: ZVec3::new(front.x as f32, front.y as f32, base_z + 1.45),
+            radius: 0.24,
+        })
+    }
+
+    /// Live non-test gameplay entry point executing an inertia-bounded physical tool or melee/defense
+    /// swing through [`PhysicalToolAndMeleeSolver`] with **100% Player <-> `Tier0` NPC symmetry** (`G3`).
+    pub fn execute_physical_implement_swing(
+        &mut self,
+        actor: AgentId,
+        request: PhysicalImplementSwingRequest,
+    ) -> Result<PhysicalImplementSwingOutcome, ActionRejectReason> {
+        self.validate_tier0_swing_actor(actor)?;
+        if let Some(opp) = request.opponent {
+            if opp.agent == actor {
+                return Err(ActionRejectReason::NotAllowed);
+            }
+            self.validate_tier0_swing_actor(opp.agent)?;
+            let pos_a = self.agent_position(actor);
+            let pos_b = self.agent_position(opp.agent);
+            if pos_a.level != pos_b.level
+                || pos_a.point.x.abs_diff(pos_b.point.x) + pos_a.point.y.abs_diff(pos_b.point.y) > 4
+            {
+                return Err(ActionRejectReason::OutOfReach);
+            }
+        }
+
+        let solver = PhysicalToolAndMeleeSolver::DEFAULT;
+        let actor_kind = request
+            .implement
+            .unwrap_or_else(|| self.agent_physical_implement(actor));
+        let actor_init_stamina = self.agent_physical_stamina_01(actor);
+        let (shoulder_a, body_a, scale_a) = self.agent_embodied_melee_frame(actor);
+
+        let start_dir_a = ZVec3::from_array(request.start_dir).norm_or(ZVec3::Y);
+        let target_dir_a = ZVec3::from_array(request.target_dir).norm_or(start_dir_a);
+        let edge_a = ZVec3::from_array(request.target_edge_forward).norm_or(ZVec3::Y);
+        let default_grip_off_a = target_dir_a.scale(0.38 * scale_a);
+        let desired_grip_a = shoulder_a.add(
+            request
+                .desired_grip_offset_m
+                .map_or(default_grip_off_a, ZVec3::from_array),
+        );
+
+        let mut rig_a = PhysicalImplementRigState::new(
+            actor_kind,
+            shoulder_a,
+            desired_grip_a,
+            start_dir_a,
+            edge_a,
+            actor_init_stamina,
+            scale_a,
+        );
+        let cmd_a = ImplementSwingCommand {
+            desired_grip_pos: desired_grip_a,
+            target_dir: target_dir_a,
+            target_edge_forward: edge_a,
+        };
+
+        let dt = if request.dt_s.is_finite() && request.dt_s > 1.0e-5 {
+            request.dt_s.clamp(1.0 / 240.0, 0.05)
+        } else {
+            1.0 / 60.0
+        };
+        let steps = request.steps.clamp(1, 120);
+
+        // Update actor facing to match physical swing heading.
+        if (target_dir_a.x.abs() + target_dir_a.y.abs()) > 1.0e-3 {
+            let new_facing = facing_from_vec([target_dir_a.x, target_dir_a.y]);
+            if let Some(km) = self.agents.get_kinematic_mut(actor) {
+                km.facing = new_facing;
+            }
+        }
+
+        let mut peak_omega = 0.0_f32;
+        let mut peak_tip = 0.0_f32;
+        let mut best_primary_contact = ImplementContactResolution::default();
+        let mut best_opp_contact: Option<ImplementContactResolution> = None;
+        let mut last_swing = ToolSwingStepReport {
+            prev_dir: rig_a.swing.current_dir,
+            curr_dir: rig_a.swing.current_dir,
+            edge_forward: rig_a.swing.edge_forward,
+            angular_speed_rad_s: 0.0,
+            tip_linear_speed_mps: 0.0,
+            applied_torque_nm: 0.0,
+            tau_max_nm: rig_a.swing.spec.max_joint_torque_nm(actor_init_stamina),
+            remaining_angle_err_rad: 0.0,
+            substep_dirs: [rig_a.swing.current_dir; 4],
+            substep_edge_forwards: [rig_a.swing.edge_forward; 4],
+            stamina_01: actor_init_stamina,
+            substeps: 4,
+        };
+        let mut steps_executed = 0_u16;
+        let mut opp_final_stamina: Option<f32> = None;
+
+        if let Some(opp) = request.opponent {
+            let opp_kind = opp
+                .implement
+                .unwrap_or_else(|| self.agent_physical_implement(opp.agent));
+            let opp_init_stamina = self.agent_physical_stamina_01(opp.agent);
+            let (shoulder_b, body_b, scale_b) = self.agent_embodied_melee_frame(opp.agent);
+
+            if opp.active_guard {
+                let start_dir_b = ZVec3::from_array(opp.guard_start_dir).norm_or(ZVec3::Z);
+                let target_dir_b = ZVec3::from_array(opp.guard_target_dir).norm_or(start_dir_b);
+                let edge_b = ZVec3::from_array(opp.guard_edge_forward).norm_or(ZVec3::X);
+                let default_grip_off_b = shoulder_a
+                    .sub(shoulder_b)
+                    .norm_or(ZVec3::new(0.0, -1.0, 0.0))
+                    .scale(0.38 * scale_b);
+                let desired_grip_b = shoulder_b.add(
+                    opp.desired_grip_offset_m
+                        .map_or(default_grip_off_b, ZVec3::from_array),
+                );
+                let mut rig_b = PhysicalImplementRigState::new(
+                    opp_kind,
+                    shoulder_b,
+                    desired_grip_b,
+                    start_dir_b,
+                    edge_b,
+                    opp_init_stamina,
+                    scale_b,
+                );
+                let cmd_b = ImplementSwingCommand {
+                    desired_grip_pos: desired_grip_b,
+                    target_dir: target_dir_b,
+                    target_edge_forward: edge_b,
+                };
+
+                for _ in 0..steps {
+                    steps_executed += 1;
+                    let ex = solver.step_symmetric_exchange(
+                        &mut rig_a,
+                        cmd_a,
+                        &[body_a],
+                        &mut rig_b,
+                        cmd_b,
+                        &[body_b],
+                        dt,
+                    );
+                    peak_omega = peak_omega.max(ex.swing_a.angular_speed_rad_s);
+                    peak_tip = peak_tip.max(ex.swing_a.tip_linear_speed_mps);
+                    last_swing = ex.swing_a;
+                    if ex.contact_a.has_contact() || ex.contact_b.has_contact() {
+                        best_primary_contact = ex.contact_a;
+                        best_opp_contact = Some(ex.contact_b);
+                        break;
+                    }
+                }
+                opp_final_stamina = Some(rig_b.swing.stamina_01);
+                self.write_back_stamina_delta(opp.agent, opp_init_stamina, rig_b.swing.stamina_01);
+            } else {
+                let inv_body_mass = 1.0 / solver.actor_body_mass_kg.max(20.0);
+                for _ in 0..steps {
+                    steps_executed += 1;
+                    let (sw, ct) = solver.step_single_implement(
+                        &mut rig_a,
+                        cmd_a,
+                        &[body_b],
+                        inv_body_mass,
+                        dt,
+                    );
+                    peak_omega = peak_omega.max(sw.angular_speed_rad_s);
+                    peak_tip = peak_tip.max(sw.tip_linear_speed_mps);
+                    last_swing = sw;
+                    if ct.has_contact() {
+                        best_primary_contact = ct;
+                        break;
+                    }
+                }
+                opp_final_stamina = Some(opp_init_stamina);
+            }
+
+            // Symmetric physical impact consequences on unparried strike against either participant.
+            self.apply_unparried_strike_effects(opp.agent, rig_a.swing.spec, &best_primary_contact);
+            if let Some(opp_ct) = best_opp_contact {
+                self.apply_unparried_strike_effects(actor, opp_kind.spec(), &opp_ct);
+            }
+        } else {
+            let actor_pos = self.agent_position(actor);
+            let workpiece = request.workpiece_capsule.or_else(|| {
+                self.discover_front_workpiece_capsule(actor_pos, [target_dir_a.x, target_dir_a.y])
+            });
+            let obs_slice = workpiece.as_slice();
+            for _ in 0..steps {
+                steps_executed += 1;
+                let (sw, ct) = solver.step_single_implement(&mut rig_a, cmd_a, obs_slice, 0.0, dt);
+                peak_omega = peak_omega.max(sw.angular_speed_rad_s);
+                peak_tip = peak_tip.max(sw.tip_linear_speed_mps);
+                last_swing = sw;
+                if ct.has_contact() {
+                    best_primary_contact = ct;
+                    break;
+                }
+            }
+        }
+
+        let actor_final_stamina = rig_a.swing.stamina_01;
+        self.write_back_stamina_delta(actor, actor_init_stamina, actor_final_stamina);
+
+        let (icatus, isic, affordance, outcome_tag) = if request.opponent.is_some() {
+            let tag = match best_primary_contact.contact_kind {
+                ImplementContactKind::ParryBind => "melee_parry_bind",
+                ImplementContactKind::ParrySlide => "melee_parry_slide",
+                ImplementContactKind::CleanStrike => "melee_clean_strike",
+                ImplementContactKind::FlatGrazingSlap => "melee_flat_slap",
+                ImplementContactKind::NoContact => "melee_free_swing",
+            };
+            (
+                IcatusDivision::CultureLeisureMediaSports,
+                Some(IsicSection::R),
+                AffordanceKind::SportsCourt,
+                tag,
+            )
+        } else {
+            let tag = match best_primary_contact.contact_kind {
+                ImplementContactKind::CleanStrike => "tool_clean_strike",
+                ImplementContactKind::FlatGrazingSlap => "tool_flat_slap",
+                _ => "tool_free_swing",
+            };
+            (
+                IcatusDivision::OwnUseProduction,
+                Some(IsicSection::C),
+                AffordanceKind::Workstation,
+                tag,
+            )
+        };
+
+        self.record_assemblage_event(ActorObjectAssemblage {
+            tick: self.inhabitant_tick(),
+            actor,
+            object: AssemblageObject::Item(physical_implement_to_assemblage_item(actor_kind)),
+            icatus,
+            isic,
+            affordance,
+            stock_delta: None,
+            cents_delta: 0,
+            outcome_tag: outcome_tag.to_string(),
+        });
+
+        Ok(PhysicalImplementSwingOutcome {
+            actor,
+            implement: rig_a.swing.spec,
+            steps_executed,
+            peak_angular_speed_rad_s: peak_omega,
+            peak_tip_speed_mps: peak_tip,
+            final_swing: last_swing,
+            primary_contact: best_primary_contact,
+            opponent_contact: best_opp_contact,
+            actor_initial_stamina_01: actor_init_stamina,
+            actor_final_stamina_01: actor_final_stamina,
+            opponent_final_stamina_01: opp_final_stamina,
+        })
+    }
+
+    fn apply_unparried_strike_effects(
+        &mut self,
+        recipient: AgentId,
+        spec: PhysicalImplementSpec,
+        contact: &ImplementContactResolution,
+    ) {
+        if !matches!(
+            contact.contact_kind,
+            ImplementContactKind::CleanStrike | ImplementContactKind::FlatGrazingSlap
+        ) || contact.effective_impulse_ns < 1.25
+        {
+            return;
+        }
+        let hp_loss = ((contact.effective_impulse_ns * 1.65).round() as u8).clamp(1, 35);
+        let mut needs = self.agents.needs_of(recipient);
+        needs.health = needs.health.saturating_sub(hp_loss);
+        needs.stress = needs.stress.saturating_add((hp_loss / 2).max(2)).min(100);
+        self.agents.set_needs(recipient, needs);
+
+        let mut conds = self.agents.conditions_of(recipient);
+        if spec.edge_sharpness_01 >= 0.50 && contact.edge_alignment_cos >= 0.45 {
+            conds.set(ConditionFlags::CUT, true);
+        } else if contact.effective_impulse_ns >= 7.5 {
+            conds.set(ConditionFlags::SPRAIN, true);
+        }
+        self.agents.set_conditions(recipient, conds);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p10_live_sandbox_physical_implement_swing_player_npc_symmetry_parry_and_strike() {
+        let mut world = Sandbox::new(42);
+        let player = world.ensure_player_agent();
+        let p_pos = world.agent_position(player);
+
+        // Spawn an autonomous Tier0 NPC directly adjacent (+Y) on the same storey level.
+        let npc_pt = Point::new(p_pos.point.x, p_pos.point.y + 1);
+        let npc = world
+            .agents
+            .spawn(
+                AgentKinematic {
+                    pos_x: npc_pt.x,
+                    pos_y: npc_pt.y,
+                    goal_x: npc_pt.x,
+                    goal_y: npc_pt.y,
+                    level: p_pos.level,
+                    facing: 0,
+                    tier: 0,
+                    flags: FLAG_ALIVE,
+                    ..Default::default()
+                },
+                AgentWarm {
+                    stable_id: 900_010,
+                    ..Default::default()
+                },
+            )
+            .expect("spawn Tier0 NPC");
+
+        // Synchronize identical baseline needs for exact Player <-> Tier0 NPC symmetry audit.
+        let base_needs = world.agents.needs_of(player);
+        world.agents.set_needs(npc, base_needs);
+
+        // 1. Exact Player <-> Tier0 NPC artisan tool-work symmetry (FellingAxe timber cleave).
+        let player_timber = CapsuleSdf {
+            a: ZVec3::new(p_pos.point.x as f32, p_pos.point.y as f32 + 0.95, 0.10),
+            b: ZVec3::new(p_pos.point.x as f32, p_pos.point.y as f32 + 0.95, 1.45),
+            radius: 0.18,
+        };
+        let npc_timber = CapsuleSdf {
+            a: ZVec3::new(npc_pt.x as f32, npc_pt.y as f32 + 0.95, 0.10),
+            b: ZVec3::new(npc_pt.x as f32, npc_pt.y as f32 + 0.95, 1.45),
+            radius: 0.18,
+        };
+        let axe_req_player = PhysicalImplementSwingRequest::tool_work(
+            PhysicalImplementKind::FellingAxe,
+            [0.0, 0.15, 0.98],
+            [0.0, 0.98, -0.20],
+            [0.0, 0.20, -0.98],
+            Some(player_timber),
+        );
+        let axe_req_npc = PhysicalImplementSwingRequest::tool_work(
+            PhysicalImplementKind::FellingAxe,
+            [0.0, 0.15, 0.98],
+            [0.0, 0.98, -0.20],
+            [0.0, 0.20, -0.98],
+            Some(npc_timber),
+        );
+
+        let out_player = world
+            .execute_physical_implement_swing(player, axe_req_player)
+            .expect("player axe swing");
+        let out_npc = world
+            .execute_physical_implement_swing(npc, axe_req_npc)
+            .expect("npc axe swing");
+
+        assert_eq!(
+            out_player.primary_contact.contact_kind,
+            ImplementContactKind::CleanStrike
+        );
+        assert_eq!(out_player.steps_executed, out_npc.steps_executed);
+        assert!(
+            (out_player.peak_angular_speed_rad_s - out_npc.peak_angular_speed_rad_s).abs() < 1.0e-5
+        );
+        assert!(
+            (out_player.primary_contact.effective_impulse_ns
+                - out_npc.primary_contact.effective_impulse_ns)
+                .abs()
+                < 1.0e-4
+        );
+        assert!(
+            (out_player.actor_final_stamina_01 - out_npc.actor_final_stamina_01).abs() < 1.0e-5
+        );
+
+        // 2. Physical blade-on-blade parry/bind between NPC attacker (descending oberhau cut)
+        //    and Player defender (angled hanging forte guard across the 3D attack line — zero QTE!).
+        let pre_parry_player_hp = world.agents.needs_of(player).health;
+        let parry_exchange = world
+            .execute_physical_implement_swing(
+                npc,
+                PhysicalImplementSwingRequest {
+                    implement: Some(PhysicalImplementKind::LongswordBlade),
+                    start_dir: [-0.62, -0.55, 0.56],
+                    target_dir: [0.55, -0.68, -0.48],
+                    target_edge_forward: [0.68, -0.25, -0.69],
+                    desired_grip_offset_m: Some([0.0, -0.36, -0.08]),
+                    opponent: Some(PhysicalSwingOpponentInput {
+                        agent: player,
+                        implement: Some(PhysicalImplementKind::LongswordBlade),
+                        guard_start_dir: [0.35, 0.18, 0.92],
+                        guard_target_dir: [0.35, 0.18, 0.92],
+                        guard_edge_forward: [-0.25, 0.95, -0.18],
+                        desired_grip_offset_m: Some([-0.22, 0.32, -0.18]),
+                        active_guard: true,
+                    }),
+                    workpiece_capsule: None,
+                    dt_s: 1.0 / 60.0,
+                    steps: 14,
+                },
+            )
+            .expect("npc vs player parried exchange");
+        assert!(
+            matches!(
+                parry_exchange.primary_contact.contact_kind,
+                ImplementContactKind::ParryBind | ImplementContactKind::ParrySlide
+            ),
+            "expected physical parry/bind, got {:?}",
+            parry_exchange.primary_contact.contact_kind
+        );
+        assert_eq!(
+            world.agents.needs_of(player).health,
+            pre_parry_player_hp,
+            "successful physical parry must prevent body strike health loss"
+        );
+
+        // 3. Unguarded edge-aligned strike lands `CleanStrike`, mutates fatigue/health/CUT, and logs assemblage telemetry.
+        let log_before = world.assemblage_log().len();
+        let unguarded_strike = world
+            .execute_physical_implement_swing(
+                player,
+                PhysicalImplementSwingRequest {
+                    implement: Some(PhysicalImplementKind::LongswordBlade),
+                    start_dir: [-0.75, 0.60, 0.25],
+                    target_dir: [0.75, 0.60, 0.15],
+                    target_edge_forward: [1.0, 0.0, 0.0],
+                    desired_grip_offset_m: Some([0.0, 0.40, -0.12]),
+                    opponent: Some(PhysicalSwingOpponentInput {
+                        agent: npc,
+                        implement: None,
+                        guard_start_dir: [0.0, 0.0, 1.0],
+                        guard_target_dir: [0.0, 0.0, 1.0],
+                        guard_edge_forward: [1.0, 0.0, 0.0],
+                        desired_grip_offset_m: None,
+                        active_guard: false,
+                    }),
+                    workpiece_capsule: None,
+                    dt_s: 1.0 / 60.0,
+                    steps: 14,
+                },
+            )
+            .expect("player unguarded strike on Tier0 NPC");
+        assert_eq!(
+            unguarded_strike.primary_contact.contact_kind,
+            ImplementContactKind::CleanStrike
+        );
+        assert!(world.agents.needs_of(npc).health < 100);
+        assert!(world.agents.conditions_of(npc).has(ConditionFlags::CUT));
+        assert!(world.assemblage_log().len() > log_before);
+        assert_eq!(
+            world
+                .assemblage_log()
+                .back()
+                .map(|e| e.outcome_tag.as_str()),
+            Some("melee_clean_strike")
+        );
+
+        // 4. Demoted Tier1/Tier2 NPCs cleanly reject embodied Tier0 swing execution.
+        world
+            .agents
+            .get_kinematic_mut(npc)
+            .expect("npc kinematic")
+            .tier = 1;
+        assert_eq!(
+            world.execute_physical_implement_swing(npc, axe_req_npc),
+            Err(ActionRejectReason::OutOfReach)
+        );
     }
 }

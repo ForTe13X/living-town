@@ -41,6 +41,56 @@ pub const Q010_MIN_ROAD_CLEARANCE_M: f64 = 1.8;
 pub const Q010_MAX_SPLINE_GRADE_PCT: f32 = 8.0;
 /// Maximum permitted doorway-to-sidewalk socket error (`mm`).
 pub const Q010_MAX_SOCKET_ERROR_MM: f32 = 0.01;
+/// Maximum search radius (metres) for `C_4`-symmetric modulo-`90°` kerb/OBB paving joint alignment.
+pub const MOD90_PAVING_MAX_SEARCH_M: f64 = 60.0;
+/// Minimum segment length (metres) considered when deriving modulo-`90°` concrete slab joint alignment.
+pub const MOD90_PAVING_MIN_SEG_M: f64 = 3.0;
+/// Standard lane-centre oil/coolant/rubber drip band width (metres) on P6.6 spline carriageways.
+pub const SPLINE_LANE_DRIP_WIDTH_M: f32 = 0.50;
+
+/// Evaluated physical traffic-wear intensities at `(u_along_m, lateral_offset_m)` on a spline road.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SplineRoadWearSample {
+    /// Lane-centre oil/coolant/rubber-fines drip darkening `[0.0..=1.0]`.
+    pub lane_drip_01: f32,
+    /// Dual wheel-track aggregate specular polish `[0.0..=1.0]`.
+    pub wheel_polish_01: f32,
+    /// Additional braking/queuing intensification approaching controlled junctions `[0.0..=0.15]`.
+    pub junction_boost_01: f32,
+}
+
+/// `C_4`-symmetric (`90°`-periodic) cast-concrete slab-joint orientation sample at a world point.
+///
+/// Encoding `angle_rad mod (PI / 2)` guarantees parallel and perpendicular building/kerb edges map
+/// to identical joint grids (`0°` and `90°` share `code_u8 == 0`, zero branch-cut seam).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PavingJointSample {
+    /// Principal slab-joint grid angle in `[0.0, FRAC_PI_2)` radians.
+    pub angle_mod_90_rad: f32,
+    /// Quantized byte code `round(angle_deg_mod_90 / 90.0 * 255.0) % 255` (`0` and `90°` -> `0`).
+    pub code_u8: u8,
+    /// `true` when an eligible kerb or building edge (`>= 3.0 m`) lies within `60.0 m`.
+    pub covered: bool,
+    /// Regional cast-in-place concrete control-joint spacing in metres (`1.50 m` default).
+    pub slab_pitch_m: f32,
+    /// Horizontal distance in metres to the governing kerb or building footprint edge.
+    pub distance_to_edge_m: f32,
+}
+
+/// Quantize any world horizontal tangent angle (radians) modulo `90°` (`PI / 2`) so parallel and
+/// perpendicular segments yield identical `(angle_mod_90_rad, code_u8)` with zero `90°` seam.
+#[inline]
+pub fn quantize_paving_angle_mod90(angle_rad: f64) -> (f32, u8) {
+    if !angle_rad.is_finite() {
+        return (0.0, 0);
+    }
+    let half_pi = std::f64::consts::FRAC_PI_2;
+    let wrapped = angle_rad.rem_euclid(half_pi);
+    let deg_mod_90 = wrapped.to_degrees().rem_euclid(90.0);
+    let code = ((deg_mod_90 / 90.0 * 255.0).round() as i64).rem_euclid(255) as u8;
+    let canonical_rad = (f64::from(code) / 255.0) * half_pi;
+    (canonical_rad as f32, code)
+}
 
 /// Cross-section curb, gutter, and sidewalk specification for a P6.6 spline road ribbon.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -194,6 +244,68 @@ impl SplineRoadRibbon {
             best = best.min(point_to_segment_dist(pt, a, b));
         }
         best
+    }
+
+    /// Evaluate physical lane-centre oil/coolant/rubber drip darkening and dual wheel-track polish
+    /// at longitudinal station `u_m` and signed lateral offset `lateral_offset_m` from centerline.
+    ///
+    /// Intensity follows `RoadTier` traffic volume prior (`Arterial > Collector > Local > Alley`),
+    /// gains up to `+0.15` braking/queuing boost approaching `start_junction` / `end_junction`,
+    /// tapers cleanly `2.0 m` from ribbon endpoints, and zeroes inside resurfaced crosswalks.
+    pub fn evaluate_lane_wear(
+        &self,
+        u_m: f32,
+        lateral_offset_m: f32,
+        in_crosswalk: bool,
+    ) -> SplineRoadWearSample {
+        let total_len = self.total_length_m as f32;
+        if in_crosswalk || !u_m.is_finite() || !lateral_offset_m.is_finite() || total_len <= 4.5 {
+            return SplineRoadWearSample::default();
+        }
+        let rank_prior: f32 = match self.tier {
+            RoadTier::Arterial => 0.68,
+            RoadTier::Collector => 0.54,
+            RoadTier::Local => 0.42,
+            RoadTier::Alley => 0.32,
+        };
+        let u_clamped = u_m.clamp(0.0, total_len);
+        let mut junc_boost = 0.0_f32;
+        if self.start_junction.is_some() {
+            junc_boost = junc_boost.max(0.15 * (-u_clamped / 14.0).exp());
+        }
+        if self.end_junction.is_some() {
+            let d_end = (total_len - u_clamped).max(0.0);
+            junc_boost = junc_boost.max(0.15 * (-d_end / 14.0).exp());
+        }
+        // Smooth 2.0 m endpoint taper matching `road_wear_v3` substring trim.
+        let end_margin = u_clamped.min(total_len - u_clamped);
+        let end_taper = ((end_margin - 0.6) / 1.4).clamp(0.0, 1.0);
+        let base_wear = (rank_prior + junc_boost).clamp(0.0, 0.95) * end_taper;
+
+        // Lateral profile: two opposing lanes on streets (`lane_center = +-half_width * 0.5`),
+        // single central lane on narrow `Alley` (`lane_center = 0.0`).
+        let lane_center_abs = if self.tier == RoadTier::Alley {
+            0.0_f32
+        } else {
+            (self.curb.half_width_m * 0.50).max(1.2)
+        };
+        let d_lane_centre = (lateral_offset_m.abs() - lane_center_abs).abs();
+        let drip_half_w = SPLINE_LANE_DRIP_WIDTH_M * 0.5;
+        let drip_falloff = (1.0 - (d_lane_centre / (drip_half_w * 1.45)).clamp(0.0, 1.0)).powi(2);
+
+        let wheel_gauge_half = if self.tier == RoadTier::Alley {
+            0.68_f32
+        } else {
+            0.82_f32
+        };
+        let d_wheel = (d_lane_centre - wheel_gauge_half).abs();
+        let wheel_falloff = (1.0 - (d_wheel / 0.36).clamp(0.0, 1.0)).powi(2);
+
+        SplineRoadWearSample {
+            lane_drip_01: (base_wear * drip_falloff).clamp(0.0, 1.0),
+            wheel_polish_01: (base_wear * 0.85 * wheel_falloff).clamp(0.0, 1.0),
+            junction_boost_01: junc_boost * end_taper,
+        }
     }
 }
 
@@ -615,6 +727,91 @@ impl UrbanRibbonAtlas {
             .get(&coord)
             .map(|ids| ids.iter().map(|&i| &self.ribbons[i]).collect())
             .unwrap_or_default()
+    }
+
+    /// Sample the `C_4`-symmetric (`modulo 90°`) cast-concrete slab-joint orientation at `world_xz`
+    /// from the nearest spline road kerb or rotated `OrientedBox` building footprint edge (`>= 3 m`)
+    /// within `60 m` (`MOD90_PAVING_MAX_SEARCH_M`).
+    pub fn sample_paving_joint_mod90(&self, world_xz: [f64; 2]) -> PavingJointSample {
+        let center_chunk =
+            Point::new(world_xz[0].floor() as i32, world_xz[1].floor() as i32).chunk();
+        let chunk_span =
+            ((MOD90_PAVING_MAX_SEARCH_M / f64::from(crate::CHUNK_SIZE)).ceil() as i32).clamp(1, 4);
+
+        let mut best_dist = MOD90_PAVING_MAX_SEARCH_M;
+        let mut best_angle: Option<f64> = None;
+
+        let mut consider_seg = |a: [f64; 2], b: [f64; 2]| {
+            let dx = b[0] - a[0];
+            let dz = b[1] - a[1];
+            if dx.hypot(dz) < MOD90_PAVING_MIN_SEG_M {
+                return;
+            }
+            let d = point_to_segment_dist(world_xz, a, b);
+            // Tie-break deterministically by canonical mod-90 code when distances match within 1e-6 m.
+            if d + 1.0e-6 < best_dist {
+                best_dist = d;
+                best_angle = Some(dz.atan2(dx));
+            }
+        };
+
+        for cdz in -chunk_span..=chunk_span {
+            for cdx in -chunk_span..=chunk_span {
+                let c = ChunkCoord::new(center_chunk.x + cdx, center_chunk.y + cdz);
+                if let Some(r_ids) = self.ribbons_by_chunk.get(&c) {
+                    for &ri in r_ids {
+                        let ribbon = &self.ribbons[ri];
+                        // Sample piecewise spline chords of length >= 3 m (group multi-sample spans).
+                        let mut anchor = 0usize;
+                        while anchor + 1 < ribbon.samples.len() {
+                            let a_pt =
+                                [ribbon.samples[anchor].pos[0], ribbon.samples[anchor].pos[2]];
+                            let mut next = anchor + 1;
+                            while next + 1 < ribbon.samples.len() {
+                                let b_pt =
+                                    [ribbon.samples[next].pos[0], ribbon.samples[next].pos[2]];
+                                if (b_pt[0] - a_pt[0]).hypot(b_pt[1] - a_pt[1])
+                                    >= MOD90_PAVING_MIN_SEG_M
+                                {
+                                    break;
+                                }
+                                next += 1;
+                            }
+                            let b_pt = [ribbon.samples[next].pos[0], ribbon.samples[next].pos[2]];
+                            consider_seg(a_pt, b_pt);
+                            anchor = next;
+                        }
+                    }
+                }
+                if let Some(i_ids) = self.interiors_by_chunk.get(&c) {
+                    for &ii in i_ids {
+                        let corners = self.interiors[ii].frame.corners_world();
+                        for k in 0..4 {
+                            consider_seg(corners[k], corners[(k + 1) % 4]);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(ang) = best_angle {
+            let (angle_mod_90_rad, code_u8) = quantize_paving_angle_mod90(ang);
+            PavingJointSample {
+                angle_mod_90_rad,
+                code_u8,
+                covered: true,
+                slab_pitch_m: 1.50,
+                distance_to_edge_m: best_dist as f32,
+            }
+        } else {
+            PavingJointSample {
+                angle_mod_90_rad: 0.0,
+                code_u8: 0,
+                covered: false,
+                slab_pitch_m: 1.50,
+                distance_to_edge_m: MOD90_PAVING_MAX_SEARCH_M as f32,
+            }
+        }
     }
 
     pub fn interiors_in_chunk(&self, coord: ChunkCoord) -> Vec<&RotatedInteriorPlan> {
@@ -1474,4 +1671,75 @@ pub fn obb_overlaps_sat(a: OrientedBox, b: OrientedBox, pad_m: f64) -> bool {
         }
     }
     true
+}
+
+#[cfg(test)]
+mod wave4_paving_and_wear_tests {
+    use super::*;
+
+    #[test]
+    fn mod90_paving_quantizer_eliminates_orthogonal_branch_cut_seams() {
+        // Parallel (0 deg, 180 deg) and perpendicular (90 deg, -90 deg) edges must yield the exact
+        // same C4-symmetric slab-joint code (0) with zero 90-deg seam jump.
+        for deg in [0.0_f64, 90.0, 180.0, -90.0, 270.0] {
+            let (rad, code) = quantize_paving_angle_mod90(deg.to_radians());
+            assert_eq!(code, 0, "deg {deg} should quantize to mod-90 code 0");
+            assert!(rad.abs() < 1.0e-6);
+        }
+        // A 27 deg rotated building frontage and its +90 deg side wall (117 deg) must also match!
+        let (rad_front, code_front) = quantize_paving_angle_mod90(27.0_f64.to_radians());
+        let (rad_side, code_side) = quantize_paving_angle_mod90(117.0_f64.to_radians());
+        assert_eq!(code_front, code_side);
+        assert!((rad_front - rad_side).abs() < 1.0e-6);
+    }
+
+    #[test]
+    fn spline_lane_wear_boosts_at_controlled_junctions_and_clears_crosswalks() {
+        let ribbon = SplineRoadRibbon {
+            id: 7,
+            settlement_id: 1,
+            tier: RoadTier::Arterial,
+            curb: RoadRibbonCurbSpec::for_tier(RoadTier::Arterial),
+            control_points: vec![[0.0, 0.0], [80.0, 0.0]],
+            samples: vec![
+                SplineRoadSample {
+                    pos: [0.0, 0.0, 0.0],
+                    tangent: [1.0, 0.0],
+                    right: [0.0, 1.0],
+                    half_width_m: 6.0,
+                    curb_height_m: 0.15,
+                    u_along_m: 0.0,
+                    curvature_inv_m: 0.0,
+                    grade_pct: 0.0,
+                },
+                SplineRoadSample {
+                    pos: [80.0, 0.0, 0.0],
+                    tangent: [1.0, 0.0],
+                    right: [0.0, 1.0],
+                    half_width_m: 6.0,
+                    curb_height_m: 0.15,
+                    u_along_m: 80.0,
+                    curvature_inv_m: 0.0,
+                    grade_pct: 0.0,
+                },
+            ],
+            total_length_m: 80.0,
+            max_grade_pct: 0.0,
+            c1_min_tangent_dot: 1.0,
+            start_junction: Some(10),
+            end_junction: Some(11),
+        };
+        // Arterial half_width = 6.0 -> lane centre sits at +-3.0 m laterally.
+        let near_junc = ribbon.evaluate_lane_wear(4.0, 3.0, false);
+        let mid_block = ribbon.evaluate_lane_wear(40.0, 3.0, false);
+        let crosswalk = ribbon.evaluate_lane_wear(4.0, 3.0, true);
+        assert!(
+            near_junc.lane_drip_01 > mid_block.lane_drip_01 + 0.08,
+            "junction queue approach ({:.3}) must exceed mid-block drip ({:.3})",
+            near_junc.lane_drip_01,
+            mid_block.lane_drip_01
+        );
+        assert_eq!(crosswalk.lane_drip_01, 0.0);
+        assert_eq!(crosswalk.wheel_polish_01, 0.0);
+    }
 }
