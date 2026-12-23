@@ -105,6 +105,42 @@ pub(crate) struct ExplorerSkin {
     variants: FxHashMap<(ClothingState, bool), Handle<Mesh>>,
 }
 
+/// Minimum physically plausible linear RGB albedo floor for dark garments/boots (`#167` Q-019)
+/// so ArchViz daylight and overcast frames never crush skinned trousers into `RGB(0,0,0)` tiles.
+pub const MIN_DARK_GARMENT_ALBEDO_LINEAR: f32 = 0.045;
+/// Slightly higher vertex-color floor on the denim/trouser UV chart so multiplying with the
+/// fabric albedo texture and vertical AO never drops effective linear reflectance below `0.045`.
+const MIN_DENIM_VERTEX_ALBEDO_LINEAR: f32 = 0.068;
+
+#[inline]
+pub(crate) fn lift_dark_garment_albedo(rgb: [f32; 3], floor: f32) -> [f32; 3] {
+    let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+    if luma >= floor && rgb[0] >= floor && rgb[1] >= floor && rgb[2] >= floor {
+        return rgb;
+    }
+    let mut out = if luma < floor {
+        if luma > 1e-4 {
+            let scale = floor / luma;
+            [rgb[0] * scale, rgb[1] * scale, rgb[2] * scale]
+        } else {
+            // Pure-black fallback lifts to physically plausible dark charcoal-navy.
+            [floor * 1.0, floor * 1.04, floor * 1.16]
+        }
+    } else {
+        rgb
+    };
+    if luma < floor * 2.5 {
+        out[0] = out[0].max(floor);
+        out[1] = out[1].max(floor);
+        out[2] = out[2].max(floor);
+    }
+    [
+        out[0].clamp(0.0, 1.2),
+        out[1].clamp(0.0, 1.2),
+        out[2].clamp(0.0, 1.2),
+    ]
+}
+
 /// Target linear RGB garment colors `(jacket, sleeve, denim)` blended via luminance
 /// preservation onto garment UV charts only, so outfits are clearly distinct regardless
 /// of the warm brown base parka while skin, hair, cap, and boots keep exact natural albedo.
@@ -120,9 +156,9 @@ fn garment_palette(state: ClothingState) -> Option<([f32; 3], [f32; 3], [f32; 3]
             Some(([0.12, 0.40, 0.39], [0.14, 0.43, 0.42], [0.15, 0.17, 0.21]))
         }
         ClothingState::Athletic => {
-            Some(([0.14, 0.46, 0.26], [0.54, 0.59, 0.54], [0.12, 0.14, 0.19]))
+            Some(([0.14, 0.46, 0.26], [0.54, 0.59, 0.54], [0.13, 0.15, 0.20]))
         }
-        ClothingState::Formal => Some(([0.10, 0.12, 0.18], [0.10, 0.12, 0.18], [0.08, 0.09, 0.14])),
+        ClothingState::Formal => Some(([0.12, 0.14, 0.20], [0.12, 0.14, 0.20], [0.11, 0.13, 0.18])),
         ClothingState::ColdWeather => {
             // Tailored Nordic wool-navy winter coat & dark slate-indigo trousers
             Some(([0.16, 0.24, 0.36], [0.17, 0.25, 0.37], [0.13, 0.16, 0.23]))
@@ -192,10 +228,37 @@ fn build_outfit_variant(base: &Mesh, state: ClothingState, show_pack: bool) -> M
                     let y = pos[i][1];
                     (0.86 + ((y - 0.30) / 1.15).clamp(0.0, 1.0) * 0.20).clamp(0.84, 1.06)
                 });
-                c[0] = (tr * shade * ao).clamp(0.0, 1.2);
-                c[1] = (tg * shade * ao).clamp(0.0, 1.2);
-                c[2] = (tb * shade * ao).clamp(0.0, 1.2);
+                let [r, g, b] = lift_dark_garment_albedo(
+                    [tr * shade * ao, tg * shade * ao, tb * shade * ao],
+                    if v < 0.5 && (0.5..0.75).contains(&u) {
+                        MIN_DENIM_VERTEX_ALBEDO_LINEAR
+                    } else {
+                        MIN_DARK_GARMENT_ALBEDO_LINEAR
+                    },
+                );
+                c[0] = r;
+                c[1] = g;
+                c[2] = b;
             }
+        }
+    }
+    // Enforce the physically plausible dark-garment albedo floor across ALL clothing states
+    // (including `ClothingState::Everyday`), preventing crushed `RGB(0,0,0)` trousers/boots
+    // in ArchViz daylight while leaving skin, hair, and bright highlights untouched.
+    if let Some(VertexAttributeValues::Float32x4(colors)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
+    {
+        for (c, &[u, v]) in colors.iter_mut().zip(uvs.iter()) {
+            let is_denim = v < 0.5 && (0.5..0.75).contains(&u);
+            let floor = if is_denim {
+                MIN_DENIM_VERTEX_ALBEDO_LINEAR
+            } else {
+                MIN_DARK_GARMENT_ALBEDO_LINEAR
+            };
+            let [r, g, b] = lift_dark_garment_albedo([c[0], c[1], c[2]], floor);
+            c[0] = r;
+            c[1] = g;
+            c[2] = b;
         }
     }
     if !remap_sock_uv.is_empty()
@@ -678,6 +741,81 @@ mod tests {
             let s = routine_prop_cubic_smoothstep_scale(t_s / ROUTINE_PROP_EASE_DURATION_S);
             assert!(s > prev && s <= 1.0, "non-monotonic scale {prev} -> {s}");
             prev = s;
+        }
+    }
+
+    #[test]
+    fn dark_garment_albedo_floor_lifts_crushed_black_trousers_across_all_outfits() {
+        let base = Mesh::new(
+            PrimitiveTopology::TriangleList,
+            RenderAssetUsages::default(),
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![
+                [0.0, 0.45, 0.0],
+                [0.1, 0.45, 0.0],
+                [0.0, 0.55, 0.0],
+                [0.0, 1.45, 0.1],
+                [0.1, 1.45, 0.1],
+                [0.0, 1.55, 0.1],
+            ],
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_UV_0,
+            vec![
+                // Denim trouser UV chart (`v < 0.5, u in 0.5..0.75`)
+                [0.60, 0.20],
+                [0.62, 0.25],
+                [0.64, 0.20],
+                // Bright skin UV chart (`u in 0.5..0.75, v >= 0.5`)
+                [0.60, 0.65],
+                [0.62, 0.70],
+                [0.64, 0.65],
+            ],
+        )
+        .with_inserted_attribute(
+            Mesh::ATTRIBUTE_COLOR,
+            vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [0.011, 0.019, 0.021, 1.0],
+                [0.008, 0.010, 0.012, 1.0],
+                [0.82, 0.68, 0.58, 1.0],
+                [0.82, 0.68, 0.58, 1.0],
+                [0.82, 0.68, 0.58, 1.0],
+            ],
+        )
+        .with_inserted_indices(Indices::U16(vec![0, 1, 2, 3, 4, 5]));
+
+        for state in [
+            ClothingState::Everyday,
+            ClothingState::Sleepwear,
+            ClothingState::WorkUniform,
+            ClothingState::Athletic,
+            ClothingState::Formal,
+            ClothingState::ColdWeather,
+        ] {
+            let out = build_outfit_variant(&base, state, true);
+            let Some(VertexAttributeValues::Float32x4(colors)) =
+                out.attribute(Mesh::ATTRIBUTE_COLOR)
+            else {
+                panic!("missing colors for {state:?}");
+            };
+            for (idx, c) in colors.iter().take(3).enumerate() {
+                let luma = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                assert!(
+                    luma >= MIN_DARK_GARMENT_ALBEDO_LINEAR
+                        && c[0] >= MIN_DARK_GARMENT_ALBEDO_LINEAR
+                        && c[1] >= MIN_DARK_GARMENT_ALBEDO_LINEAR
+                        && c[2] >= MIN_DARK_GARMENT_ALBEDO_LINEAR,
+                    "trouser vertex {idx} in {state:?} crushed below 0.045 linear: {c:?} (luma={luma})"
+                );
+            }
+            assert_eq!(
+                colors[3],
+                [0.82, 0.68, 0.58, 1.0],
+                "skin vertex must stay unmodified in {state:?}"
+            );
         }
     }
 }

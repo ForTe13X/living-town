@@ -355,6 +355,25 @@ def _spray_levels_from_rgba(
         r_cur = np.sqrt(r_var.reshape(nh, 2, nh, 2).mean(axis=(1, 3)))
 
 
+def write_surface_ktx2_triplet(
+    surfaces_dir: Path,
+    stem: str,
+    pil_image: Image.Image,
+    roughness_base: float,
+    *,
+    target_size: int = 512,
+    fast: bool = True,
+    writer: str = "Survival Lab procedural surface",
+) -> None:
+    """Compile a procedural PIL surface directly into mipmapped BC7/BC5 KTX2 Diffuse/nor_gl/arm."""
+    diff_arr = _upsample_rgba(np.asarray(pil_image.convert("RGBA"), dtype=np.uint8), target_size)
+    norm_arr, arm_arr = _synth_normal_and_arm_from_diffuse(stem, diff_arr, roughness_base)
+    levels = _make_triplet_mips(diff_arr, norm_arr, arm_arr, pack_height_into_alpha=True)
+    jobs: list[dict] = []
+    _queue_triplet(jobs, surfaces_dir, stem, levels, fast=fast, writer=writer)
+    batch_encode_raw_mips(jobs, zstd_level=9)
+
+
 def _queue_triplet(
     jobs: list[dict],
     out_dir: Path,
@@ -797,15 +816,15 @@ def compile_characters(
     fast: bool = True,
     rebake_vat: bool = True,
 ) -> dict:
-    """Compile CC0 character/wardrobe KTX2 BC7/BC5 texture arrays and v13 VAT textures."""
+    """Compile active CC0 character/wardrobe 2D KTX2 BC7/BC5 textures and v13 VAT textures."""
     from bake_vat import bake_vat_assets
     from build_cc0_human_v2 import build_character_ktx2_textures
     from check_fixture_catalog import check_char_vram
 
     char_dir = assets_dir / "kits/characters"
     tex_dir = char_dir / "textures"
-    print("[compile] baking CC0 character & wardrobe KTX2 BC7/BC5 texture arrays...")
-    tex_paths = build_character_ktx2_textures(tex_dir, fast=fast)
+    print("[compile] baking CC0 character & wardrobe 2D KTX2 BC7/BC5 textures...")
+    tex_paths = build_character_ktx2_textures(tex_dir, fast=fast, include_arrays=False)
     vat_manifest = bake_vat_assets(char_dir, encode_billboard_bc7=True) if rebake_vat else None
     vram_report = check_char_vram(assets_dir)
     print(

@@ -15,7 +15,7 @@ use crate::hospital_lift::LiftAction;
 use crate::hotel_escalator::EscalatorRide;
 use crate::laundry::{LaundryAction, LaundryLoad};
 use crate::library_print::LibraryPrintAction;
-use crate::nav::VehicleKind;
+use crate::nav::{ParkedVehicle, VehicleKind};
 use crate::ontology::{ActorObjectAssemblage, AssemblageObject, IcatusDivision, IsicSection};
 use crate::postal::{PostalAction, PostalParcel};
 use crate::radio::RadioControl;
@@ -25,11 +25,14 @@ use crate::stretcher::StretcherMove;
 use crate::surface_rail::{SurfaceRailAction, SurfaceRailRide};
 use crate::television::TelevisionControl;
 use crate::transit::{BusAction, BusRide};
-use crate::{AirportCoachRide, AirportLinkRide, PlayerActivity, Sandbox, WorldSource};
+use crate::{
+    AirportCoachRide, AirportLinkRide, PlayerActivity, Sandbox, VehicleCutawayKind, VehicleId,
+    WorldSource,
+};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use worldgen::{Point, storeys::StoreyPosition};
+use worldgen::{ChunkCoord, Point, Terrain, storeys::StoreyPosition};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -476,6 +479,87 @@ impl ActionOutcome {
     }
 }
 
+/// Snapshot of the player's currently driven personal vehicle (`Bicycle`, `Car`, or `Rv`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrivenVehicleState {
+    pub vehicle_id: VehicleId,
+    pub kind: VehicleKind,
+    pub position: Point,
+    pub facing: u8,
+    pub forward: [i32; 2],
+    pub speed_tiles_per_tick: u8,
+    pub bay_id: Option<u32>,
+}
+
+/// Outcome of one interactive driving step (`Sandbox::drive_vehicle_step` / `drive_vehicle_cruise`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DriveStepResult {
+    Moved {
+        to: Point,
+        facing: u8,
+        steps_taken: u8,
+    },
+    BlockedSurface,
+    BlockedObstacle,
+    NotDriving,
+    InvalidDirection,
+}
+
+impl DriveStepResult {
+    pub const fn moved(self) -> bool {
+        matches!(self, Self::Moved { .. })
+    }
+}
+
+/// Outcome of interactive personal-vehicle boarding or alighting (`[E]`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VehicleBoardAction {
+    Boarded {
+        vehicle_id: VehicleId,
+        kind: VehicleKind,
+        at: Point,
+    },
+    Alighted {
+        vehicle_id: VehicleId,
+        kind: VehicleKind,
+        parked_at: Point,
+        player_at: Point,
+    },
+    NoVehicleNearby,
+    NotDriving,
+    AlreadyInVehicle,
+    BlockedExit,
+    Unavailable,
+}
+
+const fn facing_to_forward(facing: u8) -> [i32; 2] {
+    match facing % 4 {
+        0 => [0, -1],
+        1 => [1, 0],
+        2 => [0, 1],
+        _ => [-1, 0],
+    }
+}
+
+const fn step_to_facing(dx: i32, dy: i32) -> Option<u8> {
+    match (dx, dy) {
+        (0, -1) => Some(0),
+        (1, 0) => Some(1),
+        (0, 1) => Some(2),
+        (-1, 0) => Some(3),
+        _ => None,
+    }
+}
+
+const fn vehicle_kind_to_cutaway(kind: VehicleKind) -> Option<VehicleCutawayKind> {
+    match kind {
+        VehicleKind::Car => Some(VehicleCutawayKind::Car),
+        VehicleKind::Rv => Some(VehicleCutawayKind::Rv),
+        VehicleKind::Ferry => Some(VehicleCutawayKind::Ferry),
+        VehicleKind::Bicycle => None,
+    }
+}
+
 /// Runtime custody state for autonomous NPCs executing across all 13 subsystems and vehicles.
 #[derive(Clone, Debug, Default)]
 pub struct NpcSubsystemCustody {
@@ -509,40 +593,59 @@ impl Sandbox {
     }
 
     pub fn sync_player_to_agent(&mut self) {
+        if self.activity.is_free()
+            && let Some(vid) = self.npc_custody.player_vehicle
+            && self.parking.vehicles.contains_key(&vid)
+        {
+            self.activity = PlayerActivity::DrivingVehicle(vid);
+        }
         if self.agents.is_empty() {
             return;
         }
+        let driving_vehicle = self
+            .driving_vehicle()
+            .and_then(|vid| self.parking.vehicles.get(&vid).copied());
+        let active_activity = self.activity();
         let Some(k) = self.agents.get_kinematic_mut(AgentId(0)) else {
             return;
         };
         k.pos_x = self.player.x;
         k.pos_y = self.player.y;
         k.level = self.player_level;
-        if matches!(
-            self.activity,
-            PlayerActivity::HomeActivity(_)
-                | PlayerActivity::Bus(_)
-                | PlayerActivity::Train(_)
-                | PlayerActivity::SurfaceRail(_)
-                | PlayerActivity::Ferry(_)
-                | PlayerActivity::AirportLink(_)
-                | PlayerActivity::AirportCoach(_)
-                | PlayerActivity::Flying
-        ) {
+        if let Some(v) = driving_vehicle {
+            k.facing = v.facing % 4;
+        }
+        if driving_vehicle.is_some()
+            || matches!(
+                active_activity,
+                PlayerActivity::HomeActivity(_)
+                    | PlayerActivity::Bus(_)
+                    | PlayerActivity::Train(_)
+                    | PlayerActivity::SurfaceRail(_)
+                    | PlayerActivity::Ferry(_)
+                    | PlayerActivity::AirportLink(_)
+                    | PlayerActivity::AirportCoach(_)
+                    | PlayerActivity::Flying
+                    | PlayerActivity::DrivingVehicle(_)
+            )
+        {
             k.flags |= FLAG_SEATED;
         } else {
             k.flags &= !FLAG_SEATED;
         }
-        if matches!(
-            self.activity,
-            PlayerActivity::Bus(_)
-                | PlayerActivity::Train(_)
-                | PlayerActivity::SurfaceRail(_)
-                | PlayerActivity::Ferry(_)
-                | PlayerActivity::AirportLink(_)
-                | PlayerActivity::AirportCoach(_)
-                | PlayerActivity::Flying
-        ) {
+        if driving_vehicle.is_some()
+            || matches!(
+                active_activity,
+                PlayerActivity::Bus(_)
+                    | PlayerActivity::Train(_)
+                    | PlayerActivity::SurfaceRail(_)
+                    | PlayerActivity::Ferry(_)
+                    | PlayerActivity::AirportLink(_)
+                    | PlayerActivity::AirportCoach(_)
+                    | PlayerActivity::Flying
+                    | PlayerActivity::DrivingVehicle(_)
+            )
+        {
             k.flags |= FLAG_IN_TRANSIT;
         } else {
             k.flags &= !FLAG_IN_TRANSIT;
@@ -557,6 +660,18 @@ impl Sandbox {
         if let Some(w) = self.agents.get_warm_mut(AgentId(0)) {
             w.set_carrying(first_item);
             w.meals = w.meals.max(self.stock.meals);
+            w.flags &= !(WARM_FLAG_VEHICLE_BICYCLE
+                | WARM_FLAG_VEHICLE_CAR
+                | WARM_FLAG_VEHICLE_RV
+                | WARM_FLAG_VEHICLE_FERRY);
+            if let Some(v) = driving_vehicle {
+                w.flags |= match v.kind {
+                    VehicleKind::Bicycle => WARM_FLAG_VEHICLE_BICYCLE,
+                    VehicleKind::Car => WARM_FLAG_VEHICLE_CAR,
+                    VehicleKind::Rv => WARM_FLAG_VEHICLE_RV,
+                    VehicleKind::Ferry => WARM_FLAG_VEHICLE_FERRY,
+                };
+            }
         }
     }
 
@@ -626,11 +741,459 @@ impl Sandbox {
             .take_item(item, qty)
     }
 
-    /// Board a `ParkedVehicle` (`Bicycle` or `Car`) for either player (`AgentId(0)`) or an NPC.
+    /// Active personal vehicle ID driven by the player (`Bicycle`, `Car`, or `Rv`),
+    /// reconciled across both `PlayerActivity::DrivingVehicle` and persisted `npc_custody`.
+    pub fn driving_vehicle(&self) -> Option<VehicleId> {
+        let vid = match self.activity {
+            PlayerActivity::DrivingVehicle(id) => Some(id),
+            _ => self.npc_custody.player_vehicle,
+        }?;
+        self.parking.vehicles.contains_key(&vid).then_some(vid)
+    }
+
+    /// Snapshot of the player's currently driven vehicle pose, heading, kind, and speed.
+    pub fn driven_vehicle(&self) -> Option<DrivenVehicleState> {
+        let vid = self.driving_vehicle()?;
+        let v = self.parking.vehicles.get(&vid)?;
+        let facing = v.facing % 4;
+        Some(DrivenVehicleState {
+            vehicle_id: vid,
+            kind: v.kind,
+            position: self.player,
+            facing,
+            forward: facing_to_forward(facing),
+            speed_tiles_per_tick: v.kind.speed_tiles_per_tick(),
+            bay_id: v.bay_id,
+        })
+    }
+
+    /// Nominal driving speed in tiles per world tick (`VehicleKind::speed_tiles_per_tick()`).
+    pub fn drive_speed_tiles_per_tick(&self) -> Option<u8> {
+        self.driven_vehicle().map(|v| v.speed_tiles_per_tick)
+    }
+
+    /// Nearest unboarded player-drivable `ParkedVehicle` (`Bicycle`, `Car`, or `Rv`) within `max_manhattan` tiles.
+    pub fn nearby_drivable_vehicle(&self, max_manhattan: u32) -> Option<ParkedVehicle> {
+        if self.player_level != 0 || !self.activity().is_free() || self.driving_vehicle().is_some()
+        {
+            return None;
+        }
+        self.parking
+            .nearest_available_vehicle(self.player, max_manhattan)
+            .copied()
+    }
+
+    fn point_on_non_grid_road(&self, point: Point) -> bool {
+        let WorldSource::Region(region) = self.worldgen() else {
+            return false;
+        };
+        let px = f64::from(point.x);
+        let pz = f64::from(point.y);
+        if region.features().non_grid_towns {
+            let c = point.chunk();
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    for edge in
+                        region.non_grid_road_edges_in_chunk(ChunkCoord::new(c.x + dx, c.y + dy))
+                    {
+                        let lim = f64::from(edge.tier.half_width_m()) + 0.75;
+                        let lim_sq = lim * lim;
+                        for seg in edge.points.windows(2) {
+                            let vx = seg[1][0] - seg[0][0];
+                            let vz = seg[1][1] - seg[0][1];
+                            let l2 = vx * vx + vz * vz;
+                            let t = if l2 > 1.0e-6 {
+                                (((px - seg[0][0]) * vx + (pz - seg[0][1]) * vz) / l2)
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let ddx = px - (seg[0][0] + vx * t);
+                            let ddz = pz - (seg[0][1] + vz * t);
+                            if ddx * ddx + ddz * ddz <= lim_sq {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if region.features().pcg_v2 {
+            for ribbon in region.outer_rural_lanes_in_chunk(point.chunk()) {
+                for w in ribbon.samples.windows(2) {
+                    let a = w[0].pos;
+                    let b = w[1].pos;
+                    let vx = b[0] - a[0];
+                    let vz = b[2] - a[2];
+                    let l2 = vx * vx + vz * vz;
+                    let t = if l2 > 1.0e-6 {
+                        (((px - a[0]) * vx + (pz - a[2]) * vz) / l2).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let ddx = px - (a[0] + vx * t);
+                    let ddz = pz - (a[2] + vz * t);
+                    let lim = f64::from(w[0].half_width_m.max(w[1].half_width_m)) + 0.75;
+                    if ddx * ddx + ddz * ddz <= lim * lim {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn is_parking_or_driveway_surface(&self, point: Point, kind: VehicleKind) -> bool {
+        let terrain = self.base_tile(point).terrain;
+        if self.parking.bays.values().any(|b| {
+            b.at == point
+                || (terrain == Terrain::Pavement
+                    && b.at.x.abs_diff(point.x) <= 1
+                    && b.at.y.abs_diff(point.y) <= 1)
+        }) {
+            return true;
+        }
+        let WorldSource::Region(region) = self.worldgen() else {
+            return false;
+        };
+        if region.parking_pavement_at(point) || region.residential_drive_at(point).is_some() {
+            return true;
+        }
+        let c = point.chunk();
+        if region.parking_bays_in_chunk(c).into_iter().any(|bay| {
+            bay.center == point
+                || (terrain == Terrain::Pavement
+                    && bay.center.x.abs_diff(point.x) <= 2
+                    && bay.center.y.abs_diff(point.y) <= 2)
+        }) {
+            return true;
+        }
+        kind == VehicleKind::Rv
+            && region.rv_sites_in_chunk(c).into_iter().any(|site| {
+                site.center.x.abs_diff(point.x) <= 3 && site.center.y.abs_diff(point.y) <= 4
+            })
+    }
+
+    fn is_motor_drivable_surface(&self, point: Point, kind: VehicleKind) -> bool {
+        let tile = self.base_tile(point);
+        if matches!(tile.terrain, Terrain::Road | Terrain::Bridge) || self.is_bridge_tile(point) {
+            return true;
+        }
+        if self.point_on_non_grid_road(point) || self.is_parking_or_driveway_surface(point, kind) {
+            return true;
+        }
+        // Allow curb pull-in / pull-out on pavement directly bordering a road or bridge.
+        if tile.terrain == Terrain::Pavement {
+            return [(0, -1), (1, 0), (0, 1), (-1, 0)]
+                .into_iter()
+                .any(|(dx, dy)| {
+                    let nb = Point::new(point.x + dx, point.y + dy);
+                    nb.in_bounds()
+                        && (matches!(self.base_tile(nb).terrain, Terrain::Road | Terrain::Bridge)
+                            || self.is_bridge_tile(nb))
+                });
+        }
+        false
+    }
+
+    fn can_drive_vehicle_between_kind(
+        &self,
+        from: Point,
+        to: Point,
+        kind: VehicleKind,
+    ) -> Result<(), DriveStepResult> {
+        if !kind.is_player_drivable() {
+            return Err(DriveStepResult::NotDriving);
+        }
+        if self.player_level != 0 {
+            return Err(DriveStepResult::BlockedSurface);
+        }
+        if !crate::cardinal_neighbors(from, to) {
+            return Err(DriveStepResult::InvalidDirection);
+        }
+        let to_tile = self.base_tile(to);
+        if to_tile.terrain == Terrain::Floor
+            || self.effective_building_id_at(to).is_some()
+            || self.is_blocked_by_non_grid_building(to)
+        {
+            return Err(DriveStepResult::BlockedSurface);
+        }
+        match kind {
+            VehicleKind::Car | VehicleKind::Rv => {
+                if !self.is_motor_drivable_surface(to, kind) {
+                    return Err(DriveStepResult::BlockedSurface);
+                }
+            }
+            VehicleKind::Bicycle => {
+                if !self.is_motor_drivable_surface(to, kind)
+                    && !matches!(
+                        to_tile.terrain,
+                        Terrain::Pavement | Terrain::Grass | Terrain::Sand
+                    )
+                {
+                    return Err(DriveStepResult::BlockedSurface);
+                }
+            }
+            VehicleKind::Ferry => return Err(DriveStepResult::NotDriving),
+        }
+        if !self.terrain_grade_allows_step(from, to) {
+            return Err(DriveStepResult::BlockedSurface);
+        }
+        if self.is_raised_plaza_obstacle([to.x as f32, to.y as f32])
+            || self.is_raised_plaza_obstacle([
+                (from.x + to.x) as f32 * 0.5,
+                (from.y + to.y) as f32 * 0.5,
+            ])
+        {
+            return Err(DriveStepResult::BlockedSurface);
+        }
+        if self.floor_edge(from, to, 0).is_some() {
+            return Err(DriveStepResult::BlockedSurface);
+        }
+        if !self.ground_is_walkable_without_stretcher(to) {
+            return if self.parking.vehicle_at(to).is_some() || self.outdoor_fixture_blocks(to) {
+                Err(DriveStepResult::BlockedObstacle)
+            } else {
+                Err(DriveStepResult::BlockedSurface)
+            };
+        }
+        if self.bus_blocks_ground(to)
+            || self.airport_link_blocks_ground(to)
+            || self.airport_coach_blocks_ground(to)
+            || self.stretcher_blocks_ground(to)
+            || self.market_cart_blocks_ground(to)
+            || self.grocery_handler_blocks_ground(to)
+            || self.preserves_market_blocks_ground(to)
+            || self.resident_at(StoreyPosition {
+                point: to,
+                level: 0,
+            })
+        {
+            return Err(DriveStepResult::BlockedObstacle);
+        }
+        Ok(())
+    }
+
+    /// True if the player's currently driven vehicle can drive 1 cardinal step from `from` to `to`.
+    pub fn can_drive_vehicle_between(&self, from: Point, to: Point) -> bool {
+        let Some(vid) = self.driving_vehicle() else {
+            return false;
+        };
+        let Some(v) = self.parking.vehicles.get(&vid) else {
+            return false;
+        };
+        self.can_drive_vehicle_between_kind(from, to, v.kind)
+            .is_ok()
+    }
+
+    /// Drive the player's active personal vehicle 1 cardinal tile in `(dx, dy)`, updating
+    /// `ParkedVehicle.parked_at` and `facing` continuously while blocking indoor/stairs/off-road entry.
+    pub fn drive_vehicle_step(&mut self, dx: i32, dy: i32) -> DriveStepResult {
+        let Some(facing) = step_to_facing(dx, dy) else {
+            return DriveStepResult::InvalidDirection;
+        };
+        let Some(vid) = self.driving_vehicle() else {
+            return DriveStepResult::NotDriving;
+        };
+        let Some(v) = self.parking.vehicles.get(&vid).copied() else {
+            return DriveStepResult::NotDriving;
+        };
+        if self.activity.is_free() {
+            self.activity = PlayerActivity::DrivingVehicle(vid);
+        }
+        let from = self.player;
+        let to = Point::new(from.x + dx, from.y + dy);
+        if let Err(reason) = self.can_drive_vehicle_between_kind(from, to, v.kind) {
+            return reason;
+        }
+        self.end_conversation();
+        self.player = to;
+        self.player_level = 0;
+        self.interior = None;
+        let _ = self.parking.update_vehicle_pose(vid, to, facing);
+        self.update_hall_sight(true);
+        self.sync_player_to_agent();
+        DriveStepResult::Moved {
+            to,
+            facing,
+            steps_taken: 1,
+        }
+    }
+
+    /// Advance the player's driven vehicle up to `max_steps` (clamped to `VehicleKind::speed_tiles_per_tick()`)
+    /// along `(dx, dy)`, stopping cleanly before any surface boundary or obstacle.
+    pub fn drive_vehicle_cruise(&mut self, dx: i32, dy: i32, max_steps: u8) -> DriveStepResult {
+        let Some(vid) = self.driving_vehicle() else {
+            return DriveStepResult::NotDriving;
+        };
+        let Some(v) = self.parking.vehicles.get(&vid) else {
+            return DriveStepResult::NotDriving;
+        };
+        let limit = max_steps.clamp(1, v.kind.speed_tiles_per_tick().max(1));
+        let mut taken = 0u8;
+        let mut last_pos = self.player;
+        let mut last_facing = v.facing % 4;
+        for _ in 0..limit {
+            match self.drive_vehicle_step(dx, dy) {
+                DriveStepResult::Moved { to, facing, .. } => {
+                    taken = taken.saturating_add(1);
+                    last_pos = to;
+                    last_facing = facing;
+                }
+                err => {
+                    if taken == 0 {
+                        return err;
+                    }
+                    break;
+                }
+            }
+        }
+        DriveStepResult::Moved {
+            to: last_pos,
+            facing: last_facing,
+            steps_taken: taken,
+        }
+    }
+
+    fn find_safe_alight_tile(&self, park_at: Point, facing: u8) -> Option<Point> {
+        let fwd = facing_to_forward(facing);
+        let left = [-fwd[1], fwd[0]];
+        let right = [fwd[1], -fwd[0]];
+        let ring1 = [
+            Point::new(park_at.x + left[0], park_at.y + left[1]),
+            Point::new(park_at.x + right[0], park_at.y + right[1]),
+            Point::new(park_at.x - fwd[0], park_at.y - fwd[1]),
+            Point::new(park_at.x + fwd[0], park_at.y + fwd[1]),
+        ];
+        let ring2 = [
+            Point::new(park_at.x + left[0] + fwd[0], park_at.y + left[1] + fwd[1]),
+            Point::new(park_at.x + right[0] + fwd[0], park_at.y + right[1] + fwd[1]),
+            Point::new(park_at.x + left[0] - fwd[0], park_at.y + left[1] - fwd[1]),
+            Point::new(park_at.x + right[0] - fwd[0], park_at.y + right[1] - fwd[1]),
+            Point::new(park_at.x + left[0] * 2, park_at.y + left[1] * 2),
+            Point::new(park_at.x + right[0] * 2, park_at.y + right[1] * 2),
+        ];
+        let is_safe_curb = |p: Point| -> bool {
+            p != park_at
+                && p.in_bounds()
+                && self.ground_is_walkable(p)
+                && self.effective_building_id_at(p).is_none()
+                && self.base_tile(p).terrain != Terrain::Floor
+                && !self.bus_blocks_ground(p)
+                && !self.airport_link_blocks_ground(p)
+                && !self.airport_coach_blocks_ground(p)
+                && !self.resident_at(StoreyPosition { point: p, level: 0 })
+        };
+        if let Some(curb) = ring1
+            .into_iter()
+            .find(|&p| is_safe_curb(p) && self.base_tile(p).terrain == Terrain::Pavement)
+        {
+            return Some(curb);
+        }
+        if let Some(adj) = ring1.into_iter().find(|&p| is_safe_curb(p)) {
+            return Some(adj);
+        }
+        ring2.into_iter().find(|&p| is_safe_curb(p))
+    }
+
+    /// Board the nearest unboarded personal vehicle (`Bicycle`, `Car`, or `Rv`) within `max_manhattan` tiles.
+    pub fn board_nearest_vehicle(&mut self, max_manhattan: u32) -> VehicleBoardAction {
+        if self.driving_vehicle().is_some() {
+            return VehicleBoardAction::AlreadyInVehicle;
+        }
+        if self.player_level != 0 || !self.activity().is_free() {
+            return VehicleBoardAction::Unavailable;
+        }
+        let Some(v) = self.nearby_drivable_vehicle(max_manhattan) else {
+            return VehicleBoardAction::NoVehicleNearby;
+        };
+        if self.board_vehicle_for_within(AgentId(0), v.id, max_manhattan) {
+            VehicleBoardAction::Boarded {
+                vehicle_id: v.id,
+                kind: v.kind,
+                at: v.parked_at,
+            }
+        } else {
+            VehicleBoardAction::Unavailable
+        }
+    }
+
+    /// Alight from the player's currently driven vehicle, parking it at the current tile (or
+    /// matching bay) and stepping the player cleanly onto a safe adjacent walkable curb tile.
+    pub fn alight_current_vehicle(&mut self) -> VehicleBoardAction {
+        let Some(vid) = self.driving_vehicle() else {
+            return VehicleBoardAction::NotDriving;
+        };
+        let Some(v) = self.parking.vehicles.get(&vid).copied() else {
+            return VehicleBoardAction::NotDriving;
+        };
+        let park_at = self.player;
+        let matching_bay = self
+            .parking
+            .bays
+            .values()
+            .find(|b| {
+                b.kind == v.kind
+                    && b.at == park_at
+                    && !self.parking.vehicles.values().any(|other| {
+                        other.id != vid && other.in_use_by.is_none() && other.bay_id == Some(b.id)
+                    })
+            })
+            .map(|b| b.id);
+        let Some(exit_tile) = self.find_safe_alight_tile(park_at, v.facing) else {
+            return VehicleBoardAction::BlockedExit;
+        };
+        if !self.parking.alight_vehicle(vid, park_at, matching_bay) {
+            return VehicleBoardAction::Unavailable;
+        }
+        self.npc_custody.player_vehicle = None;
+        if matches!(self.activity, PlayerActivity::DrivingVehicle(_)) {
+            self.activity = PlayerActivity::Free;
+        }
+        if self.inspect_vehicle_cutaway == vehicle_kind_to_cutaway(v.kind) {
+            self.inspect_vehicle_cutaway = None;
+        }
+        self.player = exit_tile;
+        self.player_level = 0;
+        self.refresh_ground_interior();
+        if let Some(k) = self.agents.get_kinematic_mut(AgentId(0)) {
+            k.flags &= !(FLAG_IN_TRANSIT | FLAG_SEATED);
+        }
+        if let Some(w) = self.agents.get_warm_mut(AgentId(0)) {
+            w.flags &= !(WARM_FLAG_VEHICLE_BICYCLE
+                | WARM_FLAG_VEHICLE_CAR
+                | WARM_FLAG_VEHICLE_RV
+                | WARM_FLAG_VEHICLE_FERRY);
+        }
+        self.update_hall_sight(true);
+        self.sync_player_to_agent();
+        let parked_at = self
+            .parking
+            .vehicles
+            .get(&vid)
+            .map_or(park_at, |pv| pv.parked_at);
+        VehicleBoardAction::Alighted {
+            vehicle_id: vid,
+            kind: v.kind,
+            parked_at,
+            player_at: exit_tile,
+        }
+    }
+
+    /// Board a `ParkedVehicle` (`Bicycle`, `Car`, or `Rv`) for either player (`AgentId(0)`) or an NPC.
     pub fn board_vehicle_for(&mut self, agent: AgentId, vehicle_id: u32) -> bool {
+        self.board_vehicle_for_within(agent, vehicle_id, 2)
+    }
+
+    fn board_vehicle_for_within(
+        &mut self,
+        agent: AgentId,
+        vehicle_id: u32,
+        max_manhattan: u32,
+    ) -> bool {
         let pos = if agent == AgentId(0) {
             self.ensure_player_agent();
-            if !self.activity.is_free() || self.npc_custody.player_vehicle.is_some() {
+            if !self.activity().is_free() || self.driving_vehicle().is_some() {
                 return false;
             }
             StoreyPosition {
@@ -656,7 +1219,11 @@ impl Sandbox {
             return false;
         };
         if v.in_use_by.is_some()
-            || v.parked_at.x.abs_diff(pos.point.x) + v.parked_at.y.abs_diff(pos.point.y) > 2
+            || v.parked_at
+                .x
+                .abs_diff(pos.point.x)
+                .saturating_add(v.parked_at.y.abs_diff(pos.point.y))
+                > max_manhattan
         {
             return false;
         }
@@ -665,6 +1232,10 @@ impl Sandbox {
         }
         if agent == AgentId(0) {
             self.npc_custody.player_vehicle = Some(vehicle_id);
+            self.activity = PlayerActivity::DrivingVehicle(vehicle_id);
+            self.inspect_vehicle_cutaway = None;
+            self.interior = None;
+            self.player_level = 0;
             self.player = v.parked_at;
         } else {
             self.npc_custody.boarded_vehicles.insert(agent, vehicle_id);
@@ -672,7 +1243,8 @@ impl Sandbox {
         if let Some(k) = self.agents.get_kinematic_mut(agent) {
             k.pos_x = v.parked_at.x;
             k.pos_y = v.parked_at.y;
-            k.flags |= FLAG_IN_TRANSIT;
+            k.facing = v.facing % 4;
+            k.flags |= FLAG_IN_TRANSIT | FLAG_SEATED;
         }
         if let Some(w) = self.agents.get_warm_mut(agent) {
             w.flags |= match v.kind {
@@ -681,6 +1253,10 @@ impl Sandbox {
                 VehicleKind::Rv => WARM_FLAG_VEHICLE_RV,
                 VehicleKind::Ferry => WARM_FLAG_VEHICLE_FERRY,
             };
+        }
+        if agent == AgentId(0) {
+            self.update_hall_sight(true);
+            self.sync_player_to_agent();
         }
         let mode = match v.kind {
             VehicleKind::Bicycle => VehicleMode::Bicycle,
@@ -702,10 +1278,11 @@ impl Sandbox {
         true
     }
 
-    /// Alight from a `Bicycle`, `Car`, `Rv`, or `Ferry`, parking it cleanly at `bay_id` (or nearest current tile).
+    /// Alight from a `Bicycle`, `Car`, `Rv`, or `Ferry`, parking it cleanly at `bay_id` (or current tile)
+    /// and moving the player onto a safe adjacent walkable curb tile when available.
     pub fn alight_vehicle_for(&mut self, agent: AgentId, bay_id: Option<u32>) -> bool {
         let (vehicle_id, at) = if agent == AgentId(0) {
-            let Some(vid) = self.npc_custody.player_vehicle else {
+            let Some(vid) = self.driving_vehicle() else {
                 return false;
             };
             (vid, self.player)
@@ -718,16 +1295,39 @@ impl Sandbox {
             };
             (vid, Point::new(k.pos_x, k.pos_y))
         };
+        let prev_vehicle = self.parking.vehicles.get(&vehicle_id).copied();
+        let exit_tile = if agent == AgentId(0) {
+            let park_at = bay_id
+                .and_then(|bid| self.parking.bays.get(&bid).map(|b| b.at))
+                .unwrap_or(at);
+            let facing = prev_vehicle.map_or(0, |v| v.facing);
+            self.find_safe_alight_tile(park_at, facing)
+        } else {
+            None
+        };
         if !self.parking.alight_vehicle(vehicle_id, at, bay_id) {
             return false;
         }
         if agent == AgentId(0) {
             self.npc_custody.player_vehicle = None;
+            if matches!(self.activity, PlayerActivity::DrivingVehicle(_)) {
+                self.activity = PlayerActivity::Free;
+            }
+            if let Some(v) = prev_vehicle
+                && self.inspect_vehicle_cutaway == vehicle_kind_to_cutaway(v.kind)
+            {
+                self.inspect_vehicle_cutaway = None;
+            }
+            if let Some(tile) = exit_tile {
+                self.player = tile;
+                self.player_level = 0;
+                self.refresh_ground_interior();
+            }
         } else {
             self.npc_custody.boarded_vehicles.remove(&agent);
         }
         if let Some(k) = self.agents.get_kinematic_mut(agent) {
-            k.flags &= !FLAG_IN_TRANSIT;
+            k.flags &= !(FLAG_IN_TRANSIT | FLAG_SEATED);
         }
         if let Some(w) = self.agents.get_warm_mut(agent) {
             w.flags &= !(WARM_FLAG_VEHICLE_BICYCLE
@@ -735,12 +1335,16 @@ impl Sandbox {
                 | WARM_FLAG_VEHICLE_RV
                 | WARM_FLAG_VEHICLE_FERRY);
         }
+        if agent == AgentId(0) {
+            self.update_hall_sight(true);
+            self.sync_player_to_agent();
+        }
         true
     }
 
     pub fn agent_vehicle_mode(&self, agent: AgentId) -> VehicleMode {
         if agent == AgentId(0) {
-            if let Some(vid) = self.npc_custody.player_vehicle
+            if let Some(vid) = self.driving_vehicle()
                 && let Some(v) = self.parking.vehicles.get(&vid)
             {
                 return match v.kind {
@@ -750,7 +1354,7 @@ impl Sandbox {
                     VehicleKind::Ferry => VehicleMode::Ferry,
                 };
             }
-            return match self.activity {
+            return match self.activity() {
                 PlayerActivity::Bus(_) => VehicleMode::Bus,
                 PlayerActivity::Train(_) => VehicleMode::Subway,
                 PlayerActivity::SurfaceRail(_) => VehicleMode::SurfaceRail,
@@ -807,7 +1411,15 @@ impl Sandbox {
         match verb {
             ActionVerb::MoveStep { dx, dy } => {
                 if agent == AgentId(0) {
-                    if self.step(dx, dy) {
+                    if self.driving_vehicle().is_some() {
+                        match self.drive_vehicle_step(dx, dy) {
+                            DriveStepResult::Moved { to, .. } => ActionOutcome::Moved(to),
+                            DriveStepResult::InvalidDirection => {
+                                ActionOutcome::Rejected(ActionRejectReason::NotAllowed)
+                            }
+                            _ => ActionOutcome::Rejected(ActionRejectReason::Occupied),
+                        }
+                    } else if self.step(dx, dy) {
                         self.sync_player_to_agent();
                         ActionOutcome::Moved(self.player)
                     } else {

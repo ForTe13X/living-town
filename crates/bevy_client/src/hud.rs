@@ -11,9 +11,9 @@ use bevy::{prelude::*, window::PrimaryWindow};
 use crate::{
     ActiveKit, Expedition, PANEL_BORDER, PANEL_SHADOW, SimSet, airport, airport_coach,
     airport_link, airport_passenger_hall, assembly_view, bank_service, construction, corrugated,
-    gameplay, ground, home_activity, hotel_reception, houseplants, laundry, library_print,
+    ferry, gameplay, ground, home_activity, hotel_reception, houseplants, laundry, library_print,
     manhattan, native_movie, oilseed, postal, pottery, preserves_market, rail,
-    regional_exploration, subway, subway_transfer, target, television, transit,
+    regional_exploration, subway, subway_transfer, surface_rail, target, television, transit,
 };
 
 /// Authoritative `GlobalZIndex` layering hierarchy across all HUD and overlay modules.
@@ -68,6 +68,17 @@ M  Map     F12  Journal     V  View     F5 / F9  Save & load";
 /// Wrapped compact controls bar (`<= 80` chars per line, preserving every keybind label).
 pub const SIMPLE_CONTROLS_BAR: &str = "WASD  Move     E  Use     I  Bag     M  Overview\n\
 Wheel  Zoom     F5 / F9  Save & load";
+/// Bottom controls bar while driving a player-operated vehicle (`Car`/`Rv`/`Bicycle`).
+pub const DRIVING_CONTROLS_BAR: &str =
+    "WASD Drive · E Exit   |   V View   |   M Map   |   F5 / F9 Save & load";
+/// Bottom controls bar aboard scheduled transit (`Bus`/`Coach`/`Shuttle`/`SurfaceRail`/`Ferry`).
+pub const TRANSIT_CONTROLS_BAR: &str =
+    "E Exit at stop   |   V View   |   Wheel Zoom   |   F5 / F9 Save & load";
+/// Bottom controls bar inside a hospital or subway service lift.
+pub const LIFT_CONTROLS_BAR: &str = "1-9 Select floor   |   E Exit lift   |   F5 / F9 Save & load";
+/// Bottom controls bar while riding a hotel transfer escalator.
+pub const ESCALATOR_CONTROLS_BAR: &str =
+    "Riding escalator   |   Wheel Zoom   |   F5 / F9 Save & load";
 
 /// Global accessibility preferences shared across HUD, panels, and camera feel (`Alt+F2` toggles
 /// `reduce_motion`).
@@ -755,6 +766,215 @@ fn is_transient_status(text: &str) -> bool {
     )
 }
 
+/// Sanitize the fallback bottom status banner so stale indoor hints, expired transient receipts,
+/// and legacy `"Follow the road to the marked outpost."` prompts never bleed into interiors or
+/// regional open-world roaming.
+pub(crate) fn sanitize_live_status(
+    status: &str,
+    age_secs: f32,
+    indoors: bool,
+    regional_roam: bool,
+) -> &str {
+    let stale_indoor_banner = !indoors && status.starts_with("Explore the building");
+    let stale_outpost_prompt =
+        (indoors || regional_roam) && status.starts_with("Follow the road to the marked outpost");
+    if stale_indoor_banner
+        || stale_outpost_prompt
+        || (is_transient_status(status) && age_secs > 4.5)
+    {
+        if indoors {
+            "Explore the building, inspect fixtures with I, or talk to nearby residents."
+        } else {
+            "Right-click to walk a route, scroll to zoom, or press X to cycle time speed."
+        }
+    } else {
+        status
+    }
+}
+
+/// Authoritative objective subtitle for active driving or transit conveyances, keeping Airport
+/// Link shuttles and Prairie Transfer regional coaches distinct from the local Prairie Loop bus.
+pub(crate) fn vehicle_objective_title(world: &sandbox_world::Sandbox) -> Option<String> {
+    if let Some(driven) = world.driven_vehicle() {
+        return Some(format!("Driving {}", driven.kind.label()));
+    }
+    if world.riding_airport_coach().is_some() {
+        return Some("Prairie Transfer regional coach".into());
+    }
+    if world.riding_airport_link().is_some() {
+        return Some("Airport Link shuttle".into());
+    }
+    if world.active_surface_rail().is_some() {
+        return Some("Surface railcar".into());
+    }
+    if world.active_ferry().is_some() {
+        return Some("Harbor ferry".into());
+    }
+    let kind = world.vehicle_cutaway_target()?;
+    Some(
+        match kind {
+            sandbox_world::VehicleCutawayKind::Bus => "Prairie Loop shuttle",
+            sandbox_world::VehicleCutawayKind::SurfaceRail => "Surface railcar",
+            sandbox_world::VehicleCutawayKind::Subway => "Subway shuttle",
+            sandbox_world::VehicleCutawayKind::Airplane => "Commercial airliner",
+            sandbox_world::VehicleCutawayKind::Car => "Passenger sedan",
+            sandbox_world::VehicleCutawayKind::Rv => "Camper motorhome",
+            sandbox_world::VehicleCutawayKind::Ferry => "Harbor ferry",
+        }
+        .into(),
+    )
+}
+
+/// Resolve vehicle, driving, and live transit status hints in strict priority order:
+/// lifts -> active player driving -> live transit/terminal hints (`airport_link`, `airport`,
+/// `ferry`, `surface_rail`, `rail`, `subway`, `transit`) -> static cutaway fallback -> nearby
+/// drivable curb vehicle -> escalators.
+pub(crate) fn resolve_vehicle_and_transit_status(world: &sandbox_world::Sandbox) -> Option<String> {
+    if let Some(lift) = world
+        .hospital_lift_rider()
+        .and_then(|hospital| world.hospital_lift_status(hospital))
+    {
+        return Some(match lift.destination {
+            Some(floor) => format!("Service lift travelling to level {floor}."),
+            None => format!(
+                "Lift at level {}   /   Number keys select a floor   /   E exits",
+                lift.floor
+            ),
+        });
+    }
+    if let Some(driven) = world.driven_vehicle() {
+        return Some(format!(
+            "Driving {}   /   WASD steers along roads   /   E parks & exits",
+            driven.kind.label()
+        ));
+    }
+    if let Some(hint) = airport_link::hint(world) {
+        return Some(hint);
+    }
+    if let Some(hint) = airport_passenger_hall::hint(world) {
+        return Some(hint);
+    }
+    if let Some(hint) = airport::hint(world) {
+        return Some(hint);
+    }
+    if let Some(hint) = airport_coach::hint(world) {
+        return Some(hint);
+    }
+    if let Some(hint) = ferry::hint(world) {
+        return Some(hint);
+    }
+    if let Some(hint) = surface_rail::hint(world) {
+        return Some(hint);
+    }
+    if let Some(hint) = rail::hint(world) {
+        return Some(hint);
+    }
+    if let Some(hint) = subway_transfer::hint(world) {
+        return Some(hint);
+    }
+    if let Some(hint) = subway::hint(world) {
+        return Some(hint);
+    }
+    if let Some(hint) = transit::hint(world) {
+        return Some(hint);
+    }
+    if let Some(kind) = world.vehicle_cutaway_target() {
+        let caption = if world.riding_airport_coach().is_some() {
+            "Aboard Prairie Transfer regional coach  /  Cutaway interior view"
+        } else if world.riding_airport_link().is_some() {
+            "Aboard Airport Link shuttle  /  Cutaway interior view"
+        } else {
+            match kind {
+                sandbox_world::VehicleCutawayKind::Bus => {
+                    "Aboard Prairie Loop shuttle  /  Cutaway interior view"
+                }
+                sandbox_world::VehicleCutawayKind::SurfaceRail => {
+                    "Aboard surface railcar  /  Cutaway interior view"
+                }
+                sandbox_world::VehicleCutawayKind::Subway => {
+                    "Aboard Prairie Loop subway  /  Station & cabin cutaway"
+                }
+                sandbox_world::VehicleCutawayKind::Airplane => {
+                    "Aboard commercial airliner  /  Cutaway interior view"
+                }
+                sandbox_world::VehicleCutawayKind::Car => {
+                    "Inside passenger sedan  /  Cabin cutaway view"
+                }
+                sandbox_world::VehicleCutawayKind::Rv => {
+                    "Inside camper motorhome  /  Living & cab cutaway view"
+                }
+                sandbox_world::VehicleCutawayKind::Ferry => {
+                    "Aboard harbor ferry  /  Deck & cabin cutaway view"
+                }
+            }
+        };
+        return Some(caption.into());
+    }
+    if let Some(parked) = world.nearby_drivable_vehicle(2) {
+        return Some(format!(
+            "{} parked nearby   /   E boards to drive",
+            parked.kind.label()
+        ));
+    }
+    if world.riding_hotel_escalator() {
+        return Some("Escalator to transfer concourse".into());
+    }
+    if world.nearby_hotel_escalator().is_some() {
+        return Some("E boards escalator to transfer concourse".into());
+    }
+    None
+}
+
+/// Differentiate the bottom `HudField::Controls` bar for active driving (`Car`/`Rv`/`Bicycle`),
+/// scheduled transit (`Bus`/`Coach`/`Shuttle`/`SurfaceRail`/`Ferry`), lifts, escalators, trains,
+/// flights, and airport terminals.
+pub(crate) fn resolve_controls_bar(
+    world: &sandbox_world::Sandbox,
+    default: &'static str,
+) -> &'static str {
+    if world.driven_vehicle().is_some() {
+        return DRIVING_CONTROLS_BAR;
+    }
+    if world.hospital_lift_rider().is_some() || world.subway_lift_rider().is_some() {
+        return LIFT_CONTROLS_BAR;
+    }
+    if world.riding_hotel_escalator() {
+        return ESCALATOR_CONTROLS_BAR;
+    }
+    if world.riding_train().is_some() {
+        return "E alight at the platform   Wheel zoom   F5 save   F2 HUD   F9 load";
+    }
+    if world.flying() {
+        return "E disembark on arrival   F5 save   F2 HUD   F9 load";
+    }
+    if world.riding_bus().is_some()
+        || world.riding_airport_link().is_some()
+        || world.riding_airport_coach().is_some()
+        || world.active_surface_rail().is_some()
+        || world.active_ferry().is_some()
+        || matches!(
+            world.vehicle_cutaway_target(),
+            Some(
+                sandbox_world::VehicleCutawayKind::Bus
+                    | sandbox_world::VehicleCutawayKind::SurfaceRail
+                    | sandbox_world::VehicleCutawayKind::Ferry
+            )
+        )
+    {
+        return TRANSIT_CONTROLS_BAR;
+    }
+    if matches!(
+        world.vehicle_cutaway_target(),
+        Some(sandbox_world::VehicleCutawayKind::Car | sandbox_world::VehicleCutawayKind::Rv)
+    ) {
+        return DRIVING_CONTROLS_BAR;
+    }
+    if airport::active(world).is_some() {
+        return "WASD move   E interact   Right click route   Wheel zoom   F5 save   F9 load";
+    }
+    default
+}
+
 pub fn update_hud(
     expedition: Res<Expedition>,
     time: Res<Time>,
@@ -770,23 +990,18 @@ pub fn update_hud(
     } else {
         status_decay.age_secs += time.delta_secs();
     }
-    let stale_indoor_banner = expedition.world.active_building_plan().is_none()
-        && expedition.status.starts_with("Explore the building");
-    let live_status = if stale_indoor_banner
-        || (is_transient_status(&expedition.status) && status_decay.age_secs > 4.5)
-    {
-        if expedition.world.active_building_plan().is_some() {
-            "Explore the building, inspect fixtures with I, or talk to nearby residents."
-        } else {
-            "Right-click to walk a route, scroll to zoom, or press X to cycle time speed."
-        }
-    } else {
-        expedition.status.as_str()
-    };
     let player = expedition.world.player();
     let objective = target(&expedition.world);
     let distance = manhattan(player, objective);
     let browsing = regional_exploration(&expedition, distance);
+    let indoors = expedition.world.active_building_plan().is_some();
+    let regional_roam = browsing || expedition.world.atlas().is_some();
+    let live_status = sanitize_live_status(
+        expedition.status.as_str(),
+        status_decay.age_secs,
+        indoors,
+        regional_roam,
+    );
     let farm = match expedition.world.worldgen() {
         sandbox_world::WorldSource::Region(region) => region
             .livestock_farm_at(player)
@@ -888,17 +1103,8 @@ pub fn update_hud(
                 design.unwrap_or_default().to_owned()
             }
             HudField::Objective if let Some(title) = tour_objective => title.to_owned(),
-            HudField::Objective if let Some(kind) = expedition.world.vehicle_cutaway_target() => {
-                match kind {
-                    sandbox_world::VehicleCutawayKind::Bus => "Prairie Loop shuttle",
-                    sandbox_world::VehicleCutawayKind::SurfaceRail => "Surface railcar",
-                    sandbox_world::VehicleCutawayKind::Subway => "Subway shuttle",
-                    sandbox_world::VehicleCutawayKind::Airplane => "Commercial airliner",
-                    sandbox_world::VehicleCutawayKind::Car => "Passenger sedan",
-                    sandbox_world::VehicleCutawayKind::Rv => "Camper motorhome",
-                    sandbox_world::VehicleCutawayKind::Ferry => "Harbor ferry",
-                }
-                .into()
+            HudField::Objective if let Some(title) = vehicle_objective_title(&expedition.world) => {
+                title
             }
             HudField::Objective if let Some(title) = airport::title(&expedition.world) => {
                 title.into()
@@ -1038,62 +1244,9 @@ pub fn update_hud(
                 expedition.world.supplies(),
             ),
             HudField::Status
-                if let Some(lift) = expedition
-                    .world
-                    .hospital_lift_rider()
-                    .and_then(|hospital| expedition.world.hospital_lift_status(hospital)) =>
-            {
-                match lift.destination {
-                    Some(floor) => format!("Service lift travelling to level {floor}."),
-                    None => format!(
-                        "Lift at level {}   /   Number keys select a floor   /   E exits",
-                        lift.floor
-                    ),
-                }
-            }
-            HudField::Status if let Some(kind) = expedition.world.vehicle_cutaway_target() => {
-                match kind {
-                    sandbox_world::VehicleCutawayKind::Bus => {
-                        "Aboard Prairie Loop shuttle  /  Cutaway interior view"
-                    }
-                    sandbox_world::VehicleCutawayKind::SurfaceRail => {
-                        "Aboard surface railcar  /  Cutaway interior view"
-                    }
-                    sandbox_world::VehicleCutawayKind::Subway => {
-                        "Aboard Prairie Loop subway  /  Station & cabin cutaway"
-                    }
-                    sandbox_world::VehicleCutawayKind::Airplane => {
-                        "Aboard commercial airliner  /  Cutaway interior view"
-                    }
-                    sandbox_world::VehicleCutawayKind::Car => {
-                        "Inside passenger sedan  /  Cabin cutaway view"
-                    }
-                    sandbox_world::VehicleCutawayKind::Rv => {
-                        "Inside camper motorhome  /  Living & cab cutaway view"
-                    }
-                    sandbox_world::VehicleCutawayKind::Ferry => {
-                        "Aboard harbor ferry  /  Deck & cabin cutaway view"
-                    }
-                }
-                .into()
-            }
-            HudField::Status if let Some(hint) = airport_link::hint(&expedition.world) => hint,
-            HudField::Status
-                if let Some(hint) = airport_passenger_hall::hint(&expedition.world) =>
+                if let Some(hint) = resolve_vehicle_and_transit_status(&expedition.world) =>
             {
                 hint
-            }
-            HudField::Status if let Some(hint) = airport::hint(&expedition.world) => hint,
-            HudField::Status if let Some(hint) = airport_coach::hint(&expedition.world) => hint,
-            HudField::Status if let Some(hint) = rail::hint(&expedition.world) => hint,
-            HudField::Status if let Some(hint) = subway_transfer::hint(&expedition.world) => hint,
-            HudField::Status if let Some(hint) = subway::hint(&expedition.world) => hint,
-            HudField::Status if let Some(hint) = transit::hint(&expedition.world) => hint,
-            HudField::Status if expedition.world.riding_hotel_escalator() => {
-                "Escalator to transfer concourse".into()
-            }
-            HudField::Status if expedition.world.nearby_hotel_escalator().is_some() => {
-                "E boards escalator to transfer concourse".into()
             }
             HudField::Status if expedition.plant_motion.is_some() => expedition.status.clone(),
             HudField::Status if let Some(p) = expedition.world.carried_plant() => format!(
@@ -1145,17 +1298,7 @@ pub fn update_hud(
                 format!("{live_status}   |   [Q] Turn room view")
             }
             HudField::Status => live_status.to_owned(),
-            HudField::Controls(_) if expedition.world.riding_train().is_some() => {
-                "E alight at the platform   Wheel zoom   F5 save   F2 HUD   F9 load".into()
-            }
-            HudField::Controls(_) if expedition.world.flying() => {
-                "E disembark on arrival   F5 save   F2 HUD   F9 load".into()
-            }
-            HudField::Controls(_) if airport::active(&expedition.world).is_some() => {
-                "WASD move   E interact   Right click route   Wheel zoom   F5 save   F9 load".into()
-            }
-
-            HudField::Controls(default) => (*default).into(),
+            HudField::Controls(default) => resolve_controls_bar(&expedition.world, default).into(),
         };
         if **text != value {
             **text = value;
@@ -1460,5 +1603,76 @@ mod tests {
                 .lines()
                 .all(|l| l.chars().count() <= MAX_CONTROLS_LINE_CHARS)
         );
+    }
+
+    #[test]
+    fn transit_hints_and_driving_prompts_take_precedence_over_static_cutaway_captions() {
+        let mut world = sandbox_world::Sandbox::new_region(42).expect("regional world");
+        // Live bus cutaway boarding must surface real transit::hint ETA/stop text, NOT the static
+        // cutaway caption.
+        assert!(world.board_showcase_vehicle(sandbox_world::VehicleCutawayKind::Bus));
+        let status = resolve_vehicle_and_transit_status(&world)
+            .expect("live transit status while aboard bus");
+        assert!(
+            !status.contains("Cutaway interior view"),
+            "live transit::hint must take precedence over static cutaway text (got: {status})"
+        );
+        assert_eq!(
+            resolve_controls_bar(&world, ATLAS_CONTROLS_BAR),
+            TRANSIT_CONTROLS_BAR
+        );
+
+        // Player driving a Car/Rv/Bicycle surfaces driving status & driving bottom controls.
+        let mut drive_world = sandbox_world::Sandbox::new(42);
+        let p = drive_world.player();
+        let _vid = drive_world.parking.spawn_vehicle_with_facing(
+            sandbox_world::nav::VehicleKind::Car,
+            None,
+            None,
+            p,
+            1,
+        );
+        let board = drive_world.board_nearest_vehicle(2);
+        assert!(
+            matches!(board, sandbox_world::VehicleBoardAction::Boarded { .. }),
+            "expected player to board spawned sedan: {board:?}"
+        );
+        let drive_status = resolve_vehicle_and_transit_status(&drive_world)
+            .expect("driving status while operating sedan");
+        assert!(
+            drive_status.contains("Driving Sedan") && drive_status.contains("WASD"),
+            "unexpected driving status: {drive_status}"
+        );
+        assert_eq!(
+            resolve_controls_bar(&drive_world, ATLAS_CONTROLS_BAR),
+            DRIVING_CONTROLS_BAR
+        );
+        assert!(DRIVING_CONTROLS_BAR.contains("WASD Drive · E Exit"));
+        assert!(TRANSIT_CONTROLS_BAR.contains("E Exit at stop"));
+        for bar in [
+            DRIVING_CONTROLS_BAR,
+            TRANSIT_CONTROLS_BAR,
+            LIFT_CONTROLS_BAR,
+            ESCALATOR_CONTROLS_BAR,
+        ] {
+            for line in bar.lines() {
+                assert!(
+                    line.chars().count() <= MAX_CONTROLS_LINE_CHARS,
+                    "controls bar exceeded 80 chars: {line}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sanitize_live_status_replaces_outpost_prompt_indoors_and_in_regional_roam() {
+        let outpost = "Follow the road to the marked outpost.";
+        // Legacy outdoor expedition keeps its mission prompt.
+        assert_eq!(sanitize_live_status(outpost, 0.0, false, false), outpost);
+        // Indoors and regional roam never show the legacy outpost prompt.
+        let indoor = sanitize_live_status(outpost, 0.0, true, false);
+        assert!(!indoor.contains("outpost"), "got: {indoor}");
+        let regional = sanitize_live_status(outpost, 0.0, false, true);
+        assert!(!regional.contains("outpost"), "got: {regional}");
     }
 }

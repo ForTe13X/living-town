@@ -19,11 +19,15 @@ use bevy::{
     },
     shader::ShaderRef,
 };
-use sandbox_world::city_block_slice::{
-    CompiledIndirectFrame, GpuFacadeInstancePod, HardwareStreamingProfile, InteriorLruCache,
-    RealCityBlockSlice, evaluate_lod_transition,
+use sandbox_world::{
+    WeatherKind, WorldSource,
+    city_block_slice::{
+        CompiledIndirectFrame, GpuFacadeInstancePod, HardwareStreamingProfile, InteriorLruCache,
+        RealCityBlockSlice, evaluate_lod_transition,
+    },
+    supply_network::{RegionalSupplyEngine, SupplyShockConfig, TradeGatewayKind},
 };
-use sandbox_world::supply_network::{RegionalSupplyEngine, SupplyShockConfig, TradeGatewayKind};
+use worldgen::region::SettlementKind;
 
 /// Path to the matched ray-box interior parallax WGSL shader (Vertical Slice 1).
 pub const PARALLAX_INTERIOR_SHADER_ASSET_PATH: &str = "shaders/parallax_interior_vs1.wgsl";
@@ -350,6 +354,66 @@ fn handle_port_shock_toggle(
     }
 }
 
+/// Compute horizon-safe [`IndirectFacadeUniforms`] for the `520 m` distant skyline proxy ring.
+///
+/// The proxy renders via an unlit forward WGSL/WESL material that bypasses `DistanceFog` and
+/// directional shadowing. During twilight/night (`daylight_factor < 0.35`), low-visibility
+/// storm/fog (`fog_visibility_m < 240 m`), or rural areas outside a dense metro skyline, clamp
+/// emissive glow and raise `sky_tint.a` (the shader's 4x4 Bayer dither override) to `1.0` so
+/// zero floating bright-white strips appear on the night horizon while the GPU consumer entity
+/// remains live for `G3`.
+pub fn compute_horizon_facade_uniforms(
+    lighting: Option<&crate::lighting_cycle::CircadianLightingState>,
+    near_metro_skyline: bool,
+    force_fresnel_glass_only: bool,
+    time_s: f32,
+) -> IndirectFacadeUniforms {
+    let fresnel_f0 = if force_fresnel_glass_only { 0.08 } else { 0.05 };
+    let Some(l) = lighting else {
+        let dither = if near_metro_skyline { 0.0 } else { 1.0 };
+        return IndirectFacadeUniforms {
+            frame_params: Vec4::new(0.45, 1.65, fresnel_f0, time_s),
+            sky_tint: Vec4::new(0.18, 0.24, 0.38, dither),
+        };
+    };
+
+    let daylight = l.daylight_factor.clamp(0.0, 1.0);
+    let fog_lin = l.fog_color.to_linear().to_f32_array();
+    let amb_lin = l.ambient_color.to_linear().to_f32_array();
+
+    // Blend horizon glass reflection strongly toward atmospheric fog color and attenuate under
+    // low EV100 night exposure so the unlit forward proxy never blooms into bright white bands.
+    let ev_atten = 2.0_f32
+        .powf((l.exposure_ev100 - 11.4).min(0.0))
+        .clamp(0.04, 1.0);
+    let sky_rgb = [
+        (amb_lin[0] * 0.25 + fog_lin[0] * 0.75) * ev_atten,
+        (amb_lin[1] * 0.25 + fog_lin[1] * 0.75) * ev_atten,
+        (amb_lin[2] * 0.25 + fog_lin[2] * 0.75) * ev_atten,
+    ];
+
+    // Smooth Bayer fade-out when far from a metro skyline, obscured by fog/storm/rain (< 240 m),
+    // or during twilight/night where unshadowed distant emissive strips would float in darkness.
+    let vis_fade = (1.0 - ((l.fog_visibility_m - 170.0) / 110.0).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let night_fade = (1.0 - ((daylight - 0.22) / 0.28).clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let weather_obscured = matches!(
+        l.weather_kind,
+        WeatherKind::Storm | WeatherKind::Fog | WeatherKind::Rain
+    );
+    let dither_override = if !near_metro_skyline || weather_obscured {
+        1.0
+    } else {
+        vis_fade.max(night_fade)
+    };
+    let night_glow = (0.35 + 0.25 * daylight) * ev_atten * (1.0 - dither_override);
+
+    IndirectFacadeUniforms {
+        frame_params: Vec4::new(night_glow.clamp(0.0, 0.65), 1.65, fresnel_f0, time_s),
+        sky_tint: Vec4::new(sky_rgb[0], sky_rgb[1], sky_rgb[2], dither_override),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn sync_city_block_metrics(
     mut commands: Commands,
     mut state: ResMut<CityBlockStreamingState>,
@@ -364,6 +428,7 @@ fn sync_city_block_metrics(
     mut indirect_materials: Option<ResMut<Assets<GpuIndirectFacadeMaterial>>>,
     time: Option<Res<Time>>,
     lighting: Option<Res<crate::lighting_cycle::CircadianLightingState>>,
+    expedition: Option<Res<crate::Expedition>>,
 ) {
     let mut rebuilt = false;
     if let Some(tf) = cameras.iter().next() {
@@ -393,25 +458,31 @@ fn sync_city_block_metrics(
         && let Some(ref mut materials) = indirect_materials
     {
         let time_s = time.as_deref().map_or(0.0, Time::elapsed_secs) % 3600.0;
-        let (night_glow, sky_rgb) = match lighting.as_deref() {
-            Some(l) => {
-                let lin = l.ambient_color.to_linear().to_f32_array();
-                (
-                    0.45 + 1.15 * l.street_lamp_factor.clamp(0.0, 1.0),
-                    [lin[0], lin[1], lin[2]],
-                )
-            }
-            None => (1.15, [0.18, 0.24, 0.38]),
+        let near_metro_skyline = match expedition.as_deref() {
+            Some(exp) => match exp.world.worldgen() {
+                WorldSource::Region(region) => {
+                    let p = exp.world.player();
+                    region
+                        .atlas()
+                        .settlements()
+                        .iter()
+                        .filter(|s| s.kind == SettlementKind::Metro)
+                        .any(|s| {
+                            let dx = f64::from(s.center.x) - f64::from(p.x);
+                            let dy = f64::from(s.center.y) - f64::from(p.y);
+                            dx.hypot(dy) <= f64::from(s.radius.max(900)) + 600.0
+                        })
+                }
+                WorldSource::Expedition(_) => false,
+            },
+            None => true,
         };
-        let fresnel_f0 = if state.profile.force_fresnel_glass_only() {
-            0.08
-        } else {
-            0.05
-        };
-        let frame_cfg = IndirectFacadeUniforms {
-            frame_params: Vec4::new(night_glow, 1.65, fresnel_f0, time_s),
-            sky_tint: Vec4::new(sky_rgb[0], sky_rgb[1], sky_rgb[2], 0.0),
-        };
+        let frame_cfg = compute_horizon_facade_uniforms(
+            lighting.as_deref(),
+            near_metro_skyline,
+            state.profile.force_fresnel_glass_only(),
+            time_s,
+        );
         let mat_handle = if let Some(ref mat_handle) = state.gpu_material_handle
             && let Some(mut mat) = materials.get_mut(mat_handle)
         {
@@ -544,7 +615,9 @@ impl Plugin for CityBlockIndirectPlugin {
             .add_systems(Startup, apply_port_shock_launch)
             .add_systems(
                 PostUpdate,
-                (handle_port_shock_toggle, sync_city_block_metrics).chain(),
+                (handle_port_shock_toggle, sync_city_block_metrics)
+                    .chain()
+                    .before(bevy::transform::TransformSystems::Propagate),
             );
     }
 }
@@ -745,6 +818,82 @@ mod tests {
                 .world()
                 .resource::<CityBlockIndirectMetrics>()
                 .gpu_shader_buffer_uploaded
+        );
+    }
+
+    #[test]
+    fn night_storm_and_rural_views_fade_out_distant_horizon_emissive_strips() {
+        use crate::assembly_view::quality::QualityTier;
+        use crate::lighting_cycle::compute_circadian_lighting;
+        use sandbox_world::{PrecipitationState, Season, WeatherState, clock::WorldClock};
+
+        let storm_weather = WeatherState {
+            kind: WeatherKind::Storm,
+            season: Season::Winter,
+            season_day: 1,
+            ambient_temp_c_tenths: 70,
+            wind_exposure: 400,
+            precipitation: 700,
+            precipitation_state: PrecipitationState::Rain,
+            solar_aspect_deg: 180,
+            insolation: 160,
+            lake_moderation: 0,
+            runoff_factor: 600,
+            moisture: 800,
+        };
+        let night_storm = compute_circadian_lighting(
+            WorldClock::new(21 * 60 + 31, 1),
+            storm_weather,
+            QualityTier::Balanced,
+            None,
+            false,
+            true,
+        );
+        let u_night = compute_horizon_facade_uniforms(Some(&night_storm), true, false, 12.0);
+        assert!(
+            u_night.sky_tint.w >= 0.999,
+            "night storm must Bayer-fade out distant horizon proxy strips (dither={})",
+            u_night.sky_tint.w
+        );
+        assert!(
+            u_night.frame_params.x <= 0.05,
+            "night storm horizon emissive glow must be clamped near zero (got {})",
+            u_night.frame_params.x
+        );
+
+        let clear_weather = WeatherState {
+            kind: WeatherKind::Clear,
+            season: Season::Summer,
+            season_day: 180,
+            ambient_temp_c_tenths: 220,
+            wind_exposure: 150,
+            precipitation: 0,
+            precipitation_state: PrecipitationState::None,
+            solar_aspect_deg: 180,
+            insolation: 900,
+            lake_moderation: 0,
+            runoff_factor: 300,
+            moisture: 400,
+        };
+        let noon_clear = compute_circadian_lighting(
+            WorldClock::new(13 * 60, 180),
+            clear_weather,
+            QualityTier::Balanced,
+            None,
+            false,
+            true,
+        );
+        let u_rural_day = compute_horizon_facade_uniforms(Some(&noon_clear), false, false, 12.0);
+        assert!(
+            u_rural_day.sky_tint.w >= 0.999,
+            "rural coastline without a metro skyline must fade out distant metro bays"
+        );
+        let u_metro_day = compute_horizon_facade_uniforms(Some(&noon_clear), true, false, 12.0);
+        assert!(
+            u_metro_day.sky_tint.w < 0.05 && u_metro_day.frame_params.x <= 0.65,
+            "clear daytime metro skyline stays visible and bounded (fade={}, glow={})",
+            u_metro_day.sky_tint.w,
+            u_metro_day.frame_params.x
         );
     }
 }

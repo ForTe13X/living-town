@@ -1544,12 +1544,254 @@ fn sync_and_render_region_map(
     state.dirty = false;
 }
 
+fn building_landmark_label(
+    world: &sandbox_world::Sandbox,
+    region: &RegionalWorld,
+    building: &worldgen::BuildingPlan,
+) -> String {
+    use worldgen::{
+        BuildingKind, OutpostKind,
+        config::{CivicArchetypeKind, R2VenueKind},
+        regional::{ShopGoods, TractShopKind},
+    };
+    match building.kind {
+        BuildingKind::House => region
+            .nts_micro_at_building(building.id)
+            .map_or("Residence", |u| u.kind.title())
+            .to_owned(),
+        BuildingKind::Apartment => "Apartments".to_owned(),
+        BuildingKind::Civic => {
+            if let Some(r2) = region.building_r2_venue(building.id) {
+                match r2 {
+                    R2VenueKind::Gym => "Fitness gym",
+                    R2VenueKind::SportsCourt => "Sports court",
+                    R2VenueKind::KaraokeLounge => "Karaoke lounge",
+                    R2VenueKind::Restaurant => "Neighborhood restaurant",
+                    R2VenueKind::PartyHall => "Event & party hall",
+                }
+                .to_owned()
+            } else if let Some(civic) = region.building_civic_archetype(building.id) {
+                match civic {
+                    CivicArchetypeKind::Supermarket => "Supermarket",
+                    CivicArchetypeKind::School => "Public school",
+                    CivicArchetypeKind::Church => "Neighborhood church",
+                    CivicArchetypeKind::GasStation => "Service station",
+                    CivicArchetypeKind::FireStation => "Fire station",
+                    CivicArchetypeKind::Cemetery => "Cemetery grounds",
+                    CivicArchetypeKind::Substation => "Power substation",
+                }
+                .to_owned()
+            } else if let Some(tp) = region.third_place_at_building(building.id) {
+                tp.kind.title().to_owned()
+            } else if let Some(mv) = region.modular_variant_at_building(building.id) {
+                mv.variant.title.clone()
+            } else {
+                match building.civic_venue() {
+                    Some(worldgen::regional::CivicVenue::Bank) => "Neighborhood bank",
+                    Some(worldgen::regional::CivicVenue::Cinema) => "Neighborhood cinema",
+                    None => "Civic hall",
+                }
+                .to_owned()
+            }
+        }
+        BuildingKind::Workshop => "Workshop".to_owned(),
+        BuildingKind::Hotel => region
+            .modular_variant_at_building(building.id)
+            .map_or_else(|| "Hotel".to_owned(), |mv| mv.variant.title.clone()),
+        BuildingKind::Hospital if building.is_outpatient_clinic() => "Outpatient clinic".to_owned(),
+        BuildingKind::Hospital => "Community hospital".to_owned(),
+        BuildingKind::Motel => "Motel".to_owned(),
+        BuildingKind::Shop if building.is_pottery_shop() => "Pottery workshop".to_owned(),
+        BuildingKind::Shop => {
+            if let Some(tp) = region.third_place_at_building(building.id) {
+                tp.kind.title().to_owned()
+            } else if let Some(mv) = region.modular_variant_at_building(building.id) {
+                mv.variant.title.clone()
+            } else {
+                match world.tract_shop_kind(building.id) {
+                    Some(TractShopKind::Produce) => "Produce cooperative",
+                    Some(TractShopKind::Stationery) => "Stationery & repair",
+                    Some(TractShopKind::Hardware) => "Hardware & supplies",
+                    None => match world.shop_goods_at(building.id) {
+                        ShopGoods::Books => "Bookshop",
+                        ShopGoods::Groceries => "Grocery",
+                        ShopGoods::Clothing => "Clothing shop",
+                        ShopGoods::Hardware => "Hardware shop",
+                    },
+                }
+                .to_owned()
+            }
+        }
+        BuildingKind::Outpost(OutpostKind::FieldStation) => "Field station".to_owned(),
+        BuildingKind::Outpost(OutpostKind::Storehouse) => "Storehouse".to_owned(),
+    }
+}
+
+/// Resolve the closest grounded named landmark (active building, local shop/venue/non-grid
+/// building, transit stop, or settlement center) for the corner Compass Mini-HUD so players
+/// standing inside/beside a shop, bus stop, or regional settlement never see
+/// `"Near: No mapped destination"`.
+pub(crate) fn nearest_compass_landmark(
+    world: &sandbox_world::Sandbox,
+    region: &RegionalWorld,
+) -> Option<(String, f64, f64, f64)> {
+    use worldgen::{
+        config::{CivicArchetypeKind, R2VenueKind},
+        regional::{BusStopKind, ParcelUse, VenueCategory},
+    };
+    let p = world.player();
+
+    // If inside an active named building, report it immediately at 0 m.
+    if let Some(building) = world.active_building_plan() {
+        return Some((
+            building_landmark_label(world, region, building),
+            0.0,
+            0.0,
+            0.0,
+        ));
+    }
+
+    let mut best: Option<(String, f64, f64, f64)> = None;
+    let mut consider = |label: String, tx: f64, ty: f64| {
+        let dx = tx - f64::from(p.x);
+        let dy = ty - f64::from(p.y);
+        let dist = dx.hypot(dy);
+        if dist.is_finite() && best.as_ref().is_none_or(|b| dist < b.3) {
+            best = Some((label, dx, dy, dist));
+        }
+    };
+
+    // 1. Mapped regional third places & operational megaprojects.
+    for site in destinations(region) {
+        consider(
+            site.label.to_owned(),
+            f64::from(site.point.x),
+            f64::from(site.point.y),
+        );
+    }
+
+    // 2. Named venues_v2, rotated urban ribbon interiors, transit stops, and airports.
+    for v in region.venues_v2() {
+        let lbl = match v.category {
+            VenueCategory::R2(R2VenueKind::Gym) => "Fitness gym",
+            VenueCategory::R2(R2VenueKind::SportsCourt) => "Sports court",
+            VenueCategory::R2(R2VenueKind::KaraokeLounge) => "Karaoke lounge",
+            VenueCategory::R2(R2VenueKind::Restaurant) => "Neighborhood restaurant",
+            VenueCategory::R2(R2VenueKind::PartyHall) => "Event & party hall",
+            VenueCategory::Civic(CivicArchetypeKind::Supermarket) => "Supermarket",
+            VenueCategory::Civic(CivicArchetypeKind::School) => "Public school",
+            VenueCategory::Civic(CivicArchetypeKind::Church) => "Neighborhood church",
+            VenueCategory::Civic(CivicArchetypeKind::GasStation) => "Service station",
+            VenueCategory::Civic(CivicArchetypeKind::FireStation) => "Fire station",
+            VenueCategory::Civic(CivicArchetypeKind::Cemetery) => "Cemetery grounds",
+            VenueCategory::Civic(CivicArchetypeKind::Substation) => "Power substation",
+        };
+        consider(lbl.to_owned(), f64::from(v.id.x), f64::from(v.id.y));
+    }
+    for u in region.urban_ribbon_atlas().interiors() {
+        consider(
+            u.archetype.label().to_owned(),
+            u.frame.obb.center[0],
+            u.frame.obb.center[1],
+        );
+    }
+    for line in region.bus_loops() {
+        for stop in &line.stops {
+            let lbl = match stop.kind {
+                BusStopKind::Homes => "Neighborhood bus stop",
+                BusStopKind::Fieldhouse => "Park Fieldhouse stop",
+                BusStopKind::CommunityServices => "Community Services stop",
+            };
+            consider(
+                lbl.to_owned(),
+                f64::from(stop.boarding.x),
+                f64::from(stop.boarding.y),
+            );
+        }
+    }
+    for stop in region.surface_rail_stops() {
+        consider(
+            "Surface rail station".to_owned(),
+            f64::from(stop.id.x),
+            f64::from(stop.id.y),
+        );
+    }
+    for route in region.ferry_routes() {
+        consider(
+            "Ferry pier".to_owned(),
+            f64::from(route.pier_a.x),
+            f64::from(route.pier_a.y),
+        );
+        if route.pier_b != route.pier_a {
+            consider(
+                "Ferry pier".to_owned(),
+                f64::from(route.pier_b.x),
+                f64::from(route.pier_b.y),
+            );
+        }
+    }
+    for ap in region.airports() {
+        consider(
+            "Prairie Air Terminal".to_owned(),
+            f64::from(ap.id.x),
+            f64::from(ap.id.y),
+        );
+    }
+
+    // 3. Nearby chunk buildings (shops, clinics, hotels, non-grid storefronts) when standing right outside.
+    let c = p.chunk();
+    for dy in -1..=1 {
+        for dx in -1..=1 {
+            let cc = worldgen::ChunkCoord::new(c.x + dx, c.y + dy);
+            for b in region.buildings_in_chunk(cc) {
+                if matches!(b.kind, worldgen::BuildingKind::House) {
+                    continue;
+                }
+                let lbl = building_landmark_label(world, region, &b);
+                consider(lbl, f64::from(b.door.x), f64::from(b.door.y));
+            }
+            for ng in region.non_grid_buildings_in_chunk(cc) {
+                let lbl = match ng.use_kind {
+                    ParcelUse::Commercial => "Town storefront",
+                    ParcelUse::Civic => "Civic hall",
+                    ParcelUse::PocketPark => "Pocket park",
+                    ParcelUse::Residential => continue,
+                };
+                consider(lbl.to_owned(), ng.obb.center[0], ng.obb.center[1]);
+            }
+        }
+    }
+
+    // 4. Regional settlements (always present on any RegionalWorld as regional orientation fallback).
+    if best.as_ref().is_none_or(|b| b.3 > 250.0) {
+        for s in region.atlas().settlements() {
+            let lbl = match s.kind {
+                SettlementKind::Metro => "Metro center",
+                SettlementKind::Regional => "Regional town",
+                SettlementKind::Town => "Town center",
+                SettlementKind::Village => "Village",
+            };
+            let dx = f64::from(s.center.x) - f64::from(p.x);
+            let dy = f64::from(s.center.y) - f64::from(p.y);
+            let dist = dx.hypot(dy);
+            if dist.is_finite() && best.as_ref().is_none_or(|b| dist < b.3) {
+                best = Some((format!("{lbl} #{}", s.id), dx, dy, dist));
+            }
+        }
+    }
+
+    best
+}
+
+type CompassCacheKey = (u64, Point, crate::CameraMode, Option<Point>, bool);
+
 /// `v47` In-world corner Compass Mini-HUD visible whenever `[M]` is closed and HUD is unhidden.
 fn sync_worldview_compass_mini_hud(
     expedition: Res<Expedition>,
     state: Res<RegionMapState>,
     hud_vis: Option<Res<hud::HudVisibility>>,
     hud_layout: Option<Res<hud::HudLayout>>,
+    mut last_key: Local<Option<CompassCacheKey>>,
     mut root_q: Query<(&mut Visibility, &mut Node), With<CompassMiniHudRoot>>,
     mut text_q: Query<&mut Text, With<CompassMiniHudText>>,
 ) {
@@ -1587,13 +1829,18 @@ fn sync_worldview_compass_mini_hud(
         return;
     };
     let p = expedition.world.player();
-    let nearest = destinations(region)
-        .map(|site| {
-            let dx = f64::from(site.point.x) - f64::from(p.x);
-            let dy = f64::from(site.point.y) - f64::from(p.y);
-            (site.label, dx, dy, dx.hypot(dy))
-        })
-        .min_by(|a, b| a.3.total_cmp(&b.3));
+    let cache_key = (
+        expedition.world.seed(),
+        p,
+        expedition.camera_mode,
+        expedition.world.active_building_plan().map(|b| b.id),
+        region.features().non_grid_towns,
+    );
+    if last_key.as_ref() == Some(&cache_key) {
+        return;
+    }
+    *last_key = Some(cache_key);
+    let nearest = nearest_compass_landmark(&expedition.world, region);
     let atlas_tag = if region.features().non_grid_towns {
         "v400"
     } else if region.atlas().is_macro_v2() || region.atlas().is_pcg_v2() {
@@ -1603,14 +1850,18 @@ fn sync_worldview_compass_mini_hud(
     };
     if let Ok(mut t) = text_q.single_mut() {
         let near_str = if let Some((lbl, dx, dy, dist)) = nearest {
-            let dir = compass_bearing_label(dx, dy);
-            if dist >= 1000.0 {
-                format!("{lbl} {dir} {:.1}km", dist / 1000.0)
+            if dist < 1.0 {
+                format!("{lbl} (here)")
             } else {
-                format!("{lbl} {dir} {:.0}m", dist)
+                let dir = compass_bearing_label(dx, dy);
+                if dist >= 1000.0 {
+                    format!("{lbl} {dir} {:.1}km", dist / 1000.0)
+                } else {
+                    format!("{lbl} {dir} {:.0}m", dist)
+                }
             }
         } else {
-            "No mapped destination".to_owned()
+            "Open country".to_owned()
         };
         let mode_badge = expedition.camera_mode.badge();
         t.0 = format!(
@@ -1705,5 +1956,22 @@ mod tests {
             .expect("CompassRoseChip");
         assert!(val_px(compass.width) >= hud::MIN_TOUCH_TARGET_PX);
         assert!(val_px(compass.height) >= hud::MIN_TOUCH_TARGET_PX);
+    }
+
+    #[test]
+    fn nearest_compass_landmark_resolves_real_settlement_or_site_never_empty() {
+        let world = sandbox_world::Sandbox::new_region(573_114).expect("regional world");
+        let WorldSource::Region(region) = world.worldgen() else {
+            panic!("expected regional world");
+        };
+        let hit = nearest_compass_landmark(&world, region);
+        assert!(
+            hit.is_some(),
+            "regional world must always resolve a nearby landmark or settlement"
+        );
+        let (label, _, _, dist) = hit.expect("landmark present");
+        assert!(!label.is_empty());
+        assert!(!label.contains("No mapped destination"));
+        assert!(dist.is_finite() && dist >= 0.0);
     }
 }

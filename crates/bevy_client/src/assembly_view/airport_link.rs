@@ -5,14 +5,29 @@ mod gateway_edges;
 use std::collections::BTreeMap;
 
 use bevy::{gltf::GltfAssetLabel, prelude::*, world_serialization::WorldAssetRoot};
-use sandbox_world::{BusAction, BusPose, Sandbox, WORLD_TICK, WorldSource};
+use sandbox_world::{
+    BusAction, BusPose, Sandbox, WORLD_TICK, WorldSource,
+    inhabitants::Temperament,
+    resident_dna::ResidentDNA,
+    site_cast_sim::{ActorHeldProp, ActorPosture},
+};
 use worldgen::{
     ChunkCoord, Point,
     regional::{AirportLinkStop, AirportLinkSurface, RegionalWorld},
 };
 
-use super::{ChunkGeometry, Lod, PAVEMENT_HEIGHT, Surface, color, ground, transit::DoorTransfer};
-use crate::{Expedition, footfall_audio::Cue, sound};
+use super::{
+    ChunkGeometry, Lod, PAVEMENT_HEIGHT, Surface, VehicleCutawayLight, VehicleCutawayOwner,
+    VehicleCutawayRoof, VehicleCutawayTarget, color, ground, terrain_y, transit::DoorTransfer,
+};
+use crate::{
+    Expedition,
+    character_cast::{
+        CharacterCastAssets, SimCastActor, spawn_crowd_cc0_actor, update_crowd_cc0_actor,
+    },
+    footfall_audio::Cue,
+    sound,
+};
 
 const BODY: &str = "kits/models/airport176-shuttle.glb";
 const COACH_BODY: &str = "kits/models/airport182-regional-coach.glb";
@@ -191,20 +206,27 @@ pub(crate) fn interact(expedition: &mut Expedition) -> Option<BusAction> {
             expedition.world.airport_link_pose(line)
         };
         if let Some(pose) = pose {
-            let cabin = cabin_position(pose, Point::new(0, 0));
+            let cabin = cabin_position(&expedition.world, pose, Point::new(0, 0));
             let boarding = action == BusAction::Boarded;
-            let curb = ground(if boarding {
+            let curb_pt = if boarding {
                 original
             } else {
                 expedition.world.player()
-            }) + Vec3::Y * PAVEMENT_HEIGHT;
+            };
+            let curb_y = terrain_y(
+                &expedition.world,
+                Point::new(0, 0),
+                curb_pt.x as f32,
+                curb_pt.y as f32,
+            );
+            let curb = ground(curb_pt) + Vec3::Y * (curb_y + PAVEMENT_HEIGHT);
             let (from, to) = if boarding {
                 (curb, cabin)
             } else {
                 (cabin, curb)
             };
-            let sill =
-                vehicle_pose(pose, Point::new(0, 0)).transform_point(Vec3::new(1.12, 0.35, -1.40));
+            let sill = grounded_vehicle_pose(&expedition.world, pose, Point::new(0, 0))
+                .transform_point(Vec3::new(1.12, 0.35, -1.40));
             expedition.door_transfer = Some(DoorTransfer::new(from, to).via(sill));
             sound(expedition, Cue::Paved(!boarding));
         }
@@ -218,12 +240,20 @@ fn rotation([x, z]: [f32; 2]) -> Quat {
 
 pub(super) fn vehicle_pose(pose: BusPose, origin: Point) -> Transform {
     let [x, z] = pose.position;
-    Transform::from_xyz(x - origin.x as f32, 0.027, z - origin.y as f32)
+    Transform::from_xyz(x - origin.x as f32, 0.0, z - origin.y as f32)
         .with_rotation(rotation(pose.forward))
 }
 
-fn cabin_position(pose: BusPose, origin: Point) -> Vec3 {
-    vehicle_pose(pose, origin).transform_point(Vec3::new(0.25, 0.35, -1.40))
+pub(super) fn grounded_vehicle_pose(world: &Sandbox, pose: BusPose, origin: Point) -> Transform {
+    let [x, z] = pose.position;
+    let dx = x - origin.x as f32;
+    let dz = z - origin.y as f32;
+    let y = terrain_y(world, origin, dx, dz);
+    Transform::from_xyz(dx, y, dz).with_rotation(rotation(pose.forward))
+}
+
+fn cabin_position(world: &Sandbox, pose: BusPose, origin: Point) -> Vec3 {
+    grounded_vehicle_pose(world, pose, origin).transform_point(Vec3::new(0.25, 0.35, -1.40))
 }
 
 pub(crate) fn rider_position(world: &Sandbox, origin: Point) -> Option<Vec3> {
@@ -232,7 +262,7 @@ pub(crate) fn rider_position(world: &Sandbox, origin: Point) -> Option<Vec3> {
     } else {
         world.airport_link_pose(world.riding_airport_link()?)?
     };
-    Some(cabin_position(pose, origin))
+    Some(cabin_position(world, pose, origin))
 }
 
 pub(crate) fn rider_forward(world: &Sandbox) -> Option<[f32; 2]> {
@@ -399,18 +429,64 @@ pub(super) fn draw_gateway_turnouts(
 pub(crate) struct Scene(BTreeMap<(bool, Point), Shuttle>);
 
 struct Shuttle {
+    id: Point,
+    coach: bool,
     root: Entity,
     roof: Entity,
     door: Entity,
+    driver: Option<Entity>,
     berth: Option<usize>,
     door_stop: Option<usize>,
     last_roll: Option<u64>,
 }
 
 impl Shuttle {
+    fn driver_seat_local(coach: bool) -> Vec3 {
+        if coach {
+            Vec3::new(-0.74, 0.42, -5.85)
+        } else {
+            Vec3::new(-0.52, 0.36, -2.05)
+        }
+    }
+
+    fn spawn_driver(
+        commands: &mut Commands,
+        cast_assets: Option<&CharacterCastAssets>,
+        id: Point,
+        coach: bool,
+        initial: Transform,
+        pose: BusPose,
+    ) -> Option<Entity> {
+        let ca = cast_assets?;
+        let actor_id = (if coach {
+            0xC0AC_0000_0000_0000_u64
+        } else {
+            0xA1B0_0000_0000_0000_u64
+        }) ^ (((id.x as i64 as u64) & 0xFFFF_FFFF) << 24)
+            ^ ((id.y as i64 as u64) & 0x00FF_FFFF);
+        let dna = ResidentDNA::from_stable_id(actor_id, 41, Temperament::Steady);
+        let seat_world = initial.transform_point(Self::driver_seat_local(coach));
+        let yaw = pose.forward[0].atan2(pose.forward[1]);
+        let ent = spawn_crowd_cc0_actor(
+            commands,
+            ca,
+            actor_id,
+            dna,
+            true,
+            seat_world,
+            yaw,
+            ActorPosture::SitTable,
+            0.19,
+        );
+        commands.entity(ent).insert(Visibility::Inherited);
+        Some(ent)
+    }
+
     fn spawn(
         commands: &mut Commands,
         server: &AssetServer,
+        cast_assets: Option<&CharacterCastAssets>,
+        id: Point,
         initial: Transform,
         pose: BusPose,
         coach: bool,
@@ -418,6 +494,11 @@ impl Shuttle {
         let art = |path: &'static str| {
             WorldAssetRoot(server.load(GltfAssetLabel::Scene(0).from_asset(path)))
         };
+        let owner = VehicleCutawayOwner(if coach {
+            VehicleCutawayTarget::AirportCoach(id)
+        } else {
+            VehicleCutawayTarget::AirportLink(id)
+        });
         let root = commands
             .spawn((
                 art(if coach { COACH_BODY } else { BODY }),
@@ -428,13 +509,16 @@ impl Shuttle {
         let roof = commands
             .spawn((
                 art(if coach { COACH_ROOF } else { ROOF }),
-                super::VehicleCutawayRoof(sandbox_world::VehicleCutawayKind::Bus),
+                VehicleCutawayRoof(sandbox_world::VehicleCutawayKind::Bus),
+                owner,
                 Transform::IDENTITY,
+                Visibility::Inherited,
                 ChildOf(root),
             ))
             .id();
         commands.spawn((
-            super::VehicleCutawayLight(sandbox_world::VehicleCutawayKind::Bus),
+            VehicleCutawayLight(sandbox_world::VehicleCutawayKind::Bus),
+            owner,
             PointLight {
                 color: Color::srgb(1.0, 0.95, 0.86),
                 intensity: 0.0,
@@ -452,13 +536,24 @@ impl Shuttle {
                 ChildOf(root),
             ))
             .id();
+        let driver = Self::spawn_driver(commands, cast_assets, id, coach, initial, pose);
         Self {
+            id,
+            coach,
             root,
             roof,
             door,
+            driver,
             berth: pose.berth,
             door_stop: pose.door_stop,
             last_roll: None,
+        }
+    }
+
+    fn despawn(self, commands: &mut Commands) {
+        commands.entity(self.root).despawn();
+        if let Some(driver) = self.driver {
+            commands.entity(driver).despawn();
         }
     }
 }
@@ -466,6 +561,8 @@ impl Shuttle {
 pub(crate) fn sync(
     mut commands: Commands,
     server: Res<AssetServer>,
+    cast_assets: Option<Res<CharacterCastAssets>>,
+    mut sim_actors: Query<(&mut SimCastActor, &mut Transform)>,
     expedition: Res<Expedition>,
     mut sound_cues: MessageWriter<crate::SoundCueMessage>,
     mut scene: Local<Scene>,
@@ -474,6 +571,7 @@ pub(crate) fn sync(
     let world = &expedition.world;
     let player = world.player();
     let origin = expedition.render_origin;
+    let active_cutaway = super::active_vehicle_cutaway_target(world);
     let mut cues = Vec::new();
     if world.player_level() == 0
         && let Some(region) = region(world)
@@ -488,31 +586,67 @@ pub(crate) fn sync(
             } else {
                 world.airport_link_pose(id)
             };
-            let Some(pose) = pose.filter(|pose| distance(player, pose.anchor) <= VIEW_METRES)
+            let owner_target = if coach {
+                VehicleCutawayTarget::AirportCoach(id)
+            } else {
+                VehicleCutawayTarget::AirportLink(id)
+            };
+            let is_cutaway_vehicle = active_cutaway == Some(owner_target);
+            let Some(pose) = pose
+                .filter(|pose| is_cutaway_vehicle || distance(player, pose.anchor) <= VIEW_METRES)
             else {
                 continue;
             };
-            let transform = vehicle_pose(pose, origin);
-            let mut visual = old
-                .remove(&(coach, id))
-                .unwrap_or_else(|| Shuttle::spawn(&mut commands, &server, transform, pose, coach));
+            let transform = grounded_vehicle_pose(world, pose, origin);
+            let mut visual = old.remove(&(coach, id)).unwrap_or_else(|| {
+                Shuttle::spawn(
+                    &mut commands,
+                    &server,
+                    cast_assets.as_deref(),
+                    id,
+                    transform,
+                    pose,
+                    coach,
+                )
+            });
             commands.entity(visual.root).insert(transform);
             commands.entity(visual.roof).insert(
-                if ((if coach {
-                    world.riding_airport_coach()
-                } else {
-                    world.riding_airport_link()
-                }) == Some(id)
-                    || world.inspect_vehicle_cutaway()
-                        == Some(sandbox_world::VehicleCutawayKind::Bus))
-                    && expedition.door_transfer.is_none()
-                {
+                if is_cutaway_vehicle && expedition.door_transfer.is_none() {
                     Visibility::Hidden
                 } else {
                     Visibility::Inherited
                 },
             );
-            let door = pose.door_fraction.clamp(0., 1.);
+            if visual.driver.is_none() && cast_assets.is_some() {
+                visual.driver = Shuttle::spawn_driver(
+                    &mut commands,
+                    cast_assets.as_deref(),
+                    visual.id,
+                    visual.coach,
+                    transform,
+                    pose,
+                );
+            }
+            if let Some(driver) = visual.driver
+                && let Ok((mut actor, mut tf)) = sim_actors.get_mut(driver)
+            {
+                let seat_world = transform.transform_point(Shuttle::driver_seat_local(coach));
+                let yaw = pose.forward[0].atan2(pose.forward[1]);
+                update_crowd_cc0_actor(
+                    &mut actor,
+                    &mut tf,
+                    seat_world,
+                    yaw,
+                    ActorPosture::SitTable,
+                    0.0,
+                    ActorHeldProp::None,
+                );
+            }
+            let door = if pose.door_stop.is_some() {
+                pose.door_fraction.clamp(0., 1.)
+            } else {
+                0.0
+            };
             commands.entity(visual.door).insert(Transform::from_xyz(
                 1.066 + (door * 5.).min(1.) * 0.025,
                 0.,
@@ -539,7 +673,7 @@ pub(crate) fn sync(
         }
     }
     for shuttle in old.into_values() {
-        commands.entity(shuttle.root).despawn();
+        shuttle.despawn(&mut commands);
     }
     for cue in cues {
         sound_cues.write(crate::SoundCueMessage(cue));

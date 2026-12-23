@@ -90,8 +90,8 @@
   <text x="928" y="244" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#1f2328">56.8 FPS · Dual SSIM 0.923</text>
   <line x1="506" y1="257" x2="928" y2="257" stroke="#d8dee4" stroke-width="1"/>
   <circle cx="512" cy="274" r="3.5" fill="#8250df"/>
-  <text x="524" y="278" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#57606a">Asset Library &amp; Shaders</text>
-  <text x="928" y="278" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#1f2328">626/626 PBR · &lt;=20 taps</text>
+  <text x="524" y="278" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#57606a">Asset Pipeline (8 CI Gates)</text>
+  <text x="928" y="278" text-anchor="end" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="11.5" font-weight="600" fill="#1f2328">622/622 PBR · &lt;=20 taps</text>
   <line x1="506" y1="291" x2="928" y2="291" stroke="#d8dee4" stroke-width="1"/>
   <circle cx="512" cy="308" r="3.5" fill="#9a6700"/>
   <text x="524" y="312" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Inter, Helvetica, Arial, sans-serif" font-size="12" fill="#57606a">Live Audio, Save &amp; Soak</text>

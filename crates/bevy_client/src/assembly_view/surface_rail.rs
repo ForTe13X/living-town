@@ -2,26 +2,47 @@
 #![warn(clippy::unwrap_used)]
 
 use super::{
-    Batch, Lod, VehicleCutawayLight, VehicleCutawayRoof, ViewAssets, color,
-    compound_grocery::grocery_clerk::{Clerk, ClerkLoad, ClerkMotion},
-    ground, terrain_y,
+    Batch, Lod, VehicleCutawayLight, VehicleCutawayOwner, VehicleCutawayRoof, VehicleCutawayTarget,
+    ViewAssets, color, ground, terrain_y,
 };
-use crate::Expedition;
+use crate::{
+    Expedition,
+    character_cast::{
+        CharacterCastAssets, SimCastActor, spawn_crowd_cc0_actor, update_crowd_cc0_actor,
+    },
+    footfall_audio::Cue,
+    sound,
+};
 use bevy::{gltf::GltfAssetLabel, prelude::*};
-use sandbox_world::{Sandbox, SurfaceRailPose, VehicleCutawayKind, WorldSource};
+use sandbox_world::{
+    Sandbox, SurfaceRailAction, SurfaceRailPose, VehicleCutawayKind, WORLD_TICK, WorldSource,
+    inhabitants::Temperament,
+    resident_dna::ResidentDNA,
+    site_cast_sim::{ActorHeldProp, ActorPosture},
+};
 use worldgen::Point;
 
 const CAR: &str = "kits/models/transit175-surface-railcar.glb";
 const ROOF: &str = "kits/models/transit175-surface-railroof.glb";
 const VIEW_METRES: u32 = 96;
 const RAIL_HEIGHT: f32 = 0.21;
-const SEAT_LOCAL: Vec3 = Vec3::new(-1.16, 1.06, -3.00);
+const SEAT_LOCAL: Vec3 = Vec3::new(-1.15, 1.04, -3.00);
+
+/// Seated Siemens Venture cabin offsets (`transit_floor = 1.02 m`, `venture_seat` cushions `1.42 m`):
+/// `[0]` = railcar operator seated cleanly at the forward cab MFD console (always visible),
+/// `[1..4]` = passengers seated on distinct window/aisle/table cushions clear of player seat.
+pub(crate) const SURFACE_RAIL_CABIN_SEATS: [Vec3; 4] = [
+    Vec3::new(0.18, 1.04, -11.35),
+    Vec3::new(-0.69, 1.04, -5.24),
+    Vec3::new(1.15, 1.04, 0.85),
+    Vec3::new(-1.15, 1.04, -7.00),
+];
 
 fn rotation([x, z]: [f32; 2]) -> Quat {
     Quat::from_rotation_y((-x).atan2(-z))
 }
 
-fn active_line(world: &Sandbox) -> Option<Point> {
+pub(super) fn active_line(world: &Sandbox) -> Option<Point> {
     if let Some(ride) = world.active_surface_rail() {
         return Some(ride.line);
     }
@@ -72,12 +93,153 @@ pub(crate) fn rider_forward(world: &Sandbox) -> Option<[f32; 2]> {
     Some(world.surface_rail_pose(line)?.forward)
 }
 
+fn eta_seconds(world: &Sandbox, ticks: u64) -> u64 {
+    ((ticks as f32 - world.tick_fraction()).max(0.0) * WORLD_TICK.as_secs_f32()).ceil() as u64
+}
+
+pub(crate) fn format_eta(seconds: u64) -> String {
+    if seconds < 90 {
+        format!("{seconds} s")
+    } else if seconds < 3_600 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h {:02}m", seconds / 3_600, (seconds % 3_600) / 60)
+    }
+}
+
+pub(crate) fn interact(expedition: &mut Expedition) -> Option<SurfaceRailAction> {
+    if expedition.stair_motion.is_some() || expedition.door_transfer.is_some() {
+        return None;
+    }
+    let riding = expedition.world.riding_surface_rail().is_some();
+    let action = if riding {
+        expedition.world.alight_surface_rail()
+    } else {
+        let (line, stop) = expedition.world.nearby_surface_rail_within(3)?;
+        expedition.world.board_surface_rail_at(line, stop, false)
+    };
+    expedition.status = match action {
+        SurfaceRailAction::Boarded => "Boarded the regional surface train.",
+        SurfaceRailAction::Alighted => "Stepped onto the rail platform.",
+        SurfaceRailAction::DoorsClosed => "Wait for the train doors to open at the platform.",
+        SurfaceRailAction::Full => "This carriage is full. Wait for the next service.",
+        SurfaceRailAction::PlatformOccupied => "Wait for the platform boarding area to clear.",
+        SurfaceRailAction::NotAtStop => "Stand on the surface rail platform edge.",
+        SurfaceRailAction::AlreadyRiding => "Already aboard the surface train.",
+        SurfaceRailAction::NotRiding => "Stand by a surface rail platform.",
+    }
+    .into();
+    if matches!(
+        action,
+        SurfaceRailAction::Boarded | SurfaceRailAction::Alighted
+    ) {
+        expedition.path.clear();
+        expedition.camera_focus = None;
+        sound(expedition, Cue::Paved(action == SurfaceRailAction::Boarded));
+    }
+    Some(action)
+}
+
+pub(crate) fn hint(world: &Sandbox) -> Option<String> {
+    if let Some(line) = world.riding_surface_rail() {
+        let pose = world.surface_rail_pose(line)?;
+        return Some(if world.can_alight_surface_rail() {
+            "Surface train   /   E steps onto the platform".into()
+        } else if pose.berth.is_some() {
+            "Surface train   /   Preparing to depart".into()
+        } else {
+            format!(
+                "Surface train   /   Next station in {}",
+                format_eta(eta_seconds(world, pose.ticks_until_stop))
+            )
+        });
+    }
+    let (line, stop) = world.nearby_surface_rail_within(4)?;
+    let pose = world.surface_rail_pose(line)?;
+    let instruction = if pose.berth == Some(stop) {
+        if pose.passengers >= pose.capacity {
+            "Carriage full".into()
+        } else {
+            "E boards the surface train".into()
+        }
+    } else {
+        format!(
+            "Arriving in {}",
+            format_eta(eta_seconds(world, pose.ticks_until_stop))
+        )
+    };
+    Some(format!("Rail platform   /   {instruction}"))
+}
+
+/// Transform rebasing a showcase spur track baked around `spur_origin` into `render_origin`.
+pub(crate) fn spur_rebase_transform(spur_origin: Point, render_origin: Point) -> Transform {
+    Transform::from_translation(ground(spur_origin) - ground(render_origin))
+}
+
 struct RailcarView {
     line: Point,
     root: Entity,
     roof: Entity,
-    passengers: [(Entity, Clerk); 4],
+    occupants: [Option<Entity>; 4],
+    occupant_visible: [bool; 4],
     spur_track: Option<Entity>,
+    spur_origin: Point,
+}
+
+impl RailcarView {
+    fn spawn_occupants(
+        commands: &mut Commands,
+        cast_assets: Option<&CharacterCastAssets>,
+        line: Point,
+        root_pose: Transform,
+        pose: &SurfaceRailPose,
+    ) -> [Option<Entity>; 4] {
+        let Some(ca) = cast_assets else {
+            return [None; 4];
+        };
+        let yaw = pose.forward[0].atan2(pose.forward[1]);
+        std::array::from_fn(|idx| {
+            let actor_id = 0x5241_494C_0000_0000_u64
+                ^ (((line.x as i64 as u64) & 0xFFFF_FFFF) << 16)
+                ^ ((line.y as i64 as u64) & 0xFFFF)
+                ^ (idx as u64 + 1);
+            let age = if idx == 0 {
+                41
+            } else {
+                (23 + ((actor_id.wrapping_mul(37)) % 38)) as u8
+            };
+            let dna = ResidentDNA::from_stable_id(actor_id, age, Temperament::Steady);
+            let world_pos = root_pose.transform_point(SURFACE_RAIL_CABIN_SEATS[idx]);
+            let ent = spawn_crowd_cc0_actor(
+                commands,
+                ca,
+                actor_id,
+                dna,
+                true,
+                world_pos,
+                yaw,
+                ActorPosture::SitTable,
+                idx as f32 * 0.41,
+            );
+            // Operator (`idx == 0`) stays visible at all times; passengers appear during cutaway.
+            commands.entity(ent).insert(if idx == 0 {
+                Visibility::Inherited
+            } else {
+                Visibility::Hidden
+            });
+            Some(ent)
+        })
+    }
+
+    fn despawn(self, commands: &mut Commands) {
+        commands.entity(self.root).despawn();
+        for ent in self.occupants.into_iter().flatten() {
+            commands.entity(ent).despawn();
+        }
+        if let Some(track) = self.spur_track {
+            commands.entity(track).despawn();
+        }
+    }
 }
 
 #[derive(Default)]
@@ -139,13 +301,15 @@ fn spawn_showcase_spur(
         .id()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn sync(
     mut commands: Commands,
     server: Res<AssetServer>,
     assets: Res<ViewAssets>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut pool: ResMut<super::inhabited::CharacterAssetPool>,
-    mut transforms: Query<&mut Transform>,
+    cast_assets: Option<Res<CharacterCastAssets>>,
+    mut sim_actors: Query<(&mut SimCastActor, &mut Transform)>,
+    mut transforms: Query<&mut Transform, Without<SimCastActor>>,
     expedition: Res<Expedition>,
     mut scene: Local<Scene>,
 ) {
@@ -153,10 +317,7 @@ pub(crate) fn sync(
     let origin = expedition.render_origin;
     let Some(line) = active_line(world) else {
         if let Some(old) = scene.car.take() {
-            commands.entity(old.root).despawn();
-            if let Some(track) = old.spur_track {
-                commands.entity(track).despawn();
-            }
+            old.despawn(&mut commands);
         }
         return;
     };
@@ -167,33 +328,30 @@ pub(crate) fn sync(
         && world.vehicle_cutaway_target() != Some(VehicleCutawayKind::SurfaceRail)
     {
         if let Some(old) = scene.car.take() {
-            commands.entity(old.root).despawn();
-            if let Some(track) = old.spur_track {
-                commands.entity(track).despawn();
-            }
+            old.despawn(&mut commands);
         }
         return;
     }
 
+    let root_pose = body_pose(world, &pose, origin);
     let rebuild = scene.car.as_ref().is_none_or(|v| v.line != line);
     if rebuild {
         if let Some(old) = scene.car.take() {
-            commands.entity(old.root).despawn();
-            if let Some(track) = old.spur_track {
-                commands.entity(track).despawn();
-            }
+            old.despawn(&mut commands);
         }
         let root = commands
             .spawn((
                 WorldAssetRoot(server.load(GltfAssetLabel::Scene(0).from_asset(CAR))),
-                body_pose(world, &pose, origin),
+                root_pose,
                 Visibility::Inherited,
             ))
             .id();
+        let owner = VehicleCutawayOwner(VehicleCutawayTarget::SurfaceRail(line));
         let roof = commands
             .spawn((
                 WorldAssetRoot(server.load(GltfAssetLabel::Scene(0).from_asset(ROOF))),
                 VehicleCutawayRoof(VehicleCutawayKind::SurfaceRail),
+                owner,
                 Transform::IDENTITY,
                 Visibility::Inherited,
                 ChildOf(root),
@@ -202,6 +360,7 @@ pub(crate) fn sync(
         for z in [-6.5_f32, 0.0, 6.5] {
             commands.spawn((
                 VehicleCutawayLight(VehicleCutawayKind::SurfaceRail),
+                owner,
                 PointLight {
                     color: Color::srgb(1.0, 0.96, 0.88),
                     intensity: 0.0,
@@ -213,40 +372,13 @@ pub(crate) fn sync(
                 ChildOf(root),
             ));
         }
-        let seat_offsets = [
-            Vec3::new(-0.68, 1.04, -5.24),
-            Vec3::new(1.16, 1.04, 0.85),
-            Vec3::new(-1.16, 1.04, -7.48),
-            // Railcar operator seated inside the forward Siemens Venture cab console.
-            Vec3::new(0.36, 1.06, -11.35),
-        ];
-        let passengers = [0usize, 1, 2, 3].map(|idx| {
-            let p_root = commands
-                .spawn((
-                    Transform::from_translation(seat_offsets[idx]),
-                    Visibility::Inherited,
-                    ChildOf(root),
-                ))
-                .id();
-            let seed_id = ((line.x as i64 as u64) << 32)
-                ^ (line.y as i64 as u64)
-                ^ (0x5241_494C + (idx as u64) * 29);
-            let role_use = if idx == 3 {
-                worldgen::furnishing::InteriorUse::Service
-            } else {
-                worldgen::furnishing::InteriorUse::Domestic
-            };
-            let person = Clerk::attach_for_pooled(
-                commands_ref(&mut commands),
-                &mut meshes,
-                &assets,
-                &mut pool,
-                p_root,
-                seed_id,
-                role_use,
-            );
-            (p_root, person)
-        });
+        let occupants = RailcarView::spawn_occupants(
+            &mut commands,
+            cast_assets.as_deref(),
+            line,
+            root_pose,
+            &pose,
+        );
         let needs_spur = !matches!(
             world.worldgen(),
             WorldSource::Region(r) if r.features().pcg_v2
@@ -266,49 +398,130 @@ pub(crate) fn sync(
             line,
             root,
             roof,
-            passengers,
+            occupants,
+            occupant_visible: [true, false, false, false],
             spur_track,
+            spur_origin: origin,
         });
     }
 
-    if let Some(view) = scene.car.as_ref() {
-        let tf = body_pose(world, &pose, origin);
-        if let Ok(mut t) = transforms.get_mut(view.root) {
-            *t = tf;
-        } else {
-            commands.entity(view.root).insert(tf);
+    if let Some(view) = scene.car.as_mut() {
+        if view.occupants[0].is_none() && cast_assets.is_some() {
+            view.occupants = RailcarView::spawn_occupants(
+                &mut commands,
+                cast_assets.as_deref(),
+                view.line,
+                root_pose,
+                &pose,
+            );
+            view.occupant_visible = [true, false, false, false];
         }
-        let cutaway = world.vehicle_cutaway_target() == Some(VehicleCutawayKind::SurfaceRail);
+        if let Ok(mut t) = transforms.get_mut(view.root) {
+            *t = root_pose;
+        } else {
+            commands.entity(view.root).insert(root_pose);
+        }
+        if let Some(track) = view.spur_track {
+            let track_tf = spur_rebase_transform(view.spur_origin, origin);
+            if let Ok(mut t) = transforms.get_mut(track) {
+                *t = track_tf;
+            } else {
+                commands.entity(track).insert(track_tf);
+            }
+        }
+        let cutaway = super::active_vehicle_cutaway_target(world)
+            == Some(VehicleCutawayTarget::SurfaceRail(view.line));
         commands.entity(view.roof).insert(if cutaway {
             Visibility::Hidden
         } else {
             Visibility::Inherited
         });
-        let motion = ClerkMotion {
-            walk_metres: 0.0,
-            stride: 0.0,
-            load: ClerkLoad::Empty,
-        };
-        for (p_root, person) in &view.passengers {
-            commands.entity(*p_root).insert(if cutaway {
-                Visibility::Inherited
-            } else {
-                Visibility::Hidden
-            });
-            if cutaway {
-                person.apply_traveler_poses(
-                    motion,
-                    Vec3::ZERO,
-                    true,
-                    &mut commands,
-                    &mut transforms,
+        let yaw = pose.forward[0].atan2(pose.forward[1]);
+        for (idx, seat) in SURFACE_RAIL_CABIN_SEATS.iter().copied().enumerate() {
+            let Some(ent) = view.occupants[idx] else {
+                continue;
+            };
+            let visible = idx == 0 || cutaway;
+            if view.occupant_visible[idx] != visible {
+                view.occupant_visible[idx] = visible;
+                commands.entity(ent).insert(if visible {
+                    Visibility::Inherited
+                } else {
+                    Visibility::Hidden
+                });
+            }
+            if visible && let Ok((mut actor, mut tf)) = sim_actors.get_mut(ent) {
+                let world_pos = root_pose.transform_point(seat);
+                update_crowd_cc0_actor(
+                    &mut actor,
+                    &mut tf,
+                    world_pos,
+                    yaw,
+                    ActorPosture::SitTable,
+                    0.0,
+                    ActorHeldProp::None,
                 );
             }
         }
     }
 }
 
-#[inline]
-fn commands_ref<'w, 's, 'a>(c: &'a mut Commands<'w, 's>) -> &'a mut Commands<'w, 's> {
-    c
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn surface_rail_spur_rebases_cleanly_on_origin_shift_and_interact_hint_work() {
+        let initial_origin = Point::new(-32, 48);
+        let shifted_origin = Point::new(16, 16);
+        let tf = spur_rebase_transform(initial_origin, shifted_origin);
+        assert!((tf.translation.x - (-48.0)).abs() < 1e-4);
+        assert!((tf.translation.z - 32.0).abs() < 1e-4);
+        assert_eq!(
+            spur_rebase_transform(initial_origin, initial_origin).translation,
+            Vec3::ZERO
+        );
+
+        let mut world = Sandbox::new(42);
+        let line = world.player();
+        assert_eq!(
+            world.board_surface_rail_at(line, 0, true),
+            SurfaceRailAction::Boarded
+        );
+        let ride_hint = hint(&world).expect("riding surface rail produces a live hint");
+        assert!(ride_hint.contains("Surface train"));
+        let mut expedition = Expedition::test_instance(world);
+        let action = interact(&mut expedition);
+        assert_eq!(action, Some(SurfaceRailAction::Alighted));
+        assert!(expedition.world.riding_surface_rail().is_none());
+    }
+
+    #[test]
+    fn surface_rail_body_aligns_parallel_to_station_platform_tangent_and_formats_eta() {
+        let world = crate::StartSite::VehicleCutaway(VehicleCutawayKind::SurfaceRail)
+            .start_with_options(573_114, true, true, true)
+            .expect("v300 surface rail cutaway sandbox");
+        let WorldSource::Region(region) = world.worldgen() else {
+            panic!("expected regional world");
+        };
+        let line = active_line(&world).expect("active surface rail line");
+        let pose = world.surface_rail_pose(line).expect("surface rail pose");
+        let [tx, tz] = super::super::chunk::surface_rail_station_tangent(region, line);
+        let car_tf = body_pose(&world, &pose, line);
+        // Local `-Z` of the Siemens Venture car points forward along the rails.
+        let car_forward = car_tf.rotation * Vec3::NEG_Z;
+        let dot = (car_forward.x as f64 * tx + car_forward.z as f64 * tz).abs();
+        assert!(
+            dot > 0.999,
+            "railcar axis ({:.4}, {:.4}) must align parallel to station tangent ({:.4}, {:.4}), dot={:.5}",
+            car_forward.x,
+            car_forward.z,
+            tx,
+            tz,
+            dot
+        );
+        assert_eq!(format_eta(42), "42 s");
+        assert_eq!(format_eta(125), "2m 05s");
+        assert_eq!(format_eta(8_187), "2h 16m");
+    }
 }

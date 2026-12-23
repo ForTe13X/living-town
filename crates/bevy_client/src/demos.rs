@@ -520,21 +520,16 @@ pub mod enabled {
         demo.delay = delay;
     }
 
-    pub fn spawn_industry_vehicle(
-        commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
-        materials: &mut Assets<StandardMaterial>,
-    ) -> Entity {
-        road_tour::spawn_vehicle(commands, meshes, materials, Vec3::ZERO)
+    pub fn spawn_industry_vehicle(commands: &mut Commands, asset_server: &AssetServer) -> Entity {
+        road_tour::spawn_vehicle(commands, asset_server, Vec3::ZERO)
     }
 
     pub fn spawn_tour_vehicle(
         commands: &mut Commands,
-        meshes: &mut Assets<Mesh>,
-        materials: &mut Assets<StandardMaterial>,
+        asset_server: &AssetServer,
         at: Vec3,
     ) -> Entity {
-        road_tour::spawn_vehicle(commands, meshes, materials, at)
+        road_tour::spawn_vehicle(commands, asset_server, at)
     }
 
     pub const SURVEY_RUNNER_HZ: f64 = road_tour::SURVEY_RUNNER_HZ;

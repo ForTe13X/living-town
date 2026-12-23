@@ -2900,10 +2900,122 @@ pub(crate) struct CocktailPartyVoice;
 #[derive(Component)]
 pub(crate) struct DopplerPassbyVoice;
 
+/// Minimum moving vehicle ground speed (`m/s`) eligible to emit a live Doppler pass-by.
+const DOPPLER_MIN_SPEED_MPS: f32 = 2.2;
+/// Acoustic proximity range (`m`) around the listener for live moving vehicle pass-bys.
+const DOPPLER_MIN_DIST_M: f32 = 2.0;
+const DOPPLER_MAX_DIST_M: f32 = 42.0;
+
+/// Selected real-world moving vehicle pass-by candidate derived from live render pose & velocity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct LiveDopplerCandidate {
+    pub vehicle_key: u64,
+    pub doppler_kind: DopplerVehicleKind,
+    pub start_rel: Vec3,
+    pub velocity_mps: Vec3,
+    pub duration_s: f32,
+    pub closest_approach_rel: Vec3,
+}
+
+/// Map a live rendered [`crate::assembly_view::MovingVehicleKind`] to its physical acoustic
+/// [`DopplerVehicleKind`] engine/tyre signature.
+pub(crate) const fn doppler_kind_for_moving_vehicle(
+    kind: crate::assembly_view::MovingVehicleKind,
+) -> DopplerVehicleKind {
+    use crate::assembly_view::MovingVehicleKind;
+    match kind {
+        MovingVehicleKind::LocalBus
+        | MovingVehicleKind::RegionalCoach
+        | MovingVehicleKind::SurfaceRail
+        | MovingVehicleKind::Ferry => DopplerVehicleKind::RegionalFreightTruck,
+        MovingVehicleKind::AirportShuttle | MovingVehicleKind::PlayerRv => {
+            DopplerVehicleKind::DeliveryUtilityVan
+        }
+        MovingVehicleKind::PlayerCar | MovingVehicleKind::PlayerBicycle => {
+            DopplerVehicleKind::TouringSedan
+        }
+    }
+}
+
+const fn moving_vehicle_kind_tag(kind: crate::assembly_view::MovingVehicleKind) -> u64 {
+    use crate::assembly_view::MovingVehicleKind;
+    match kind {
+        MovingVehicleKind::LocalBus => 1,
+        MovingVehicleKind::AirportShuttle => 2,
+        MovingVehicleKind::RegionalCoach => 3,
+        MovingVehicleKind::SurfaceRail => 4,
+        MovingVehicleKind::Ferry => 5,
+        MovingVehicleKind::PlayerCar => 6,
+        MovingVehicleKind::PlayerRv => 7,
+        MovingVehicleKind::PlayerBicycle => 8,
+    }
+}
+
+/// Choose the closest actually moving, non-boarded live vehicle approaching or passing the
+/// listener in render-origin coordinates (`None` when all vehicles are stopped, boarded, or far).
+pub(crate) fn select_live_doppler_candidate(
+    live: &crate::assembly_view::LiveMovingVehicles,
+    ear_render_pos: Vec3,
+) -> Option<LiveDopplerCandidate> {
+    live.nearest_moving(ear_render_pos, DOPPLER_MAX_DIST_M, DOPPLER_MIN_SPEED_MPS)?;
+    let mut best: Option<(f32, LiveDopplerCandidate)> = None;
+    for v in &live.vehicles {
+        if v.player_aboard
+            || !v.render_pos.is_finite()
+            || !v.velocity_mps.is_finite()
+            || !v.speed_mps.is_finite()
+        {
+            continue;
+        }
+        let vel = Vec3::new(v.velocity_mps.x, v.velocity_mps.y, v.velocity_mps.z);
+        let speed = v.speed_mps.max(vel.length());
+        if speed < DOPPLER_MIN_SPEED_MPS {
+            continue;
+        }
+        let rel = v.render_pos - ear_render_pos;
+        let dist = rel.length();
+        if !(DOPPLER_MIN_DIST_M..=DOPPLER_MAX_DIST_M).contains(&dist) {
+            continue;
+        }
+        let vel_sq = vel.length_squared().max(1.0e-4);
+        let t_cpa = -rel.dot(vel) / vel_sq;
+        // Skip vehicles already receding well past the listener.
+        if t_cpa < -0.35 && dist > 14.0 {
+            continue;
+        }
+        let duration_s = if t_cpa > 0.0 {
+            (t_cpa * 2.0).clamp(1.6, 3.6)
+        } else {
+            1.8
+        };
+        let clamped_rel = Vec3::new(rel.x, rel.y.clamp(-2.5, 4.0), rel.z);
+        let cpa_t = t_cpa.clamp(0.0, duration_s);
+        let closest_approach_rel = clamped_rel + vel * cpa_t;
+        let cpa_dist = closest_approach_rel.length();
+        if cpa_dist > 28.0 {
+            continue;
+        }
+        let vehicle_key = (v.id << 8) ^ moving_vehicle_kind_tag(v.kind);
+        let cand = LiveDopplerCandidate {
+            vehicle_key,
+            doppler_kind: doppler_kind_for_moving_vehicle(v.kind),
+            start_rel: clamped_rel,
+            velocity_mps: vel,
+            duration_s,
+            closest_approach_rel,
+        };
+        if best.as_ref().is_none_or(|(bd, _)| cpa_dist < *bd) {
+            best = Some((cpa_dist, cand));
+        }
+    }
+    best.map(|(_, c)| c)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn maybe_dispatch_live_doppler_passby(
     commands: &mut Commands,
     expedition: &Expedition,
+    live_vehicles: Option<&crate::assembly_view::LiveMovingVehicles>,
     acoustics: &mut LiveAcoustics3dState,
     bank_enabled: bool,
     audio_assets: Option<&mut Assets<AudioSource>>,
@@ -2915,25 +3027,33 @@ fn maybe_dispatch_live_doppler_passby(
     now_s: f64,
     elapsed: std::time::Duration,
 ) {
-    let Some(fc) = expedition.world.gameplay_loop().freight_contracts.last() else {
-        return;
-    };
-    let contract_key = (u64::from(fc.contract_id) << 8) | u64::from(fc.stage as u8 + 1);
-    if contract_key == acoustics.last_doppler_contract_key
-        || expedition.world.active_building_plan().is_some()
+    if expedition.world.active_building_plan().is_some()
         || (acoustics.doppler_players_spawned > 0 && now_s < acoustics.next_doppler_live_s)
     {
         return;
     }
-    acoustics.last_doppler_contract_key = contract_key;
+    let Some(live) = live_vehicles else {
+        return;
+    };
+    let Some(cand) = select_live_doppler_candidate(live, ear) else {
+        return;
+    };
+    // Avoid back-to-back re-triggering on the exact same vehicle within an extended lap window.
+    if cand.vehicle_key == acoustics.last_doppler_contract_key
+        && acoustics.doppler_players_spawned > 0
+        && now_s < acoustics.next_doppler_live_s + DOPPLER_LIVE_COOLDOWN_S * 0.5
+    {
+        return;
+    }
+    acoustics.last_doppler_contract_key = cand.vehicle_key;
     acoustics.next_doppler_live_s = now_s + DOPPLER_LIVE_COOLDOWN_S;
     let passby = acoustics
         .synthesize_live_doppler_passby(
-            DopplerVehicleKind::RegionalFreightTruck,
-            Vec3::new(-18.0, 0.0, -3.2),
-            Vec3::new(14.5, 0.0, 0.0),
-            2.4,
-            expedition.world.seed() ^ contract_key,
+            cand.doppler_kind,
+            cand.start_rel,
+            cand.velocity_mps,
+            cand.duration_s,
+            expedition.world.seed() ^ cand.vehicle_key,
             venue,
             forward,
         )
@@ -2970,7 +3090,7 @@ fn maybe_dispatch_live_doppler_passby(
             elapsed,
             &passby.samples_left,
             &passby.samples_right,
-            (ear + Vec3::new(0.0, -0.4, -3.2) + origin).to_array(),
+            (ear + cand.closest_approach_rel + origin).to_array(),
             0.5,
             venue.preset().enclosure_factor,
             passby.approach_observed_hz,
@@ -2982,6 +3102,7 @@ fn maybe_dispatch_live_doppler_passby(
 pub(crate) fn dialogue_voice(
     mut commands: Commands,
     expedition: Res<Expedition>,
+    live_vehicles: Option<Res<crate::assembly_view::LiveMovingVehicles>>,
     gameplay_panel: Option<Res<crate::gameplay_panel::GameplayPanelState>>,
     life_hud: Option<Res<crate::life_sim_hud::LifeSimHudState>>,
     mut acoustics: ResMut<LiveAcoustics3dState>,
@@ -3145,11 +3266,12 @@ pub(crate) fn dialogue_voice(
     } else {
         None
     };
-    // Dispatch live `48 kHz` Doppler freight-truck pass-by through a pooled `AudioPlayer` (and
-    // optional movie capture) whenever a RegionalFreightContract leg advances outdoors.
+    // Dispatch live `48 kHz` Doppler vehicle pass-by through a pooled `AudioPlayer` (and
+    // optional movie capture) driven by real nearby moving transit/road vehicle pose & velocity.
     maybe_dispatch_live_doppler_passby(
         &mut commands,
         &expedition,
+        live_vehicles.as_deref(),
         &mut acoustics,
         bank.is_some(),
         audio_assets.as_deref_mut(),
@@ -3273,6 +3395,7 @@ pub(crate) struct DispatchSceneQueries<'w, 's> {
     live_players:
         Query<'w, 's, (Entity, Option<&'static AudioSink>), With<AudioPlayer<AudioSource>>>,
     active_journal: Query<'w, 's, (), With<JournalVoice>>,
+    live_vehicles: Option<Res<'w, crate::assembly_view::LiveMovingVehicles>>,
 }
 
 #[derive(Default)]
@@ -3358,10 +3481,11 @@ pub(crate) fn dispatch(
     if expedition.ordinary_play
         && let Some(ac) = acoustics.as_deref_mut()
     {
-        // Live outdoor Doppler vehicle pass-by whenever a freight leg advances in ordinary play.
+        // Live outdoor Doppler vehicle pass-by sourced from actual moving buses/shuttles/coaches/railcars.
         maybe_dispatch_live_doppler_passby(
             &mut commands,
             &expedition,
+            queries.live_vehicles.as_deref(),
             ac,
             bank.is_some(),
             audio_assets.as_deref_mut(),
@@ -4469,15 +4593,24 @@ mod tests {
             .add_message::<SpatialSound>()
             .add_systems(Update, dispatch);
 
-        let mut world = Sandbox::new(42);
-        let corridor = world.seed_v300_regional_freight_corridor();
-        world
-            .dispatch_regional_freight_contract(ItemKind::Beans, 6, corridor)
-            .expect("regional freight contract dispatched");
+        let world = Sandbox::new(42);
         let mut exp = Expedition::test_instance(world);
         exp.ordinary_play = true;
         let player_world =
             crate::ground(exp.world.player()) - crate::ground(exp.render_origin) + Vec3::Y * 1.55;
+        let origin = crate::ground(exp.render_origin);
+        let bus_render_pos = player_world + Vec3::new(-16.0, -1.55, -3.5);
+        app.insert_resource(crate::assembly_view::LiveMovingVehicles {
+            vehicles: vec![crate::assembly_view::LiveMovingVehicle {
+                id: 7001,
+                kind: crate::assembly_view::MovingVehicleKind::LocalBus,
+                world_pos: bus_render_pos + origin,
+                render_pos: bus_render_pos,
+                velocity_mps: Vec3::new(12.5, 0.0, 0.0),
+                speed_mps: 12.5,
+                player_aboard: false,
+            }],
+        });
         app.insert_resource(exp);
 
         // Spawn two nearby visible residents within 8 m so ambient CocktailPartyVoiceMixer dispatches live.
@@ -4551,5 +4684,82 @@ mod tests {
             "DopplerVehiclePassbyClip must dispatch live AudioPlayer without MovieCapture (spawned={doppler_spawned}, entities={doppler_entities})"
         );
         assert!(total_players <= MAX_ACTIVE_VOICES);
+    }
+
+    #[test]
+    fn real_pose_doppler_rejects_stopped_boarded_and_phantom_freight_vehicles() {
+        use crate::assembly_view::{LiveMovingVehicle, LiveMovingVehicles, MovingVehicleKind};
+
+        let ear = Vec3::new(0.0, 1.55, 0.0);
+        // 1. Stopped vehicle & player-aboard vehicle must never trigger a Doppler pass-by.
+        let inactive = LiveMovingVehicles {
+            vehicles: vec![
+                LiveMovingVehicle {
+                    id: 1,
+                    kind: MovingVehicleKind::LocalBus,
+                    world_pos: Vec3::new(-10.0, 0.0, -3.0),
+                    render_pos: Vec3::new(-10.0, 0.0, -3.0),
+                    velocity_mps: Vec3::ZERO,
+                    speed_mps: 0.0,
+                    player_aboard: false,
+                },
+                LiveMovingVehicle {
+                    id: 2,
+                    kind: MovingVehicleKind::RegionalCoach,
+                    world_pos: Vec3::new(0.0, 0.0, 0.0),
+                    render_pos: Vec3::new(0.0, 0.0, 0.0),
+                    velocity_mps: Vec3::new(14.0, 0.0, 0.0),
+                    speed_mps: 14.0,
+                    player_aboard: true,
+                },
+            ],
+        };
+        assert!(select_live_doppler_candidate(&inactive, ear).is_none());
+
+        // 2. Approaching live AirportShuttle produces exact real-pose start_rel and velocity.
+        let active = LiveMovingVehicles {
+            vehicles: vec![LiveMovingVehicle {
+                id: 42,
+                kind: MovingVehicleKind::AirportShuttle,
+                world_pos: Vec3::new(-14.0, 0.0, -4.0),
+                render_pos: Vec3::new(-14.0, 0.0, -4.0),
+                velocity_mps: Vec3::new(11.0, 0.0, 0.5),
+                speed_mps: 11.01,
+                player_aboard: false,
+            }],
+        };
+        let cand = select_live_doppler_candidate(&active, ear).expect("approaching shuttle");
+        assert_eq!(cand.doppler_kind, DopplerVehicleKind::DeliveryUtilityVan);
+        assert!((cand.start_rel.x - (-14.0)).abs() < 1e-4);
+        assert!((cand.velocity_mps.x - 11.0).abs() < 1e-4);
+        assert!(cand.duration_s >= 1.6 && cand.duration_s <= 3.6);
+
+        // 3. Freight contract alone with zero live moving vehicles dispatches 0 phantom pass-bys.
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<LiveAcoustics3dState>()
+            .init_resource::<Sounds>()
+            .init_resource::<Assets<AudioSource>>()
+            .init_resource::<LiveMovingVehicles>()
+            .add_message::<ResidentFootfall>()
+            .add_message::<crate::SoundCueMessage>()
+            .add_message::<SpatialSound>()
+            .add_systems(Update, dispatch);
+        let mut world = Sandbox::new(42);
+        let corridor = world.seed_v300_regional_freight_corridor();
+        world
+            .dispatch_regional_freight_contract(ItemKind::Beans, 6, corridor)
+            .expect("freight contract");
+        let mut exp = Expedition::test_instance(world);
+        exp.ordinary_play = true;
+        app.insert_resource(exp);
+        app.update();
+        assert_eq!(
+            app.world()
+                .resource::<LiveAcoustics3dState>()
+                .doppler_players_spawned,
+            0,
+            "freight contract alone without a real moving vehicle must never emit phantom Doppler"
+        );
     }
 }

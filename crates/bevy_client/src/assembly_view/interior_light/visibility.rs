@@ -89,11 +89,24 @@ impl Mask {
             mask: image.clone(),
             transition: 1.,
         });
-        let size = Vec3::new(width as f32, region.w - region.z, depth as f32);
+        // Inset the transparent room-fog cuboid 2.5 cm inside the exterior wall line so its
+        // four outer vertical faces never sit coplanar with `facade::cutaway_wall` (`±0.500 m`)
+        // and cannot produce diagonal depth-buffer Z-fighting stipple on exterior walls.
+        const WALL_INSET: f32 = 0.025;
+        let size = Vec3::new(
+            (width as f32 - WALL_INSET * 2.0).max(0.10),
+            region.w - region.z,
+            (depth as f32 - WALL_INSET * 2.0).max(0.10),
+        );
+        let center = Vec3::new(
+            corner.x + width as f32 * 0.5,
+            (region.z + region.w) * 0.5,
+            corner.y + depth as f32 * 0.5,
+        );
         commands.spawn((
             Mesh3d(meshes.add(Cuboid::from_size(size))),
             MeshMaterial3d(material.clone()),
-            Transform::from_translation(Vec3::new(corner.x, region.z, corner.y) + size * 0.5),
+            Transform::from_translation(center),
             bevy::light::NotShadowCaster,
             ChildOf(root),
         ));

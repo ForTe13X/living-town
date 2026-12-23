@@ -58,7 +58,7 @@ fn print_help() {
            decode-ktx2 --input <ktx2> [--output-png <png>] [--output-raw <bin>] [--level <n>]\n\
            decode-ktx2-batch --manifest <json>\n\
            extract-glb-images --models-dir <dir> --out-dir <dir> --manifest-out <json>\n\
-           optimize-glb-batch --manifest <json> [--report-out <json>]",
+           optimize-glb-batch --manifest <json> [--report-out <json>] [--rebake-ao]",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -226,8 +226,11 @@ fn run(args: &[String]) -> Result<(), String> {
             );
             let text = fs::read_to_string(manifest_path)
                 .map_err(|e| format!("read {}: {e}", manifest_path.display()))?;
-            let manifest: GlbBatchManifest =
+            let mut manifest: GlbBatchManifest =
                 serde_json::from_str(&text).map_err(|e| format!("invalid glb manifest: {e}"))?;
+            if has_flag(args, "--rebake-ao") {
+                manifest.config.rebake_ao = true;
+            }
             let reports: Vec<_> = manifest
                 .glbs
                 .par_iter()
@@ -244,8 +247,9 @@ fn run(args: &[String]) -> Result<(), String> {
             let ub: usize = reports.iter().map(|r| r.untextured_before).sum();
             let ua: usize = reports.iter().map(|r| r.untextured_after).sum();
             let tm: usize = reports.iter().map(|r| r.total_materials).sum();
+            let stripped: usize = reports.iter().map(|r| r.stripped_unsupported_attrs).sum();
             println!(
-                "optimized {} GLBs: verts {vb} -> {va0} LOD0 ({vaa} incl LOD1/2), untextured {ub}/{tm} -> {ua}/{tm}",
+                "optimized {} GLBs: verts {vb} -> {va0} LOD0 ({vaa} incl LOD1/2), untextured {ub}/{tm} -> {ua}/{tm}, stripped_attrs={stripped}",
                 reports.len()
             );
             Ok(())
@@ -490,10 +494,15 @@ mod tests {
         };
         let rep = optimize_glb_file(&glb_path, &cfg).expect("opt glb");
         assert_eq!(rep.verts_before, 24);
-        assert!(rep.verts_after_lod0 < 24);
+        assert!(
+            (rep.verts_after_lod0 as f32 / rep.tris_after_lod0.max(1) as f32) <= 1.8,
+            "expected verts/tris <= 1.8 while preserving 90 deg hard edges, got {}/{}",
+            rep.verts_after_lod0,
+            rep.tris_after_lod0
+        );
         assert_eq!(rep.untextured_after, 0);
 
-        // Verify gltf crate parses it cleanly with TANGENT and COLOR_0
+        // Verify gltf crate parses it cleanly with TANGENT, COLOR_0, and axis-aligned hard normals
         let glb_bytes = fs::read(&glb_path).expect("read");
         let parsed_glb = gltf::Glb::from_slice(&glb_bytes).expect("glb slice");
         let g = gltf::Gltf::from_slice(&parsed_glb.json).expect("gltf json");
@@ -510,6 +519,25 @@ mod tests {
             prim.material().pbr_metallic_roughness().roughness_factor(),
             1.0
         );
+        assert_eq!(
+            prim.material().pbr_metallic_roughness().metallic_factor(),
+            1.0
+        );
+        let nrm_acc = prim.get(&gltf::Semantic::Normals).expect("normals");
+        let nrm_bv = nrm_acc.view().expect("nrm bv");
+        let bin_data = parsed_glb.bin.as_deref().expect("bin");
+        let base = nrm_bv.offset() + nrm_acc.offset();
+        for i in 0..nrm_acc.count() {
+            let off = base + i * 12;
+            let nx = f32::from_le_bytes(bin_data[off..off + 4].try_into().expect("nx"));
+            let ny = f32::from_le_bytes(bin_data[off + 4..off + 8].try_into().expect("ny"));
+            let nz = f32::from_le_bytes(bin_data[off + 8..off + 12].try_into().expect("nz"));
+            let max_axis = nx.abs().max(ny.abs()).max(nz.abs());
+            assert!(
+                max_axis > 0.999,
+                "box normal {i} averaged into diagonal ({nx}, {ny}, {nz})"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

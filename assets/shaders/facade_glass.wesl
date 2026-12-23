@@ -193,7 +193,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     // occupied rooms illuminate cleanly across three Kelvin hues under deferred/forward pipelines.
     pbr.material.emissive = vec4(0.0);
     pbr.material.perceptual_roughness = 0.06;
-    pbr.material.metallic = 0.12;
+    pbr.material.metallic = 0.0;
     pbr.material.reflectance = vec3(0.76);
     pbr.material.clearcoat = 1.0;
     pbr.material.clearcoat_perceptual_roughness = 0.03;

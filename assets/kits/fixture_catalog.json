@@ -483,8 +483,8 @@
       "model": "kits/models/home-activity-desk-lamp.glb",
       "tag": "lighting",
       "base_min_y_m": 0.012,
-      "height_m": 0.773,
-      "radius_xz_m": 0.6158
+      "height_m": 0.35,
+      "radius_xz_m": 0.2086
     }
   ]
 }

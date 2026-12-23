@@ -24,8 +24,8 @@ if str(TOOLS_DIR) not in sys.path:
 
 from art_pipeline import ktx2_io  # noqa: E402
 
-SRC_ATLAS = Path(
-    r"E:\Dev\Bevy\survival-lab-audit\local\research\million_sku_asset_poc\labels\shelf_120_sku_virtual_atlas.png"
+SRC_ATLAS = (
+    REPO_ROOT / "local" / "research" / "million_sku_asset_poc" / "labels" / "shelf_120_sku_virtual_atlas.png"
 )
 SURFACES_DIR = REPO_ROOT / "assets" / "kits" / "surfaces"
 

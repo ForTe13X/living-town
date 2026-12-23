@@ -3945,15 +3945,18 @@ fn rural_interior_cutaway_active(
 
 /// True when `pt` falls inside an active `-2.60 m` subterranean `RootCellarPlan` cutaway bay so
 /// chunk terrain grass triangles never intrude into the excavated stone cellar vault.
+/// Shares [`rural_interior_cutaway_active`] with `emit_q011_spline_and_rural_interiors` so
+/// closed winter snow-capped roofs never carve an empty ground hole beneath an un-cut roof.
 pub(super) fn point_inside_open_root_cellar_cutaway(
+    world: &Sandbox,
     pt: Point,
-    player: Point,
     batch_view: &worldgen::ChunkStreamingBatchView<'_>,
     lod: Lod,
 ) -> bool {
     if lod != Lod::Near || batch_view.rural_interiors.is_empty() {
         return false;
     }
+    let player = world.player();
     let wx = f64::from(pt.x) + 0.5;
     let wz = f64::from(pt.y) + 0.5;
     for plan in &batch_view.rural_interiors {
@@ -3962,7 +3965,7 @@ pub(super) fn point_inside_open_root_cellar_cutaway(
         };
         let viewer_dist = (f64::from(player.x) - plan.frame.obb.center[0])
             .hypot(f64::from(player.y) - plan.frame.obb.center[1]);
-        if viewer_dist > 36.0 {
+        if !rural_interior_cutaway_active(world, plan, viewer_dist) {
             continue;
         }
         let cf = worldgen::RigidInteriorFrame::new(cellar.cellar_obb);
@@ -4041,8 +4044,9 @@ fn emit_slim_rotated_cutaway_cell(
                 continue;
             }
             let x_off = sign * (cell_w * 0.5 - ext_t * 0.5);
-            let in_off = x_off - sign * (ext_t * 0.5 + 0.009);
-            let span_z = cell_d * 1.006;
+            // Offset inner plaster & skirt 3 mm clear of the wall inner face to prevent Z-fighting.
+            let in_off = x_off - sign * (ext_t * 0.5 + 0.011);
+            let span_z = cell_d;
             draw_box_projected(
                 batch,
                 cell_c + rot * Vec3::new(x_off, base_y + wh * 0.5, 0.0),
@@ -4055,21 +4059,22 @@ fn emit_slim_rotated_cutaway_cell(
                 batch,
                 cell_c + rot * Vec3::new(in_off, base_y + wh * 0.5 - 0.004, 0.0),
                 rot,
-                Vec3::new(0.018, wh - 0.008, span_z * 0.98),
+                Vec3::new(0.016, wh - 0.008, span_z * 0.98),
                 inner_plaster,
                 Surface::UpperLimewash,
             );
             draw_box_projected(
                 batch,
-                cell_c + rot * Vec3::new(in_off - sign * 0.008, base_y + skirt_h * 0.5, 0.0),
+                cell_c
+                    + rot * Vec3::new(in_off - sign * 0.011, base_y + skirt_h * 0.5 + 0.001, 0.0),
                 rot,
-                Vec3::new(0.024, skirt_h, span_z * 0.98),
+                Vec3::new(0.014, skirt_h, span_z * 0.98),
                 skirt_oak,
                 Surface::Oak,
             );
             draw_box_projected(
                 batch,
-                cell_c + rot * Vec3::new(x_off, base_y + wh + cap_h * 0.5, 0.0),
+                cell_c + rot * Vec3::new(x_off, base_y + wh + cap_h * 0.5 + 0.003, 0.0),
                 rot,
                 Vec3::new(ext_t + 0.018, cap_h, span_z),
                 poche_cap,
@@ -4078,102 +4083,111 @@ fn emit_slim_rotated_cutaway_cell(
             let in_dx = if sign < 0.0 { 1 } else { -1 };
             let nx = lx + in_dx;
             if nx > 0 && nx + 1 < cols && lz > 0 && lz + 1 < rows && solid_at(nx, lz) {
-                let arm_len = (cell_w - ext_t).max(0.08);
-                let arm_x = x_off - sign * (ext_t * 0.5 + arm_len * 0.5);
+                let arm_len = (cell_w - ext_t - 0.004).max(0.08);
+                let arm_x = x_off - sign * (ext_t * 0.5 + 0.004 + arm_len * 0.5);
                 let ph = 0.82_f32;
                 draw_box_projected(
                     batch,
                     cell_c + rot * Vec3::new(arm_x, base_y + ph * 0.5, 0.0),
                     rot,
-                    Vec3::new(arm_len + 0.02, ph, part_t),
+                    Vec3::new(arm_len, ph, part_t),
                     part_tint,
                     Surface::UpperLimewash,
                 );
                 draw_box_projected(
                     batch,
-                    cell_c + rot * Vec3::new(arm_x, base_y + skirt_h * 0.5, 0.0),
+                    cell_c + rot * Vec3::new(arm_x, base_y + skirt_h * 0.5 + 0.001, 0.0),
                     rot,
-                    Vec3::new(arm_len + 0.02, skirt_h, part_t + 0.020),
+                    Vec3::new(arm_len, skirt_h, part_t + 0.020),
                     skirt_oak,
                     Surface::Oak,
                 );
                 draw_box_projected(
                     batch,
-                    cell_c + rot * Vec3::new(arm_x, base_y + ph + cap_h * 0.5, 0.0),
+                    cell_c + rot * Vec3::new(arm_x, base_y + ph + cap_h * 0.5 + 0.003, 0.0),
                     rot,
-                    Vec3::new(arm_len + 0.02, cap_h, part_t + 0.014),
+                    Vec3::new(arm_len, cap_h, part_t + 0.014),
                     poche_cap,
                     Surface::Concrete,
                 );
             }
         }
-        // North / South perimeter slim `ext_t` (`0.20 m`) wall strips flush with OBB boundary.
+        // North / South perimeter slim `ext_t` (`0.20 m`) wall strips trimmed inside any W/E corner column.
+        let trim_w = if on_w { ext_t + 0.002 } else { 0.0 };
+        let trim_e = if on_e { ext_t + 0.002 } else { 0.0 };
+        let ns_span_x = (cell_w - trim_w - trim_e).max(0.06);
+        let ns_x_off = (trim_w - trim_e) * 0.5;
         for (active, sign) in [(on_n, -1.0_f32), (on_s, 1.0_f32)] {
             if !active {
                 continue;
             }
             let z_off = sign * (cell_d * 0.5 - ext_t * 0.5);
-            let in_off = z_off - sign * (ext_t * 0.5 + 0.009);
-            let span_x = cell_w * 1.006;
+            let in_off = z_off - sign * (ext_t * 0.5 + 0.011);
             draw_box_projected(
                 batch,
-                cell_c + rot * Vec3::new(0.0, base_y + wh * 0.5, z_off),
+                cell_c + rot * Vec3::new(ns_x_off, base_y + wh * 0.5, z_off),
                 rot,
-                Vec3::new(span_x, wh, ext_t),
+                Vec3::new(ns_span_x, wh, ext_t),
                 wall_tint,
                 wall_surf,
             );
             draw_box_projected(
                 batch,
-                cell_c + rot * Vec3::new(0.0, base_y + wh * 0.5 - 0.004, in_off),
+                cell_c + rot * Vec3::new(ns_x_off, base_y + wh * 0.5 - 0.004, in_off),
                 rot,
-                Vec3::new(span_x * 0.98, wh - 0.008, 0.018),
+                Vec3::new(ns_span_x * 0.98, wh - 0.008, 0.016),
                 inner_plaster,
                 Surface::UpperLimewash,
             );
             draw_box_projected(
                 batch,
-                cell_c + rot * Vec3::new(0.0, base_y + skirt_h * 0.5, in_off - sign * 0.008),
+                cell_c
+                    + rot
+                        * Vec3::new(
+                            ns_x_off,
+                            base_y + skirt_h * 0.5 + 0.001,
+                            in_off - sign * 0.011,
+                        ),
                 rot,
-                Vec3::new(span_x * 0.98, skirt_h, 0.024),
+                Vec3::new(ns_span_x * 0.98, skirt_h, 0.014),
                 skirt_oak,
                 Surface::Oak,
             );
             draw_box_projected(
                 batch,
-                cell_c + rot * Vec3::new(0.0, base_y + wh + cap_h * 0.5, z_off),
+                cell_c + rot * Vec3::new(ns_x_off, base_y + wh + cap_h * 0.5 + 0.003, z_off),
                 rot,
-                Vec3::new(span_x, cap_h, ext_t + 0.018),
+                Vec3::new(ns_span_x, cap_h, ext_t + 0.018),
                 poche_cap,
                 Surface::Concrete,
             );
             let in_dz = if sign < 0.0 { 1 } else { -1 };
             let nz = lz + in_dz;
             if lx > 0 && lx + 1 < cols && nz > 0 && nz + 1 < rows && solid_at(lx, nz) {
-                let arm_len = (cell_d - ext_t).max(0.08);
-                let arm_z = z_off - sign * (ext_t * 0.5 + arm_len * 0.5);
+                let arm_len = (cell_d - ext_t - 0.004).max(0.08);
+                let arm_z = z_off - sign * (ext_t * 0.5 + 0.004 + arm_len * 0.5);
                 let ph = 0.82_f32;
                 draw_box_projected(
                     batch,
                     cell_c + rot * Vec3::new(0.0, base_y + ph * 0.5, arm_z),
                     rot,
-                    Vec3::new(part_t, ph, arm_len + 0.02),
+                    Vec3::new(part_t, ph, arm_len),
                     part_tint,
                     Surface::UpperLimewash,
                 );
                 draw_box_projected(
                     batch,
-                    cell_c + rot * Vec3::new(0.0, base_y + skirt_h * 0.5, arm_z),
+                    cell_c + rot * Vec3::new(0.0, base_y + skirt_h * 0.5 + 0.001, arm_z),
                     rot,
-                    Vec3::new(part_t + 0.020, skirt_h, arm_len + 0.02),
+                    Vec3::new(part_t + 0.020, skirt_h, arm_len),
                     skirt_oak,
                     Surface::Oak,
                 );
                 draw_box_projected(
                     batch,
-                    cell_c + rot * Vec3::new(0.0, base_y + ph + cap_h * 0.5, arm_z),
+                    cell_c + rot * Vec3::new(0.0, base_y + ph + cap_h * 0.5 + 0.003, arm_z),
                     rot,
-                    Vec3::new(part_t + 0.014, cap_h, arm_len + 0.02),
+                    Vec3::new(part_t + 0.014, cap_h, arm_len),
                     poche_cap,
                     Surface::Concrete,
                 );
@@ -4182,7 +4196,7 @@ fn emit_slim_rotated_cutaway_cell(
         return;
     }
 
-    // Pure interior partition (`part_t` = `0.10..0.11 m`): center post + 4-connected neighbor arms.
+    // Pure interior partition (`part_t` = `0.10..0.11 m`): center post + non-overlapping 4-connected arms.
     let ph = 0.82_f32;
     let cap_h = 0.042_f32;
     let skirt_h = 0.105_f32;
@@ -4196,7 +4210,7 @@ fn emit_slim_rotated_cutaway_cell(
     );
     draw_box_projected(
         batch,
-        cell_c + Vec3::Y * (base_y + skirt_h * 0.5),
+        cell_c + Vec3::Y * (base_y + skirt_h * 0.5 + 0.001),
         rot,
         Vec3::new(part_t + 0.020, skirt_h, part_t + 0.020),
         skirt_oak,
@@ -4204,7 +4218,7 @@ fn emit_slim_rotated_cutaway_cell(
     );
     draw_box_projected(
         batch,
-        cell_c + Vec3::Y * (base_y + ph + cap_h * 0.5),
+        cell_c + Vec3::Y * (base_y + ph + cap_h * 0.5 + 0.003),
         rot,
         Vec3::new(part_t + 0.014, cap_h, part_t + 0.014),
         poche_cap,
@@ -4214,22 +4228,24 @@ fn emit_slim_rotated_cutaway_cell(
         if !solid_at(lx + dx, lz + dz) {
             continue;
         }
-        let span = if dx != 0 { cell_w * 0.5 } else { cell_d * 0.5 };
-        let off = Vec3::new(dx as f32 * span * 0.5, 0.0, dz as f32 * span * 0.5);
+        let half_cell = if dx != 0 { cell_w * 0.5 } else { cell_d * 0.5 };
+        let span = (half_cell - part_t * 0.5 - 0.002).max(0.04);
+        let center_dist = part_t * 0.5 + 0.002 + span * 0.5;
+        let off = Vec3::new(dx as f32 * center_dist, 0.0, dz as f32 * center_dist);
         let sz = if dx != 0 {
-            Vec3::new(span + 0.02, ph, part_t)
+            Vec3::new(span, ph, part_t)
         } else {
-            Vec3::new(part_t, ph, span + 0.02)
+            Vec3::new(part_t, ph, span)
         };
         let sk_sz = if dx != 0 {
-            Vec3::new(span + 0.02, skirt_h, part_t + 0.020)
+            Vec3::new(span, skirt_h, part_t + 0.020)
         } else {
-            Vec3::new(part_t + 0.020, skirt_h, span + 0.02)
+            Vec3::new(part_t + 0.020, skirt_h, span)
         };
         let cp_sz = if dx != 0 {
-            Vec3::new(span + 0.02, cap_h, part_t + 0.014)
+            Vec3::new(span, cap_h, part_t + 0.014)
         } else {
-            Vec3::new(part_t + 0.014, cap_h, span + 0.02)
+            Vec3::new(part_t + 0.014, cap_h, span)
         };
         draw_box_projected(
             batch,
@@ -4241,7 +4257,7 @@ fn emit_slim_rotated_cutaway_cell(
         );
         draw_box_projected(
             batch,
-            cell_c + rot * (off + Vec3::Y * (base_y + skirt_h * 0.5)),
+            cell_c + rot * (off + Vec3::Y * (base_y + skirt_h * 0.5 + 0.001)),
             rot,
             sk_sz,
             skirt_oak,
@@ -4249,7 +4265,7 @@ fn emit_slim_rotated_cutaway_cell(
         );
         draw_box_projected(
             batch,
-            cell_c + rot * (off + Vec3::Y * (base_y + ph + cap_h * 0.5)),
+            cell_c + rot * (off + Vec3::Y * (base_y + ph + cap_h * 0.5 + 0.003)),
             rot,
             cp_sz,
             poche_cap,
@@ -4686,8 +4702,14 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                 let civ_t = sb.wall_spec().exterior_wall_thickness_m.clamp(0.18, 0.22);
                 for (wpos, wsz) in [
                     (Vec3::new(0.0, 0.50, 4.89), Vec3::new(13.9, 0.88, civ_t)),
-                    (Vec3::new(-6.89, 0.50, 0.0), Vec3::new(civ_t, 0.88, 9.9)),
-                    (Vec3::new(6.89, 0.50, 0.0), Vec3::new(civ_t, 0.88, 9.9)),
+                    (
+                        Vec3::new(-6.89, 0.50, 0.0),
+                        Vec3::new(civ_t, 0.88, 9.9 - civ_t * 2.0 - 0.04),
+                    ),
+                    (
+                        Vec3::new(6.89, 0.50, 0.0),
+                        Vec3::new(civ_t, 0.88, 9.9 - civ_t * 2.0 - 0.04),
+                    ),
                     (Vec3::new(-4.45, 0.50, -4.89), Vec3::new(4.9, 0.88, civ_t)),
                     (Vec3::new(4.45, 0.50, -4.89), Vec3::new(4.9, 0.88, civ_t)),
                 ] {
@@ -4702,8 +4724,8 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                     draw_box_projected(
                         &mut geom.foundation,
                         center
-                            + Vec3::Y * (floor_y + 0.11)
-                            + Vec3::new(wpos.x * 0.985, 0.0, wpos.z * 0.985),
+                            + Vec3::Y * (floor_y + 0.112)
+                            + Vec3::new(wpos.x * 0.980, 0.0, wpos.z * 0.980),
                         Quat::IDENTITY,
                         Vec3::new((wsz.x - 0.02).max(0.12), 0.105, (wsz.z - 0.02).max(0.12)),
                         sk,
@@ -4711,7 +4733,7 @@ pub(super) fn emit_q011_spline_and_rural_interiors(
                     );
                     draw_box_projected(
                         &mut geom.foundation,
-                        center + Vec3::Y * (floor_y + 0.962) + Vec3::new(wpos.x, 0.0, wpos.z),
+                        center + Vec3::Y * (floor_y + 0.965) + Vec3::new(wpos.x, 0.0, wpos.z),
                         Quat::IDENTITY,
                         Vec3::new(wsz.x + 0.018, 0.044, wsz.z + 0.018),
                         cp,
@@ -6366,7 +6388,7 @@ fn emit_q011_rural_fixture(batch: &mut Batch, base: Vec3, rot: Quat, role: &str)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sandbox_world::WeatherKind;
+    use sandbox_world::{WeatherKind, WorldSource};
 
     #[test]
     fn wet_puddles_and_winter_snow_follow_live_world_weather_without_globals() {
@@ -6453,6 +6475,83 @@ mod tests {
                 .iter()
                 .any(|imp| imp.path == worldgen::HIGHRISE_ROOFTOP_PENTHOUSE_ASSET),
             "HighRiseMassingProfile must spawn highrise_rooftop_penthouse_hvac.glb"
+        );
+    }
+
+    #[test]
+    fn root_cellar_cutaway_respects_winter_snow_closed_roof_parity() {
+        let mut world =
+            crate::StartSite::ThirdPlace(worldgen::regional::ThirdPlaceKind::CivicPlaza)
+                .start_with_options(573114, true, true, true)
+                .expect("regional sandbox");
+        let Some((cellar_pt, outside_pt, owner_chunk)) = ({
+            let WorldSource::Region(region) = world.worldgen() else {
+                panic!("expected regional world");
+            };
+            let mut found = None;
+            for cy in -18..=18 {
+                for cx in -18..=18 {
+                    let cc = ChunkCoord::new(cx, cy);
+                    let bv = region.chunk_streaming_batch_view(cc);
+                    for plan in &bv.rural_interiors {
+                        if let Some(cellar) = plan.root_cellar.as_ref() {
+                            let c_pt = Point::new(
+                                cellar.cellar_obb.center[0].floor() as i32,
+                                cellar.cellar_obb.center[1].floor() as i32,
+                            );
+                            // Stand 16 m away (within 36 m cutaway range, outside building & cellar).
+                            let out_pt = Point::new(
+                                (plan.frame.obb.center[0] + 16.0).round() as i32,
+                                plan.frame.obb.center[1].round() as i32,
+                            );
+                            found = Some((c_pt, out_pt, cc));
+                            break;
+                        }
+                    }
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            found
+        }) else {
+            return;
+        };
+
+        if !world.move_near_outdoor(outside_pt, 8) {
+            return;
+        }
+        // Under winter snowpack while standing outdoors, closed roof must NOT cut an open cellar hole.
+        world.set_season_day(25);
+        world.set_weather_override(Some(WeatherKind::ColdSnap));
+        let winter_open = match world.worldgen() {
+            WorldSource::Region(region) => {
+                let bv = region.chunk_streaming_batch_view(owner_chunk);
+                point_inside_open_root_cellar_cutaway(&world, cellar_pt, &bv, Lod::Near)
+            }
+            _ => false,
+        };
+        assert!(
+            !winter_open,
+            "winter closed roof must not carve an empty root-cellar terrain void while player is outdoors"
+        );
+
+        // In summer at the same outdoor vantage within 36 m, root-cellar cutaway opens cleanly.
+        world.set_season_day(196);
+        world.set_weather_override(Some(WeatherKind::Clear));
+        let summer_open = match world.worldgen() {
+            WorldSource::Region(region) => {
+                let bv = region.chunk_streaming_batch_view(owner_chunk);
+                point_inside_open_root_cellar_cutaway(&world, cellar_pt, &bv, Lod::Near)
+            }
+            _ => false,
+        };
+        assert!(
+            summer_open,
+            "summer outdoor view within 36 m should open root-cellar terrain cutaway"
         );
     }
 }

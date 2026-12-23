@@ -49,9 +49,21 @@ def _cargo_env() -> dict[str, str]:
 
 def ensure_art_baker() -> Path:
     exe_name = "art_baker.exe" if os.name == "nt" else "art_baker"
+    env_bin = os.environ.get("ART_BAKER_BIN")
+    if env_bin:
+        cand = Path(env_bin)
+        if cand.is_file():
+            return cand
+    search_roots = [REPO_ROOT]
+    # Support git worktrees located under <main_repo>/.worktrees/<name>
+    if REPO_ROOT.parent.name == ".worktrees":
+        search_roots.append(REPO_ROOT.parents[1])
+    for root in search_roots:
+        for profile in ("release", "debug"):
+            candidate = root / "target" / profile / exe_name
+            if candidate.is_file():
+                return candidate
     candidate = REPO_ROOT / "target" / "release" / exe_name
-    if candidate.is_file():
-        return candidate
     run_bounded(
         ["cargo", "build", "--release", "--locked", "-p", "art_baker"],
         cwd=REPO_ROOT,

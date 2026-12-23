@@ -64,7 +64,7 @@ def _bake_shared_pbr_mips(
     size = rgb.shape[0]
     lin_rgb = srgb_to_linear(np.clip(rgb, 0.0, 1.0))
     ao = np.clip(ao, 0.45, 1.0).astype(np.float32)
-    r_cur = np.clip(roughness, 0.05, 0.99).astype(np.float32)
+    r_cur = np.clip(roughness, 0.015, 0.99).astype(np.float32)
     m_cur = np.full((size, size), metal, dtype=np.float32)
 
     grad_scale = size / (2.0 * period_m)
@@ -78,7 +78,7 @@ def _bake_shared_pbr_mips(
         n_len = np.clip(np.linalg.norm(n_cur, axis=2), 1e-4, 1.0)
         n_unit = n_cur / n_len[..., None]
         toksvig = np.clip((1.0 - n_len) / (2.0 * np.maximum(n_len, 0.25)), 0.0, 0.5)
-        r_mip = np.sqrt(np.clip(r_cur * r_cur + toksvig, 0.002, 1.0))
+        r_mip = np.sqrt(np.clip(r_cur * r_cur + toksvig, 0.000225, 1.0))
 
         d_u8 = np.rint(
             np.clip(np.concatenate((linear_to_srgb(lin_rgb), np.ones((*ao.shape, 1), dtype=np.float32)), axis=2), 0.0, 1.0)
@@ -119,7 +119,7 @@ def _gen_shared_family(family: str, seed: int) -> tuple[dict[str, list[np.ndarra
 
     if family in ("bare-steel", "brushed-aluminum", "copper", "brass"):
         streak = 0.5 * _value_noise(rng, SHARED_SIZE, 7) + 0.5 * _value_noise(rng, SHARED_SIZE, 113)
-        brush = np.mean(np.roll(streak, k, axis=1) for k in range(5)) if False else 0.5 * streak + 0.5 * np.roll(streak, 2, axis=1)
+        brush = sum(np.roll(streak, k, axis=1) for k in range(5)) * 0.2
         grain = 0.65 * brush + 0.35 * n3
         base_r = {"bare-steel": 0.42, "brushed-aluminum": 0.30, "copper": 0.38, "brass": 0.34}[family]
         rough = base_r + (grain - 0.5) * 0.14
@@ -130,12 +130,78 @@ def _gen_shared_family(family: str, seed: int) -> tuple[dict[str, list[np.ndarra
         return _bake_shared_pbr_mips(rgb, height, rough, ao, 1.0, 0.5), 1.0
 
     if family == "painted-metal":
+        # Painted / powder-coated metal is a dielectric topcoat (metallic = 0.0).
         pebble = 0.55 * n2 + 0.45 * n3
-        height = 0.0004 * pebble + 0.0002 * n1
-        rough = 0.54 + (pebble - 0.5) * 0.12 + (n1 - 0.5) * 0.06
+        height = 0.00035 * pebble + 0.00018 * n1
+        rough = 0.46 + (pebble - 0.5) * 0.12 + (n1 - 0.5) * 0.06
         ao = 0.94 + 0.06 * pebble
         rgb = np.full((SHARED_SIZE, SHARED_SIZE, 3), 0.94, dtype=np.float32) + (pebble - 0.5)[..., None] * 0.05
-        return _bake_shared_pbr_mips(rgb, height, rough, ao, 0.15, 0.6), 0.15
+        return _bake_shared_pbr_mips(rgb, height, rough, ao, 0.0, 0.6), 0.0
+
+    if family == "clear-glass":
+        # Architectural / vehicle float glass: ultra-smooth dielectric R in [0.04, 0.08], M = 0.0.
+        ripple = 0.65 * n1 + 0.35 * n2
+        height = 0.00003 * ripple
+        rough = 0.06 + (ripple - 0.5) * 0.03
+        ao = 0.97 + 0.03 * ripple
+        rgb = np.full((SHARED_SIZE, SHARED_SIZE, 3), 0.96, dtype=np.float32) + (ripple - 0.5)[..., None] * 0.02
+        return _bake_shared_pbr_mips(rgb, height, rough, ao, 0.0, 0.8), 0.0
+
+    if family == "mirror-glass":
+        # Silvered specular mirror: near-zero roughness R ~ 0.02, conductor M = 0.95.
+        micro = 0.7 * n1 + 0.3 * n2
+        height = 0.00001 * micro
+        rough = 0.020 + (micro - 0.5) * 0.006
+        ao = 0.98 + 0.02 * micro
+        rgb = np.full((SHARED_SIZE, SHARED_SIZE, 3), 0.96, dtype=np.float32) + (micro - 0.5)[..., None] * 0.015
+        return _bake_shared_pbr_mips(rgb, height, rough, ao, 0.95, 0.8), 0.95
+
+    if family == "emissive-optic":
+        # Headlamps, marker lenses, LED panels, backlit CRTs/LCDs: crisp optical dielectric R ~ 0.12.
+        flute = 0.5 + 0.5 * np.sin(2.0 * np.pi * x * 16.0)
+        optic = 0.55 * n2 + 0.30 * flute + 0.15 * n3
+        height = 0.00012 * optic
+        rough = 0.12 + (optic - 0.5) * 0.06
+        ao = 0.96 + 0.04 * optic
+        rgb = np.full((SHARED_SIZE, SHARED_SIZE, 3), 0.96, dtype=np.float32) + (optic - 0.5)[..., None] * 0.03
+        return _bake_shared_pbr_mips(rgb, height, rough, ao, 0.0, 0.4), 0.0
+
+    if family == "matte-polymer":
+        # Moulded ABS/polymer housings, dashboards, shrouds, grilles, chassis trim: dielectric R ~ 0.62.
+        stipple = 0.45 * n2 + 0.55 * n3
+        height = 0.00040 * stipple + 0.00012 * n1
+        rough = 0.62 + (stipple - 0.5) * 0.10
+        ao = 0.92 + 0.08 * stipple
+        rgb = np.full((SHARED_SIZE, SHARED_SIZE, 3), 0.93, dtype=np.float32) + (stipple - 0.5)[..., None] * 0.06
+        return _bake_shared_pbr_mips(rgb, height, rough, ao, 0.0, 0.45), 0.0
+
+    if family == "foliage-matte":
+        # Botanical leaves, needles, moss, organic produce: dielectric matte-satin R ~ 0.74.
+        vein = 0.5 + 0.5 * np.sin(2.0 * np.pi * (x * 6.0 + y * 4.0 + 0.35 * n1))
+        cell = 0.55 * vein + 0.45 * n3
+        height = 0.00085 * cell
+        rough = 0.74 + (0.5 - cell) * 0.12
+        ao = 0.86 + 0.14 * cell
+        rgb = np.full((SHARED_SIZE, SHARED_SIZE, 3), 0.92, dtype=np.float32) + (cell - 0.5)[..., None] * 0.10
+        return _bake_shared_pbr_mips(rgb, height, rough, ao, 0.0, 0.35), 0.0
+
+    if family == "soil-loam":
+        # Potting soil, mulch, organic loam, akadama grit: matte granular dielectric R ~ 0.92.
+        clod = 0.35 * n1 + 0.35 * n2 + 0.30 * n3
+        height = 0.0026 * clod
+        rough = 0.92 + (0.5 - clod) * 0.08
+        ao = 0.78 + 0.22 * clod
+        rgb = np.full((SHARED_SIZE, SHARED_SIZE, 3), 0.88, dtype=np.float32) + (clod - 0.5)[..., None] * 0.16
+        return _bake_shared_pbr_mips(rgb, height, rough, ao, 0.0, 0.6), 0.0
+
+    if family == "ceramic-glaze":
+        # Fired stoneware, earthenware, porcelain enamel & tableware glaze: smooth dielectric R ~ 0.18.
+        glaze = 0.55 * n1 + 0.30 * n2 + 0.15 * n3
+        height = 0.00016 * glaze
+        rough = 0.18 + (glaze - 0.5) * 0.06
+        ao = 0.95 + 0.05 * glaze
+        rgb = np.full((SHARED_SIZE, SHARED_SIZE, 3), 0.95, dtype=np.float32) + (glaze - 0.5)[..., None] * 0.04
+        return _bake_shared_pbr_mips(rgb, height, rough, ao, 0.0, 0.5), 0.0
 
     if family in ("aged-wood", "oak-timber"):
         ring = 0.5 + 0.5 * np.sin(2.0 * np.pi * (x * 9.0 + 0.35 * n1 + 0.08 * n2))
@@ -171,11 +237,14 @@ def _gen_shared_family(family: str, seed: int) -> tuple[dict[str, list[np.ndarra
         return _bake_shared_pbr_mips(rgb.astype(np.float32), height.astype(np.float32), rough.astype(np.float32), ao.astype(np.float32), 0.0, 1.0), 0.0
 
     if family == "linen-fabric":
-        weave = 0.5 * (np.abs(np.sin(np.pi * x * 96.0)) + np.abs(np.sin(np.pi * y * 96.0)))
-        height = 0.0005 * weave + 0.0002 * n1
-        rough = 0.90 + (0.5 - weave) * 0.06
-        ao = 0.88 + 0.12 * weave
-        rgb = np.full((SHARED_SIZE, SHARED_SIZE, 3), 0.92, dtype=np.float32) + (weave - 0.5)[..., None] * 0.08
+        warp = np.abs(np.sin(np.pi * x * 64.0 + 0.15 * n1))
+        weft = np.abs(np.sin(np.pi * y * 64.0 + 0.15 * n2))
+        weave = 0.5 * (warp + weft)
+        slub = 0.65 * weave + 0.35 * n3
+        height = 0.00065 * slub + 0.00025 * n1
+        rough = 0.89 + (0.5 - slub) * 0.08
+        ao = 0.86 + 0.14 * slub
+        rgb = np.full((SHARED_SIZE, SHARED_SIZE, 3), 0.91, dtype=np.float32) + (slub - 0.5)[..., None] * 0.16
         return _bake_shared_pbr_mips(rgb, height, rough, ao, 0.0, 0.35), 0.0
 
     if family in ("rubber", "leather"):
@@ -210,9 +279,52 @@ SHARED_FAMILIES = (
     "porcelain",
     "leather",
     "plaster",
+    "clear-glass",
+    "mirror-glass",
+    "emissive-optic",
+    "matte-polymer",
+    "foliage-matte",
+    "soil-loam",
+    "ceramic-glaze",
 )
 
+# Word-boundary-safe semantic rules (order matters: specific non-metallic ceramics/glass/foliage/soil
+# before bare alloys so "ironstone", "iron red stoneware", "low-iron glass", "porcelain enamel",
+# and "endgrain lipping" never collide with metal families).
 NAME_RULES = [
+    ("mirror", "mirror-glass"),
+    ("silvered", "mirror-glass"),
+    ("windscreen", "clear-glass"),
+    ("windshield", "clear-glass"),
+    ("glazing", "clear-glass"),
+    ("skylight", "clear-glass"),
+    ("glass", "clear-glass"),
+    ("headlamp", "emissive-optic"),
+    ("taillamp", "emissive-optic"),
+    ("beacon", "emissive-optic"),
+    ("phosphor", "emissive-optic"),
+    ("mfd_screen", "emissive-optic"),
+    ("diffuser", "emissive-optic"),
+    ("stoneware", "ceramic-glaze"),
+    ("earthenware", "ceramic-glaze"),
+    ("ironstone", "ceramic-glaze"),
+    ("porcelain", "ceramic-glaze"),
+    ("ceramic", "ceramic-glaze"),
+    ("glaze", "ceramic-glaze"),
+    ("basin", "ceramic-glaze"),
+    ("toilet", "ceramic-glaze"),
+    ("sink", "ceramic-glaze"),
+    ("foliage", "foliage-matte"),
+    ("leaves", "foliage-matte"),
+    ("leaf", "foliage-matte"),
+    ("needle", "foliage-matte"),
+    ("moss", "foliage-matte"),
+    ("cactus", "foliage-matte"),
+    ("soil", "soil-loam"),
+    ("loam", "soil-loam"),
+    ("akadama", "soil-loam"),
+    ("mulch", "soil-loam"),
+    ("grit", "soil-loam"),
     ("brass", "brass"),
     ("bronze", "brass"),
     ("copper", "copper"),
@@ -222,23 +334,28 @@ NAME_RULES = [
     ("stainless", "brushed-aluminum"),
     ("galvaniz", "bare-steel"),
     ("steel", "bare-steel"),
-    ("iron", "bare-steel"),
+    ("cast_iron", "bare-steel"),
+    ("wrought_iron", "bare-steel"),
+    ("forged_iron", "bare-steel"),
     ("zinc", "bare-steel"),
     ("bolt", "bare-steel"),
-    ("nail", "bare-steel"),
     ("hinge", "bare-steel"),
-    ("handle", "bare-steel"),
     ("rail", "bare-steel"),
-    ("frame", "painted-metal"),
-    ("enamel", "painted-metal"),
+    ("chassis_dark", "matte-polymer"),
+    ("hvac_shroud", "matte-polymer"),
+    ("vent_grille", "matte-polymer"),
+    ("dashboard", "matte-polymer"),
+    ("polymer", "matte-polymer"),
+    ("plastic", "matte-polymer"),
     ("powder", "painted-metal"),
     ("paint", "painted-metal"),
     ("lacquer", "painted-metal"),
-    ("cabinet", "painted-metal"),
+    ("enamel", "painted-metal"),
     ("oak", "oak-timber"),
     ("maple", "oak-timber"),
     ("birch", "oak-timber"),
     ("pine", "oak-timber"),
+    ("lipping", "oak-timber"),
     ("wood", "aged-wood"),
     ("timber", "aged-wood"),
     ("plank", "aged-wood"),
@@ -248,12 +365,6 @@ NAME_RULES = [
     ("crate", "aged-wood"),
     ("brick", "brick"),
     ("masonry", "brick"),
-    ("tile", "porcelain"),
-    ("ceramic", "porcelain"),
-    ("porcelain", "porcelain"),
-    ("basin", "porcelain"),
-    ("toilet", "porcelain"),
-    ("sink", "porcelain"),
     ("concrete", "concrete"),
     ("stone", "concrete"),
     ("cement", "concrete"),
@@ -262,13 +373,17 @@ NAME_RULES = [
     ("plaster", "plaster"),
     ("stucco", "plaster"),
     ("gypsum", "plaster"),
+    ("terracotta", "plaster"),
     ("rubber", "rubber"),
     ("tyre", "rubber"),
     ("tire", "rubber"),
     ("gasket", "rubber"),
-    ("seal", "rubber"),
     ("leather", "leather"),
     ("vinyl", "leather"),
+    ("paper", "matte-print"),
+    ("label", "matte-print"),
+    ("poster", "matte-print"),
+    ("print", "matte-print"),
     ("upholster", "linen-fabric"),
     ("fabric", "linen-fabric"),
     ("cloth", "linen-fabric"),
@@ -353,39 +468,63 @@ def _dedup_and_encode_embedded_images(models_dir: Path, shared_dir: Path) -> dic
         if not extracted:
             return {}
 
-        # Scan GLB material slot bindings so we know which embedded image is normalTexture vs ARM vs sRGB Diffuse
+        # Scan GLB material slot bindings by exact embedded image sha256 so we know
+        # which extracted hash_hex is normalTexture vs metallicRoughness/occlusion (linear) vs sRGB Diffuse.
+        import hashlib
         import struct
-        normal_hashes = set()
-        linear_hashes = set()
+
+        sha256_to_hash_hex: dict[str, str] = {}
+        for hash_hex, info in extracted.items():
+            img_bytes = Path(info["file"]).read_bytes()
+            sha256_to_hash_hex[hashlib.sha256(img_bytes).hexdigest()] = hash_hex
+
+        normal_hashes: set[str] = set()
+        linear_hashes: set[str] = set()
+        srgb_hashes: set[str] = set()
         for glb_path in sorted(models_dir.glob("*.glb")):
             raw = glb_path.read_bytes()
             if len(raw) < 20:
                 continue
             js_len, = struct.unpack_from("<I", raw, 12)
             doc = json.loads(raw[20:20 + js_len])
-            # Match by image index -> bufferView offset/len isn't needed if we infer from name or normalTexture
+            bstart = 20 + js_len
+            bin_slice = raw[bstart + 8 :] if bstart + 8 <= len(raw) else b""
+            bvs = doc.get("bufferViews", [])
             imgs = doc.get("images", [])
             texs = doc.get("textures", [])
-            for mat in doc.get("materials", []):
-                if "normalTexture" in mat:
-                    ti = mat["normalTexture"]["index"]
-                    if ti < len(texs):
-                        si = texs[ti].get("source")
-                        if si is not None and si < len(imgs):
-                            nm = imgs[si].get("name", "")
-                            if "nor" in nm.lower() or "norm" in nm.lower():
-                                normal_hashes.add(nm)
-                for slot in ("occlusionTexture",):
-                    if slot in mat:
-                        ti = mat[slot]["index"]
-                        if ti < len(texs):
-                            si = texs[ti].get("source")
-                            if si is not None and si < len(imgs):
-                                nm = imgs[si].get("name", "")
-                                if "arm" in nm.lower() or "rough" in nm.lower():
-                                    linear_hashes.add(nm)
 
-        # Also inspect image content heuristic: normal maps have median B > 200 and R/G centered near 128
+            def _resolve_tex_hash(tex_info: dict | None) -> str | None:
+                if not isinstance(tex_info, dict) or "index" not in tex_info:
+                    return None
+                ti = tex_info["index"]
+                if not (0 <= ti < len(texs)):
+                    return None
+                si = texs[ti].get("source")
+                if si is None or not (0 <= si < len(imgs)):
+                    return None
+                bv_idx = imgs[si].get("bufferView")
+                if bv_idx is None or not (0 <= bv_idx < len(bvs)):
+                    return None
+                bv = bvs[bv_idx]
+                off = int(bv.get("byteOffset", 0))
+                length = int(bv.get("byteLength", 0))
+                if off + length > len(bin_slice) or length <= 0:
+                    return None
+                return sha256_to_hash_hex.get(hashlib.sha256(bin_slice[off : off + length]).hexdigest())
+
+            for mat in doc.get("materials", []):
+                pbr = mat.get("pbrMetallicRoughness", {})
+                if h := _resolve_tex_hash(pbr.get("baseColorTexture")):
+                    srgb_hashes.add(h)
+                if h := _resolve_tex_hash(mat.get("emissiveTexture")):
+                    srgb_hashes.add(h)
+                if h := _resolve_tex_hash(mat.get("normalTexture")):
+                    normal_hashes.add(h)
+                for lin_info in (pbr.get("metallicRoughnessTexture"), mat.get("occlusionTexture")):
+                    if h := _resolve_tex_hash(lin_info):
+                        linear_hashes.add(h)
+
+        # Encode using authoritative GLB slot bindings first, falling back to content heuristic only if unbound
         jobs: list[dict] = []
         uri_map: dict[str, str] = {}
         for hash_hex, info in sorted(extracted.items()):
@@ -405,18 +544,23 @@ def _dedup_and_encode_embedded_images(models_dir: Path, shared_dir: Path) -> dic
                     dtype=np.uint8,
                 )
 
-            # Heuristic for tangent-space normal maps vs linear ARM vs sRGB Diffuse
-            is_normal = (
+            # Slot-driven format selection (never encode embedded ARM/occlusion maps as bc7-srgb!)
+            is_normal_heuristic = (
                 float(np.median(arr[..., 2])) > 215.0
                 and abs(float(arr[..., 0].mean()) - 127.5) < 18.0
                 and abs(float(arr[..., 1].mean()) - 127.5) < 18.0
                 and float(arr[..., 2].min()) > 100.0
                 and float(arr[..., 3].min()) == 255.0
             )
-            if is_normal:
+            if hash_hex in normal_hashes or (hash_hex not in srgb_hashes and hash_hex not in linear_hashes and is_normal_heuristic):
                 fmt = "bc5-unorm"
                 mips = _rgba_mips(arr, is_srgb=False)
                 out_name = f"emb_{short}-nor_gl.ktx2"
+                preserve_alpha = False
+            elif hash_hex in linear_hashes and hash_hex not in srgb_hashes:
+                fmt = "bc7-unorm"
+                mips = _rgba_mips(arr, is_srgb=False)
+                out_name = f"emb_{short}-arm.ktx2"
                 preserve_alpha = False
             else:
                 fmt = "bc7-srgb"
@@ -503,8 +647,17 @@ def optimize_all_glbs(assets_dir: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assets", type=Path, default=REPO_ROOT / "assets")
+    parser.add_argument(
+        "--build-shared-only",
+        action="store_true",
+        help="Rebuild assets/kits/shared_pbr/ KTX2 material families without invoking art_baker optimize-glb-batch",
+    )
     args = parser.parse_args()
-    optimize_all_glbs(args.assets.resolve())
+    assets = args.assets.resolve()
+    if args.build_shared_only:
+        _build_shared_pbr(assets / "kits/shared_pbr")
+        return 0
+    optimize_all_glbs(assets)
     return 0
 
 

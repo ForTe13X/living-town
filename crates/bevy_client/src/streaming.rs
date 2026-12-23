@@ -4,7 +4,7 @@
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on, futures_lite::future};
 use rustc_hash::{FxHashMap, FxHashSet};
-use sandbox_world::{Sandbox, WorldSource};
+use sandbox_world::{PrecipitationState, Sandbox, WeatherKind, WorldSource};
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -47,7 +47,10 @@ pub const fn chunk_within_unload_hysteresis(coord: ChunkCoord, center: ChunkCoor
 
 /// Used only before the plugin group exists, e.g. in standalone tests.
 pub(crate) fn fallback_async_pool() -> bevy::tasks::TaskPool {
-    bevy::tasks::TaskPoolBuilder::new().num_threads(1).build()
+    bevy::tasks::TaskPoolBuilder::new()
+        .num_threads(1)
+        .stack_size(crate::TASK_POOL_STACK_SIZE_BYTES)
+        .build()
 }
 
 /// Limit outstanding work per stream to one job per available async worker.
@@ -193,19 +196,56 @@ impl OutdoorSnapshot {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AsyncWeatherSignature {
+    kind: WeatherKind,
+    precipitation_state: PrecipitationState,
+    ambient_temp_c_tenths: i16,
+    season_day: u16,
+    snow_active: bool,
+    puddle_bucket: u8,
+}
+
+impl AsyncWeatherSignature {
+    fn capture(world: &Sandbox, hours_since_rain: Option<f32>) -> Self {
+        let weather = world.weather();
+        let snow_active =
+            assembly_view::non_grid::evaluate_active_winter_snow(world, 24.0, 0).active;
+        let puddle_bucket = (assembly_view::non_grid::evaluate_active_wet_puddles_with_drying(
+            world,
+            hours_since_rain,
+        )
+        .coverage_01
+            * 5.0)
+            .round() as u8;
+        Self {
+            kind: weather.kind,
+            precipitation_state: weather.precipitation_state,
+            ambient_temp_c_tenths: weather.ambient_temp_c_tenths,
+            season_day: weather.season_day,
+            snow_active,
+            puddle_bucket,
+        }
+    }
+}
+
 #[derive(Resource, Default)]
 pub struct StreamingState {
     request_epoch: u64,
     desired: FxHashSet<ChunkCoord>,
     inflight_chunks: FxHashMap<ChunkTaskKey, Task<Option<AsyncChunkPayload>>>,
-    inflight_meshes: FxHashMap<ChunkTaskKey, Task<Option<OutdoorPrebuiltChunk>>>,
-    inflight_chunk_builds: FxHashMap<ChunkTaskKey, Task<BuiltChunk>>,
+    inflight_meshes: FxHashMap<ChunkTaskKey, Task<Option<Box<OutdoorPrebuiltChunk>>>>,
+    inflight_chunk_builds: FxHashMap<ChunkTaskKey, Task<Box<BuiltChunk>>>,
     inflight_resident_chunks: FxHashMap<ChunkCoord, Task<Chunk>>,
     ready_chunks: VecDeque<AsyncChunkPayload>,
     ready_outdoors: FxHashMap<ChunkCoord, OutdoorPrebuiltChunk>,
-    ready_chunk_builds: VecDeque<(ChunkTaskKey, BuiltChunk)>,
+    ready_chunk_builds: VecDeque<(ChunkTaskKey, Box<BuiltChunk>)>,
     authoritative_only: bool,
     async_world: Option<Arc<Sandbox>>,
+    async_weather_sig: Option<AsyncWeatherSignature>,
+    async_player_sig: Option<(ChunkCoord, i32, i32)>,
+    rural_cutaway_states: FxHashMap<u64, bool>,
+    last_rural_check: Option<(Point, usize, bool)>,
     edited_chunks: FxHashSet<ChunkCoord>,
     dropped_stale_tasks: u64,
     total_committed_chunks: u64,
@@ -230,6 +270,10 @@ impl StreamingState {
         self.edited_chunks.clear();
         self.authoritative_only = false;
         self.async_world = None;
+        self.async_weather_sig = None;
+        self.async_player_sig = None;
+        self.rural_cutaway_states.clear();
+        self.last_rural_check = None;
     }
 
     pub fn mark_chunk_edited(&mut self, coord: ChunkCoord) {
@@ -486,7 +530,7 @@ impl StreamingState {
                     |p| snapshot.fringe_at(p),
                 )
             });
-            Some(OutdoorPrebuiltChunk {
+            Some(Box::new(OutdoorPrebuiltChunk {
                 key: snapshot.key,
                 habitat,
                 lower_cover: snapshot.lower_cover,
@@ -494,20 +538,47 @@ impl StreamingState {
                 highstreet_cover: snapshot.highstreet_cover,
                 highstreet_cover_mesh,
                 front_garden_cells: snapshot.front_garden_cells,
-            })
+            }))
         });
         self.inflight_meshes.insert(key, task);
         true
     }
 
-    fn ensure_async_world(&mut self, world: &Sandbox) {
+    pub(crate) fn ensure_async_world(&mut self, world: &Sandbox, hours_since_rain: Option<f32>) {
         if self.authoritative_only || !matches!(world.worldgen(), WorldSource::Region(_)) {
             self.async_world = None;
-        } else if !self.async_world.as_deref().is_some_and(|worker| {
+            self.async_weather_sig = None;
+            self.async_player_sig = None;
+            return;
+        }
+        let weather_sig = AsyncWeatherSignature::capture(world, hours_since_rain);
+        let player = world.player();
+        let player_sig = (
+            player.chunk(),
+            player.x.div_euclid(8),
+            player.y.div_euclid(8),
+        );
+        let worker_matches = self.async_world.as_deref().is_some_and(|worker| {
             std::ptr::eq(worker.worldgen(), world.worldgen())
                 && worker.pinned_legacy_building() == world.pinned_legacy_building()
-        }) {
+                && world.scenery_snapshot_matches(worker)
+        });
+        if !worker_matches
+            || self.async_weather_sig != Some(weather_sig)
+            || self.async_player_sig != Some(player_sig)
+        {
+            let weather_changed = self
+                .async_weather_sig
+                .is_some_and(|prev| prev != weather_sig);
             self.async_world = Some(world.scenery_snapshot());
+            self.async_weather_sig = Some(weather_sig);
+            self.async_player_sig = Some(player_sig);
+            if weather_changed {
+                let dropped = self.inflight_chunk_builds.len() + self.ready_chunk_builds.len();
+                self.inflight_chunk_builds.clear();
+                self.ready_chunk_builds.clear();
+                self.dropped_stale_tasks = self.dropped_stale_tasks.saturating_add(dropped as u64);
+            }
         }
     }
 
@@ -539,14 +610,14 @@ impl StreamingState {
         }
         self.desired.insert(coord);
         let pool = AsyncComputeTaskPool::get_or_init(crate::streaming::fallback_async_pool);
-        let task =
-            pool.spawn(async move { build_chunk_cpu(&worker_world, coord, lod, &cfg, active) });
+        let task = pool.spawn(async move {
+            Box::new(build_chunk_cpu(&worker_world, coord, lod, &cfg, active))
+        });
         self.inflight_chunk_builds.insert(key, task);
         true
     }
 
-    fn poll_resident_chunks(&mut self, world: &mut Sandbox) -> usize {
-        let center = world.player().chunk();
+    fn poll_resident_chunks(&mut self, world: &mut Sandbox, center: ChunkCoord) -> usize {
         let mut ready = Vec::new();
         for (&coord, task) in &mut self.inflight_resident_chunks {
             if let Some(chunk) = block_on(future::poll_once(task)) {
@@ -566,12 +637,11 @@ impl StreamingState {
         committed
     }
 
-    fn spawn_missing_resident_chunks(&mut self, world: &Sandbox, radius: i32) {
+    fn spawn_missing_resident_chunks(&mut self, world: &Sandbox, center: ChunkCoord, radius: i32) {
         let limit = worker_queue_limit(MAX_INFLIGHT_CHUNK_TASKS);
         if self.inflight_resident_chunks.len() >= limit {
             return;
         }
-        let center = world.player().chunk();
         let missing = world.missing_resident_chunks_around(center, radius);
         if missing.is_empty() {
             return;
@@ -631,7 +701,7 @@ impl StreamingState {
                 continue;
             }
             self.total_committed_chunks = self.total_committed_chunks.saturating_add(1);
-            return Some((key, built));
+            return Some((key, *built));
         }
         None
     }
@@ -657,7 +727,7 @@ impl StreamingState {
         for (key, maybe_mesh) in completed_meshes {
             self.inflight_meshes.remove(&key);
             if let Some(mesh_chunk) = maybe_mesh {
-                self.ready_outdoors.insert(key.coord, mesh_chunk);
+                self.ready_outdoors.insert(key.coord, *mesh_chunk);
                 self.total_committed_meshes = self.total_committed_meshes.saturating_add(1);
             }
         }
@@ -804,8 +874,154 @@ impl Plugin for StreamingPlugin {
     }
 }
 
+/// Authoritative streaming tile tracking live moving vehicle position (when riding/driving
+/// a cutaway conveyance) or the explorer's ground tile otherwise.
+pub(crate) fn live_stream_point(world: &Sandbox, render_origin: Point) -> Point {
+    crate::vehicle_rider_position(world, render_origin)
+        .map(|local| {
+            let world_pos = local + ground(render_origin);
+            Point::new(world_pos.x.round() as i32, world_pos.z.round() as i32)
+        })
+        .unwrap_or_else(|| world.player())
+}
+
+/// Forward lookahead point (`40 m` along `vehicle_seat_heading`) so streaming continuously
+/// prefetches chunks ahead of moving buses, cars, RVs, trains, and ferries.
+pub(crate) fn vehicle_stream_lookahead(world: &Sandbox, render_origin: Point) -> Option<Point> {
+    let heading = crate::vehicle_seat_heading(world)?;
+    let base = live_stream_point(world, render_origin);
+    let lead_m = 40.0_f32;
+    Some(Point::new(
+        base.x
+            .saturating_add((heading.sin() * lead_m).round() as i32),
+        base.y
+            .saturating_add((heading.cos() * lead_m).round() as i32),
+    ))
+}
+
+/// Returns `true` once the initial `5x5` chunk ring (`-2..=2` around the live player/vehicle chunk)
+/// has rendered views in `expedition.views`, preventing recordings or captures from firing over
+/// unloaded chunk-island voids (`#167` `rec3 t21s`).
+pub(crate) fn initial_chunk_ring_settled(expedition: &Expedition) -> bool {
+    let center = live_stream_point(&expedition.world, expedition.render_origin).chunk();
+    if !expedition.views.contains_key(&center) {
+        return false;
+    }
+    if expedition.world.atlas().is_some() && expedition.proc_interior.is_none() {
+        let radius = CLIENT_STREAM_RADIUS.min(2);
+        for dy in -radius..=radius {
+            for dx in -radius..=radius {
+                let coord = ChunkCoord::new(center.x + dx, center.y + dy);
+                if coord.origin().in_bounds() && !expedition.views.contains_key(&coord) {
+                    return false;
+                }
+            }
+        }
+        true
+    } else {
+        expedition.views.len() >= expedition.world.resident().len().max(1)
+    }
+}
+
+fn rural_cutaway_active_for_plan(
+    world: &Sandbox,
+    plan: &worldgen::OuterRuralInteriorPlan,
+    player: Point,
+) -> bool {
+    let viewer_dist = (f64::from(player.x) - plan.frame.obb.center[0])
+        .hypot(f64::from(player.y) - plan.frame.obb.center[1]);
+    if viewer_dist > 36.0 {
+        return false;
+    }
+    if !assembly_view::non_grid::evaluate_active_winter_snow(world, 28.0, plan.id).active {
+        return true;
+    }
+    let px = f64::from(player.x) + 0.5;
+    let pz = f64::from(player.y) + 0.5;
+    let loc = plan.frame.world_to_local([px, pz]);
+    if loc[0].abs() <= plan.frame.obb.half_extents[0] + 1.5
+        && loc[1].abs() <= plan.frame.obb.half_extents[1] + 1.5
+    {
+        return true;
+    }
+    if let Some(porch) = plan.porch_obb {
+        let pl = worldgen::RigidInteriorFrame::new(porch).world_to_local([px, pz]);
+        if pl[0].abs() <= porch.half_extents[0] + 1.2 && pl[1].abs() <= porch.half_extents[1] + 1.2
+        {
+            return true;
+        }
+    }
+    if let Some(cellar) = plan.root_cellar.as_ref() {
+        let cl = worldgen::RigidInteriorFrame::new(cellar.cellar_obb).world_to_local([px, pz]);
+        if cl[0].abs() <= cellar.cellar_obb.half_extents[0] + 1.5
+            && cl[1].abs() <= cellar.cellar_obb.half_extents[1] + 1.5
+        {
+            return true;
+        }
+        let sl = worldgen::RigidInteriorFrame::new(cellar.stairwell_obb).world_to_local([px, pz]);
+        if sl[0].abs() <= cellar.stairwell_obb.half_extents[0] + 1.5
+            && sl[1].abs() <= cellar.stairwell_obb.half_extents[1] + 1.5
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Dirty any currently loaded chunk containing an outer rural compound whose `36 m` cutaway
+/// radius (or winter snow footprint cutaway) just transitioned as the player moved.
+fn dirty_rural_cutaway_transitions(expedition: &mut Expedition, streaming: &mut StreamingState) {
+    let WorldSource::Region(region) = expedition.world.worldgen() else {
+        return;
+    };
+    if !region.features().pcg_v2 {
+        return;
+    }
+    let player = live_stream_point(&expedition.world, expedition.render_origin);
+    let snow_active =
+        assembly_view::non_grid::evaluate_active_winter_snow(&expedition.world, 28.0, 0).active;
+    let check_key = (player, expedition.views.len(), snow_active);
+    if streaming.last_rural_check == Some(check_key) {
+        return;
+    }
+    streaming.last_rural_check = Some(check_key);
+    let mut seen_ids = FxHashSet::default();
+    let mut flipped_ids = FxHashSet::default();
+    let loaded_coords: Vec<ChunkCoord> = expedition.views.keys().copied().collect();
+    for &coord in &loaded_coords {
+        for plan in region.outer_rural_interiors_in_chunk(coord) {
+            if !seen_ids.insert(plan.id) {
+                continue;
+            }
+            let active = rural_cutaway_active_for_plan(&expedition.world, plan, player);
+            if streaming
+                .rural_cutaway_states
+                .insert(plan.id, active)
+                .is_some_and(|prev| prev != active)
+            {
+                flipped_ids.insert(plan.id);
+            }
+        }
+    }
+    streaming
+        .rural_cutaway_states
+        .retain(|id, _| seen_ids.contains(id));
+    if flipped_ids.is_empty() {
+        return;
+    }
+    for &coord in &loaded_coords {
+        if region
+            .outer_rural_interiors_in_chunk(coord)
+            .iter()
+            .any(|plan| flipped_ids.contains(&plan.id))
+        {
+            expedition.dirty.insert(coord);
+        }
+    }
+}
+
 pub fn rebase_origin(mut commands: Commands, mut expedition: ResMut<Expedition>) {
-    let point = expedition.world.player();
+    let point = live_stream_point(&expedition.world, expedition.render_origin);
     if point
         .x
         .abs_diff(expedition.render_origin.x)
@@ -829,12 +1045,14 @@ pub fn stream_deadline(started: Instant, is_tour: bool) -> Instant {
     started + Duration::from_millis(if is_tour { 5 } else { 4 })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn stream_view(
     mut commands: Commands,
     mut expedition: ResMut<Expedition>,
     mut streaming: ResMut<StreamingState>,
     mut meshes: ResMut<Assets<Mesh>>,
     assets: Res<ViewAssets>,
+    surface_weather: Option<Res<crate::rain::SurfaceWeatherState>>,
     mut telemetry: Option<ResMut<StreamTelemetry>>,
     mut observer: Option<ResMut<site_observation::Observation>>,
 ) {
@@ -842,12 +1060,19 @@ pub(crate) fn stream_view(
     if streaming.request_epoch() != expedition.view_restore_epoch {
         streaming.advance_epoch(expedition.view_restore_epoch);
     }
-    streaming.ensure_async_world(&expedition.world);
+    let hours_since_rain = surface_weather.as_deref().and_then(|s| s.hours_since_rain);
+    streaming.ensure_async_world(&expedition.world, hours_since_rain);
+    dirty_rural_cutaway_transitions(&mut expedition, &mut streaming);
     let is_tour = telemetry.as_ref().is_some_and(|t| t.tour_active);
-    let profiling_active = observer.as_ref().is_some_and(|o| o.render_ready());
-    let resident_committed = streaming.poll_resident_chunks(&mut expedition.world);
+    let profiling_active = observer
+        .as_ref()
+        .is_some_and(|o| o.profiling() && o.render_ready());
+    let stream_point = live_stream_point(&expedition.world, expedition.render_origin);
+    let stream_center = stream_point.chunk();
+    let ring_settled = initial_chunk_ring_settled(&expedition);
+    let resident_committed = streaming.poll_resident_chunks(&mut expedition.world, stream_center);
     let stream_budget = if profiling_active { 1 } else { LOAD_BUDGET };
-    let stream_limit = if profiling_active || !expedition.views.is_empty() {
+    let stream_limit = if profiling_active || (ring_settled && !expedition.views.is_empty()) {
         Some(started + Duration::from_micros(250))
     } else {
         Some(stream_deadline(started, is_tour))
@@ -856,6 +1081,7 @@ pub(crate) fn stream_view(
     let ahead = telemetry
         .as_ref()
         .and_then(|t| t.tour_lookahead)
+        .or_else(|| vehicle_stream_lookahead(&expedition.world, expedition.render_origin))
         .or_else(|| {
             if expedition.hotel_camera && expedition.zoom > 3. {
                 expedition
@@ -869,7 +1095,7 @@ pub(crate) fn stream_view(
         .world
         .update_stream_ahead(stream_budget, ahead, stream_limit);
     let resident_radius = CLIENT_STREAM_RADIUS;
-    streaming.spawn_missing_resident_chunks(&expedition.world, resident_radius);
+    streaming.spawn_missing_resident_chunks(&expedition.world, stream_center, resident_radius);
     let loaded = !delta.loaded.is_empty();
     for coord in delta.removals {
         expedition.dirty.remove(&coord);
@@ -878,7 +1104,11 @@ pub(crate) fn stream_view(
             expedition.evictions += 1;
         }
     }
-    if loaded && started.elapsed() >= MAIN_COMMIT_BUDGET && !expedition.views.is_empty() {
+    if loaded
+        && started.elapsed() >= MAIN_COMMIT_BUDGET
+        && ring_settled
+        && !expedition.views.is_empty()
+    {
         let elapsed = started.elapsed();
         if let Some(telemetry) = telemetry.as_deref_mut() {
             telemetry.last_work_elapsed = Some(elapsed);
@@ -889,9 +1119,10 @@ pub(crate) fn stream_view(
         }
         return;
     }
-    let player = expedition.world.player();
     let active_building = active_building(&expedition.world);
-    let focus = expedition.camera_focus.unwrap_or_else(|| ground(player));
+    let focus = expedition
+        .camera_focus
+        .unwrap_or_else(|| ground(stream_point));
     streaming.mark_desired(expedition.world.resident().keys().copied());
     // Capture edits before polling. A completed stale build must never clear a live dirty flag.
     for &coord in &expedition.dirty {
@@ -991,7 +1222,7 @@ pub(crate) fn stream_view(
 
     let mut sync_rebuilt = false;
     let mut sync_count = 0usize;
-    let player_chunk = player.chunk();
+    let player_chunk = stream_center;
     for (_, _, coord, lod) in build {
         let is_dirty = expedition.dirty.contains(&coord);
         let needs_authoritative = is_dirty || streaming.is_chunk_edited(coord);
@@ -1007,10 +1238,11 @@ pub(crate) fn stream_view(
             );
             continue;
         }
-        if committed_async && coord != player_chunk && !is_dirty {
+        if committed_async && coord != player_chunk && !is_dirty && ring_settled {
             continue;
         }
         if !expedition.views.is_empty()
+            && ring_settled
             && !is_dirty
             && (committed_async || started.elapsed() >= MAIN_COMMIT_BUDGET)
         {
@@ -1237,5 +1469,65 @@ mod tests {
                 assert_eq!(lod, initial_lod, "LOD flickered on step to x={xa}");
             }
         }
+    }
+
+    #[test]
+    fn ensure_async_world_refreshes_on_weather_season_and_player_chunk_changes() {
+        let mut world = Sandbox::new_region(42).expect("regional sandbox");
+        let mut state = StreamingState::default();
+        state.ensure_async_world(&world, None);
+        let first = Arc::clone(state.async_world().expect("initial snapshot"));
+
+        // Weather override transition must refresh snapshot immediately.
+        world.set_weather_override(Some(WeatherKind::Storm));
+        state.ensure_async_world(&world, Some(0.0));
+        let second = Arc::clone(state.async_world().expect("storm snapshot"));
+        assert!(!Arc::ptr_eq(&first, &second));
+
+        // Season day-of-year transition must refresh snapshot immediately.
+        world.set_season_day(196);
+        state.ensure_async_world(&world, Some(0.0));
+        let third = Arc::clone(state.async_world().expect("summer snapshot"));
+        assert!(!Arc::ptr_eq(&second, &third));
+
+        // Unchanged world reuses the same Arc snapshot with zero churn.
+        state.ensure_async_world(&world, Some(0.0));
+        let still_third = state.async_world().expect("cached snapshot");
+        assert!(Arc::ptr_eq(&third, still_third));
+    }
+
+    #[test]
+    fn initial_chunk_ring_settled_requires_full_5x5_ring_in_regional_worlds() {
+        let world = Sandbox::new_region(42).expect("regional sandbox");
+        let mut exp = Expedition::test_instance(world);
+        let center = exp.world.player().chunk();
+        assert!(!initial_chunk_ring_settled(&exp));
+
+        // Only player chunk present -> still unsettled (prevents chunk-island capture voids).
+        exp.views.insert(
+            center,
+            ChunkView {
+                entity: Entity::PLACEHOLDER,
+                lod: Lod::Near,
+            },
+        );
+        assert!(!initial_chunk_ring_settled(&exp));
+
+        // Fill the entire 5x5 ring around the player chunk -> settled.
+        for dy in -2..=2 {
+            for dx in -2..=2 {
+                let coord = ChunkCoord::new(center.x + dx, center.y + dy);
+                if coord.origin().in_bounds() {
+                    exp.views.insert(
+                        coord,
+                        ChunkView {
+                            entity: Entity::PLACEHOLDER,
+                            lod: Lod::Mid,
+                        },
+                    );
+                }
+            }
+        }
+        assert!(initial_chunk_ring_settled(&exp));
     }
 }

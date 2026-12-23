@@ -197,6 +197,10 @@ def build(output, oak_source):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("assets/kits/vegetation"))
-    parser.add_argument("--oak-source", type=Path, default=Path("assets/kits/models/woodland-bough.png"))
+    parser.add_argument(
+        "--oak-source",
+        type=Path,
+        default=Path("assets/kits/vegetation/woodland-bough-Diffuse.ktx2"),
+    )
     args = parser.parse_args()
     build(args.output, args.oak_source)

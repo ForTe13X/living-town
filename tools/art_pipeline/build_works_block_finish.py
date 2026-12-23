@@ -32,13 +32,18 @@ def build(output):
             pixels.append(tuple(round(channel + value) for channel in (182,178,165)))
     image = Image.new("RGB", (SIZE, SIZE))
     image.putdata(pixels)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    image.save(output, optimize=True)
+    if output.suffix.lower() == ".ktx2":
+        from compile_assets import write_surface_ktx2_triplet
+        stem = output.name.removesuffix("-Diffuse.ktx2").removesuffix(".ktx2")
+        write_surface_ktx2_triplet(output.parent, stem, image, 0.80, target_size=1024)
+    else:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        image.save(output, optimize=True)
 
 
 if __name__ == "__main__":
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path,
                         default=Path(__file__).resolve().parents[2]
-                        / "assets/kits/surfaces/works-painted-block.png")
+                        / "assets/kits/surfaces/works-painted-block-Diffuse.ktx2")
     build(parser.parse_args().output)

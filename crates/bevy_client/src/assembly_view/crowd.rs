@@ -1499,11 +1499,49 @@ fn compute_batch_aabb(instances: &[CrowdInstance]) -> Aabb {
     Aabb::from_min_max(min, max)
 }
 
+/// Minimum horizontal body/stride clearance (`m`) kept outside raised plaza obstacles
+/// (central octagonal fountain coping, corner planters, and border parapets).
+pub(crate) const PLAZA_OBSTACLE_MARGIN_M: f32 = 0.60;
+
+/// Returns `true` when `[wx, wz]` lies inside or within `margin_m` horizontal distance of a
+/// raised `walkable == false` plaza obstacle (fountain basin coping, corner planter, or parapet).
+pub(crate) fn near_raised_plaza_obstacle(world: &Sandbox, wx: f32, wz: f32, margin_m: f32) -> bool {
+    if world.is_raised_plaza_obstacle([wx, wz]) {
+        return true;
+    }
+    if margin_m <= 0.0 {
+        return false;
+    }
+    const DIRS: [(f32, f32); 8] = [
+        (1.0, 0.0),
+        (-1.0, 0.0),
+        (0.0, 1.0),
+        (0.0, -1.0),
+        (0.707_106_77, 0.707_106_77),
+        (-0.707_106_77, 0.707_106_77),
+        (0.707_106_77, -0.707_106_77),
+        (-0.707_106_77, -0.707_106_77),
+    ];
+    for &(dx, dz) in &DIRS {
+        if world.is_raised_plaza_obstacle([wx + dx * margin_m, wz + dz * margin_m]) {
+            return true;
+        }
+    }
+    let half = margin_m * 0.5;
+    for &(dx, dz) in &DIRS[..4] {
+        if world.is_raised_plaza_obstacle([wx + dx * half, wz + dz * half]) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Nudge any outdoor citizen coordinate off `walkable == false` raised plaza obstacles
 /// (`0.725 m` corner planter rims, parapets, or central fountain basins) onto the nearest
-/// flush walkable `0.247 m` / `0.255 m` masonry slab coordinate.
+/// flush walkable `0.247 m` / `0.255 m` masonry slab coordinate with `>= PLAZA_OBSTACLE_MARGIN_M`
+/// clearance so legs and strides never clip stone basin rims.
 pub fn nudge_off_raised_plaza_obstacle(world: &Sandbox, wx: f32, wz: f32) -> (f32, f32) {
-    if !world.is_raised_plaza_obstacle([wx, wz]) {
+    if !near_raised_plaza_obstacle(world, wx, wz, PLAZA_OBSTACLE_MARGIN_M) {
         return (wx, wz);
     }
     const DIRS: [(f32, f32); 8] = [
@@ -1516,17 +1554,19 @@ pub fn nudge_off_raised_plaza_obstacle(world: &Sandbox, wx: f32, wz: f32) -> (f3
         (0.707_106_77, -0.707_106_77),
         (-0.707_106_77, -0.707_106_77),
     ];
-    for r in [0.80_f32, 1.50, 2.30, 3.20] {
-        for &(dx, dz) in &DIRS {
-            let cx = wx + dx * r;
-            let cz = wz + dz * r;
-            let pt = Point::new(cx.round() as i32, cz.round() as i32);
-            if !world.is_raised_plaza_obstacle([cx, cz])
-                && world.worldgen().building_id_at(pt).is_none()
-                && !world.outdoor_fixture_blocks(pt)
-                && !matches!(world.tile(pt).terrain, Terrain::Water | Terrain::Floor)
-            {
-                return (cx, cz);
+    for margin in [PLAZA_OBSTACLE_MARGIN_M, 0.0_f32] {
+        for r in [0.45_f32, 0.70, 1.05, 1.50, 2.30, 3.20] {
+            for &(dx, dz) in &DIRS {
+                let cx = wx + dx * r;
+                let cz = wz + dz * r;
+                let pt = Point::new(cx.round() as i32, cz.round() as i32);
+                if !near_raised_plaza_obstacle(world, cx, cz, margin)
+                    && world.worldgen().building_id_at(pt).is_none()
+                    && !world.outdoor_fixture_blocks(pt)
+                    && !matches!(world.tile(pt).terrain, Terrain::Water | Terrain::Floor)
+                {
+                    return (cx, cz);
+                }
             }
         }
     }
@@ -1633,8 +1673,12 @@ fn gather_outdoor_agents(
     let active_building = world.active_building_plan().map(|p| p.id);
 
     // Distant outdoor bus commuters within regional draw horizon (> 35 m..1,600 m).
+    // Skip `Aboard` commuters because `transit.rs` renders seated riders inside the bus cabin.
     for line in region.bus_loops() {
         if let Some(commuter) = world.bus_commuter(line.id) {
+            if commuter.activity == sandbox_world::BusCommuterActivity::Aboard {
+                continue;
+            }
             let [x, z] = commuter.position;
             let dx = (x - origin_v.x) - focus_v.x;
             let dz = (z - origin_v.z) - focus_v.z;
@@ -1667,8 +1711,12 @@ fn gather_outdoor_agents(
     }
 
     // Airport link travelers within regional draw horizon.
+    // Skip `Aboard` travelers because `airport_link.rs` renders seated occupants inside the shuttle.
     for line in region.airport_links() {
         if let Some(traveler) = world.airport_link_traveler(line.id) {
+            if traveler.activity == sandbox_world::AirportLinkTravelerActivity::Aboard {
+                continue;
+            }
             let [x, z] = traveler.position;
             let dx = (x - origin_v.x) - focus_v.x;
             let dz = (z - origin_v.z) - focus_v.z;
@@ -1834,21 +1882,181 @@ fn splitmix64(mut z: u64) -> u64 {
     z ^ (z >> 31)
 }
 
-fn valid_outdoor_crowd_tile(world: &Sandbox, pt: Point, allow_road: bool) -> bool {
+fn point_is_solid_building_wall(world: &Sandbox, pt: Point) -> bool {
+    if world.effective_building_id_at(pt).is_some()
+        || world.tile(pt).feature == Some(worldgen::Feature::Wall)
+    {
+        return true;
+    }
+    matches!(world.worldgen(), WorldSource::Region(region)
+        if region.point_blocked_by_non_grid_building(pt, world.pinned_legacy_building()))
+}
+
+fn tile_has_wall_clearance(world: &Sandbox, pt: Point) -> bool {
+    !point_is_solid_building_wall(world, pt)
+        && ![(1, 0), (-1, 0), (0, 1), (0, -1)]
+            .into_iter()
+            .any(|(dx, dz)| point_is_solid_building_wall(world, Point::new(pt.x + dx, pt.y + dz)))
+}
+
+#[inline]
+fn point_to_segment_dist_sq_2d(px: f64, pz: f64, ax: f64, az: f64, bx: f64, bz: f64) -> f64 {
+    let vx = bx - ax;
+    let vz = bz - az;
+    let l2 = vx * vx + vz * vz;
+    let t = if l2 > 1e-6 {
+        (((px - ax) * vx + (pz - az) * vz) / l2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dx = px - (ax + vx * t);
+    let dz = pz - (az + vz * t);
+    dx * dx + dz * dz
+}
+
+/// Returns `true` when `pt` sits inside the motorized asphalt carriageway of a non-grid town road
+/// or cubic-spline ribbon (excluding pedestrian `RoadTier::Alley` and the outer sidewalk bands
+/// beyond `half_width_m()`).
+pub(crate) fn point_inside_non_grid_vehicle_lane(
+    region: &worldgen::regional::RegionalWorld,
+    pt: Point,
+) -> bool {
+    let rf = region.features();
+    if !rf.non_grid_towns && !rf.pcg_v2 {
+        return false;
+    }
+    let px = f64::from(pt.x);
+    let pz = f64::from(pt.y);
+    let coord = pt.chunk();
+    if rf.non_grid_towns {
+        for edge in region.non_grid_road_edges_in_chunk(coord) {
+            if edge.tier == worldgen::regional::RoadTier::Alley {
+                continue;
+            }
+            let hw = f64::from(edge.tier.half_width_m());
+            let lim2 = hw * hw;
+            if edge.points.windows(2).any(|seg| {
+                point_to_segment_dist_sq_2d(px, pz, seg[0][0], seg[0][1], seg[1][0], seg[1][1])
+                    < lim2
+            }) {
+                return true;
+            }
+        }
+    }
+    if rf.pcg_v2 {
+        for ribbon in region.spline_road_ribbons_in_chunk(coord) {
+            if ribbon.tier == worldgen::regional::RoadTier::Alley {
+                continue;
+            }
+            if ribbon.samples.windows(2).any(|w| {
+                let hw = f64::from(w[0].half_width_m.max(w[1].half_width_m));
+                point_to_segment_dist_sq_2d(
+                    px,
+                    pz,
+                    w[0].pos[0],
+                    w[0].pos[2],
+                    w[1].pos[0],
+                    w[1].pos[2],
+                ) < hw * hw
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn road_tile_is_curb_adjacent(world: &Sandbox, pt: Point) -> bool {
+    [(1, 0), (-1, 0), (0, 1), (0, -1)]
+        .into_iter()
+        .any(|(dx, dz)| {
+            let nb = Point::new(pt.x + dx, pt.y + dz);
+            matches!(world.tile(nb).terrain, Terrain::Pavement | Terrain::Bridge)
+                || world
+                    .sample_plaza_or_terrace_surface([nb.x as f32, nb.y as f32])
+                    .kind
+                    != PlazaSurfaceKind::FlatTerrain
+        })
+}
+
+/// Restrict regional urban crowd spawns to actual settlement sidewalks, plazas, bridges,
+/// streets, and immediate urban frontage — NEVER empty rural/wilderness grass or forest meadows,
+/// and strongly preferring sidewalks/plazas over motorized vehicle asphalt lanes.
+pub(crate) fn is_urban_crowd_tile(world: &Sandbox, pt: Point, allow_road: bool) -> bool {
+    let WorldSource::Region(region) = world.worldgen() else {
+        let t = world.tile(pt).terrain;
+        return matches!(
+            t,
+            Terrain::Pavement | Terrain::Grass | Terrain::Forest | Terrain::Sand | Terrain::Bridge
+        ) || (allow_road && t == Terrain::Road);
+    };
+    if world
+        .sample_plaza_or_terrace_surface([pt.x as f32, pt.y as f32])
+        .kind
+        != PlazaSurfaceKind::FlatTerrain
+    {
+        return true;
+    }
+    if point_inside_non_grid_vehicle_lane(region, pt) {
+        return allow_road;
+    }
+    let t = world.tile(pt).terrain;
+    if matches!(t, Terrain::Pavement | Terrain::Bridge) {
+        return true;
+    }
+    if t == Terrain::Road {
+        return allow_road;
+    }
+    if region.point_inside_non_grid_town_core(pt) {
+        return matches!(
+            t,
+            Terrain::Grass | Terrain::Sand | Terrain::Pavement | Terrain::Bridge
+        );
+    }
+    if !matches!(t, Terrain::Grass | Terrain::Sand) {
+        return false;
+    }
+    let in_settlement_land_use = world
+        .atlas()
+        .and_then(|atlas| atlas.sample(pt))
+        .is_some_and(|sample| {
+            matches!(
+                sample.land_use,
+                worldgen::region::LandUse::Urban
+                    | worldgen::region::LandUse::Town
+                    | worldgen::region::LandUse::Suburban
+            )
+        });
+    if !in_settlement_land_use {
+        return false;
+    }
+    for dz in -3..=3 {
+        for dx in -3..=3 {
+            let q = Point::new(pt.x + dx, pt.y + dz);
+            if matches!(world.tile(q).terrain, Terrain::Pavement | Terrain::Road)
+                || world.effective_building_id_at(q).is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn valid_outdoor_crowd_tile(world: &Sandbox, pt: Point, allow_road: bool) -> bool {
     let tile = world.tile(pt);
     let t = tile.terrain;
-    let terrain_ok = matches!(
-        t,
-        Terrain::Pavement | Terrain::Grass | Terrain::Forest | Terrain::Sand | Terrain::Bridge
-    ) || (allow_road && t == Terrain::Road);
     let ground_clear = world.player_level() != 0 || world.is_walkable(pt);
-    world.worldgen().building_id_at(pt).is_none()
+    let blocked_by_building = world.effective_building_id_at(pt).is_some()
+        || matches!(world.worldgen(), WorldSource::Region(region)
+            if region.point_blocked_by_non_grid_building(pt, world.pinned_legacy_building()));
+    !blocked_by_building
         && tile.feature.is_none()
         && !matches!(t, Terrain::Water | Terrain::Floor)
-        && terrain_ok
+        && is_urban_crowd_tile(world, pt, allow_road)
         && ground_clear
         && !world.outdoor_fixture_blocks(pt)
-        && !world.is_raised_plaza_obstacle([pt.x as f32, pt.y as f32])
+        && !near_raised_plaza_obstacle(world, pt.x as f32, pt.y as f32, PLAZA_OBSTACLE_MARGIN_M)
 }
 
 fn find_outdoor_crowd_spot(
@@ -1864,7 +2072,7 @@ fn find_outdoor_crowd_spot(
     let base_pt = Point::new(base_wx.round() as i32, base_wz.round() as i32);
     if chunk_ok(base_pt)
         && valid_outdoor_crowd_tile(world, base_pt, false)
-        && !world.is_raised_plaza_obstacle([base_wx, base_wz])
+        && !near_raised_plaza_obstacle(world, base_wx, base_wz, PLAZA_OBSTACLE_MARGIN_M)
     {
         return Some((base_wx, base_wz, base_pt, true));
     }
@@ -1878,7 +2086,7 @@ fn find_outdoor_crowd_spot(
                 let pt = Point::new(wx.round() as i32, wz.round() as i32);
                 if chunk_ok(pt)
                     && valid_outdoor_crowd_tile(world, pt, allow_road)
-                    && !world.is_raised_plaza_obstacle([wx, wz])
+                    && !near_raised_plaza_obstacle(world, wx, wz, PLAZA_OBSTACLE_MARGIN_M)
                 {
                     return Some((wx, wz, pt, !allow_road));
                 }
@@ -1946,13 +2154,13 @@ fn populate_synthetic_crowd_bounded(
         CrowdClip::Walk,
         CrowdClip::Idle,
         CrowdClip::Talk,
-        CrowdClip::Carry,
-        CrowdClip::Read,
-        CrowdClip::Handheld,
+        CrowdClip::Idle,
+        CrowdClip::Talk,
+        CrowdClip::Wave,
     ];
 
     let max_attempts = if bounds_xz.is_some() {
-        (needed * 6).clamp(1_024, 48_000)
+        (needed * 10).clamp(1_024, 48_000)
     } else {
         needed
     };
@@ -2004,10 +2212,14 @@ fn populate_synthetic_crowd_bounded(
             let wx = (cand_x + drift * base_ang.cos()).clamp(min_x, max_x);
             let wz = (cand_z + drift * base_ang.sin()).clamp(min_z, max_z);
             let pt = Point::new(wx.round() as i32, wz.round() as i32);
-            let allow_road = attempt >= needed;
+            let allow_road = attempt >= (max_attempts * 82) / 100;
+            let road_curb_ok = attempt >= (max_attempts * 93) / 100
+                || world.tile(pt).terrain != Terrain::Road
+                || road_tile_is_curb_adjacent(world, pt);
             if !in_loaded.is_none_or(|f| f(pt))
                 || !is_valid(pt, allow_road)
-                || world.is_raised_plaza_obstacle([wx, wz])
+                || !road_curb_ok
+                || near_raised_plaza_obstacle(world, wx, wz, PLAZA_OBSTACLE_MARGIN_M)
             {
                 continue;
             }
@@ -2143,12 +2355,12 @@ fn rebuild_synthetic_crowd_roster(
         CrowdClip::Walk,
         CrowdClip::Idle,
         CrowdClip::Talk,
-        CrowdClip::Carry,
-        CrowdClip::Read,
-        CrowdClip::Handheld,
+        CrowdClip::Idle,
+        CrowdClip::Talk,
+        CrowdClip::Wave,
     ];
     let missing = (needed - roster.len()).min(max_new_this_frame.max(1));
-    let max_attempts = (missing * 6).clamp(512, 24_000);
+    let max_attempts = (missing * 10).clamp(1_024, 36_000);
     let attempt_salt = (roster.len() as u64).wrapping_mul(0x517C_C1B7_2722_0A95);
     let mut is_valid = |pt: Point, allow_road: bool| -> bool {
         if let Some(&ok) = tile_cache.get(&(pt, allow_road)) {
@@ -2182,44 +2394,53 @@ fn rebuild_synthetic_crowd_roster(
             }
         }
     }
-    if roster.is_empty()
-        && let Some((ox, oz)) = nearby_plaza_origin
-    {
+    // Always populate nearby CivicPlaza once its chunks stream in (do NOT gate on `roster.is_empty()`
+    // because peripheral sidewalk spawns can arrive before the plaza chunk finishes loading!).
+    let has_plaza_citizens = roster.iter().any(|s| s.on_elevated_slab);
+    if !has_plaza_citizens && let Some((ox, oz)) = nearby_plaza_origin {
         // Framed at 4.8..13.5 m in front of the south ArchViz camera (`lz ~ 14.5`) across the
         // 0.247 m masonry quadrants, 0.255 m octagonal fountain apron, and 0.145/0.225 m steps,
-        // facing toward the viewer / fountain conversation partners (`yaw = 0` faces `+Z` south!).
+        // keeping `>= 0.78 m` horizontal clearance outside the `r = 2.86 m` fountain rim and
+        // `>= 0.87 m` outside every corner planter and perimeter parapet.
         let plaza_spots: [(f32, f32, f32, f32); 12] = [
-            (6.2, 10.6, 0.28, 0.0),
-            (9.8, 10.4, -0.34, 0.0),
-            (4.7, 9.5, 0.52, 0.88),
-            (11.3, 9.3, -0.48, 0.0),
-            (5.1, 7.9, 0.72, 0.0),
-            (10.9, 7.8, -0.68, 0.86),
-            (6.3, 5.2, 0.35, 0.0),
-            (9.7, 5.1, -0.40, 0.90),
-            (4.6, 4.3, 0.60, 0.0),
-            (11.6, 4.4, -0.55, 0.0),
-            (8.0, 1.4, 0.12, 0.84),
-            (0.35, 8.2, 1.18, 0.0),
+            (6.1, 11.2, 0.25, 0.0),
+            (9.9, 11.1, -0.32, 0.0),
+            (5.0, 10.2, 0.48, 0.88),
+            (11.0, 10.1, -0.45, 0.0),
+            (4.3, 8.0, 0.72, 0.0),
+            (11.7, 7.9, 1.52, 0.86),
+            (6.0, 4.8, 0.35, 0.0),
+            (10.0, 4.7, 0.05, 0.90),
+            (5.1, 5.6, 0.55, 0.0),
+            (10.9, 5.7, -0.52, 0.0),
+            (8.0, 1.8, 0.12, 0.84),
+            (1.6, 8.2, 1.18, 0.0),
         ];
         for (k, &(lx_p, lz_p, yaw_p, spd_p)) in plaza_spots.iter().enumerate() {
-            if added_now >= missing || roster.len() >= needed {
-                break;
-            }
             let wx = ox + lx_p;
             let wz = oz + lz_p;
             let pt = Point::new(wx.round() as i32, wz.round() as i32);
-            if !in_loaded(pt) || world.is_raised_plaza_obstacle([wx, wz]) {
+            if !in_loaded(pt) || near_raised_plaza_obstacle(world, wx, wz, PLAZA_OBSTACLE_MARGIN_M)
+            {
                 continue;
             }
             let (base_y, walkable, _) = resolve_plaza_aware_surface_y(world, grounding, wx, wz);
             if !walkable {
                 continue;
             }
-            while existing_ids.contains_key(&(0xC000_0000_0000_0000_u64 | next_slot_num)) {
-                next_slot_num += 1;
+            let id = 0xC000_0000_0001_0000_u64 | (k as u64 + 1);
+            if existing_ids.contains_key(&id) {
+                continue;
             }
-            let id = 0xC000_0000_0000_0000_u64 | next_slot_num;
+            if roster.len() >= needed
+                && let Some(evict_idx) = roster.iter().rposition(|s| !s.on_elevated_slab)
+            {
+                let evicted = roster.swap_remove(evict_idx);
+                existing_ids.remove(&evicted.id);
+            }
+            if roster.len() >= needed {
+                break;
+            }
             let (dir_sin, dir_cos) = yaw_p.sin_cos();
             let mut patrol_span_m = 0.0_f32;
             if spd_p > 0.0 {
@@ -2229,8 +2450,8 @@ fn rebuild_synthetic_crowd_roster(
                     let fz = wz + d * dir_sin;
                     let bx = wx - d * dir_cos;
                     let bz = wz - d * dir_sin;
-                    if !world.is_raised_plaza_obstacle([fx, fz])
-                        && !world.is_raised_plaza_obstacle([bx, bz])
+                    if !near_raised_plaza_obstacle(world, fx, fz, PLAZA_OBSTACLE_MARGIN_M)
+                        && !near_raised_plaza_obstacle(world, bx, bz, PLAZA_OBSTACLE_MARGIN_M)
                         && world.sample_plaza_or_terrace_surface([fx, fz]).walkable
                         && world.sample_plaza_or_terrace_surface([bx, bz]).walkable
                     {
@@ -2243,7 +2464,6 @@ fn rebuild_synthetic_crowd_roster(
             let speed = if patrol_span_m >= 0.65 { spd_p } else { 0.0 };
             let h = splitmix64(seed ^ ((k as u64 + 17) * 0x9E37_79B9_7F4A_7C15));
             existing_ids.insert(id, ());
-            next_slot_num += 1;
             added_now += 1;
             roster.push(SyntheticCrowdAnchor {
                 id,
@@ -2304,27 +2524,59 @@ fn rebuild_synthetic_crowd_roster(
             }
         }
         let pt = Point::new(cand_x.round() as i32, cand_z.round() as i32);
-        let allow_road = attempt >= missing;
+        let allow_road = attempt >= (max_attempts * 82) / 100;
+        let road_curb_ok = attempt >= (max_attempts * 93) / 100
+            || world.tile(pt).terrain != Terrain::Road
+            || road_tile_is_curb_adjacent(world, pt);
+        let require_wall_gap = attempt < (max_attempts * 3) / 4;
         if !in_loaded(pt)
             || !is_valid(pt, allow_road)
-            || world.is_raised_plaza_obstacle([cand_x, cand_z])
+            || !road_curb_ok
+            || (require_wall_gap && !tile_has_wall_clearance(world, pt))
+            || near_raised_plaza_obstacle(world, cand_x, cand_z, PLAZA_OBSTACLE_MARGIN_M)
         {
             continue;
         }
         let mut lx = cand_x - pt.x as f32;
         let mut lz = cand_z - pt.y as f32;
-        if lx > 0.24 && !is_valid(Point::new(pt.x + 1, pt.y), allow_road) {
-            lx = 0.24;
-        } else if lx < -0.24 && !is_valid(Point::new(pt.x - 1, pt.y), allow_road) {
-            lx = -0.24;
+        if lx > 0.20
+            && (!is_valid(Point::new(pt.x + 1, pt.y), allow_road)
+                || point_is_solid_building_wall(world, Point::new(pt.x + 1, pt.y)))
+        {
+            lx = -0.15;
+        } else if lx < -0.20
+            && (!is_valid(Point::new(pt.x - 1, pt.y), allow_road)
+                || point_is_solid_building_wall(world, Point::new(pt.x - 1, pt.y)))
+        {
+            lx = 0.15;
         }
-        if lz > 0.24 && !is_valid(Point::new(pt.x, pt.y + 1), allow_road) {
-            lz = 0.24;
-        } else if lz < -0.24 && !is_valid(Point::new(pt.x, pt.y - 1), allow_road) {
-            lz = -0.24;
+        if lz > 0.20
+            && (!is_valid(Point::new(pt.x, pt.y + 1), allow_road)
+                || point_is_solid_building_wall(world, Point::new(pt.x, pt.y + 1)))
+        {
+            lz = -0.15;
+        } else if lz < -0.20
+            && (!is_valid(Point::new(pt.x, pt.y - 1), allow_road)
+                || point_is_solid_building_wall(world, Point::new(pt.x, pt.y - 1)))
+        {
+            lz = 0.15;
         }
         let anchor_wx = pt.x as f32 + lx;
         let anchor_wz = pt.y as f32 + lz;
+        // Enforce natural sidewalk personal space (>= 1.50 m near buildings/foreground) so
+        // pedestrians spread cleanly down streets instead of mobbing against shop exterior walls.
+        let min_sep_sq = if roster.len() < 160 {
+            2.25_f32
+        } else {
+            1.44_f32
+        };
+        if roster.iter().any(|other| {
+            let dx = other.anchor_wx - anchor_wx;
+            let dz = other.anchor_wz - anchor_wz;
+            dx * dx + dz * dz < min_sep_sq
+        }) {
+            continue;
+        }
         let (dir_sin, dir_cos) = base_ang.sin_cos();
 
         let can_walk = !allow_road;
@@ -2347,8 +2599,10 @@ fn rebuild_synthetic_crowd_roster(
                     && in_loaded(bpt)
                     && is_valid(fpt, false)
                     && is_valid(bpt, false)
-                    && !world.is_raised_plaza_obstacle([fx, fz])
-                    && !world.is_raised_plaza_obstacle([bx, bz])
+                    && tile_has_wall_clearance(world, fpt)
+                    && tile_has_wall_clearance(world, bpt)
+                    && !near_raised_plaza_obstacle(world, fx, fz, PLAZA_OBSTACLE_MARGIN_M)
+                    && !near_raised_plaza_obstacle(world, bx, bz, PLAZA_OBSTACLE_MARGIN_M)
                 {
                     patrol_span_m = d;
                 } else {
@@ -2428,12 +2682,20 @@ fn evaluate_cached_synthetic_crowd(
                 || r.features().modular_variants_v1
     );
     for s in roster {
-        if s.speed > 0.0 && s.patrol_span_m >= 0.85 {
+        if s.speed > 0.0 && s.patrol_span_m >= 0.65 {
             let phase = (clip_clock * s.speed * 0.45 / s.patrol_span_m) + s.phase_offset;
             let (sin_p, cos_p) = phase.sin_cos();
             let travel = sin_p * s.patrol_span_m;
             let mut wx = s.anchor_wx + travel * s.dir_cos;
             let mut wz = s.anchor_wz + travel * s.dir_sin;
+            let cur_pt = Point::new(wx.round() as i32, wz.round() as i32);
+            if point_is_solid_building_wall(world, cur_pt)
+                || near_raised_plaza_obstacle(world, wx, wz, PLAZA_OBSTACLE_MARGIN_M)
+                || (!s.on_elevated_slab && !is_urban_crowd_tile(world, cur_pt, false))
+            {
+                wx = s.anchor_wx;
+                wz = s.anchor_wz;
+            }
             let y = if !has_plazas_or_relief {
                 s.base_y
             } else {
@@ -2618,8 +2880,11 @@ pub(crate) fn sync(
                 let reset_all = synthetic_roster_key.0 != world.seed()
                     || synthetic_roster_key.1.x != world.generation_version() as i32;
                 let views_changed = synthetic_roster_key.2 != views_sig;
-                let incomplete = synthetic_roster.len() < needed_synth;
+                let exhausted_for_views =
+                    !reset_all && !views_changed && synthetic_roster_key.3 == usize::MAX;
+                let incomplete = synthetic_roster.len() < needed_synth && !exhausted_for_views;
                 if reset_all || views_changed || incomplete {
+                    let prev_len = synthetic_roster.len();
                     *synthetic_roster_key = (
                         world.seed(),
                         Point::new(world.generation_version() as i32, 0),
@@ -2655,6 +2920,11 @@ pub(crate) fn sync(
                         fast_path_store,
                         synthetic_roster,
                     );
+                    // On rural/wilderness chunks with zero valid urban tiles, stop retrying until
+                    // streamed chunks change so rural exploration incurs 0 steady-state spawn cost.
+                    if synthetic_roster.len() <= prev_len && synthetic_roster.len() < needed_synth {
+                        synthetic_roster_key.3 = usize::MAX;
+                    }
                 }
                 let t0_fp = std::time::Instant::now();
                 let _ = fast_path.step_tier0_frame(fast_path_store, target_n);
@@ -2732,16 +3002,15 @@ pub(crate) fn sync(
     // using `ResidentDNA` + `CharacterCastAssets` — ZERO `LegacyClerkBody` capsule meshes!
     let clip_to_posture = |clip: CrowdClip| -> ActorPosture {
         match clip {
-            CrowdClip::Walk => ActorPosture::WalkNatural,
+            CrowdClip::Walk | CrowdClip::Carry => ActorPosture::WalkNatural,
             CrowdClip::Run | CrowdClip::Sport => ActorPosture::StrutBrisk,
             CrowdClip::Sit => ActorPosture::SitTable,
             CrowdClip::Work => ActorPosture::WorkTending,
-            CrowdClip::Carry => ActorPosture::CarryBag,
             CrowdClip::Talk | CrowdClip::Sing => ActorPosture::ConverseNatural,
             CrowdClip::Wave => ActorPosture::WarmWave,
-            CrowdClip::Read => ActorPosture::SitReading,
-            CrowdClip::Sleep => ActorPosture::RestStretch,
             CrowdClip::Idle
+            | CrowdClip::Read
+            | CrowdClip::Sleep
             | CrowdClip::Eat
             | CrowdClip::Limp
             | CrowdClip::Handheld
@@ -2879,7 +3148,7 @@ pub(crate) fn sync(
                                 agent.yaw,
                                 posture,
                                 speed_mps,
-                                ActorHeldProp::from_posture(posture),
+                                ActorHeldProp::None,
                             );
                         } else if let Ok(mut tf) = transforms.get_mut(ent) {
                             tf.translation = agent.world_pos;
@@ -2904,7 +3173,7 @@ pub(crate) fn sync(
                                 agent.yaw,
                                 posture,
                                 speed_mps,
-                                ActorHeldProp::from_posture(posture),
+                                ActorHeldProp::None,
                             );
                         } else if let Ok(mut tf) = transforms.get_mut(ent) {
                             tf.translation = agent.world_pos;
@@ -3180,6 +3449,7 @@ impl Plugin for CrowdPlugin {
             .add_systems(
                 PostUpdate,
                 sync.after(inhabited::sync)
+                    .before(crate::character_cast::CharacterCastPostSet)
                     .before(bevy::transform::TransformSystems::Propagate)
                     .run_if(resource_exists::<Expedition>),
             );
@@ -3638,5 +3908,176 @@ mod tests {
         let packed = pack_motion_delta_xz_snorm(0.25, -0.50);
         assert_ne!(packed, 0);
         assert_eq!(pack_motion_delta_xz_snorm(0.0, 0.0), 0);
+    }
+
+    #[test]
+    fn regional_crowd_excludes_empty_rural_meadows_and_allows_urban_sidewalks_and_plazas() {
+        let world = crate::StartSite::ThirdPlace(worldgen::regional::ThirdPlaceKind::CivicPlaza)
+            .start_with_options(42, true, true, true)
+            .expect("v300 regional sandbox");
+        let WorldSource::Region(region) = world.worldgen() else {
+            panic!("expected regional world");
+        };
+        let plaza = region
+            .first_third_place(worldgen::regional::ThirdPlaceKind::CivicPlaza)
+            .expect("v300 world has CivicPlaza");
+        let plaza_pt = Point::new(plaza.min.x + 6, plaza.min.y + 8);
+        assert!(
+            is_urban_crowd_tile(&world, plaza_pt, false),
+            "CivicPlaza interior tile should allow urban crowd spawns"
+        );
+
+        // Sample far rural/wilderness grass tiles outside every settlement core and paved road.
+        let mut tested_rural = 0usize;
+        for gy in (-2400..=2400).step_by(97) {
+            for gx in (-2400..=2400).step_by(97) {
+                let pt = Point::new(gx, gy);
+                if !matches!(world.tile(pt).terrain, Terrain::Grass | Terrain::Forest) {
+                    continue;
+                }
+                if region.point_inside_non_grid_town_core(pt) {
+                    continue;
+                }
+                let is_rural_land = world.atlas().and_then(|a| a.sample(pt)).is_some_and(|s| {
+                    !matches!(
+                        s.land_use,
+                        worldgen::region::LandUse::Urban
+                            | worldgen::region::LandUse::Town
+                            | worldgen::region::LandUse::Suburban
+                    )
+                });
+                if !is_rural_land {
+                    continue;
+                }
+                assert!(
+                    !valid_outdoor_crowd_tile(&world, pt, false),
+                    "empty rural meadow tile {pt:?} must NOT accept urban pedestrian crowd spawns"
+                );
+                tested_rural += 1;
+                if tested_rural >= 12 {
+                    break;
+                }
+            }
+            if tested_rural >= 12 {
+                break;
+            }
+        }
+        assert!(
+            tested_rural >= 4,
+            "expected to probe at least 4 rural meadow tiles"
+        );
+    }
+
+    #[test]
+    fn civic_plaza_fountain_rim_enforces_padded_clearance_margin_on_spawn_and_nudge() {
+        let world = crate::StartSite::ThirdPlace(worldgen::regional::ThirdPlaceKind::CivicPlaza)
+            .start_with_options(573_114, true, true, true)
+            .expect("v300 CivicPlaza sandbox");
+        let WorldSource::Region(region) = world.worldgen() else {
+            panic!("expected regional world");
+        };
+        let plaza = region
+            .first_third_place(worldgen::regional::ThirdPlaceKind::CivicPlaza)
+            .expect("v300 world has CivicPlaza");
+        let ox = plaza.min.x as f32 - 0.5;
+        let oz = plaza.min.y as f32 - 0.5;
+        let cx = ox + 8.0;
+        let cz = oz + 8.0;
+
+        // Points 0.15 m..0.50 m outside the r = 2.86 m octagonal fountain rim must be flagged
+        // by `near_raised_plaza_obstacle` and nudged out to >= 0.55 m beyond the rim.
+        for offset in [0.15_f32, 0.35, 0.50] {
+            let rim_x = cx + 2.86 + offset;
+            let rim_z = cz;
+            assert!(
+                !world.is_raised_plaza_obstacle([rim_x, rim_z]),
+                "probe at +{offset:.2} m should sit outside raw fountain rim"
+            );
+            assert!(
+                near_raised_plaza_obstacle(&world, rim_x, rim_z, PLAZA_OBSTACLE_MARGIN_M),
+                "probe at +{offset:.2} m must be blocked by 0.60 m padded fountain margin"
+            );
+            let (nx, nz) = nudge_off_raised_plaza_obstacle(&world, rim_x, rim_z);
+            let dist_from_center = (nx - cx).hypot(nz - cz);
+            assert!(
+                dist_from_center >= 2.86 + 0.55,
+                "nudged position ({nx:.2}, {nz:.2}) at r={dist_from_center:.2} must clear fountain rim by >= 0.55 m"
+            );
+        }
+
+        // All 12 deterministic plaza spawn anchors clear both the fountain rim and corner planters.
+        let plaza_spots: [(f32, f32); 12] = [
+            (6.1, 11.2),
+            (9.9, 11.1),
+            (5.0, 10.2),
+            (11.0, 10.1),
+            (4.3, 8.0),
+            (11.7, 7.9),
+            (6.0, 4.8),
+            (10.0, 4.7),
+            (5.1, 5.6),
+            (10.9, 5.7),
+            (8.0, 1.8),
+            (1.6, 8.2),
+        ];
+        for (lx, lz) in plaza_spots {
+            let wx = ox + lx;
+            let wz = oz + lz;
+            assert!(
+                !near_raised_plaza_obstacle(&world, wx, wz, 0.55),
+                "plaza spot ({lx:.1}, {lz:.1}) must keep >= 0.55 m clearance from fountain & planters"
+            );
+        }
+    }
+
+    #[test]
+    fn urban_crowd_prefers_sidewalks_over_vehicle_lanes_while_preserving_capacity() {
+        let world = crate::StartSite::ThirdPlace(worldgen::regional::ThirdPlaceKind::CivicPlaza)
+            .start_with_options(573_114, true, true, true)
+            .expect("v300 regional sandbox");
+        let WorldSource::Region(region) = world.worldgen() else {
+            panic!("expected regional world");
+        };
+        let center = world.player();
+        let mut checked_vehicle_lane = 0usize;
+        let mut checked_sidewalk = 0usize;
+        for dz in -48..=48 {
+            for dx in -48..=48 {
+                let pt = Point::new(center.x + dx, center.y + dz);
+                let in_lane = world.tile(pt).terrain == Terrain::Road
+                    || point_inside_non_grid_vehicle_lane(region, pt);
+                let on_plaza = world
+                    .sample_plaza_or_terrace_surface([pt.x as f32, pt.y as f32])
+                    .kind
+                    != PlazaSurfaceKind::FlatTerrain;
+                if in_lane && !on_plaza {
+                    assert!(
+                        !is_urban_crowd_tile(&world, pt, false),
+                        "vehicle asphalt lane tile {pt:?} must be excluded when allow_road=false"
+                    );
+                    checked_vehicle_lane += 1;
+                } else if !in_lane
+                    && (world.tile(pt).terrain == Terrain::Pavement
+                        || on_plaza
+                        || (region.point_inside_non_grid_town_core(pt)
+                            && matches!(world.tile(pt).terrain, Terrain::Grass | Terrain::Sand)))
+                {
+                    assert!(
+                        is_urban_crowd_tile(&world, pt, false),
+                        "sidewalk/plaza tile {pt:?} must be preferred when allow_road=false"
+                    );
+                    checked_sidewalk += 1;
+                }
+            }
+        }
+        assert!(
+            checked_vehicle_lane >= 10 && checked_sidewalk >= 10,
+            "expected >= 10 vehicle-lane ({checked_vehicle_lane}) and >= 10 sidewalk ({checked_sidewalk}) tiles near town center"
+        );
+
+        // Dense 512-agent stress population still reaches full requested count cleanly.
+        let mut agents = Vec::new();
+        populate_synthetic_crowd(&world, center, 1.0, 512, &mut agents);
+        assert_eq!(agents.len(), 512);
     }
 }

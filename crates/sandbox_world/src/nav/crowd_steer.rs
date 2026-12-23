@@ -28,6 +28,19 @@ impl VehicleKind {
             Self::Ferry => 4,
         }
     }
+
+    pub const fn is_player_drivable(self) -> bool {
+        matches!(self, Self::Bicycle | Self::Car | Self::Rv)
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Bicycle => "Bicycle",
+            Self::Car => "Sedan",
+            Self::Rv => "Camper RV",
+            Self::Ferry => "Ferry",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,9 +59,12 @@ pub struct ParkedVehicle {
     pub parked_at: Point,
     pub bay_id: Option<u32>,
     pub in_use_by: Option<AgentId>,
+    /// Cardinal heading (`0 = North/-Y, 1 = East/+X, 2 = South/+Y, 3 = West/-X`).
+    #[serde(default)]
+    pub facing: u8,
 }
 
-/// Manages `ParkingBay`s and `ParkedVehicle`s (`Bicycle` / `Car`) for R2 commuting.
+/// Manages `ParkingBay`s and `ParkedVehicle`s (`Bicycle` / `Car` / `Rv`) for R2 commuting and driving.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ParkingLedger {
     pub bays: BTreeMap<u32, ParkingBay>,
@@ -80,11 +96,22 @@ impl ParkingLedger {
         bay_id: Option<u32>,
         fallback_at: Point,
     ) -> u32 {
+        self.spawn_vehicle_with_facing(kind, owner_household, bay_id, fallback_at, 0)
+    }
+
+    pub fn spawn_vehicle_with_facing(
+        &mut self,
+        kind: VehicleKind,
+        owner_household: Option<u64>,
+        bay_id: Option<u32>,
+        fallback_at: Point,
+        facing: u8,
+    ) -> u32 {
         let id = self.next_vehicle_id;
         self.next_vehicle_id = self.next_vehicle_id.saturating_add(1);
-        let parked_at = bay_id
-            .and_then(|bid| self.bays.get(&bid).map(|b| b.at))
-            .unwrap_or(fallback_at);
+        let (parked_at, init_facing) = bay_id
+            .and_then(|bid| self.bays.get(&bid).map(|b| (b.at, b.facing % 4)))
+            .unwrap_or((fallback_at, facing % 4));
         self.vehicles.insert(
             id,
             ParkedVehicle {
@@ -94,6 +121,7 @@ impl ParkingLedger {
                 parked_at,
                 bay_id,
                 in_use_by: None,
+                facing: init_facing,
             },
         );
         id
@@ -110,14 +138,26 @@ impl ParkingLedger {
         true
     }
 
+    pub fn update_vehicle_pose(&mut self, vehicle_id: u32, at: Point, facing: u8) -> bool {
+        let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
+            return false;
+        };
+        v.parked_at = at;
+        v.facing = facing % 4;
+        true
+    }
+
     pub fn alight_vehicle(&mut self, vehicle_id: u32, at: Point, bay_id: Option<u32>) -> bool {
         let Some(v) = self.vehicles.get_mut(&vehicle_id) else {
             return false;
         };
         v.in_use_by = None;
-        v.parked_at = bay_id
-            .and_then(|bid| self.bays.get(&bid).map(|b| b.at))
-            .unwrap_or(at);
+        if let Some(bay) = bay_id.and_then(|bid| self.bays.get(&bid)) {
+            v.parked_at = bay.at;
+            v.facing = bay.facing % 4;
+        } else {
+            v.parked_at = at;
+        }
         v.bay_id = bay_id;
         true
     }
@@ -133,6 +173,55 @@ impl ParkingLedger {
                         .any(|v| v.in_use_by.is_none() && v.bay_id == Some(b.id))
             })
             .min_by_key(|b| (b.at.x.abs_diff(near.x) + b.at.y.abs_diff(near.y), b.id))
+    }
+
+    pub fn nearest_available_vehicle(
+        &self,
+        near: Point,
+        max_manhattan: u32,
+    ) -> Option<&ParkedVehicle> {
+        self.vehicles
+            .values()
+            .filter(|v| {
+                v.in_use_by.is_none()
+                    && v.kind.is_player_drivable()
+                    && v.parked_at
+                        .x
+                        .abs_diff(near.x)
+                        .saturating_add(v.parked_at.y.abs_diff(near.y))
+                        <= max_manhattan
+            })
+            .min_by_key(|v| {
+                (
+                    v.parked_at
+                        .x
+                        .abs_diff(near.x)
+                        .saturating_add(v.parked_at.y.abs_diff(near.y)),
+                    v.id,
+                )
+            })
+    }
+
+    pub fn ensure_curb_vehicle(&mut self, at: Point, facing: u8, kind: VehicleKind) -> u32 {
+        if let Some(existing) = self.vehicles.values().find(|v| {
+            v.kind == kind
+                && v.parked_at
+                    .x
+                    .abs_diff(at.x)
+                    .saturating_add(v.parked_at.y.abs_diff(at.y))
+                    <= 1
+        }) {
+            return existing.id;
+        }
+        if let Some(bay) = self.bays.values().find(|b| b.kind == kind && b.at == at) {
+            let bid = bay.id;
+            if let Some(v) = self.vehicles.values().find(|v| v.bay_id == Some(bid)) {
+                return v.id;
+            }
+            return self.spawn_vehicle_with_facing(kind, None, Some(bid), at, facing);
+        }
+        let bid = self.register_bay(at, facing, kind);
+        self.spawn_vehicle_with_facing(kind, None, Some(bid), at, facing)
     }
 
     pub fn vehicle_at(&self, point: Point) -> Option<&ParkedVehicle> {

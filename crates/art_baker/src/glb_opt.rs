@@ -42,6 +42,10 @@ pub struct GlbOptConfig {
     /// Set of GLB filenames (e.g. "fixture-base-exam-prep.glb") whose LOD0 triangle budget is strictly capped
     #[serde(default)]
     pub catalog_strict_glbs: HashMap<String, usize>,
+    /// When true, reset `COLOR_0` AO from fresh `1.0` RGB and bake 1x vertical AO without stacking.
+    /// When false (default), primitives already tagged `extras.ao_baked = true` keep `COLOR_0` untouched.
+    #[serde(default)]
+    pub rebake_ao: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +60,7 @@ pub struct GlbOptReport {
     pub untextured_after: usize,
     pub total_materials: usize,
     pub lods_added: usize,
+    pub stripped_unsupported_attrs: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -343,7 +348,121 @@ fn box_triplanar_uv(pos: [f32; 3], nrm: [f32; 3]) -> [f32; 2] {
     }
 }
 
-fn classify_material(mat: &Value, cfg: &GlbOptConfig) -> Option<String> {
+/// Cosine of the maximum smooth-edge angle (30 deg) across which vertices may weld.
+/// Sharp edges (>= 30 deg, including 45 deg chamfers and 90 deg box corners) are never merged.
+const HARD_EDGE_CREASE_COS: f32 = 0.866_025_4;
+/// Tight normal dot threshold (~2.5 deg) for coplanar / exact-normal vertex welding.
+const EXACT_NORMAL_WELD_COS: f32 = 0.999;
+
+#[derive(Debug, Clone, PartialEq)]
+struct ClassifiedMaterial {
+    family: String,
+    metallic_factor: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AoBakeMode {
+    /// Primitive already has baked vertical AO (`extras.ao_baked == true`); keep `COLOR_0` bit-identical.
+    Skip,
+    /// First-time bake on authored vertex colors: multiply RGB by 1x vertical AO once.
+    MultiplyExisting,
+    /// Compute clean 1x vertical AO from fresh `1.0` RGB (preserving vertex alpha).
+    FreshFromWhite,
+}
+
+fn is_unsupported_color_attr(attr_name: &str) -> bool {
+    attr_name
+        .strip_prefix("COLOR_")
+        .and_then(|suffix| suffix.parse::<u32>().ok())
+        .is_some_and(|idx| idx >= 1)
+}
+
+fn is_conductor_family(family: &str) -> bool {
+    matches!(
+        family,
+        "bare-steel"
+            | "brushed-aluminum"
+            | "copper"
+            | "brass"
+            | "mirror-glass"
+            | "chrome"
+            | "rural-fluted-steel"
+            | "rural-patinated-zinc"
+            | "v53-hammered-copper"
+    )
+}
+
+fn resolved_metallic_for_family(family: &str, cfg: &GlbOptConfig) -> f64 {
+    if !is_conductor_family(family) {
+        return 0.0;
+    }
+    if family == "mirror-glass" {
+        let spec_m = cfg
+            .shared_pbr
+            .get(family)
+            .map(|s| s.metallic_factor)
+            .unwrap_or(1.0);
+        return if spec_m >= 0.90 { spec_m.min(1.0) } else { 1.0 };
+    }
+    1.0
+}
+
+/// Tokenize a material name into lowercase alphanumeric words, splitting on punctuation,
+/// whitespace, underscores, hyphens, and camelCase transitions while preserving acronyms (`CRT`, `LED`).
+fn tokenize_words(name: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut prev_lower = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if prev_lower && ch.is_ascii_uppercase() && !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            cur.push(ch.to_ascii_lowercase());
+            prev_lower = ch.is_ascii_lowercase();
+        } else {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+            prev_lower = false;
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+fn has_word(tokens: &[String], word: &str) -> bool {
+    tokens.iter().any(|t| t.as_str() == word)
+}
+
+fn has_any_word(tokens: &[String], words: &[&str]) -> bool {
+    words.iter().any(|w| has_word(tokens, w))
+}
+
+fn has_phrase(tokens: &[String], phrase: &[&str]) -> bool {
+    if phrase.is_empty() || phrase.len() > tokens.len() {
+        return false;
+    }
+    tokens
+        .windows(phrase.len())
+        .any(|w| w.iter().zip(phrase).all(|(a, &b)| a.as_str() == b))
+}
+
+fn pick_classified(cfg: &GlbOptConfig, candidates: &[&str]) -> Option<ClassifiedMaterial> {
+    for &fam in candidates {
+        if cfg.shared_pbr.contains_key(fam) {
+            return Some(ClassifiedMaterial {
+                family: fam.to_string(),
+                metallic_factor: resolved_metallic_for_family(fam, cfg),
+            });
+        }
+    }
+    None
+}
+
+fn classify_material(mat: &Value, cfg: &GlbOptConfig) -> Option<ClassifiedMaterial> {
     if mat
         .get("extensions")
         .and_then(|e| e.get("KHR_materials_unlit"))
@@ -351,6 +470,7 @@ fn classify_material(mat: &Value, cfg: &GlbOptConfig) -> Option<String> {
     {
         return None;
     }
+
     let alpha_mode = mat
         .get("alphaMode")
         .and_then(|v| v.as_str())
@@ -362,32 +482,12 @@ fn classify_material(mat: &Value, cfg: &GlbOptConfig) -> Option<String> {
         .and_then(|a| a.get(3))
         .and_then(|v| v.as_f64())
         .unwrap_or(1.0);
-    if alpha_mode == "BLEND" || base_alpha < 0.98 {
-        return None;
-    }
-    let name = mat
-        .get("name")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_lowercase();
-    if name.contains("glass")
-        || name.contains("glaz")
-        || name.contains("window")
-        || name.contains("lens")
-        || name.contains("mirror")
-        || name.contains("screen")
-        || name.contains("emissive")
-        || name.contains("lamp")
-        || name.contains("bulb")
-        || name.contains("glow")
-    {
-        return None;
-    }
-    for (needle, family) in &cfg.name_rules {
-        if name.contains(needle) && cfg.shared_pbr.contains_key(family) {
-            return Some(family.clone());
-        }
-    }
+    let is_blend = alpha_mode == "BLEND" || base_alpha < 0.98;
+    let has_emissive = mat
+        .get("emissiveFactor")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| a.iter().any(|c| c.as_f64().unwrap_or(0.0) > 0.001));
+
     let metallic = pbr
         .and_then(|p| p.get("metallicFactor"))
         .and_then(|v| v.as_f64())
@@ -408,35 +508,683 @@ fn classify_material(mat: &Value, cfg: &GlbOptConfig) -> Option<String> {
         })
         .unwrap_or([1.0, 1.0, 1.0]);
 
-    let candidate = if metallic >= 0.65 {
-        if rgb[0] > rgb[2] * 1.35 && rgb[0] > 0.25 {
-            "copper"
-        } else if roughness < 0.48 {
-            "brushed-aluminum"
-        } else {
-            "bare-steel"
+    let raw_name = mat.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let tokens = tokenize_words(raw_name);
+
+    // 1. Rubber, gaskets, belts, tires (evaluated before glass/lens so "shop glass gasket" stays rubber).
+    if has_any_word(
+        &tokens,
+        &[
+            "rubber",
+            "tire",
+            "tires",
+            "tyre",
+            "tyres",
+            "gasket",
+            "gaskets",
+            "belt",
+            "belts",
+            "weatherstrip",
+            "seal",
+        ],
+    ) {
+        return pick_classified(cfg, &["rubber", "matte-polymer"]);
+    }
+
+    // 2. Mirrors (evaluated before glass so "Rearview mirror glass" / "Silvered blue-grey glass" become mirror).
+    if has_any_word(&tokens, &["mirror", "mirrors", "silvered", "lookingglass"]) {
+        return pick_classified(cfg, &["mirror-glass"]);
+    }
+
+    // 3. Emissive optics, headlamps, lenses, CRTs, LED/LCD screens (evaluated before clear glass).
+    let is_screen_print = has_any_word(&tokens, &["silk", "printed", "print", "screened"]);
+    let is_lamp_hardware = has_any_word(
+        &tokens,
+        &[
+            "arm", "base", "stand", "post", "pole", "frame", "body", "column", "pedestal", "shade",
+        ],
+    );
+    let is_display_glass = has_word(&tokens, "display") && has_word(&tokens, "glass");
+    let is_non_optic_screen = has_any_word(
+        &tokens,
+        &[
+            "privacy",
+            "washable",
+            "receiving",
+            "mesh",
+            "guard",
+            "enamel",
+        ],
+    );
+    let is_optic = has_emissive
+        || has_any_word(
+            &tokens,
+            &[
+                "emissive",
+                "headlamp",
+                "headlamps",
+                "taillamp",
+                "taillamps",
+                "headlight",
+                "headlights",
+                "taillight",
+                "taillights",
+                "beacon",
+                "beacons",
+                "bulb",
+                "bulbs",
+                "glow",
+                "phosphor",
+                "crt",
+                "lcd",
+                "led",
+                "leds",
+                "mfd",
+                "optic",
+                "optics",
+                "diffuser",
+                "diffusers",
+                "reflector",
+                "reflectors",
+                "annunciator",
+                "lens",
+                "lenses",
+            ],
+        )
+        || (has_any_word(&tokens, &["lamp", "sconce", "lantern"]) && !is_lamp_hardware)
+        || (has_any_word(&tokens, &["screen", "monitor"])
+            && !is_screen_print
+            && !is_non_optic_screen)
+        || (has_word(&tokens, "display")
+            && !is_display_glass
+            && !is_screen_print
+            && has_any_word(&tokens, &["digital", "panel", "screen", "backlit", "lit"]));
+    if is_optic {
+        return pick_classified(cfg, &["emissive-optic"]);
+    }
+
+    // 4. Clear / tinted / architectural glazing and transparent glass.
+    let is_window_frame = has_word(&tokens, "window")
+        && has_any_word(
+            &tokens,
+            &[
+                "frame", "sash", "sill", "casing", "box", "trim", "shutter", "mullion",
+            ],
+        );
+    let is_non_glass_blend = has_any_word(
+        &tokens,
+        &[
+            "hair", "foliage", "leaf", "leaves", "leaflet", "leaflets", "frond", "moss", "fabric",
+            "cloth", "curtain", "drape", "decal", "smoke", "steam",
+        ],
+    );
+    let is_glass = has_any_word(
+        &tokens,
+        &[
+            "glass",
+            "glazing",
+            "windscreen",
+            "windshield",
+            "skylight",
+            "pane",
+            "panes",
+            "transom",
+            "fanlight",
+            "vitrine",
+        ],
+    ) || (has_word(&tokens, "window") && !is_window_frame)
+        || (is_blend && !is_non_glass_blend);
+    if is_glass {
+        return pick_classified(cfg, &["clear-glass"]);
+    }
+
+    // 5. Ceramic, stoneware, porcelain, fired clay, glaze, slip, and dielectric vitreous enamel.
+    // Evaluated BEFORE iron/metal rules so "iron red stoneware", "Iron slip bands", "iron glaze",
+    // and "Porcelain enamel" always resolve to ceramic dielectric (M = 0.0).
+    let is_unglazed_clay = has_word(&tokens, "unglazed") && has_word(&tokens, "clay");
+    if is_unglazed_clay {
+        return pick_classified(cfg, &["plaster", "ceramic-glaze", "porcelain"]);
+    }
+    if has_any_word(
+        &tokens,
+        &[
+            "ceramic",
+            "ceramics",
+            "porcelain",
+            "stoneware",
+            "earthenware",
+            "ironstone",
+            "terracotta",
+            "glaze",
+            "glazed",
+            "slip",
+            "pottery",
+            "kiln",
+            "crock",
+            "crockery",
+            "faience",
+            "majolica",
+            "basin",
+            "toilet",
+            "sink",
+            "tub",
+            "bathtub",
+            "pitcher",
+            "dish",
+            "dishes",
+            "clay",
+        ],
+    ) {
+        return pick_classified(cfg, &["ceramic-glaze", "porcelain"]);
+    }
+    if has_word(&tokens, "enamel") {
+        // Vitreous and baked enamel coatings are strictly dielectric (M = 0.0).
+        return pick_classified(cfg, &["ceramic-glaze", "porcelain", "painted-metal"]);
+    }
+
+    // 6. Paper, printed labels, books, cardboard, silk-screened plates (before foliage/metal).
+    if !has_word(&tokens, "hair")
+        && (has_any_word(
+            &tokens,
+            &[
+                "paper",
+                "parchment",
+                "cardboard",
+                "carton",
+                "boxboard",
+                "corrugated",
+                "poster",
+                "print",
+                "printed",
+                "prints",
+                "label",
+                "labels",
+                "manual",
+                "book",
+                "books",
+                "page",
+                "pages",
+                "newspaper",
+                "magazine",
+                "lettering",
+                "signage",
+                "notice",
+                "noticeboard",
+                "ticket",
+                "receipt",
+                "ledger",
+                "card",
+                "cards",
+                "screened",
+            ],
+        ) || has_phrase(&tokens, &["silk", "screen"]))
+    {
+        return pick_classified(cfg, &["matte-print", "plaster", "linen-fabric"]);
+    }
+
+    // 7. Foliage, leaves, moss, plants, produce (guarded against paint/lacquer).
+    let is_paint_color_name = has_any_word(&tokens, &["paint", "painted", "lacquer", "varnish"]);
+    if !is_paint_color_name
+        && has_any_word(
+            &tokens,
+            &[
+                "foliage",
+                "leaf",
+                "leaves",
+                "leaflet",
+                "leaflets",
+                "moss",
+                "fern",
+                "ferns",
+                "frond",
+                "fronds",
+                "needle",
+                "needles",
+                "juniper",
+                "ficus",
+                "cactus",
+                "prickly",
+                "pear",
+                "shrub",
+                "hedge",
+                "canopy",
+                "grass",
+                "turf",
+                "lawn",
+                "vine",
+                "ivy",
+                "coneflower",
+                "flower",
+                "flowers",
+                "petal",
+                "petals",
+                "blossom",
+                "plant",
+                "plants",
+                "herb",
+                "crop",
+                "produce",
+                "greenery",
+            ],
+        )
+    {
+        return pick_classified(cfg, &["foliage-matte", "foliage-leaf"]);
+    }
+
+    // 8. Soil, loam, humus, mulch, compost, dirt, gravel (word-boundary avoids "soiled").
+    if has_any_word(
+        &tokens,
+        &[
+            "soil",
+            "loam",
+            "mulch",
+            "humus",
+            "compost",
+            "dirt",
+            "earth",
+            "peat",
+            "mud",
+            "silt",
+            "akadama",
+            "substrate",
+            "topsoil",
+            "gravel",
+            "sand",
+        ],
+    ) {
+        return pick_classified(cfg, &["soil-loam", "rural-furrowed-loam", "concrete"]);
+    }
+
+    // 9. Leather and textiles / fabrics / hair.
+    if has_any_word(&tokens, &["leather", "suede", "saddle"]) {
+        return pick_classified(cfg, &["leather", "matte-polymer"]);
+    }
+    if has_any_word(
+        &tokens,
+        &[
+            "fabric",
+            "fabrics",
+            "cloth",
+            "linen",
+            "cotton",
+            "wool",
+            "tweed",
+            "denim",
+            "canvas",
+            "chenille",
+            "velvet",
+            "felt",
+            "burlap",
+            "jute",
+            "woven",
+            "knit",
+            "textile",
+            "textiles",
+            "upholster",
+            "upholstery",
+            "cushion",
+            "cushions",
+            "carpet",
+            "rug",
+            "rugs",
+            "mattress",
+            "curtain",
+            "curtains",
+            "drape",
+            "drapes",
+            "bedding",
+            "towel",
+            "towels",
+            "apron",
+            "coat",
+            "trousers",
+            "shirt",
+            "jacket",
+            "bindings",
+            "cord",
+            "rope",
+            "twine",
+            "straw",
+            "wicker",
+            "rattan",
+            "tote",
+            "basket",
+            "hair",
+        ],
+    ) {
+        return pick_classified(cfg, &["linen-fabric"]);
+    }
+
+    // 10. Wood, timber, joinery, casework, and endgrain lipping.
+    let is_metallic_hardware = metallic >= 0.45
+        && has_any_word(
+            &tokens,
+            &[
+                "fittings", "hardware", "hinge", "hinges", "latch", "handle", "handles", "knob",
+                "knobs", "bolt", "bolts", "screw", "screws", "nail", "nails", "bracket",
+                "brackets", "clamp", "clamps", "fastener",
+            ],
+        );
+    if !is_metallic_hardware {
+        if has_any_word(
+            &tokens,
+            &[
+                "oak", "maple", "birch", "pine", "beech", "ash", "spruce", "cedar", "fir",
+                "bamboo", "plywood", "mdf",
+            ],
+        ) {
+            return pick_classified(cfg, &["oak-timber", "aged-wood"]);
         }
-    } else if metallic >= 0.15 {
-        "painted-metal"
+        if has_any_word(
+            &tokens,
+            &[
+                "wood",
+                "wooden",
+                "woody",
+                "timber",
+                "plank",
+                "planks",
+                "walnut",
+                "teak",
+                "mahogany",
+                "cherry",
+                "slat",
+                "slats",
+                "crate",
+                "crates",
+                "pallet",
+                "pallets",
+                "barrel",
+                "stave",
+                "parquet",
+                "hardwood",
+                "casework",
+                "joinery",
+                "endgrain",
+                "lipping",
+                "moulding",
+                "molding",
+                "wainscot",
+                "baseboard",
+                "bark",
+                "branch",
+                "branches",
+                "trunk",
+                "lumber",
+            ],
+        ) {
+            return pick_classified(cfg, &["aged-wood", "oak-timber"]);
+        }
+    }
+
+    // 11. Masonry, brick, plaster, concrete, and stone.
+    if has_any_word(
+        &tokens,
+        &["brick", "bricks", "brickwork", "masonry", "clinker"],
+    ) {
+        return pick_classified(cfg, &["brick", "concrete"]);
+    }
+    if has_any_word(
+        &tokens,
+        &[
+            "plaster",
+            "stucco",
+            "gypsum",
+            "drywall",
+            "limewash",
+            "chalk",
+            "whitewash",
+        ],
+    ) {
+        return pick_classified(cfg, &["plaster", "concrete"]);
+    }
+    if has_any_word(
+        &tokens,
+        &[
+            "concrete",
+            "cement",
+            "stone",
+            "limestone",
+            "granite",
+            "slate",
+            "marble",
+            "travertine",
+            "terrazzo",
+            "aggregate",
+            "kerb",
+            "curb",
+            "asphalt",
+            "tarmac",
+            "pavement",
+            "paving",
+            "cobble",
+            "sett",
+            "setts",
+            "flagstone",
+            "mortar",
+            "grout",
+            "rock",
+            "boulder",
+            "mineral",
+        ],
+    ) {
+        return pick_classified(cfg, &["concrete", "plaster"]);
+    }
+
+    let has_explicit_bare_metal_word = has_any_word(
+        &tokens,
+        &[
+            "copper",
+            "brass",
+            "bronze",
+            "chrome",
+            "chromium",
+            "aluminum",
+            "aluminium",
+            "stainless",
+            "nickel",
+            "silver",
+            "alloy",
+            "tin",
+            "foil",
+            "titanium",
+            "steel",
+            "galvanized",
+            "galvanised",
+            "zinc",
+            "pewter",
+            "rebar",
+            "girder",
+        ],
+    );
+    let is_explicit_painted_coat = has_any_word(
+        &tokens,
+        &[
+            "paint",
+            "painted",
+            "powder",
+            "powdercoat",
+            "lacquer",
+            "lacquered",
+            "coated",
+            "primer",
+            "varnish",
+            "livery",
+            "coachwork",
+        ],
+    );
+
+    // 12. Matte polymer / plastic / vehicle dark shrouds & trim (dielectric M = 0.0).
+    let is_matte_polymer = (!has_explicit_bare_metal_word
+        && has_any_word(
+            &tokens,
+            &[
+                "plastic",
+                "polymer",
+                "acrylic",
+                "pvc",
+                "abs",
+                "nylon",
+                "polycarbonate",
+                "resin",
+                "bakelite",
+                "vinyl",
+                "shroud",
+                "dashboard",
+                "dash",
+                "bezel",
+                "casing",
+                "housing",
+                "bumper",
+                "fender",
+                "grille",
+                "grill",
+                "louver",
+                "vent",
+                "console",
+                "keys",
+                "keycap",
+                "keypad",
+            ],
+        ))
+        || (!has_explicit_bare_metal_word
+            && metallic < 0.5
+            && (has_any_word(&tokens, &["chassis", "hvac"])
+                || has_phrase(&tokens, &["black", "trim"])));
+    if is_matte_polymer {
+        return pick_classified(cfg, &["matte-polymer", "rubber", "painted-metal"]);
+    }
+
+    // 13. Painted / powder-coated / lacquered metal (dielectric M = 0.0).
+    if is_explicit_painted_coat
+        || (!has_explicit_bare_metal_word
+            && metallic < 0.5
+            && has_any_word(&tokens, &["frame", "cabinet", "locker", "bodywork", "trim"]))
+    {
+        return pick_classified(cfg, &["painted-metal", "matte-polymer"]);
+    }
+
+    // 14. Pure bare metal conductors (M = 1.0).
+    if has_word(&tokens, "copper") {
+        return pick_classified(cfg, &["copper", "brass", "bare-steel"]);
+    }
+    if has_any_word(&tokens, &["brass", "bronze", "gilt"])
+        || (has_any_word(&tokens, &["gold", "golden"]) && metallic >= 0.45)
+    {
+        return pick_classified(cfg, &["brass", "copper", "bare-steel"]);
+    }
+    if has_any_word(
+        &tokens,
+        &[
+            "chrome",
+            "chromium",
+            "aluminum",
+            "aluminium",
+            "stainless",
+            "nickel",
+            "silver",
+            "alloy",
+            "tin",
+            "foil",
+            "titanium",
+        ],
+    ) {
+        return pick_classified(cfg, &["brushed-aluminum", "bare-steel"]);
+    }
+    let is_iron_pigment_or_mineral = has_phrase(&tokens, &["iron", "red"])
+        || has_phrase(&tokens, &["iron", "oxide"])
+        || has_phrase(&tokens, &["low", "iron"])
+        || has_any_word(&tokens, &["ochre", "umber", "pigment"]);
+    let is_bare_iron_or_steel = has_any_word(
+        &tokens,
+        &[
+            "steel",
+            "galvanized",
+            "galvanised",
+            "zinc",
+            "pewter",
+            "rebar",
+            "girder",
+            "bolt",
+            "bolts",
+            "nail",
+            "nails",
+            "hinge",
+            "hinges",
+            "latch",
+            "bracket",
+            "brackets",
+            "clamp",
+            "clamps",
+            "chain",
+            "wire",
+            "axle",
+            "rim",
+            "hub",
+            "metal",
+            "metallic",
+        ],
+    ) || (has_word(&tokens, "iron") && !is_iron_pigment_or_mineral)
+        || (metallic >= 0.45
+            && has_any_word(
+                &tokens,
+                &[
+                    "fittings", "hardware", "handle", "handles", "knob", "knobs", "rail", "spindle",
+                ],
+            ));
+    if is_bare_iron_or_steel {
+        return pick_classified(cfg, &["bare-steel", "brushed-aluminum"]);
+    }
+
+    // 15. Caller-configured name_rules matched strictly on word boundaries (no raw substring collisions).
+    for (needle, family) in &cfg.name_rules {
+        let pat_tokens = tokenize_words(needle);
+        if pat_tokens.is_empty() || !cfg.shared_pbr.contains_key(family) {
+            continue;
+        }
+        let pat_refs: Vec<&str> = pat_tokens.iter().map(String::as_str).collect();
+        if has_phrase(&tokens, &pat_refs) {
+            // Never allow a caller rule to turn an iron-oxide pigment or dielectric into bare metal.
+            if is_conductor_family(family) && is_iron_pigment_or_mineral {
+                continue;
+            }
+            return Some(ClassifiedMaterial {
+                family: family.clone(),
+                metallic_factor: resolved_metallic_for_family(family, cfg),
+            });
+        }
+    }
+
+    // 16. Physically-based numeric fallback (strict dielectric M = 0.0 vs conductor M = 1.0 split).
+    let fallback_candidates: &[&str] = if metallic >= 0.65 {
+        if rgb[0] > rgb[2] * 1.35 && rgb[0] > 0.25 {
+            &["copper", "brass", "bare-steel"]
+        } else if roughness < 0.48 {
+            &["brushed-aluminum", "bare-steel"]
+        } else {
+            &["bare-steel", "brushed-aluminum"]
+        }
     } else if roughness >= 0.85 && (rgb[0] - rgb[2]).abs() < 0.08 && rgb[0] < 0.12 {
-        "rubber"
+        &["rubber", "matte-polymer"]
     } else if roughness <= 0.35 && rgb[0] > 0.6 && rgb[1] > 0.6 && rgb[2] > 0.6 {
-        "porcelain"
+        &["ceramic-glaze", "porcelain"]
     } else if rgb[0] > rgb[1] * 1.12 && rgb[1] > rgb[2] * 1.15 && roughness > 0.55 {
-        "aged-wood"
+        &["aged-wood", "oak-timber"]
     } else if roughness > 0.84 {
-        "linen-fabric"
+        &["linen-fabric", "plaster"]
     } else if roughness > 0.72 {
-        "concrete"
+        &["concrete", "plaster"]
     } else {
-        "painted-metal"
+        &["matte-polymer", "painted-metal"]
     };
 
-    if cfg.shared_pbr.contains_key(candidate) {
-        Some(candidate.to_string())
-    } else {
-        cfg.default_family.clone()
+    if let Some(found) = pick_classified(cfg, fallback_candidates) {
+        return Some(found);
     }
+
+    cfg.default_family
+        .as_deref()
+        .and_then(|fam| pick_classified(cfg, &[fam]))
 }
 
 struct MikkMesh<'a> {
@@ -490,52 +1238,71 @@ fn generate_tangents(verts: &mut [Vertex], indices: &[u32]) {
     }
 }
 
+fn normalize_or_up(n: [f32; 3]) -> [f32; 3] {
+    let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+    if l.is_finite() && l > 1e-5 {
+        [n[0] / l, n[1] / l, n[2] / l]
+    } else {
+        [0.0, 1.0, 0.0]
+    }
+}
+
+fn dot3(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
 fn weld_vertices(
     verts: &[Vertex],
     indices: &[u32],
-    include_normal: bool,
+    min_normal_dot: f32,
     has_skin: bool,
 ) -> (Vec<Vertex>, Vec<u32>) {
     #[derive(Hash, PartialEq, Eq)]
-    struct WeldKey {
+    struct SpatialWeldKey {
         pos: [i64; 3],
-        nrm: [i32; 3],
         uv: [i64; 2],
         joints: [u16; 4],
     }
 
-    let mut map: HashMap<WeldKey, usize> = HashMap::with_capacity(verts.len());
+    let cos_limit = min_normal_dot.clamp(HARD_EDGE_CREASE_COS, 1.0);
+    let mut buckets: HashMap<SpatialWeldKey, Vec<usize>> = HashMap::with_capacity(verts.len());
     let mut new_verts: Vec<Vertex> = Vec::with_capacity(verts.len());
+    let mut seed_nrms: Vec<[f32; 3]> = Vec::with_capacity(verts.len());
     let mut nrm_accum: Vec<[f32; 3]> = Vec::with_capacity(verts.len());
     let mut col_accum: Vec<[f32; 4]> = Vec::with_capacity(verts.len());
     let mut counts: Vec<u32> = Vec::with_capacity(verts.len());
     let mut remap: Vec<u32> = vec![0; verts.len()];
 
     for (vi, v) in verts.iter().enumerate() {
-        let key = WeldKey {
+        let vn = normalize_or_up(v.nrm);
+        let key = SpatialWeldKey {
             pos: [
                 (v.pos[0] * 10000.0).round() as i64,
                 (v.pos[1] * 10000.0).round() as i64,
                 (v.pos[2] * 10000.0).round() as i64,
             ],
-            nrm: if include_normal {
-                [
-                    (v.nrm[0] * 100.0).round() as i32,
-                    (v.nrm[1] * 100.0).round() as i32,
-                    (v.nrm[2] * 100.0).round() as i32,
-                ]
-            } else {
-                [0, 0, 0]
-            },
             uv: [
                 (v.uv[0] * 1000.0).round() as i64,
                 (v.uv[1] * 1000.0).round() as i64,
             ],
             joints: if has_skin { v.joints } else { [0; 4] },
         };
-        if let Some(&ni) = map.get(&key) {
+        let bucket = buckets.entry(key).or_default();
+        let mut best_cluster: Option<(usize, f32)> = None;
+        for &ni in &*bucket {
+            let d_seed = dot3(seed_nrms[ni], vn);
+            let avg_n = normalize_or_up(nrm_accum[ni]);
+            let d_avg = dot3(avg_n, vn);
+            if d_seed >= cos_limit && d_avg >= cos_limit {
+                let score = d_seed.min(d_avg);
+                if best_cluster.is_none_or(|(_, best)| score > best) {
+                    best_cluster = Some((ni, score));
+                }
+            }
+        }
+        if let Some((ni, _)) = best_cluster {
             remap[vi] = ni as u32;
-            for (dst, src) in nrm_accum[ni].iter_mut().zip(v.nrm) {
+            for (dst, src) in nrm_accum[ni].iter_mut().zip(vn) {
                 *dst += src;
             }
             for (dst, src) in col_accum[ni].iter_mut().zip(v.col) {
@@ -544,9 +1311,10 @@ fn weld_vertices(
             counts[ni] += 1;
         } else {
             let ni = new_verts.len();
-            map.insert(key, ni);
+            bucket.push(ni);
             new_verts.push(*v);
-            nrm_accum.push(v.nrm);
+            seed_nrms.push(vn);
+            nrm_accum.push(vn);
             col_accum.push(v.col);
             counts.push(1);
             remap[vi] = ni as u32;
@@ -554,14 +1322,16 @@ fn weld_vertices(
     }
 
     for (ni, v) in new_verts.iter_mut().enumerate() {
-        let cnt = counts[ni] as f32;
-        for (dst, &src) in v.col.iter_mut().zip(&col_accum[ni]) {
-            *dst = src / cnt;
-        }
-        let n = nrm_accum[ni];
-        let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
-        if l > 1e-5 {
-            v.nrm = [n[0] / l, n[1] / l, n[2] / l];
+        if counts[ni] > 1 {
+            let cnt = counts[ni] as f32;
+            for (dst, &src) in v.col.iter_mut().zip(&col_accum[ni]) {
+                *dst = src / cnt;
+            }
+            let n = nrm_accum[ni];
+            let l = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if l > 1e-5 {
+                v.nrm = [n[0] / l, n[1] / l, n[2] / l];
+            }
         }
     }
 
@@ -755,8 +1525,8 @@ fn decimate_cluster(
     (compacted, out_indices)
 }
 
-fn bake_vertical_ao(verts: &mut [Vertex], has_existing_color: bool) {
-    if verts.is_empty() {
+fn bake_vertical_ao(verts: &mut [Vertex], mode: AoBakeMode) {
+    if verts.is_empty() || mode == AoBakeMode::Skip {
         return;
     }
     let mut min_y = f32::INFINITY;
@@ -768,14 +1538,83 @@ fn bake_vertical_ao(verts: &mut [Vertex], has_existing_color: bool) {
         let h_ao = 0.68 + 0.32 * h;
         let cavity = 0.90 + 0.10 * v.nrm[1].clamp(-1.0, 1.0);
         let ao = (h_ao * cavity).clamp(0.60, 1.0);
-        if has_existing_color {
-            v.col[0] *= ao;
-            v.col[1] *= ao;
-            v.col[2] *= ao;
-        } else {
-            v.col = [ao, ao, ao, 1.0];
+        match mode {
+            AoBakeMode::Skip => {}
+            AoBakeMode::MultiplyExisting => {
+                v.col[0] *= ao;
+                v.col[1] *= ao;
+                v.col[2] *= ao;
+            }
+            AoBakeMode::FreshFromWhite => {
+                v.col = [ao, ao, ao, v.col[3]];
+            }
         }
     }
+}
+
+fn copy_accessor_raw(
+    doc: &Value,
+    bin: &[u8],
+    acc_idx: usize,
+    bb: &mut BinBuilder,
+    cache: &mut HashMap<usize, usize>,
+) -> Result<usize, String> {
+    if let Some(&existing) = cache.get(&acc_idx) {
+        return Ok(existing);
+    }
+    let acc = doc
+        .get("accessors")
+        .and_then(|v| v.as_array())
+        .and_then(|a| a.get(acc_idx))
+        .ok_or_else(|| format!("missing accessor {acc_idx}"))?;
+    let (off, stride, count, comp, ty, normalized) = accessor_slice(doc, acc_idx)?;
+    let elem_count = match ty.as_str() {
+        "SCALAR" => 1,
+        "VEC2" => 2,
+        "VEC3" => 3,
+        "VEC4" | "MAT2" => 4,
+        "MAT3" => 9,
+        "MAT4" => 16,
+        other => return Err(format!("unsupported accessor type {other}")),
+    };
+    let comp_bytes = match comp {
+        5120 | 5121 => 1,
+        5122 | 5123 => 2,
+        5125 | 5126 => 4,
+        other => return Err(format!("unsupported accessor componentType {other}")),
+    };
+    let elem_bytes = elem_count * comp_bytes;
+    let mut raw = Vec::with_capacity(count * elem_bytes);
+    for i in 0..count {
+        let s = off + i * stride;
+        if s + elem_bytes > bin.len() {
+            return Err(format!(
+                "accessor {acc_idx} element {i} at {s}..{} exceeds bin len {}",
+                s + elem_bytes,
+                bin.len()
+            ));
+        }
+        raw.extend_from_slice(&bin[s..s + elem_bytes]);
+    }
+    let view = bb.push_view(&raw, None);
+    let mut new_acc = Map::new();
+    new_acc.insert("bufferView".into(), json!(view));
+    new_acc.insert("componentType".into(), json!(comp));
+    new_acc.insert("count".into(), json!(count));
+    new_acc.insert("type".into(), json!(ty));
+    if normalized {
+        new_acc.insert("normalized".into(), json!(true));
+    }
+    if let Some(min_v) = acc.get("min") {
+        new_acc.insert("min".into(), min_v.clone());
+    }
+    if let Some(max_v) = acc.get("max") {
+        new_acc.insert("max".into(), max_v.clone());
+    }
+    let new_idx = bb.accessors.len();
+    bb.accessors.push(Value::Object(new_acc));
+    cache.insert(acc_idx, new_idx);
+    Ok(new_idx)
 }
 
 struct BinBuilder {
@@ -1004,6 +1843,26 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
         .get("skins")
         .and_then(|v| v.as_array())
         .is_some_and(|a| !a.is_empty());
+    let has_animations = doc
+        .get("animations")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    let doc_ao_baked = doc
+        .get("extras")
+        .and_then(|e| e.get("ao_baked"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || doc
+            .get("asset")
+            .and_then(|a| a.get("extras"))
+            .and_then(|e| e.get("ao_baked"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+    let is_legacy_art_baker = doc
+        .get("asset")
+        .and_then(|a| a.get("generator"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|g| g.starts_with("Survival Lab art_baker"));
 
     // 1. Resolve existing images -> external URI map (deduplicating embedded images)
     let mut uri_list: Vec<String> = Vec::new();
@@ -1093,10 +1952,10 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
                 }
             }
 
-            // If untextured, classify and bind shared_pbr triplet
+            // If untextured, classify and bind shared_pbr triplet with physically-based metallicFactor
             if !had_base_tex
-                && let Some(family) = classify_material(mat, cfg)
-                && let Some(spec) = cfg.shared_pbr.get(&family)
+                && let Some(classified) = classify_material(mat, cfg)
+                && let Some(spec) = cfg.shared_pbr.get(&classified.family)
             {
                 let diff_idx = ensure_uri_tex(&spec.diffuse_uri);
                 let norm_idx = ensure_uri_tex(&spec.normal_uri);
@@ -1111,7 +1970,7 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
                         pbr.insert("baseColorTexture".into(), json!({"index": diff_idx}));
                         pbr.insert("metallicRoughnessTexture".into(), json!({"index": arm_idx}));
                         pbr.insert("roughnessFactor".into(), json!(1.0));
-                        pbr.insert("metallicFactor".into(), json!(spec.metallic_factor));
+                        pbr.insert("metallicFactor".into(), json!(classified.metallic_factor));
                     }
                     mobj.insert(
                         "normalTexture".into(),
@@ -1146,13 +2005,14 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
         }
     }
 
-    // 3. Rebuild geometry buffers cleanly (weld vertices, generate UVs, MikkTSpace tangents, vertical AO, LOD1/LOD2)
+    // 3. Rebuild geometry buffers cleanly (hard-edge weld, UVs, MikkTSpace tangents, idempotent AO, LOD1/LOD2)
     let mut bb = BinBuilder::new();
     let mut verts_before = 0usize;
     let mut verts_after_lod0 = 0usize;
     let mut verts_after_all = 0usize;
     let mut tris_before = 0usize;
     let mut tris_after_lod0 = 0usize;
+    let mut stripped_unsupported_attrs = 0usize;
 
     // Preserve skin inverseBindMatrices if skinned
     if let Some(mut skins) = doc.get("skins").and_then(|v| v.as_array()).cloned() {
@@ -1187,6 +2047,34 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
         }
     }
 
+    // Preserve animation sampler input/output accessors if animated
+    let mut copied_raw_accessors: HashMap<usize, usize> = HashMap::new();
+    if let Some(mut anims) = doc.get("animations").and_then(|v| v.as_array()).cloned() {
+        for anim in anims.iter_mut() {
+            if let Some(samplers) = anim.get_mut("samplers").and_then(|v| v.as_array_mut()) {
+                for sampler in samplers.iter_mut() {
+                    if let Some(sobj) = sampler.as_object_mut() {
+                        for field in ["input", "output"] {
+                            if let Some(old_idx) = sobj.get(field).and_then(|v| v.as_u64()) {
+                                let new_idx = copy_accessor_raw(
+                                    &doc,
+                                    &bin,
+                                    old_idx as usize,
+                                    &mut bb,
+                                    &mut copied_raw_accessors,
+                                )?;
+                                sobj.insert(field.into(), json!(new_idx));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(obj) = doc.as_object_mut() {
+            obj.insert("animations".into(), Value::Array(anims));
+        }
+    }
+
     struct BuiltPrim {
         verts: Vec<Vertex>,
         indices: Vec<u32>,
@@ -1194,6 +2082,9 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
         has_uv: bool,
         has_normal_tex: bool,
         has_skin: bool,
+        ao_mode: AoBakeMode,
+        targets: Vec<Value>,
+        extras: Map<String, Value>,
     }
 
     let orig_meshes_all = doc
@@ -1213,6 +2104,12 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
         if orig_name.ends_with("_lod1") || orig_name.ends_with("_lod2") {
             continue;
         }
+        let mesh_ao_baked = doc_ao_baked
+            || orig_mesh
+                .get("extras")
+                .and_then(|e| e.get("ao_baked"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
         let mut lod0_prims_built: Vec<BuiltPrim> = Vec::new();
         let mut mesh_lod0_tris = 0usize;
         let mut mesh_lod0_verts = 0usize;
@@ -1228,6 +2125,11 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
                 .get("attributes")
                 .and_then(|v| v.as_object())
                 .ok_or_else(|| "primitive missing attributes".to_string())?;
+            for attr_name in attrs.keys() {
+                if is_unsupported_color_attr(attr_name) {
+                    stripped_unsupported_attrs += 1;
+                }
+            }
             let pos_idx = attrs
                 .get("POSITION")
                 .and_then(|v| v.as_u64())
@@ -1298,6 +2200,23 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
                 None
             };
 
+            let prim_ao_baked = mesh_ao_baked
+                || prim
+                    .get("extras")
+                    .and_then(|e| e.get("ao_baked"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                || (is_legacy_art_baker && orig_cols.is_some());
+            let ao_mode = if cfg.rebake_ao {
+                AoBakeMode::FreshFromWhite
+            } else if prim_ao_baked && orig_cols.is_some() {
+                AoBakeMode::Skip
+            } else if orig_cols.is_some() {
+                AoBakeMode::MultiplyExisting
+            } else {
+                AoBakeMode::FreshFromWhite
+            };
+
             let joints = if let Some(j_acc) = attrs.get("JOINTS_0").and_then(|v| v.as_u64()) {
                 Some(read_joints_u16(&doc, &bin, j_acc as usize)?)
             } else {
@@ -1309,6 +2228,30 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
                 None
             };
             let prim_skinned = joints.is_some() && weights.is_some();
+
+            // Preserve morph targets intact (skip vertex-count-changing welds if targets exist).
+            let mut remapped_targets: Vec<Value> = Vec::new();
+            if let Some(targets) = prim.get("targets").and_then(|v| v.as_array()) {
+                for tgt in targets {
+                    if let Some(tobj) = tgt.as_object() {
+                        let mut new_tgt = Map::new();
+                        for (k, v) in tobj {
+                            if let Some(old_acc) = v.as_u64() {
+                                let new_acc = copy_accessor_raw(
+                                    &doc,
+                                    &bin,
+                                    old_acc as usize,
+                                    &mut bb,
+                                    &mut copied_raw_accessors,
+                                )?;
+                                new_tgt.insert(k.clone(), json!(new_acc));
+                            }
+                        }
+                        remapped_targets.push(Value::Object(new_tgt));
+                    }
+                }
+            }
+            let has_targets = !remapped_targets.is_empty();
 
             let mut verts = Vec::with_capacity(v_count);
             for i in 0..v_count {
@@ -1334,25 +2277,35 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
                 });
             }
 
-            // Bake vertical + cavity AO into COLOR_0
-            bake_vertical_ao(&mut verts, orig_cols.is_some());
-
-            // Weld pass 1: exact (pos, normal, uv)
-            let (mut w_verts, mut w_indices) = weld_vertices(&verts, &indices, true, prim_skinned);
-            let tris_now = w_indices.len() / 3;
-            if tris_now > 0 && (w_verts.len() as f32 / tris_now as f32) > 1.45 {
-                // Weld pass 2: (pos, uv) for flat-shaded box/faceted meshes
-                let (v2, i2) = weld_vertices(&verts, &indices, false, prim_skinned);
-                if !i2.is_empty() {
-                    w_verts = v2;
-                    w_indices = i2;
+            let (mut w_verts, w_indices) = if has_targets {
+                (verts, indices)
+            } else {
+                // Weld pass 1: exact (pos, normal, uv) deduplicating coplanar vertices.
+                let (mut wv, mut wi) =
+                    weld_vertices(&verts, &indices, EXACT_NORMAL_WELD_COS, prim_skinned);
+                let tris_now = wi.len() / 3;
+                if tris_now > 0 && (wv.len() as f32 / tris_now as f32) > 1.45 {
+                    // Weld pass 2: crease-angle split (<= 30 deg) preserves all hard 45/90 deg box corners.
+                    let (v2, i2) =
+                        weld_vertices(&verts, &indices, HARD_EDGE_CREASE_COS, prim_skinned);
+                    if !i2.is_empty() {
+                        wv = v2;
+                        wi = i2;
+                    }
                 }
-            }
+                (wv, wi)
+            };
 
             // Generate MikkTSpace tangents on welded mesh
             if has_norm_tex || has_uv {
                 generate_tangents(&mut w_verts, &w_indices);
             }
+
+            let prim_extras = prim
+                .get("extras")
+                .and_then(|e| e.as_object())
+                .cloned()
+                .unwrap_or_default();
 
             mesh_lod0_verts += w_verts.len();
             mesh_lod0_tris += w_indices.len() / 3;
@@ -1363,6 +2316,9 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
                 has_uv,
                 has_normal_tex: has_norm_tex,
                 has_skin: prim_skinned,
+                ao_mode,
+                targets: remapped_targets,
+                extras: prim_extras,
             });
         }
 
@@ -1371,11 +2327,12 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
             for bp in &mut lod0_prims_built {
                 let pt = (bp.indices.len() / 3).max(1);
                 if !bp.has_skin
+                    && bp.targets.is_empty()
                     && (bp.verts.len() as f32 / pt as f32) > 1.8
                     && max_tris_budget.is_none_or(|b| mesh_lod0_tris + pt * 3 <= b)
                 {
                     let (v3, i3) = subdivide_midpoint(&bp.verts, &bp.indices);
-                    let (v4, i4) = weld_vertices(&v3, &i3, true, false);
+                    let (v4, i4) = weld_vertices(&v3, &i3, EXACT_NORMAL_WELD_COS, false);
                     if !i4.is_empty() {
                         mesh_lod0_verts = mesh_lod0_verts - bp.verts.len() + v4.len();
                         mesh_lod0_tris = mesh_lod0_tris - (bp.indices.len() / 3) + (i4.len() / 3);
@@ -1392,6 +2349,11 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
             }
         }
 
+        // Bake vertical + cavity AO into COLOR_0 idempotently on final LOD0 geometry
+        for bp in &mut lod0_prims_built {
+            bake_vertical_ao(&mut bp.verts, bp.ao_mode);
+        }
+
         verts_after_lod0 += mesh_lod0_verts;
         verts_after_all += mesh_lod0_verts;
         tris_after_lod0 += mesh_lod0_tris;
@@ -1405,6 +2367,7 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
                 let mut attrs = Map::new();
                 attrs.insert("POSITION".into(), json!(bb.push_vec3(&pos, true)));
                 attrs.insert("NORMAL".into(), json!(bb.push_vec3(&nrm, false)));
+                // Only Bevy-supported COLOR_0 is emitted; unsupported COLOR_1/COLOR_2 are stripped.
                 attrs.insert("COLOR_0".into(), json!(bb.push_vec4(&col)));
                 if bp.has_uv {
                     let uv: Vec<[f32; 2]> = bp.verts.iter().map(|v| v.uv).collect();
@@ -1426,6 +2389,12 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
                 if let Some(mi) = bp.mat {
                     pobj.insert("material".into(), json!(mi));
                 }
+                if !bp.targets.is_empty() {
+                    pobj.insert("targets".into(), Value::Array(bp.targets.clone()));
+                }
+                let mut ex = bp.extras.clone();
+                ex.insert("ao_baked".into(), json!(true));
+                pobj.insert("extras".into(), Value::Object(ex));
                 prim_vals.push(Value::Object(pobj));
             }
             json!({
@@ -1442,9 +2411,9 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
         new_meshes.push(emit_mesh(&lod0_prims_built, &mut bb, mesh_name));
         orig_to_new_mesh.insert(orig_all_idx, new_lod0_idx);
 
-        // Generate LOD1 and LOD2 for non-skinned meshes with enough triangles
+        // Generate LOD1 and LOD2 for non-skinned, non-animated meshes with enough triangles
         let mut lod_entries = Vec::new();
-        if !has_skins && mesh_lod0_tris >= 64 {
+        if !has_skins && !has_animations && mesh_lod0_tris >= 64 {
             for (lod_level, ratio) in [(1u32, 0.35_f32), (2u32, 0.15_f32)] {
                 if lod_level == 2 && mesh_lod0_tris < 128 {
                     continue;
@@ -1460,7 +2429,7 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
                     // Ensure verts/tris <= 1.8 on LOD mesh too
                     if !li.is_empty() && (lv.len() as f32 / (li.len() / 3) as f32) > 1.8 {
                         let (sv, si) = subdivide_midpoint(&lv, &li);
-                        let (wv, wi) = weld_vertices(&sv, &si, true, false);
+                        let (wv, wi) = weld_vertices(&sv, &si, EXACT_NORMAL_WELD_COS, false);
                         if !wi.is_empty() {
                             lv = wv;
                             li = wi;
@@ -1478,6 +2447,9 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
                         has_uv: bp.has_uv,
                         has_normal_tex: bp.has_normal_tex,
                         has_skin: false,
+                        ao_mode: AoBakeMode::Skip,
+                        targets: Vec::new(),
+                        extras: bp.extras.clone(),
                     });
                 }
                 if lod_tris > 0
@@ -1547,8 +2519,12 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
     doc_obj.insert("buffers".into(), json!([{"byteLength": bb.data.len()}]));
     doc_obj.insert(
         "asset".into(),
-        json!({"version": "2.0", "generator": "Survival Lab art_baker v2"}),
+        json!({"version": "2.0", "generator": "Survival Lab art_baker v3"}),
     );
+    let root_extras = doc_obj.entry("extras").or_insert_with(|| json!({}));
+    if let Some(ex) = root_extras.as_object_mut() {
+        ex.insert("ao_baked".into(), json!(true));
+    }
 
     if uri_list.is_empty() {
         doc_obj.remove("images");
@@ -1580,7 +2556,7 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
     }
 
     let mut json_bytes = serde_json::to_vec(&doc).map_err(|e| format!("JSON serialize: {e}"))?;
-    while json_bytes.len() % 4 != 0 {
+    while !json_bytes.len().is_multiple_of(4) {
         json_bytes.push(b' ');
     }
     let total_len = 12 + 8 + json_bytes.len() + 8 + bb.data.len();
@@ -1608,5 +2584,902 @@ pub fn optimize_glb_file(glb_path: &Path, cfg: &GlbOptConfig) -> Result<GlbOptRe
         untextured_after,
         total_materials,
         lods_added,
+        stripped_unsupported_attrs,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "art_baker_glb_opt_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create test temp dir");
+        dir
+    }
+
+    fn write_glb(path: &Path, doc: Value, mut bin: Vec<u8>) {
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let mut jbytes = serde_json::to_vec(&doc).expect("serialize gltf json");
+        while !jbytes.len().is_multiple_of(4) {
+            jbytes.push(b' ');
+        }
+        let total = 12 + 8 + jbytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(jbytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"JSON");
+        glb.extend_from_slice(&jbytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(b"BIN\0");
+        glb.extend_from_slice(&bin);
+        fs::write(path, &glb).expect("write test glb");
+    }
+
+    fn sharp_box_faces() -> [([f32; 3], [[f32; 3]; 4]); 6] {
+        [
+            (
+                [0.0, 0.0, 1.0],
+                [
+                    [-0.5, 0.0, 0.5],
+                    [0.5, 0.0, 0.5],
+                    [0.5, 1.0, 0.5],
+                    [-0.5, 1.0, 0.5],
+                ],
+            ),
+            (
+                [0.0, 0.0, -1.0],
+                [
+                    [0.5, 0.0, -0.5],
+                    [-0.5, 0.0, -0.5],
+                    [-0.5, 1.0, -0.5],
+                    [0.5, 1.0, -0.5],
+                ],
+            ),
+            (
+                [1.0, 0.0, 0.0],
+                [
+                    [0.5, 0.0, 0.5],
+                    [0.5, 0.0, -0.5],
+                    [0.5, 1.0, -0.5],
+                    [0.5, 1.0, 0.5],
+                ],
+            ),
+            (
+                [-1.0, 0.0, 0.0],
+                [
+                    [-0.5, 0.0, -0.5],
+                    [-0.5, 0.0, 0.5],
+                    [-0.5, 1.0, 0.5],
+                    [-0.5, 1.0, -0.5],
+                ],
+            ),
+            (
+                [0.0, 1.0, 0.0],
+                [
+                    [-0.5, 1.0, 0.5],
+                    [0.5, 1.0, 0.5],
+                    [0.5, 1.0, -0.5],
+                    [-0.5, 1.0, -0.5],
+                ],
+            ),
+            (
+                [0.0, -1.0, 0.0],
+                [
+                    [-0.5, 0.0, -0.5],
+                    [0.5, 0.0, -0.5],
+                    [0.5, 0.0, 0.5],
+                    [-0.5, 0.0, 0.5],
+                ],
+            ),
+        ]
+    }
+
+    fn build_box_glb(
+        path: &Path,
+        color0: Option<[f32; 4]>,
+        extra_color_attrs: &[&str],
+        mat_name: &str,
+    ) {
+        let faces = sharp_box_faces();
+        let mut pos_bytes = Vec::new();
+        let mut nrm_bytes = Vec::new();
+        let mut idx_bytes = Vec::new();
+        for (fi, (n, pts)) in faces.iter().enumerate() {
+            for p in pts {
+                for c in p {
+                    pos_bytes.extend_from_slice(&c.to_le_bytes());
+                }
+                for c in n {
+                    nrm_bytes.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            let base = (fi * 4) as u16;
+            for i in [0u16, 1, 2, 0, 2, 3] {
+                idx_bytes.extend_from_slice(&(base + i).to_le_bytes());
+            }
+        }
+        let mut bin = Vec::new();
+        let pos_off = 0usize;
+        bin.extend_from_slice(&pos_bytes);
+        let nrm_off = bin.len();
+        bin.extend_from_slice(&nrm_bytes);
+        let idx_off = bin.len();
+        bin.extend_from_slice(&idx_bytes);
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+
+        let mut bvs = vec![
+            json!({"buffer": 0, "byteOffset": pos_off, "byteLength": pos_bytes.len(), "target": 34962}),
+            json!({"buffer": 0, "byteOffset": nrm_off, "byteLength": nrm_bytes.len(), "target": 34962}),
+            json!({"buffer": 0, "byteOffset": idx_off, "byteLength": idx_bytes.len(), "target": 34963}),
+        ];
+        let mut accs = vec![
+            json!({"bufferView": 0, "componentType": 5126, "count": 24, "type": "VEC3", "min": [-0.5, 0.0, -0.5], "max": [0.5, 1.0, 0.5]}),
+            json!({"bufferView": 1, "componentType": 5126, "count": 24, "type": "VEC3"}),
+            json!({"bufferView": 2, "componentType": 5123, "count": 36, "type": "SCALAR"}),
+        ];
+        let mut attrs = Map::new();
+        attrs.insert("POSITION".into(), json!(0));
+        attrs.insert("NORMAL".into(), json!(1));
+
+        let mut push_color_attr = |attr_name: &str, rgba: [f32; 4]| {
+            let off = bin.len();
+            for _ in 0..24 {
+                for c in rgba {
+                    bin.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+            let bv_idx = bvs.len();
+            bvs.push(
+                json!({"buffer": 0, "byteOffset": off, "byteLength": 24 * 16, "target": 34962}),
+            );
+            let acc_idx = accs.len();
+            accs.push(
+                json!({"bufferView": bv_idx, "componentType": 5126, "count": 24, "type": "VEC4"}),
+            );
+            attrs.insert(attr_name.into(), json!(acc_idx));
+        };
+
+        if let Some(rgba) = color0 {
+            push_color_attr("COLOR_0", rgba);
+        }
+        for &extra in extra_color_attrs {
+            push_color_attr(extra, [0.25, 0.5, 0.75, 1.0]);
+        }
+
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "box", "mesh": 0}],
+            "meshes": [{"name": "box", "primitives": [{
+                "attributes": Value::Object(attrs),
+                "indices": 2,
+                "material": 0
+            }]}],
+            "materials": [{
+                "name": mat_name,
+                "pbrMetallicRoughness": {"baseColorFactor": [0.7, 0.7, 0.7, 1.0], "metallicFactor": 0.0, "roughnessFactor": 0.6}
+            }],
+            "bufferViews": bvs,
+            "accessors": accs,
+            "buffers": [{"byteLength": bin.len()}]
+        });
+        write_glb(path, doc, bin);
+    }
+
+    fn read_prim_colors(glb_path: &Path) -> (Value, Vec<[f32; 4]>) {
+        let raw = fs::read(glb_path).expect("read glb");
+        let (doc, bin) = parse_glb(&raw).expect("parse glb");
+        let acc_idx = doc["meshes"][0]["primitives"][0]["attributes"]["COLOR_0"]
+            .as_u64()
+            .expect("COLOR_0 accessor") as usize;
+        let cols = read_vec4_f32(&doc, &bin, acc_idx).expect("read COLOR_0");
+        (doc, cols)
+    }
+
+    fn make_spec(stem: &str, metallic_factor: f64) -> PbrFamilySpec {
+        PbrFamilySpec {
+            diffuse_uri: format!("../shared_pbr/{stem}-Diffuse.ktx2"),
+            normal_uri: format!("../shared_pbr/{stem}-nor_gl.ktx2"),
+            arm_uri: format!("../shared_pbr/{stem}-arm.ktx2"),
+            metallic_factor,
+            normal_scale: 0.70,
+            occlusion_strength: 0.70,
+        }
+    }
+
+    fn full_semantic_config() -> GlbOptConfig {
+        let mut shared_pbr = HashMap::new();
+        for (fam, m) in [
+            ("clear-glass", 0.0),
+            ("mirror-glass", 0.95),
+            ("emissive-optic", 0.0),
+            ("ceramic-glaze", 0.0),
+            ("porcelain", 0.0),
+            ("foliage-matte", 0.0),
+            ("soil-loam", 0.0),
+            ("matte-polymer", 0.0),
+            ("matte-print", 0.0),
+            // Deliberately supply legacy non-zero painted-metal metallic to verify dielectric clamping.
+            ("painted-metal", 0.15),
+            ("aged-wood", 0.0),
+            ("oak-timber", 0.0),
+            ("linen-fabric", 0.0),
+            ("rubber", 0.0),
+            ("leather", 0.0),
+            ("concrete", 0.0),
+            ("brick", 0.0),
+            ("plaster", 0.0),
+            ("bare-steel", 1.0),
+            ("brushed-aluminum", 1.0),
+            ("copper", 1.0),
+            ("brass", 1.0),
+        ] {
+            shared_pbr.insert(fam.to_string(), make_spec(fam, m));
+        }
+        GlbOptConfig {
+            shared_pbr,
+            // Deliberately retain legacy colliding rules to prove word-boundary + semantic priority wins.
+            name_rules: vec![
+                ("iron".to_string(), "bare-steel".to_string()),
+                ("enamel".to_string(), "painted-metal".to_string()),
+                ("lip".to_string(), "painted-metal".to_string()),
+                ("soil".to_string(), "soil-loam".to_string()),
+            ],
+            default_family: Some("matte-polymer".to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn bake_vertical_ao_is_idempotent_across_repeated_passes_and_supports_rebake() {
+        let dir = temp_dir("ao_idempotent");
+        let cfg = GlbOptConfig::default();
+
+        // Case 1: Fresh GLB without COLOR_0 -> 2x and 3x optimize must be bit-identical to 1x.
+        let fresh_glb = dir.join("fresh_box.glb");
+        build_box_glb(&fresh_glb, None, &[], "Oak Table");
+        optimize_glb_file(&fresh_glb, &cfg).expect("pass 1");
+        let (doc1, cols1) = read_prim_colors(&fresh_glb);
+        assert_eq!(doc1["extras"]["ao_baked"], json!(true));
+        assert_eq!(
+            doc1["meshes"][0]["primitives"][0]["extras"]["ao_baked"],
+            json!(true)
+        );
+        assert!(
+            cols1
+                .iter()
+                .all(|c| c[0] >= 0.599 && c[0] <= 1.001 && (c[3] - 1.0).abs() < 1e-6),
+            "1x AO must lie cleanly in [0.60, 1.0]"
+        );
+        let min_ao = cols1.iter().map(|c| c[0]).fold(f32::INFINITY, f32::min);
+        let max_ao = cols1.iter().map(|c| c[0]).fold(0.0f32, f32::max);
+        assert!(min_ao < max_ao - 0.15, "expected vertical AO gradient");
+
+        optimize_glb_file(&fresh_glb, &cfg).expect("pass 2");
+        let (_, cols2) = read_prim_colors(&fresh_glb);
+        assert_eq!(cols1.len(), cols2.len());
+        for (a, b) in cols1.iter().zip(&cols2) {
+            assert_eq!(
+                [
+                    a[0].to_bits(),
+                    a[1].to_bits(),
+                    a[2].to_bits(),
+                    a[3].to_bits()
+                ],
+                [
+                    b[0].to_bits(),
+                    b[1].to_bits(),
+                    b[2].to_bits(),
+                    b[3].to_bits()
+                ],
+                "2x optimize_glb_file must produce bit-identical COLOR_0 to 1x"
+            );
+        }
+
+        optimize_glb_file(&fresh_glb, &cfg).expect("pass 3");
+        let (_, cols3) = read_prim_colors(&fresh_glb);
+        for (a, b) in cols1.iter().zip(&cols3) {
+            assert_eq!(
+                [
+                    a[0].to_bits(),
+                    a[1].to_bits(),
+                    a[2].to_bits(),
+                    a[3].to_bits()
+                ],
+                [
+                    b[0].to_bits(),
+                    b[1].to_bits(),
+                    b[2].to_bits(),
+                    b[3].to_bits()
+                ],
+                "3x optimize_glb_file must stay bit-identical to 1x"
+            );
+        }
+
+        // Case 2: Authored tinted COLOR_0 multiplies once on pass 1 and stays bit-identical on pass 2.
+        let tinted_glb = dir.join("tinted_box.glb");
+        build_box_glb(
+            &tinted_glb,
+            Some([0.8, 0.5, 0.25, 0.9]),
+            &[],
+            "Painted Wood",
+        );
+        optimize_glb_file(&tinted_glb, &cfg).expect("tinted pass 1");
+        let (_, tcols1) = read_prim_colors(&tinted_glb);
+        assert!(tcols1.iter().all(|c| (c[3] - 0.9).abs() < 1e-5));
+        assert!(tcols1.iter().any(|c| c[0] < 0.79 && c[0] >= 0.47));
+        optimize_glb_file(&tinted_glb, &cfg).expect("tinted pass 2");
+        let (_, tcols2) = read_prim_colors(&tinted_glb);
+        for (a, b) in tcols1.iter().zip(&tcols2) {
+            assert_eq!(
+                [
+                    a[0].to_bits(),
+                    a[1].to_bits(),
+                    a[2].to_bits(),
+                    a[3].to_bits()
+                ],
+                [
+                    b[0].to_bits(),
+                    b[1].to_bits(),
+                    b[2].to_bits(),
+                    b[3].to_bits()
+                ],
+                "authored COLOR_0 must not darken on pass 2"
+            );
+        }
+
+        // Case 3: rebake_ao=true repairs triple-baked 0.216 COLOR_0 from fresh 1.0 without stacking.
+        let crushed_glb = dir.join("triple_baked.glb");
+        build_box_glb(
+            &crushed_glb,
+            Some([0.216, 0.216, 0.216, 1.0]),
+            &[],
+            "Crushed",
+        );
+        let rebake_cfg = GlbOptConfig {
+            rebake_ao: true,
+            ..Default::default()
+        };
+        optimize_glb_file(&crushed_glb, &rebake_cfg).expect("rebake 1");
+        let (_, rcols1) = read_prim_colors(&crushed_glb);
+        assert!(
+            rcols1.iter().all(|c| c[0] >= 0.599 && c[0] <= 1.001),
+            "rebake_ao must restore clean 1x [0.60, 1.0] AO"
+        );
+        for (a, b) in cols1.iter().zip(&rcols1) {
+            assert_eq!(
+                [
+                    a[0].to_bits(),
+                    a[1].to_bits(),
+                    a[2].to_bits(),
+                    a[3].to_bits()
+                ],
+                [
+                    b[0].to_bits(),
+                    b[1].to_bits(),
+                    b[2].to_bits(),
+                    b[3].to_bits()
+                ],
+                "rebake_ao must match a fresh 1x bake bit-for-bit"
+            );
+        }
+        optimize_glb_file(&crushed_glb, &rebake_cfg).expect("rebake 2");
+        let (_, rcols2) = read_prim_colors(&crushed_glb);
+        for (a, b) in rcols1.iter().zip(&rcols2) {
+            assert_eq!(
+                [
+                    a[0].to_bits(),
+                    a[1].to_bits(),
+                    a[2].to_bits(),
+                    a[3].to_bits()
+                ],
+                [
+                    b[0].to_bits(),
+                    b[1].to_bits(),
+                    b[2].to_bits(),
+                    b[3].to_bits()
+                ],
+                "repeated rebake_ao must not stack"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn weld_vertices_preserves_90_degree_box_normals_and_non_degenerate_uvs() {
+        // 36 unindexed sharp-box vertices (6 faces * 2 triangles * 3 verts), exact +/-XYZ normals.
+        let faces = sharp_box_faces();
+        let mut verts = Vec::with_capacity(36);
+        let mut indices = Vec::with_capacity(36);
+        for (n, pts) in &faces {
+            for &corner in &[0usize, 1, 2, 0, 2, 3] {
+                let p = pts[corner];
+                indices.push(verts.len() as u32);
+                verts.push(Vertex {
+                    pos: p,
+                    nrm: *n,
+                    uv: box_triplanar_uv(p, *n),
+                    ..Default::default()
+                });
+            }
+        }
+        assert_eq!(verts.len(), 36);
+
+        // Pass 1 (exact normal): welds coplanar shared quad corners 36 -> 24, preserving 90 deg normals.
+        let (w1, i1) = weld_vertices(&verts, &indices, EXACT_NORMAL_WELD_COS, false);
+        assert_eq!(w1.len(), 24);
+        assert_eq!(i1.len(), 36);
+        for v in &w1 {
+            let max_axis = v.nrm[0].abs().max(v.nrm[1].abs()).max(v.nrm[2].abs());
+            assert!(
+                max_axis > 0.9999,
+                "pass 1 corrupted 90 deg normal: {:?}",
+                v.nrm
+            );
+        }
+
+        // Pass 2 (crease-angle split 30 deg): MUST NOT collapse 90 deg box corners into diagonal normals!
+        let (w2, i2) = weld_vertices(&verts, &indices, HARD_EDGE_CREASE_COS, false);
+        assert_eq!(
+            w2.len(),
+            24,
+            "90 deg box corners must remain split (24 verts, never 8)"
+        );
+        assert_eq!(i2.len(), 36);
+        for v in &w2 {
+            let max_axis = v.nrm[0].abs().max(v.nrm[1].abs()).max(v.nrm[2].abs());
+            assert!(
+                max_axis > 0.9999,
+                "crease weld averaged 90 deg corner normal into diagonal: {:?}",
+                v.nrm
+            );
+        }
+
+        // Smooth 15 deg seam DOES weld under HARD_EDGE_CREASE_COS while 45 deg chamfer stays split.
+        let ang15 = 15.0_f32.to_radians();
+        let ang45 = 45.0_f32.to_radians();
+        let smooth_verts = vec![
+            Vertex {
+                pos: [0.0, 0.0, 0.0],
+                nrm: [0.0, 1.0, 0.0],
+                ..Default::default()
+            },
+            Vertex {
+                pos: [1.0, 0.0, 0.0],
+                nrm: [0.0, 1.0, 0.0],
+                ..Default::default()
+            },
+            Vertex {
+                pos: [0.0, 0.0, 1.0],
+                nrm: [0.0, 1.0, 0.0],
+                ..Default::default()
+            },
+            Vertex {
+                pos: [0.0, 0.0, 0.0],
+                nrm: [ang15.sin(), ang15.cos(), 0.0],
+                ..Default::default()
+            },
+            Vertex {
+                pos: [1.0, 0.0, 0.0],
+                nrm: [ang15.sin(), ang15.cos(), 0.0],
+                ..Default::default()
+            },
+            Vertex {
+                pos: [0.0, 0.0, -1.0],
+                nrm: [ang15.sin(), ang15.cos(), 0.0],
+                ..Default::default()
+            },
+        ];
+        let (ws, _) = weld_vertices(
+            &smooth_verts,
+            &[0, 1, 2, 3, 4, 5],
+            HARD_EDGE_CREASE_COS,
+            false,
+        );
+        assert_eq!(
+            ws.len(),
+            4,
+            "15 deg smooth seam should weld 6 -> 4 vertices"
+        );
+
+        let sharp45_verts = vec![
+            Vertex {
+                pos: [0.0, 0.0, 0.0],
+                nrm: [0.0, 1.0, 0.0],
+                ..Default::default()
+            },
+            Vertex {
+                pos: [1.0, 0.0, 0.0],
+                nrm: [0.0, 1.0, 0.0],
+                ..Default::default()
+            },
+            Vertex {
+                pos: [0.0, 0.0, 1.0],
+                nrm: [0.0, 1.0, 0.0],
+                ..Default::default()
+            },
+            Vertex {
+                pos: [0.0, 0.0, 0.0],
+                nrm: [ang45.sin(), ang45.cos(), 0.0],
+                ..Default::default()
+            },
+            Vertex {
+                pos: [1.0, 0.0, 0.0],
+                nrm: [ang45.sin(), ang45.cos(), 0.0],
+                ..Default::default()
+            },
+            Vertex {
+                pos: [0.0, 0.0, -1.0],
+                nrm: [ang45.sin(), ang45.cos(), 0.0],
+                ..Default::default()
+            },
+        ];
+        let (w45, _) = weld_vertices(
+            &sharp45_verts,
+            &[0, 1, 2, 3, 4, 5],
+            HARD_EDGE_CREASE_COS,
+            false,
+        );
+        assert_eq!(w45.len(), 6, "45 deg hard edge must stay split");
+
+        // End-to-end optimize_glb_file on a box without TEXCOORD_0 keeps exact 90 deg normals & non-zero UV area.
+        let dir = temp_dir("box_normals");
+        let glb_path = dir.join("sharp_box.glb");
+        build_box_glb(&glb_path, None, &[], "Steel Frame");
+        let cfg = full_semantic_config();
+        let rep = optimize_glb_file(&glb_path, &cfg).expect("optimize sharp box");
+        assert!(
+            (rep.verts_after_lod0 as f32 / rep.tris_after_lod0.max(1) as f32) <= 1.8,
+            "strict verts/tris <= 1.8 must still hold"
+        );
+        let raw = fs::read(&glb_path).expect("read box");
+        let (doc, bin) = parse_glb(&raw).expect("parse box");
+        let prim = &doc["meshes"][0]["primitives"][0];
+        let nrm_acc = prim["attributes"]["NORMAL"].as_u64().expect("NORMAL") as usize;
+        let uv_acc = prim["attributes"]["TEXCOORD_0"]
+            .as_u64()
+            .expect("TEXCOORD_0") as usize;
+        let idx_acc = prim["indices"].as_u64().expect("indices") as usize;
+        let out_nrms = read_vec3_f32(&doc, &bin, nrm_acc).expect("read normals");
+        let out_uvs = read_vec2_f32(&doc, &bin, uv_acc).expect("read uvs");
+        let out_idx = read_indices(&doc, &bin, idx_acc).expect("read indices");
+        for n in &out_nrms {
+            let max_axis = n[0].abs().max(n[1].abs()).max(n[2].abs());
+            assert!(
+                max_axis > 0.9999,
+                "optimized box lost sharp 90 deg normal: {:?}",
+                n
+            );
+        }
+        for tri in out_idx.chunks_exact(3) {
+            let a = out_uvs[tri[0] as usize];
+            let b = out_uvs[tri[1] as usize];
+            let c = out_uvs[tri[2] as usize];
+            let area2 = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+            assert!(
+                area2 > 1e-5,
+                "box triangle collapsed to zero-area UV: a={a:?} b={b:?} c={c:?}"
+            );
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn optimize_glb_strips_unsupported_color1_and_color2_and_preserves_animations() {
+        let dir = temp_dir("strip_color12");
+        let glb_path = dir.join("char_with_color12.glb");
+
+        // Build a skinned + animated GLB carrying COLOR_0, COLOR_1, COLOR_2 (mirroring char_*.glb warnings).
+        let positions = [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let normals = [[0.0f32, 0.0, 1.0]; 3];
+        let uvs = [[0.0f32, 0.0], [1.0, 0.0], [0.0, 1.0]];
+        let col0 = [[1.0f32, 1.0, 1.0, 1.0]; 3];
+        let col1 = [[0.2f32, 0.3, 0.4, 1.0]; 3];
+        let col2 = [[0.5f32, 0.6, 0.7, 1.0]; 3];
+        let joints: [[u16; 4]; 3] = [[0, 0, 0, 0]; 3];
+        let weights = [[1.0f32, 0.0, 0.0, 0.0]; 3];
+        let indices: [u16; 3] = [0, 1, 2];
+        let anim_times = [0.0f32, 0.5, 1.0];
+        let anim_trans = [[0.0f32, 0.0, 0.0], [0.0, 0.2, 0.0], [0.0, 0.0, 0.0]];
+
+        fn push_f32s(bin: &mut Vec<u8>, vals: &[f32]) -> (usize, usize) {
+            while !bin.len().is_multiple_of(4) {
+                bin.push(0);
+            }
+            let off = bin.len();
+            for v in vals {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+            (off, bin.len() - off)
+        }
+        let mut bin = Vec::new();
+        let (pos_off, pos_len) = push_f32s(&mut bin, positions.as_flattened());
+        let (nrm_off, nrm_len) = push_f32s(&mut bin, normals.as_flattened());
+        let (uv_off, uv_len) = push_f32s(&mut bin, uvs.as_flattened());
+        let (c0_off, c0_len) = push_f32s(&mut bin, col0.as_flattened());
+        let (c1_off, c1_len) = push_f32s(&mut bin, col1.as_flattened());
+        let (c2_off, c2_len) = push_f32s(&mut bin, col2.as_flattened());
+        let jnt_off = bin.len();
+        for u in joints.as_flattened() {
+            bin.extend_from_slice(&u.to_le_bytes());
+        }
+        let jnt_len = bin.len() - jnt_off;
+        let (wgt_off, wgt_len) = push_f32s(&mut bin, weights.as_flattened());
+        let idx_off = bin.len();
+        for u in &indices {
+            bin.extend_from_slice(&u.to_le_bytes());
+        }
+        let idx_len = bin.len() - idx_off;
+        let (at_off, at_len) = push_f32s(&mut bin, &anim_times);
+        let (av_off, av_len) = push_f32s(&mut bin, anim_trans.as_flattened());
+
+        let doc = json!({
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0]}],
+            "nodes": [{"name": "char", "mesh": 0, "skin": 0}],
+            "skins": [{"joints": [0]}],
+            "animations": [{
+                "name": "idle",
+                "samplers": [{"input": 9, "output": 10, "interpolation": "LINEAR"}],
+                "channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}]
+            }],
+            "meshes": [{"name": "body", "primitives": [{
+                "attributes": {
+                    "POSITION": 0,
+                    "NORMAL": 1,
+                    "TEXCOORD_0": 2,
+                    "COLOR_0": 3,
+                    "COLOR_1": 4,
+                    "COLOR_2": 5,
+                    "JOINTS_0": 6,
+                    "WEIGHTS_0": 7
+                },
+                "indices": 8,
+                "material": 0
+            }]}],
+            "materials": [{"name": "Cloth", "pbrMetallicRoughness": {"baseColorFactor": [0.8, 0.8, 0.8, 1.0], "roughnessFactor": 0.9}}],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": pos_off, "byteLength": pos_len},
+                {"buffer": 0, "byteOffset": nrm_off, "byteLength": nrm_len},
+                {"buffer": 0, "byteOffset": uv_off, "byteLength": uv_len},
+                {"buffer": 0, "byteOffset": c0_off, "byteLength": c0_len},
+                {"buffer": 0, "byteOffset": c1_off, "byteLength": c1_len},
+                {"buffer": 0, "byteOffset": c2_off, "byteLength": c2_len},
+                {"buffer": 0, "byteOffset": jnt_off, "byteLength": jnt_len},
+                {"buffer": 0, "byteOffset": wgt_off, "byteLength": wgt_len},
+                {"buffer": 0, "byteOffset": idx_off, "byteLength": idx_len},
+                {"buffer": 0, "byteOffset": at_off, "byteLength": at_len},
+                {"buffer": 0, "byteOffset": av_off, "byteLength": av_len}
+            ],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0.0, 0.0, 0.0], "max": [1.0, 1.0, 0.0]},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC2"},
+                {"bufferView": 3, "componentType": 5126, "count": 3, "type": "VEC4"},
+                {"bufferView": 4, "componentType": 5126, "count": 3, "type": "VEC4"},
+                {"bufferView": 5, "componentType": 5126, "count": 3, "type": "VEC4"},
+                {"bufferView": 6, "componentType": 5123, "count": 3, "type": "VEC4"},
+                {"bufferView": 7, "componentType": 5126, "count": 3, "type": "VEC4"},
+                {"bufferView": 8, "componentType": 5123, "count": 3, "type": "SCALAR"},
+                {"bufferView": 9, "componentType": 5126, "count": 3, "type": "SCALAR", "min": [0.0], "max": [1.0]},
+                {"bufferView": 10, "componentType": 5126, "count": 3, "type": "VEC3"}
+            ],
+            "buffers": [{"byteLength": bin.len()}]
+        });
+        write_glb(&glb_path, doc, bin);
+
+        let rep = optimize_glb_file(&glb_path, &GlbOptConfig::default()).expect("optimize");
+        assert_eq!(rep.stripped_unsupported_attrs, 2);
+
+        let raw = fs::read(&glb_path).expect("read");
+        let parsed = gltf::Glb::from_slice(&raw).expect("parse glb");
+        let g = gltf::Gltf::from_slice(&parsed.json).expect("validate gltf");
+        let prim = g
+            .meshes()
+            .next()
+            .expect("mesh")
+            .primitives()
+            .next()
+            .expect("prim");
+        assert!(prim.get(&gltf::Semantic::Colors(0)).is_some());
+        assert!(prim.get(&gltf::Semantic::Colors(1)).is_none());
+        assert!(prim.get(&gltf::Semantic::Colors(2)).is_none());
+
+        let (out_doc, out_bin) = parse_glb(&raw).expect("parse out");
+        let attrs = out_doc["meshes"][0]["primitives"][0]["attributes"]
+            .as_object()
+            .expect("attrs obj");
+        assert!(!attrs.contains_key("COLOR_1"));
+        assert!(!attrs.contains_key("COLOR_2"));
+
+        // Verify animation sampler data survived intact.
+        let out_anim_acc = out_doc["animations"][0]["samplers"][0]["output"]
+            .as_u64()
+            .expect("anim output") as usize;
+        let decoded_trans = read_vec3_f32(&out_doc, &out_bin, out_anim_acc).expect("read anim");
+        assert_eq!(decoded_trans, anim_trans.to_vec());
+
+        // Second pass reports 0 stripped attrs.
+        let rep2 = optimize_glb_file(&glb_path, &GlbOptConfig::default()).expect("optimize 2");
+        assert_eq!(rep2.stripped_unsupported_attrs, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classify_material_word_boundary_pbr_physics_and_dedicated_families() {
+        let cfg = full_semantic_config();
+        let mat_with = |name: &str, metallic: f64, roughness: f64| -> Value {
+            json!({
+                "name": name,
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.6, 0.55, 0.5, 1.0],
+                    "metallicFactor": metallic,
+                    "roughnessFactor": roughness
+                }
+            })
+        };
+
+        // Ceramic & stoneware glazes (must NEVER collide with "iron", "enamel", or "lip").
+        for name in [
+            "iron red stoneware",
+            "Arts and Crafts Smoked oak and iron red stoneware slip",
+            "Iron slip bands",
+            "Burnt umber iron glaze",
+            "Porcelain enamel",
+            "Moss-green ceramic glaze",
+            "Fired clay test 0",
+        ] {
+            let res = classify_material(&mat_with(name, 0.0, 0.4), &cfg)
+                .unwrap_or_else(|| panic!("expected classification for `{name}`"));
+            assert_eq!(
+                res.family, "ceramic-glaze",
+                "`{name}` must classify as ceramic-glaze, got {:?}",
+                res
+            );
+            assert_eq!(
+                res.metallic_factor, 0.0,
+                "`{name}` must be pure dielectric M=0.0"
+            );
+        }
+
+        // Glass & glazing -> dedicated clear-glass dielectric (M=0.0).
+        for name in [
+            "glass",
+            "clear_jar_glass",
+            "Low-iron shelter windscreen",
+            "Display glass",
+            "GLTF_Glass",
+        ] {
+            let res = classify_material(&mat_with(name, 0.0, 0.08), &cfg)
+                .unwrap_or_else(|| panic!("expected clear-glass for `{name}`"));
+            assert_eq!(res.family, "clear-glass", "`{name}` -> clear-glass");
+            assert_eq!(res.metallic_factor, 0.0);
+        }
+
+        // Mirrors -> dedicated mirror-glass conductor (never clear-glass or brushed-aluminum).
+        for name in [
+            "mirror",
+            "Rearview mirror glass",
+            "Silvered blue-grey glass",
+        ] {
+            let res = classify_material(&mat_with(name, 0.8, 0.05), &cfg)
+                .unwrap_or_else(|| panic!("expected mirror-glass for `{name}`"));
+            assert_eq!(res.family, "mirror-glass", "`{name}` -> mirror-glass");
+            assert!(res.metallic_factor >= 0.95);
+        }
+
+        // Emissive optics, headlamps, CRTs -> dedicated emissive-optic dielectric (M=0.0).
+        for name in [
+            "Clear headlamp lens",
+            "Cream sealed headlamps",
+            "Sleeping CRT glass",
+            "Amber LED destination screen",
+            "Arts and Crafts Smoked oak and iron red light diffuser",
+        ] {
+            let res = classify_material(&mat_with(name, 0.0, 0.2), &cfg)
+                .unwrap_or_else(|| panic!("expected emissive-optic for `{name}`"));
+            assert_eq!(res.family, "emissive-optic", "`{name}` -> emissive-optic");
+            assert_eq!(res.metallic_factor, 0.0);
+        }
+
+        // Gaskets / rubber (must beat glass/lens substrings).
+        let gasket = classify_material(&mat_with("Dull black shop glass gasket", 0.0, 0.9), &cfg)
+            .expect("gasket");
+        assert_eq!(gasket.family, "rubber");
+        assert_eq!(gasket.metallic_factor, 0.0);
+
+        // Foliage vs paint vs paper word boundaries.
+        for name in ["Glossy fig leaves 0", "Prickly pear skin", "Moss bed"] {
+            let res = classify_material(&mat_with(name, 0.0, 0.7), &cfg).expect("foliage");
+            assert_eq!(res.family, "foliage-matte", "`{name}` -> foliage-matte");
+            assert_eq!(res.metallic_factor, 0.0);
+        }
+        let leaf_paint =
+            classify_material(&mat_with("Weathered leaf-green shop paint", 0.0, 0.5), &cfg)
+                .expect("leaf paint");
+        assert_eq!(leaf_paint.family, "painted-metal");
+        assert_eq!(
+            leaf_paint.metallic_factor, 0.0,
+            "painted-metal must clamp legacy 0.15 -> dielectric M=0.0"
+        );
+        let paper_leaves =
+            classify_material(&mat_with("Ivory paper leaves", 0.0, 0.8), &cfg).expect("paper");
+        assert_eq!(paper_leaves.family, "matte-print");
+        assert_eq!(paper_leaves.metallic_factor, 0.0);
+
+        // Soil vs "Soiled-linen" word boundary.
+        let soil = classify_material(&mat_with("Dark potting soil", 0.0, 0.9), &cfg).expect("soil");
+        assert_eq!(soil.family, "soil-loam");
+        assert_eq!(soil.metallic_factor, 0.0);
+        let soiled_linen =
+            classify_material(&mat_with("Soiled-linen cord tag", 0.0, 0.9), &cfg).expect("linen");
+        assert_eq!(soiled_linen.family, "linen-fabric");
+        assert_eq!(soiled_linen.metallic_factor, 0.0);
+
+        // Wood & endgrain lipping (must not collide with "lip" or "iron red").
+        let lipping =
+            classify_material(&mat_with("Endgrain lipping", 0.0, 0.65), &cfg).expect("lipping");
+        assert_eq!(lipping.family, "aged-wood");
+        assert_eq!(lipping.metallic_factor, 0.0);
+        let oak_case = classify_material(
+            &mat_with(
+                "Arts and Crafts Smoked oak and iron red casework",
+                0.0,
+                0.55,
+            ),
+            &cfg,
+        )
+        .expect("oak casework");
+        assert_eq!(oak_case.family, "oak-timber");
+        assert_eq!(oak_case.metallic_factor, 0.0);
+
+        // Matte polymer shrouds vs bare conductors (M=1.0).
+        let shroud = classify_material(&mat_with("hvac_shroud", 0.15, 0.6), &cfg).expect("shroud");
+        assert_eq!(shroud.family, "matte-polymer");
+        assert_eq!(shroud.metallic_factor, 0.0);
+
+        for name in ["Cast iron pedestal", "Blackened angle iron", "Steel Frame"] {
+            let res = classify_material(&mat_with(name, 0.8, 0.45), &cfg).expect("steel");
+            assert_eq!(res.family, "bare-steel", "`{name}` -> bare-steel");
+            assert_eq!(res.metallic_factor, 1.0);
+        }
+        let chrome =
+            classify_material(&mat_with("Chrome bumper trim", 0.9, 0.15), &cfg).expect("chrome");
+        assert_eq!(chrome.family, "brushed-aluminum");
+        assert_eq!(chrome.metallic_factor, 1.0);
+
+        // If clear-glass is absent from shared_pbr, glass must return None (never porcelain/metal).
+        let mut no_glass_cfg = full_semantic_config();
+        no_glass_cfg.shared_pbr.remove("clear-glass");
+        assert!(
+            classify_material(&mat_with("glass", 0.0, 0.05), &no_glass_cfg).is_none(),
+            "missing clear-glass family must not fall back to porcelain or metal"
+        );
+
+        // Unlit materials are never modified.
+        let unlit = json!({
+            "name": "UI Billboard",
+            "extensions": {"KHR_materials_unlit": {}}
+        });
+        assert!(classify_material(&unlit, &cfg).is_none());
+    }
 }

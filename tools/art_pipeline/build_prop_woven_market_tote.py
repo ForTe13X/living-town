@@ -88,15 +88,15 @@ MATERIAL_SPECS: dict[str, dict] = {
         "preview_metal": 0.0,
     },
     "mat_market_produce": {
-        "stem": "porcelain",
+        "stem": "foliage-matte",
         "baseColorFactor": [0.68, 0.085, 0.055, 1.0],
         "metallicFactor": 0.0,
         "roughnessFactor": 1.0,
-        "normalScale": 0.30,
+        "normalScale": 0.35,
         "occlusionStrength": 0.65,
         "doubleSided": False,
         "preview_rgb": (0.68, 0.085, 0.055, 1.0),
-        "preview_rough": 0.24,
+        "preview_rough": 0.68,
         "preview_metal": 0.0,
     },
     "mat_market_herbs": {
@@ -700,7 +700,7 @@ def wire_external_ktx2_pbr(glb_path: Path) -> dict:
 def render_inspection_png(obj: bpy.types.Object, png_path: Path) -> None:
     scene = bpy.context.scene
     # Use Workbench/EEVEE cleanly in headless background mode
-    for engine in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE", "CYCLES"):
+    for engine in ("BLENDER_EEVEE_NEXT", "CYCLES"):
         try:
             scene.render.engine = engine
             break

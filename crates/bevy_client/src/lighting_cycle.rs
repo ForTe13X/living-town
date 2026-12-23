@@ -206,9 +206,9 @@ pub fn compute_circadian_lighting(
         .powf(0.62);
     let day_lux = tier.sun_illuminance() * elev_lux_curve * weather_scale;
     let moonlight_lux = if sun_elevation_deg < 0.0 {
-        135.0
+        220.0
     } else {
-        lerp(135.0, 0.0, (sun_elevation_deg / 6.0).clamp(0.0, 1.0))
+        lerp(220.0, 0.0, (sun_elevation_deg / 6.0).clamp(0.0, 1.0))
     };
     let sun_illuminance = if below_street {
         270.0
@@ -247,39 +247,40 @@ pub fn compute_circadian_lighting(
         _ => lerp_rgb([0.60, 0.72, 0.90], [0.74, 0.86, 1.00], solar_presence),
     };
     let ambient_color = Color::srgb(ambient_rgb[0], ambient_rgb[1], ambient_rgb[2]);
-    // v45 Report 58/59 Indirect Sky-Bounce Calibration: lift daylight shadow floor in open-air town
-    // plazas (`CivicPlaza` crush 15.5% -> < 4%) while keeping crisp directional sun highlights.
-    let ambient_brightness = lerp(225.0, 960.0, solar_presence)
+    // v45/w3 Indirect Sky-Bounce Calibration: lift dawn & night storm ambient floor so
+    // low-sun backlit foliage (`07:16`) and dark twilight/night scenes (`21:31` storm) keep
+    // legible shadow detail (`vp_p10_luma > 8.0`, `0 dead_black` tiles) while staying moody.
+    let ambient_brightness = lerp(420.0, 1_080.0, solar_presence)
         * match weather.kind {
-            WeatherKind::Storm => lerp(1.08, 1.48, solar_presence),
+            WeatherKind::Storm => lerp(1.18, 1.52, solar_presence),
             WeatherKind::Rain | WeatherKind::Fog | WeatherKind::Overcast => {
-                lerp(1.12, 1.56, solar_presence)
+                lerp(1.16, 1.56, solar_presence)
             }
-            _ => lerp(1.04, 1.18, solar_presence),
+            _ => lerp(1.12, 1.20, solar_presence),
         };
 
     let ibl_cloud_boost = match weather.kind {
-        WeatherKind::Overcast | WeatherKind::Fog => lerp(1.0, 1.28, solar_presence),
-        WeatherKind::Rain => lerp(1.0, 1.25, solar_presence),
-        WeatherKind::Storm => lerp(1.0, 1.14, solar_presence),
+        WeatherKind::Overcast | WeatherKind::Fog => lerp(1.04, 1.28, solar_presence),
+        WeatherKind::Rain => lerp(1.04, 1.25, solar_presence),
+        WeatherKind::Storm => lerp(1.06, 1.18, solar_presence),
         _ => 1.0,
     };
-    let atmosphere_ibl_intensity = lerp(0.56, 1.58, solar_presence) * ibl_cloud_boost;
+    let atmosphere_ibl_intensity = lerp(0.85, 1.62, solar_presence) * ibl_cloud_boost;
 
     // Couple EV100 smoothly to effective scene luminance so overcast dawn/midday lift cleanly
     // while clear noon preserves texture relief on bright sunlit limestone and concrete.
     let peak_lux = tier.sun_illuminance().max(1.0);
-    let effective_lux = (day_lux + ambient_brightness * 2.15).max(160.0);
+    let effective_lux = (day_lux + ambient_brightness * 2.15).max(240.0);
     let lux_ev_offset = (effective_lux / (peak_lux + 840.0 * 1.20 * 2.15))
         .clamp(0.05, 1.0)
         .log2()
         * 0.56;
     let clear_noon_ev = tier.sun_exposure_ev100() - 0.24;
-    let night_ev = 7.98;
+    let night_ev = 7.35;
     let target_day_ev = (clear_noon_ev + lux_ev_offset).clamp(night_ev + 0.85, clear_noon_ev);
     let exposure_ev100 = lerp(night_ev, target_day_ev, solar_presence.powf(0.45));
 
-    let night_fog = [0.09, 0.13, 0.21];
+    let night_fog = [0.12, 0.17, 0.27];
     let dawn_fog = [0.84, 0.67, 0.56];
     let day_fog = match weather.kind {
         WeatherKind::Clear | WeatherKind::ColdSnap => [0.68, 0.77, 0.87],
@@ -498,7 +499,9 @@ pub(crate) fn sync(
             - if wet_overcast { 0.04 } else { 0.0 }
             - if indoors { 0.0 } else { 0.03 * dusk };
         let target_mid_contrast =
-            1.14 + 0.04 * golden + 0.03 * dusk - if wet_overcast { 0.02 } else { 0.0 };
+            1.12 + 0.03 * golden - 0.08 * dusk - if wet_overcast { 0.03 } else { 0.0 };
+        let target_shadow_contrast = lerp(1.02, 0.92, dusk);
+        let target_shadow_gain = lerp(1.01, 1.12, dusk) + 0.04 * golden;
         let target_shadow_sat = 1.03 + 0.04 * dusk;
         let target_bloom = 0.10 + 0.020 * golden + 0.035 * dusk;
         for (exposure, fog, ibl, grading, bloom) in &mut camera_query {
@@ -521,6 +524,8 @@ pub(crate) fn sync(
                 grade.global.temperature = target_temp;
                 grade.global.post_saturation = target_sat;
                 grade.midtones.contrast = target_mid_contrast;
+                grade.shadows.contrast = target_shadow_contrast;
+                grade.shadows.gain = target_shadow_gain;
                 grade.shadows.saturation = target_shadow_sat;
             }
             if let Some(mut bloom) = bloom
@@ -788,5 +793,58 @@ mod tests {
         assert!(morning.street_lamp_factor >= 0.75);
         assert!(street_lamp_exposure_boost(morning.exposure_ev100) > 1.5);
         assert!((street_lamp_exposure_boost(7.6) - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn dawn_and_night_storm_preserve_minimum_ambient_and_ibl_fill() {
+        let clear = sample_weather(WeatherKind::Clear, 850);
+        let dawn_0716 = compute_circadian_lighting(
+            WorldClock::new(7 * 60 + 16, 1),
+            clear,
+            QualityTier::Balanced,
+            None,
+            false,
+            true,
+        );
+        assert!(
+            dawn_0716.ambient_brightness >= 900.0,
+            "07:16 dawn must maintain sky-bounce shadow fill for backlit foliage (got {})",
+            dawn_0716.ambient_brightness
+        );
+        assert!(
+            dawn_0716.atmosphere_ibl_intensity >= 1.25,
+            "07:16 dawn IBL too dim: {}",
+            dawn_0716.atmosphere_ibl_intensity
+        );
+
+        let storm = sample_weather(WeatherKind::Storm, 180);
+        let storm_2131 = compute_circadian_lighting(
+            WorldClock::new(21 * 60 + 31, 1),
+            storm,
+            QualityTier::Balanced,
+            None,
+            false,
+            true,
+        );
+        assert!(
+            storm_2131.ambient_brightness >= 480.0,
+            "21:31 night storm ambient floor must prevent dead-black crush (got {})",
+            storm_2131.ambient_brightness
+        );
+        assert!(
+            storm_2131.atmosphere_ibl_intensity >= 0.85,
+            "21:31 night storm IBL floor too dim: {}",
+            storm_2131.atmosphere_ibl_intensity
+        );
+        assert!(
+            (200.0..300.0).contains(&storm_2131.sun_illuminance),
+            "night moonlight lux should lift deep silhouettes without exceeding 300 lux (got {})",
+            storm_2131.sun_illuminance
+        );
+        assert!(
+            storm_2131.exposure_ev100 <= 7.5,
+            "night storm EV100 should stay legible (got {})",
+            storm_2131.exposure_ev100
+        );
     }
 }

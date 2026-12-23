@@ -285,6 +285,108 @@ class FixtureCatalogTest(unittest.TestCase):
             self.assertFalse(audit2['passed'])
             self.assertTrue(any('missing on disk' in e for e in audit2['errors']), audit2['errors'])
 
+    def test_wave3_hard_gates_reject_color1_bad_tangent_and_manifest_drift(self):
+        from check_fixture_catalog import check_style_manifests
+
+        def patch_glb_attrs(raw: bytes, mutate) -> bytes:
+            size = struct.unpack_from('<I', raw, 12)[0]
+            doc = json.loads(raw[20:20 + size].decode('utf-8'))
+            bin_start = 20 + size + 8
+            bin_len = struct.unpack_from('<I', raw, 20 + size)[0]
+            bin_buf = bytearray(raw[bin_start:bin_start + bin_len])
+            mutate(doc, bin_buf)
+            doc['buffers'][0]['byteLength'] = len(bin_buf)
+            bin_pad = bytes(bin_buf) + b'\0' * (-len(bin_buf) % 4)
+            jbytes = json.dumps(doc, separators=(',', ':')).encode('utf-8')
+            jbytes += b' ' * ((-len(jbytes)) % 4)
+            total = 12 + 8 + len(jbytes) + 8 + len(bin_pad)
+            return (
+                struct.pack('<4sII', b'glTF', 2, total)
+                + struct.pack('<I4s', len(jbytes), b'JSON')
+                + jbytes
+                + struct.pack('<I4s', len(bin_pad), b'BIN\0')
+                + bin_pad
+            )
+
+        with TemporaryDirectory() as folder:
+            assets = Path(folder).resolve()
+            models = assets / 'kits/models'
+            models.mkdir(parents=True)
+            base_glb = encode_fixture(plane(0) + plane(0.8))
+
+            # 1. Unsupported COLOR_1 attribute must fail
+            def add_color1(doc, bin_buf):
+                pos_acc = doc['accessors'][0]
+                doc['meshes'][0]['primitives'][0]['attributes']['COLOR_1'] = 0
+                _ = pos_acc
+
+            (models / 'bad-col1.glb').write_bytes(patch_glb_attrs(base_glb, add_color1))
+            audit = audit_all_glbs(assets)
+            self.assertFalse(audit['passed'])
+            self.assertTrue(any('COLOR_1/2' in e for e in audit['errors']), audit['errors'])
+            (models / 'bad-col1.glb').unlink()
+
+            # 2. Zero-length TANGENT must fail
+            def add_zero_tangent(doc, bin_buf):
+                n_verts = doc['accessors'][0]['count']
+                pad = (-len(bin_buf)) % 4
+                bin_buf.extend(b'\0' * pad)
+                off = len(bin_buf)
+                bin_buf.extend(struct.pack('<ffff', 0.0, 0.0, 0.0, 1.0) * n_verts)
+                bv_idx = len(doc['bufferViews'])
+                doc['bufferViews'].append({'buffer': 0, 'byteOffset': off, 'byteLength': 16 * n_verts})
+                acc_idx = len(doc['accessors'])
+                doc['accessors'].append({'bufferView': bv_idx, 'componentType': 5126, 'type': 'VEC4', 'count': n_verts})
+                doc['meshes'][0]['primitives'][0]['attributes']['TANGENT'] = acc_idx
+
+            (models / 'bad-tan.glb').write_bytes(patch_glb_attrs(base_glb, add_zero_tangent))
+            audit2 = audit_all_glbs(assets)
+            self.assertFalse(audit2['passed'])
+            self.assertTrue(any('TANGENT' in e for e in audit2['errors']), audit2['errors'])
+            (models / 'bad-tan.glb').unlink()
+
+            # 3. Drifted coastal.json AABB must fail check_style_manifests
+            (models / 'prop.glb').write_bytes(base_glb)
+            (assets / 'kits/coastal.json').write_text(
+                json.dumps({
+                    'schema_version': 1,
+                    'styles': {
+                        'chair': {'size': [1.0, 0.8, 2.0], 'model': 'kits/models/prop.glb'},
+                    },
+                }),
+                encoding='utf-8',
+            )
+            sm = check_style_manifests(assets)
+            self.assertFalse(sm['passed'])
+            self.assertTrue(any('coastal.json:chair' in e for e in sm['errors']), sm['errors'])
+
+    def test_strict_p2_rejects_shared_pbr_dielectric_metallic_leak(self):
+        from ktx2_io import batch_encode_raw_mips
+
+        with TemporaryDirectory() as folder:
+            assets = Path(folder).resolve()
+            sp = assets / 'kits/shared_pbr'
+            sp.mkdir(parents=True)
+            # Painted-metal ARM with bogus M=38/255 (~0.15) must be rejected under strict_p2!
+            bad_arm = np.zeros((64, 64, 4), dtype=np.uint8)
+            bad_arm[..., 0] = 240
+            bad_arm[..., 1] = 130
+            bad_arm[..., 2] = 38
+            bad_arm[..., 3] = 255
+            batch_encode_raw_mips(
+                [{
+                    'format': 'bc7-unorm',
+                    'levels': self._mip_chain(bad_arm),
+                    'output': sp / 'painted-metal-arm.ktx2',
+                    'preserve_alpha': False,
+                    'fast': True,
+                }],
+                zstd_level=6,
+            )
+            res = check_mipmaps(assets, strict_p2=True)
+            self.assertFalse(res['passed'])
+            self.assertTrue(any('painted-metal-arm.ktx2' in e for e in res['errors']), res['errors'])
+
 
 if __name__ == '__main__':
     unittest.main()

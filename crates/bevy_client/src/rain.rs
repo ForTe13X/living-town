@@ -78,7 +78,7 @@ pub(crate) struct RainSyncSet;
 pub struct SurfaceWeatherState {
     pub hours_since_rain: Option<f32>,
     last_tick: Option<u64>,
-    last_surface_sig: Option<(bool, u8)>,
+    last_surface_sig: Option<(bool, u8, u16)>,
 }
 
 #[derive(Default)]
@@ -146,7 +146,7 @@ fn sync_surface_weather_chunks(
     .coverage_01
         * 5.0)
         .round() as u8;
-    let sig = (snow_active, puddle_bucket);
+    let sig = (snow_active, puddle_bucket, weather.season_day);
     if surface.last_surface_sig.is_some_and(|prev| prev != sig) {
         let loaded: Vec<_> = expedition.views.keys().copied().collect();
         expedition.dirty.extend(loaded);

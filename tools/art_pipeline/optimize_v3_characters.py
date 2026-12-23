@@ -585,7 +585,7 @@ def render_character_lod_lineup(png_path: Path) -> None:
     """Render side-by-side LOD0, LOD1, LOD2 + dressed wardrobe figure at playable camera distance."""
     clear_scene()
     scene = bpy.context.scene
-    for engine in ("BLENDER_EEVEE_NEXT", "BLENDER_EEVEE", "CYCLES"):
+    for engine in ("BLENDER_EEVEE_NEXT", "CYCLES"):
         try:
             scene.render.engine = engine
             break

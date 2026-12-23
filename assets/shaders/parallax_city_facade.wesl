@@ -89,7 +89,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     if is_mullion {
         pbr.material.base_color = vec4(mullion_rgb, 1.0);
         pbr.material.perceptual_roughness = 0.45;
-        pbr.material.metallic = select(0.10, 0.55, style < 1.5);
+        pbr.material.metallic = select(0.0, 0.55, style < 1.5);
         pbr.material.emissive = vec4(0.0);
         var out_m: FragmentOutput;
         out_m.color = main_pass_post_lighting_processing(pbr, apply_pbr_lighting(pbr));
@@ -177,7 +177,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> Fragment
     pbr.material.base_color = vec4(clamp(glass_rgb, vec3(0.008), vec3(0.46)), 1.0);
     pbr.material.emissive = vec4(0.0);
     pbr.material.perceptual_roughness = 0.06;
-    pbr.material.metallic = 0.10;
+    pbr.material.metallic = 0.0;
     pbr.material.clearcoat = 1.0;
     pbr.material.clearcoat_perceptual_roughness = 0.03;
 

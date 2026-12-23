@@ -329,23 +329,145 @@ pub struct VehicleCutawayRoof(pub sandbox_world::VehicleCutawayKind);
 #[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VehicleCutawayLight(pub sandbox_world::VehicleCutawayKind);
 
+/// Specific vehicle instance identity so cutaway roof hiding and interior lights
+/// affect ONLY the actually boarded/inspected vehicle rather than neighboring vehicles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum VehicleCutawayTarget {
+    LocalBus(Point),
+    AirportLink(Point),
+    AirportCoach(Point),
+    Car(Option<u32>),
+    Rv(Option<u32>),
+    RvBay(Point),
+    SurfaceRail(Point),
+    Ferry(Point),
+    Subway,
+    Airplane,
+}
+
+#[derive(Component, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VehicleCutawayOwner(pub VehicleCutawayTarget);
+
+pub(crate) fn active_vehicle_cutaway_target(world: &Sandbox) -> Option<VehicleCutawayTarget> {
+    if let Some(id) = world.riding_bus() {
+        return Some(VehicleCutawayTarget::LocalBus(id));
+    }
+    if let Some(id) = world.riding_airport_link() {
+        return Some(VehicleCutawayTarget::AirportLink(id));
+    }
+    if let Some(id) = world.riding_airport_coach() {
+        return Some(VehicleCutawayTarget::AirportCoach(id));
+    }
+    if let Some(line) = world.riding_surface_rail() {
+        return Some(VehicleCutawayTarget::SurfaceRail(line));
+    }
+    if let Some(route) = world.riding_ferry() {
+        return Some(VehicleCutawayTarget::Ferry(route));
+    }
+    if let Some(driven) = world.driven_vehicle() {
+        return match driven.kind {
+            sandbox_world::nav::VehicleKind::Car => {
+                Some(VehicleCutawayTarget::Car(Some(driven.vehicle_id)))
+            }
+            sandbox_world::nav::VehicleKind::Rv => {
+                Some(VehicleCutawayTarget::Rv(Some(driven.vehicle_id)))
+            }
+            _ => None,
+        };
+    }
+    if let Some(vid) = world.active_car() {
+        return Some(VehicleCutawayTarget::Car(Some(vid)));
+    }
+    if let Some(vid) = world.active_rv() {
+        return Some(VehicleCutawayTarget::Rv(Some(vid)));
+    }
+    let kind = world.vehicle_cutaway_target()?;
+    match kind {
+        sandbox_world::VehicleCutawayKind::Bus => {
+            let player = world.player();
+            if let WorldSource::Region(region) = world.worldgen() {
+                if let Some(line) = region
+                    .bus_loops()
+                    .min_by_key(|line| line.id.x.abs_diff(player.x) + line.id.y.abs_diff(player.y))
+                {
+                    return Some(VehicleCutawayTarget::LocalBus(line.id));
+                }
+                if let Some(link) = region
+                    .airport_links()
+                    .min_by_key(|link| link.id.x.abs_diff(player.x) + link.id.y.abs_diff(player.y))
+                {
+                    return Some(VehicleCutawayTarget::AirportLink(link.id));
+                }
+                if let Some(coach) = region
+                    .airport_coach_circuits()
+                    .min_by_key(|c| c.airport.x.abs_diff(player.x) + c.airport.y.abs_diff(player.y))
+                {
+                    return Some(VehicleCutawayTarget::AirportCoach(coach.airport));
+                }
+            }
+            None
+        }
+        sandbox_world::VehicleCutawayKind::Car => {
+            Some(VehicleCutawayTarget::Car(world.active_car()))
+        }
+        sandbox_world::VehicleCutawayKind::Rv => Some(VehicleCutawayTarget::Rv(world.active_rv())),
+        sandbox_world::VehicleCutawayKind::SurfaceRail => {
+            surface_rail::active_line(world).map(VehicleCutawayTarget::SurfaceRail)
+        }
+        sandbox_world::VehicleCutawayKind::Ferry => {
+            ferry::active_route(world).map(VehicleCutawayTarget::Ferry)
+        }
+        sandbox_world::VehicleCutawayKind::Subway => Some(VehicleCutawayTarget::Subway),
+        sandbox_world::VehicleCutawayKind::Airplane => Some(VehicleCutawayTarget::Airplane),
+    }
+}
+
+#[inline]
+pub(crate) fn cutaway_matches(
+    active_kind: Option<sandbox_world::VehicleCutawayKind>,
+    active_target: Option<VehicleCutawayTarget>,
+    kind: sandbox_world::VehicleCutawayKind,
+    owner: Option<VehicleCutawayOwner>,
+) -> bool {
+    if active_kind != Some(kind) {
+        return false;
+    }
+    match owner {
+        Some(VehicleCutawayOwner(owned)) => active_target == Some(owned),
+        None => true,
+    }
+}
+
 pub(crate) fn update_vehicle_cutaways(
     expedition: Res<crate::Expedition>,
-    mut roofs: Query<(&VehicleCutawayRoof, &mut Visibility)>,
-    mut lights: Query<(&VehicleCutawayLight, &mut PointLight), Without<VehicleCutawayRoof>>,
+    mut roofs: Query<(
+        &VehicleCutawayRoof,
+        Option<&VehicleCutawayOwner>,
+        &mut Visibility,
+    )>,
+    mut lights: Query<
+        (
+            &VehicleCutawayLight,
+            Option<&VehicleCutawayOwner>,
+            &mut PointLight,
+        ),
+        Without<VehicleCutawayRoof>,
+    >,
 ) {
-    let target = expedition.world.vehicle_cutaway_target();
+    let target_kind = expedition.world.vehicle_cutaway_target();
+    let target_owner = active_vehicle_cutaway_target(&expedition.world);
     let transferring = expedition.door_transfer.is_some();
-    for (roof, mut vis) in &mut roofs {
-        let hide = target == Some(roof.0) && !transferring;
+    for (roof, owner, mut vis) in &mut roofs {
+        let hide =
+            cutaway_matches(target_kind, target_owner, roof.0, owner.copied()) && !transferring;
         vis.set_if_neq(if hide {
             Visibility::Hidden
         } else {
             Visibility::Inherited
         });
     }
-    for (light_tag, mut light) in &mut lights {
-        let active = target == Some(light_tag.0);
+    for (light_tag, owner, mut light) in &mut lights {
+        let active = cutaway_matches(target_kind, target_owner, light_tag.0, owner.copied());
         let desired = if active {
             match light_tag.0 {
                 sandbox_world::VehicleCutawayKind::Car => 2_200.0,
@@ -363,6 +485,216 @@ pub(crate) fn update_vehicle_cutaways(
             light.intensity = desired;
         }
     }
+}
+
+/// Vehicle class emitted into [`LiveMovingVehicles`] for spatial Doppler passby audio.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MovingVehicleKind {
+    LocalBus,
+    AirportShuttle,
+    RegionalCoach,
+    SurfaceRail,
+    Ferry,
+    PlayerCar,
+    PlayerRv,
+    PlayerBicycle,
+}
+
+/// Live world-space pose and measured velocity of an active visible vehicle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LiveMovingVehicle {
+    pub id: u64,
+    pub kind: MovingVehicleKind,
+    pub world_pos: Vec3,
+    pub render_pos: Vec3,
+    pub velocity_mps: Vec3,
+    pub speed_mps: f32,
+    pub player_aboard: bool,
+}
+
+/// Per-frame snapshot of live moving vehicles near the player for spatial Doppler passbys.
+#[derive(Resource, Default, Clone, Debug)]
+pub struct LiveMovingVehicles {
+    pub vehicles: Vec<LiveMovingVehicle>,
+}
+
+impl LiveMovingVehicles {
+    /// Nearest moving vehicle the player is NOT riding, within `max_dist_m` and at least `min_speed_mps`.
+    pub fn nearest_moving(
+        &self,
+        ear_render_pos: Vec3,
+        max_dist_m: f32,
+        min_speed_mps: f32,
+    ) -> Option<&LiveMovingVehicle> {
+        let max_d2 = max_dist_m * max_dist_m;
+        self.vehicles
+            .iter()
+            .filter(|v| !v.player_aboard && v.speed_mps >= min_speed_mps)
+            .filter_map(|v| {
+                let d2 = v.render_pos.distance_squared(ear_render_pos);
+                (d2 <= max_d2).then_some((d2, v))
+            })
+            .min_by(|(a, _), (b, _)| a.total_cmp(b))
+            .map(|(_, v)| v)
+    }
+}
+
+fn vehicle_telemetry_id(tag: u64, pt: Point) -> u64 {
+    (tag << 56)
+        ^ (((pt.x as i64 as u64) & 0x0FFF_FFFF) << 28)
+        ^ ((pt.y as i64 as u64) & 0x0FFF_FFFF)
+}
+
+pub(crate) fn sync_live_moving_vehicles(
+    expedition: Res<crate::Expedition>,
+    time: Res<Time>,
+    mut telemetry: ResMut<LiveMovingVehicles>,
+    mut prev_positions: Local<std::collections::HashMap<u64, Vec3>>,
+) {
+    const TELEMETRY_RANGE_M: u32 = 96;
+    let world = &expedition.world;
+    let origin = expedition.render_origin;
+    let player = world.player();
+    let dt = time.delta_secs();
+    telemetry.vehicles.clear();
+    let mut next_prev = std::collections::HashMap::new();
+
+    let mut push_vehicle = |id: u64,
+                            kind: MovingVehicleKind,
+                            world_x: f32,
+                            world_z: f32,
+                            y_offset: f32,
+                            player_aboard: bool| {
+        let dx = world_x - origin.x as f32;
+        let dz = world_z - origin.y as f32;
+        let y = terrain_y(world, origin, dx, dz) + y_offset;
+        let world_pos = Vec3::new(world_x, y, world_z);
+        let render_pos = Vec3::new(dx, y, dz);
+        let velocity_mps = if let Some(&prev) = prev_positions.get(&id)
+            && dt > 1e-4
+        {
+            let raw = (world_pos - prev) / dt;
+            let spd = raw.length();
+            if spd > 45.0 { Vec3::ZERO } else { raw }
+        } else {
+            Vec3::ZERO
+        };
+        let speed_mps = velocity_mps.length();
+        next_prev.insert(id, world_pos);
+        telemetry.vehicles.push(LiveMovingVehicle {
+            id,
+            kind,
+            world_pos,
+            render_pos,
+            velocity_mps,
+            speed_mps,
+            player_aboard,
+        });
+    };
+
+    if let WorldSource::Region(region) = world.worldgen() {
+        for line in region.bus_loops() {
+            if let Some(pose) = world.bus_pose(line.id)
+                && (pose.anchor.x.abs_diff(player.x) + pose.anchor.y.abs_diff(player.y)
+                    <= TELEMETRY_RANGE_M
+                    || world.riding_bus() == Some(line.id))
+            {
+                push_vehicle(
+                    vehicle_telemetry_id(1, line.id),
+                    MovingVehicleKind::LocalBus,
+                    pose.position[0],
+                    pose.position[1],
+                    0.0,
+                    world.riding_bus() == Some(line.id),
+                );
+            }
+        }
+        for link in region.airport_links() {
+            if let Some(pose) = world.airport_link_pose(link.id)
+                && (pose.anchor.x.abs_diff(player.x) + pose.anchor.y.abs_diff(player.y)
+                    <= TELEMETRY_RANGE_M
+                    || world.riding_airport_link() == Some(link.id))
+            {
+                push_vehicle(
+                    vehicle_telemetry_id(2, link.id),
+                    MovingVehicleKind::AirportShuttle,
+                    pose.position[0],
+                    pose.position[1],
+                    0.0,
+                    world.riding_airport_link() == Some(link.id),
+                );
+            }
+        }
+        for coach in region.airport_coach_circuits() {
+            if let Some(pose) = world.airport_coach_pose(coach.airport)
+                && (pose.anchor.x.abs_diff(player.x) + pose.anchor.y.abs_diff(player.y)
+                    <= TELEMETRY_RANGE_M
+                    || world.riding_airport_coach() == Some(coach.airport))
+            {
+                push_vehicle(
+                    vehicle_telemetry_id(3, coach.airport),
+                    MovingVehicleKind::RegionalCoach,
+                    pose.position[0],
+                    pose.position[1],
+                    0.0,
+                    world.riding_airport_coach() == Some(coach.airport),
+                );
+            }
+        }
+    }
+
+    if let Some(line) = surface_rail::active_line(world)
+        && let Some(pose) = world.surface_rail_pose(line)
+        && (pose.anchor.x.abs_diff(player.x) + pose.anchor.y.abs_diff(player.y)
+            <= TELEMETRY_RANGE_M
+            || world.riding_surface_rail() == Some(line))
+    {
+        push_vehicle(
+            vehicle_telemetry_id(4, line),
+            MovingVehicleKind::SurfaceRail,
+            pose.position[0],
+            pose.position[1],
+            0.21,
+            world.riding_surface_rail() == Some(line),
+        );
+    }
+
+    if let Some(route) = ferry::active_route(world)
+        && let Some(pose) = world.ferry_pose(route)
+        && (pose.anchor.x.abs_diff(player.x) + pose.anchor.y.abs_diff(player.y)
+            <= TELEMETRY_RANGE_M
+            || world.riding_ferry() == Some(route))
+    {
+        push_vehicle(
+            vehicle_telemetry_id(5, route),
+            MovingVehicleKind::Ferry,
+            pose.position[0],
+            pose.position[1],
+            0.04,
+            world.riding_ferry() == Some(route),
+        );
+    }
+
+    if let Some(driven) = world.driven_vehicle() {
+        let kind = match driven.kind {
+            sandbox_world::nav::VehicleKind::Car => Some(MovingVehicleKind::PlayerCar),
+            sandbox_world::nav::VehicleKind::Rv => Some(MovingVehicleKind::PlayerRv),
+            sandbox_world::nav::VehicleKind::Bicycle => Some(MovingVehicleKind::PlayerBicycle),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            push_vehicle(
+                (6u64 << 56) ^ u64::from(driven.vehicle_id),
+                kind,
+                driven.position.x as f32,
+                driven.position.y as f32,
+                PAVEMENT_HEIGHT,
+                true,
+            );
+        }
+    }
+
+    *prev_positions = next_prev;
 }
 
 fn active_megaproject_anchor(world: &Sandbox) -> Option<Point> {
@@ -786,6 +1118,7 @@ impl Plugin for AssemblyViewPlugin {
             .init_resource::<ForegroundCutaway>()
             .init_resource::<RetailSight>()
             .init_resource::<CutawayEpoch>()
+            .init_resource::<LiveMovingVehicles>()
             .init_resource::<occlusion::OcclusionCache>()
             .init_resource::<inhabited::CharacterAssetPool>()
             .init_resource::<livestock_farm::FaunaPool>()
@@ -819,9 +1152,18 @@ impl Plugin for AssemblyViewPlugin {
                     public_venue::enclosure,
                     public_venue::enclose_twin,
                     update_vehicle_cutaways,
+                    sync_live_moving_vehicles,
                 )
                     .before(bevy::transform::TransformSystems::Propagate)
                     .run_if(resource_exists::<crate::Expedition>),
+            )
+            .add_systems(
+                Update,
+                parking::register_nearby_curb_vehicles
+                    .in_set(crate::SimSet::SyncViews)
+                    .after(SyncExplorerChain)
+                    .before(SyncParallelViews)
+                    .run_if(crate::native_movie::fixed::gameplay_step),
             )
             .add_systems(
                 Update,
@@ -874,10 +1216,10 @@ impl Plugin for AssemblyViewPlugin {
                     market_receiving::sync,
                     sync_grocery_delivery,
                     preserves_market::sync,
-                    transit::sync,
+                    transit::sync.before(airport_link::sync),
                     subway::sync,
                     rail::sync,
-                    surface_rail::sync,
+                    surface_rail::sync.before(transit::sync),
                     ferry::sync,
                     parking::sync,
                 )
@@ -1227,5 +1569,92 @@ mod tests {
         let left_edge = edge(near, left);
         assert_eq!(left_edge.len(), 2);
         assert_eq!(left_edge, edge(far, right));
+    }
+
+    #[test]
+    fn vehicle_cutaway_roof_scopes_to_boarded_vehicle_only_and_telemetry_filters_passbys() {
+        let bus_a = Point::new(10, 20);
+        let bus_b = Point::new(80, 90);
+        let shuttle = Point::new(140, 20);
+        let coach = Point::new(220, 40);
+        let active_kind = Some(sandbox_world::VehicleCutawayKind::Bus);
+        let active_owner = Some(VehicleCutawayTarget::LocalBus(bus_a));
+
+        // Only the boarded Bus A roof hides; neighbor Bus B, Airport Link, and Regional Coach keep roofs.
+        assert!(cutaway_matches(
+            active_kind,
+            active_owner,
+            sandbox_world::VehicleCutawayKind::Bus,
+            Some(VehicleCutawayOwner(VehicleCutawayTarget::LocalBus(bus_a))),
+        ));
+        assert!(!cutaway_matches(
+            active_kind,
+            active_owner,
+            sandbox_world::VehicleCutawayKind::Bus,
+            Some(VehicleCutawayOwner(VehicleCutawayTarget::LocalBus(bus_b))),
+        ));
+        assert!(!cutaway_matches(
+            active_kind,
+            active_owner,
+            sandbox_world::VehicleCutawayKind::Bus,
+            Some(VehicleCutawayOwner(VehicleCutawayTarget::AirportLink(
+                shuttle
+            ))),
+        ));
+        assert!(!cutaway_matches(
+            active_kind,
+            active_owner,
+            sandbox_world::VehicleCutawayKind::Bus,
+            Some(VehicleCutawayOwner(VehicleCutawayTarget::AirportCoach(
+                coach
+            ))),
+        ));
+        // Static parked RV bay never loses its roof when another RV is boarded.
+        assert!(!cutaway_matches(
+            Some(sandbox_world::VehicleCutawayKind::Rv),
+            Some(VehicleCutawayTarget::Rv(Some(7))),
+            sandbox_world::VehicleCutawayKind::Rv,
+            Some(VehicleCutawayOwner(VehicleCutawayTarget::RvBay(
+                Point::new(12, 12)
+            ))),
+        ));
+
+        // LiveMovingVehicles::nearest_moving ignores boarded or stationary vehicles.
+        let telemetry = LiveMovingVehicles {
+            vehicles: vec![
+                LiveMovingVehicle {
+                    id: 1,
+                    kind: MovingVehicleKind::LocalBus,
+                    world_pos: Vec3::new(3.0, 0.0, 0.0),
+                    render_pos: Vec3::new(3.0, 0.0, 0.0),
+                    velocity_mps: Vec3::new(10.0, 0.0, 0.0),
+                    speed_mps: 10.0,
+                    player_aboard: true,
+                },
+                LiveMovingVehicle {
+                    id: 2,
+                    kind: MovingVehicleKind::LocalBus,
+                    world_pos: Vec3::new(5.0, 0.0, 0.0),
+                    render_pos: Vec3::new(5.0, 0.0, 0.0),
+                    velocity_mps: Vec3::ZERO,
+                    speed_mps: 0.0,
+                    player_aboard: false,
+                },
+                LiveMovingVehicle {
+                    id: 3,
+                    kind: MovingVehicleKind::AirportShuttle,
+                    world_pos: Vec3::new(14.0, 0.0, 2.0),
+                    render_pos: Vec3::new(14.0, 0.0, 2.0),
+                    velocity_mps: Vec3::new(0.0, 0.0, -9.5),
+                    speed_mps: 9.5,
+                    player_aboard: false,
+                },
+            ],
+        };
+        let nearest = telemetry
+            .nearest_moving(Vec3::ZERO, 40.0, 2.0)
+            .expect("moving non-boarded shuttle should match");
+        assert_eq!(nearest.id, 3);
+        assert_eq!(nearest.kind, MovingVehicleKind::AirportShuttle);
     }
 }

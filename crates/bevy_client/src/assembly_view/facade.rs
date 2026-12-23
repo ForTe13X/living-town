@@ -1838,8 +1838,8 @@ pub(in crate::assembly_view) fn cutaway_partition(
     let skirt = color([0.87, 0.84, 0.79], 0.98);
     let cap = color([0.17, 0.18, 0.20], 0.98);
     let center = base + Vec3::Y * (HALF_WALL_H * 0.5);
-    let skirt_center = base + Vec3::Y * (SKIRT_H * 0.5);
-    let cap_center = base + Vec3::Y * (HALF_WALL_H + CAP_H * 0.5);
+    let skirt_center = base + Vec3::Y * (SKIRT_H * 0.5 + 0.001);
+    let cap_center = base + Vec3::Y * (HALF_WALL_H + CAP_H * 0.5 + 0.003);
     let neighbor = |dx, dy| floor.cell(Point::new(point.x + dx, point.y + dy));
     if outer.contains(&true) {
         facade.cutaway_wall(batch, base, outer);
@@ -2506,43 +2506,61 @@ impl RegionalFacade {
                 Surface::UpperLimewash,
             );
             batch.surface_box(
-                base + Vec3::Y * (SKIRT_H * 0.5),
+                base + Vec3::Y * (SKIRT_H * 0.5 + 0.001),
                 Vec3::new(1.0, SKIRT_H, 0.130),
                 skirt,
                 Surface::Oak,
             );
             batch.surface_box(
-                base + Vec3::Y * (EXT_WALL_H + CAP_H * 0.5),
+                base + Vec3::Y * (EXT_WALL_H + CAP_H * 0.5 + 0.003),
                 Vec3::new(1.0, CAP_H, 0.124),
                 cap,
                 Surface::Concrete,
             );
         }
+        const EXT_WALL_T: f32 = 0.19;
         for (side, edge) in outer.into_iter().enumerate() {
             if edge {
                 let rotation = Quat::from_rotation_y(-FRAC_PI_2 * side as f32);
-                let position = base + rotation * Vec3::new(0.0, EXT_WALL_H * 0.5, -0.405);
-                let inner_pos = base + rotation * Vec3::new(0.0, EXT_WALL_H * 0.5, -0.308);
-                let skirt_pos = base + rotation * Vec3::new(0.0, SKIRT_H * 0.5, -0.296);
-                let cap_pos = base + rotation * Vec3::new(0.0, EXT_WALL_H + CAP_H * 0.5, -0.405);
-                let width = if side % 2 == 0 { 1.0 } else { 0.98 };
+                // Trim East/West (`side 1/3`) runs cleanly inside any perpendicular North/South
+                // (`side 0/2`) exterior wall on the same corner tile so corner faces never overlap.
+                let (trim_neg, trim_pos) = match side {
+                    1 => (
+                        if outer[0] { EXT_WALL_T + 0.002 } else { 0.0 },
+                        if outer[2] { EXT_WALL_T + 0.002 } else { 0.0 },
+                    ),
+                    3 => (
+                        if outer[2] { EXT_WALL_T + 0.002 } else { 0.0 },
+                        if outer[0] { EXT_WALL_T + 0.002 } else { 0.0 },
+                    ),
+                    _ => (0.0, 0.0),
+                };
+                let width = (1.0 - trim_neg - trim_pos).max(0.08);
+                let x_shift = (trim_neg - trim_pos) * 0.5;
+                let position = base + rotation * Vec3::new(x_shift, EXT_WALL_H * 0.5, -0.405);
+                // Separate interior plaster & oak skirt cleanly inward from wall inner face (-0.310).
+                let inner_pos = base + rotation * Vec3::new(x_shift, EXT_WALL_H * 0.5, -0.298);
+                let skirt_pos = base + rotation * Vec3::new(x_shift, SKIRT_H * 0.5 + 0.001, -0.281);
+                // Lift poché cap bottom 3 mm above wall top so wall top & cap bottom never Z-fight.
+                let cap_pos =
+                    base + rotation * Vec3::new(x_shift, EXT_WALL_H + CAP_H * 0.5 + 0.003, -0.405);
                 batch.surface_oriented_box(
                     position,
-                    Vec3::new(width, EXT_WALL_H, 0.19),
+                    Vec3::new(width, EXT_WALL_H, EXT_WALL_T),
                     rotation,
                     tint,
                     Surface::ResidentialLimestone,
                 );
                 batch.surface_oriented_box(
                     inner_pos,
-                    Vec3::new(width, EXT_WALL_H - 0.008, 0.018),
+                    Vec3::new(width, EXT_WALL_H - 0.008, 0.016),
                     rotation,
                     plaster,
                     Surface::UpperLimewash,
                 );
                 batch.surface_oriented_box(
                     skirt_pos,
-                    Vec3::new(width, SKIRT_H, 0.018),
+                    Vec3::new(width, SKIRT_H, 0.014),
                     rotation,
                     skirt,
                     Surface::Oak,

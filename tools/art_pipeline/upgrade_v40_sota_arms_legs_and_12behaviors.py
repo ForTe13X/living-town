@@ -22,7 +22,7 @@ textures & MikkTSpace tangents preserved):
       4. Sit_Table         5. Climb_Stairs     6. Strut_Brisk       7. Sit_Reading
       8. Carry_Bag         9. Look_Around     10. Warm_Wave        11. Rest_Stretch
 
-Run headless via Blender 5.3:
+Run headless via Blender 5.2.2 LTS:
   blender --background --python tools/art_pipeline/upgrade_v40_sota_arms_legs_and_12behaviors.py
 """
 from __future__ import annotations
@@ -35,12 +35,12 @@ from typing import Any
 import bpy
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-REPO = Path(r"E:\Dev\Bevy\survival-lab-audit\bevy-survival-lab")
+REPO = Path(__file__).resolve().parents[2]
 MODELS_DIR = REPO / "assets" / "kits" / "models"
-QA_DIR = Path(r"C:\Users\yp\.gemini\antigravity\brain\d0dbfbff-09d8-439f-b52b-61566df55eb8\v6b_v7_slides")
-QA_DIR.mkdir(parents=True, exist_ok=True)
-OUT_DIR = Path(r"E:\Dev\Bevy\survival-lab-audit\captures\v40-sota-character-biomechanics")
+OUT_DIR = REPO / "local" / "captures" / "v40-sota-character-biomechanics"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
+QA_DIR = OUT_DIR / "qa"
+QA_DIR.mkdir(parents=True, exist_ok=True)
 REPORT_JSON = OUT_DIR / "v40_anim_biomech_telemetry.json"
 QA_STRIP_PNG = QA_DIR / "v40_12behavior_biomech_qa.png"
 
@@ -790,7 +790,7 @@ def render_8panel_clinical_qa_sheet(
     hand_axes: dict[str, Vector],
     is_male: bool,
 ) -> None:
-    """Render 8 multi-angle Cycles clinical QA verification panels right inside Blender 5.3!"""
+    """Render 8 multi-angle Cycles clinical QA verification panels right inside Blender 5.2.2 LTS!"""
     sc = bpy.context.scene
     sc.render.engine = "CYCLES"
     sc.cycles.device = "CPU"

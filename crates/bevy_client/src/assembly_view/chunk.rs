@@ -494,8 +494,8 @@ pub(crate) fn build_chunk_cpu(
                         let nc = ChunkCoord::new(coord.x + dx, coord.y + dz);
                         let bv = region.chunk_streaming_batch_view(nc);
                         if super::non_grid::point_inside_open_root_cellar_cutaway(
+                            world,
                             point,
-                            world.player(),
                             &bv,
                             lod,
                         ) {
@@ -1131,7 +1131,15 @@ pub(crate) fn build_chunk_cpu(
     if let WorldSource::Region(region) = world.worldgen()
         && region.features().non_grid_towns
     {
-        draw_non_grid_town_overlay(&mut geom, region, coord, lod, &ng_kept_ids, kit);
+        draw_non_grid_town_overlay(
+            &mut geom,
+            region,
+            coord,
+            lod,
+            &ng_kept_ids,
+            kit,
+            world.season(),
+        );
         super::non_grid::emit_non_grid_buildings(
             &mut geom, world, region, coord, lod, ng_pinned, kit,
         );
@@ -1684,6 +1692,13 @@ impl ChunkGeometry {
                 )
             }
             Terrain::Rock => color([0.46, 0.45, 0.43], 0.88 + 0.14 * grain),
+            Terrain::Grass | Terrain::Forest => {
+                let turf_rgb = seasonal_turf_rgb(world.season(), style.color, terrain);
+                color(
+                    turf_rgb,
+                    0.92 + 0.09 * grain + f32::from(tile.elevation) / 2100.0,
+                )
+            }
             _ => color(
                 style.color,
                 0.90 + 0.11 * grain + f32::from(tile.elevation) / 2100.0,
@@ -2378,6 +2393,7 @@ fn draw_non_grid_town_overlay(
     lod: Lod,
     kept_ids: &[Point],
     kit: &Kit,
+    season: sandbox_world::Season,
 ) {
     use worldgen::regional::{ParcelUse, RoadTier};
 
@@ -2519,9 +2535,14 @@ fn draw_non_grid_town_overlay(
                 continue;
             }
             let rot = Quat::from_rotation_y(-(parcel.obb.angle_rad as f32));
-            let grass_rgb = kit.style(Role::Grass).color;
-            let yard_tint = super::mix_color(grass_rgb, [0.30, 0.45, 0.25], 0.52);
-            let park_tint = super::mix_color(grass_rgb, [0.26, 0.44, 0.23], 0.64);
+            let grass_rgb = seasonal_turf_rgb(season, kit.style(Role::Grass).color, Terrain::Grass);
+            let (yard_ref, park_ref) = match season {
+                sandbox_world::Season::Winter => ([0.44, 0.45, 0.43], [0.41, 0.43, 0.41]),
+                sandbox_world::Season::Autumn => ([0.42, 0.41, 0.31], [0.39, 0.40, 0.30]),
+                _ => ([0.34, 0.46, 0.33], [0.31, 0.45, 0.31]),
+            };
+            let yard_tint = super::mix_color(grass_rgb, yard_ref, 0.52);
+            let park_tint = super::mix_color(grass_rgb, park_ref, 0.64);
             let center = Vec3::new(cx, 0.018, cz);
             let is_civic_plaza = parcel.use_kind == ParcelUse::Civic
                 && !hits_building(parcel.obb.center[0], parcel.obb.center[1], 3.2)
@@ -3536,6 +3557,40 @@ fn loam_ridges(
 }
 
 /// Vary the clod colour over whole patches while keeping shared tile vertices identical.
+/// Balance ground-tile grass/forest sRGB against yellow Lab `b* > 24` drift and apply
+/// season-consistent winter frost-sage / autumn russet tinting matching `outdoors.rs`.
+pub(super) fn seasonal_turf_rgb(
+    season: sandbox_world::Season,
+    base: [f32; 3],
+    terrain: Terrain,
+) -> [f32; 3] {
+    let mut r = base[0];
+    let mut g = base[1];
+    let mut b = base[2].max(base[1] * 0.72).max(base[0] * 0.78);
+    if terrain == Terrain::Forest {
+        r *= 0.90;
+        g *= 0.92;
+        b *= 0.92;
+    }
+    match season {
+        sandbox_world::Season::Winter => {
+            let y = 0.299 * r + 0.587 * g + 0.114 * b;
+            let lifted = y.max(0.42);
+            [
+                r * 0.24 + lifted * 0.75,
+                g * 0.24 + (lifted * 1.02).min(0.66) * 0.76,
+                b * 0.24 + (lifted * 0.99).min(0.64) * 0.76,
+            ]
+        }
+        sandbox_world::Season::Autumn => [
+            (r * 0.72 + 0.14).min(0.62),
+            (g * 0.72 + 0.11).min(0.58),
+            (b * 0.72 + 0.08).min(0.46),
+        ],
+        _ => [r, g, b],
+    }
+}
+
 pub(in crate::assembly_view) fn loam_tint(
     seed: u64,
     point: Point,
@@ -3564,6 +3619,101 @@ pub(in crate::assembly_view) fn loam_tint(
     [tint[0] * light, tint[1] * light, tint[2] * light, tint[3]]
 }
 
+/// Primary mainline track unit tangent `[dir_x, dir_z]` departing `station_id`.
+/// Matches `sandbox_world::surface_rail::surface_rail_endpoints` so the rendered station
+/// platform, canopy, and station tail track align 100% parallel to the Siemens Venture railcar.
+pub(crate) fn surface_rail_station_tangent(region: &RegionalWorld, station_id: Point) -> [f64; 2] {
+    let segs = region.surface_rail_showcase_segments();
+    if let Some(seg) = segs.iter().find(|s| {
+        s.kind == worldgen::RailLineKind::Mainline && (s.from == station_id || s.to == station_id)
+    }) {
+        let (dx, dz) = if seg.from == station_id {
+            (
+                f64::from(seg.to.x - seg.from.x),
+                f64::from(seg.to.y - seg.from.y),
+            )
+        } else {
+            (
+                f64::from(seg.from.x - seg.to.x),
+                f64::from(seg.from.y - seg.to.y),
+            )
+        };
+        let len = dx.hypot(dz);
+        if len > 0.1 {
+            return [dx / len, dz / len];
+        }
+    }
+    [1.0, 0.0]
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clip_rail_interval(
+    ax: f64,
+    az: f64,
+    dir_x: f64,
+    dir_z: f64,
+    min_s: f64,
+    max_s: f64,
+    lo: f64,
+    hi: f64,
+) -> Option<(f64, f64)> {
+    let mut t0 = min_s;
+    let mut t1 = max_s;
+    for (o, d) in [(ax, dir_x), (az, dir_z)] {
+        if d.abs() < 1e-9 {
+            if o < lo || o > hi {
+                return None;
+            }
+        } else {
+            let a = (lo - o) / d;
+            let b = (hi - o) / d;
+            t0 = t0.max(a.min(b));
+            t1 = t1.min(a.max(b));
+        }
+    }
+    (t1 > t0 + 0.05).then_some((t0, t1))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_rail_strip(
+    decor: &mut Batch,
+    ax: f64,
+    az: f64,
+    dir_x: f64,
+    dir_z: f64,
+    perp_x: f64,
+    perp_z: f64,
+    s0: f64,
+    s1: f64,
+    lat: f64,
+    hw: f64,
+    y0: f64,
+    y1: f64,
+    tint: Tint,
+    surface: Surface,
+) {
+    let pt = |s: f64, l: f64, y: f64| {
+        Vec3::new(
+            (ax + dir_x * s + perp_x * l) as f32,
+            y as f32,
+            (az + dir_z * s + perp_z * l) as f32,
+        )
+    };
+    let lower = [
+        pt(s0, lat - hw, y0),
+        pt(s0, lat + hw, y0),
+        pt(s1, lat + hw, y0),
+        pt(s1, lat - hw, y0),
+    ];
+    let upper = [
+        pt(s0, lat - hw, y1),
+        pt(s0, lat + hw, y1),
+        pt(s1, lat + hw, y1),
+        pt(s1, lat - hw, y1),
+    ];
+    decor.surface_prism(lower, upper, tint, surface);
+}
+
 fn draw_surface_rail(decor: &mut Batch, region: &RegionalWorld, coord: ChunkCoord, lod: Lod) {
     let origin = coord.origin();
     let ox = f64::from(origin.x);
@@ -3575,49 +3725,239 @@ fn draw_surface_rail(decor: &mut Batch, region: &RegionalWorld, coord: ChunkCoor
     let tie_tint = color([0.33, 0.24, 0.17], 1.0);
     let rail_tint = color([0.52, 0.54, 0.57], 1.0);
     let platform_tint = color([0.58, 0.57, 0.53], 1.0);
+    let safety_edge_tint = color([0.82, 0.68, 0.22], 1.0);
     let canopy_tint = color([0.32, 0.37, 0.40], 1.0);
 
-    for station in region.rail_stations() {
-        let min_x = station.platform_min.x.max(origin.x);
-        let max_x = station.platform_max.x.min(origin.x + CHUNK_SIZE);
-        let min_y = station.platform_min.y.max(origin.y);
-        let max_y = station.platform_max.y.min(origin.y + CHUNK_SIZE);
-        if min_x < max_x && min_y < max_y {
-            for py in min_y..max_y {
-                if py == station.id.y {
-                    continue;
-                }
-                for px in min_x..max_x {
-                    let center = ground(Point::new(px, py)) - ground(origin);
-                    decor.surface_box(
-                        center + Vec3::Y * 0.18,
-                        Vec3::new(0.98, 0.36, 0.98),
-                        platform_tint,
-                        Surface::Terrazzo,
-                    );
-                }
+    let stations = region.rail_stations();
+    let mainline_segs = region.surface_rail_showcase_segments();
+
+    for station in stations {
+        // Quick chunk cull around station platform & tail-track envelope (`[-22..+26 m]`).
+        if (station.id.x - (origin.x + CHUNK_SIZE / 2)).abs() > 48
+            || (station.id.y - (origin.y + CHUNK_SIZE / 2)).abs() > 48
+        {
+            continue;
+        }
+        let [dir_x, dir_z] = surface_rail_station_tangent(region, station.id);
+        let perp_x = -dir_z;
+        let perp_z = dir_x;
+        let ax = f64::from(station.id.x) - ox;
+        let az = f64::from(station.id.y) - oz;
+
+        // Place boarding canopy & primary platform on the far side relative to the `(+1, +1, +1)`
+        // isometric camera so the roof shelter never occludes the cutaway railcar interior, while
+        // keeping `lat ∈ [±1.70, ±4.45]` cleanly clear of the `±1.529 m` Siemens Venture car body.
+        let canopy_side = if perp_x + perp_z < 0.0 {
+            1.0_f64
+        } else {
+            -1.0_f64
+        };
+        let near_side = -canopy_side;
+
+        // 1. Primary boarding platform (`[-4.45..-1.70]` or `[+1.70..+4.45]`) + tactile safety strip.
+        let main_lat = canopy_side * 3.075;
+        if let Some((s0, s1)) = clip_rail_interval(
+            ax + perp_x * main_lat,
+            az + perp_z * main_lat,
+            dir_x,
+            dir_z,
+            -20.0,
+            24.0,
+            lo,
+            hi,
+        ) {
+            emit_rail_strip(
+                decor,
+                ax,
+                az,
+                dir_x,
+                dir_z,
+                perp_x,
+                perp_z,
+                s0,
+                s1,
+                main_lat,
+                1.375,
+                0.0,
+                0.50,
+                platform_tint,
+                Surface::Terrazzo,
+            );
+            emit_rail_strip(
+                decor,
+                ax,
+                az,
+                dir_x,
+                dir_z,
+                perp_x,
+                perp_z,
+                s0,
+                s1,
+                canopy_side * 1.80,
+                0.09,
+                0.50,
+                0.52,
+                safety_edge_tint,
+                Surface::Concrete,
+            );
+        }
+
+        // 2. Opposite-side boarding curb (`[1.70..3.60]` on near side) — cleanly clear of railcar.
+        let near_lat = near_side * 2.65;
+        if let Some((s0, s1)) = clip_rail_interval(
+            ax + perp_x * near_lat,
+            az + perp_z * near_lat,
+            dir_x,
+            dir_z,
+            -20.0,
+            24.0,
+            lo,
+            hi,
+        ) {
+            emit_rail_strip(
+                decor,
+                ax,
+                az,
+                dir_x,
+                dir_z,
+                perp_x,
+                perp_z,
+                s0,
+                s1,
+                near_lat,
+                0.95,
+                0.0,
+                0.42,
+                platform_tint,
+                Surface::Terrazzo,
+            );
+        }
+
+        // 3. Continuous tail track (`[-21.0..0.0]`) behind `station.id` so a terminal mainline
+        //    station never leaves the rear half of the 26 m railcar overhanging bare grass.
+        let has_tail_mainline = mainline_segs.iter().any(|seg| {
+            if seg.kind != worldgen::RailLineKind::Mainline
+                || (seg.from != station.id && seg.to != station.id)
+            {
+                return false;
             }
-            if station.id.chunk() == coord && lod != Lod::Far {
-                let c = ground(station.id) - ground(origin);
-                decor.surface_box(
-                    c + Vec3::new(0.0, 1.35, -2.0),
-                    Vec3::new(0.14, 2.7, 0.14),
+            let (ox_d, oz_d) = if seg.from == station.id {
+                (
+                    f64::from(seg.to.x - seg.from.x),
+                    f64::from(seg.to.y - seg.from.y),
+                )
+            } else {
+                (
+                    f64::from(seg.from.x - seg.to.x),
+                    f64::from(seg.from.y - seg.to.y),
+                )
+            };
+            ox_d * dir_x + oz_d * dir_z < -0.5 * ox_d.hypot(oz_d)
+        });
+        if !has_tail_mainline
+            && let Some((t0, t1)) = clip_rail_interval(ax, az, dir_x, dir_z, -21.0, 0.0, lo, hi)
+        {
+            emit_rail_strip(
+                decor,
+                ax,
+                az,
+                dir_x,
+                dir_z,
+                perp_x,
+                perp_z,
+                t0,
+                t1,
+                0.0,
+                1.45,
+                0.0,
+                0.07,
+                ballast_tint,
+                Surface::Concrete,
+            );
+            for rail_lat in [-0.7175_f64, 0.7175_f64] {
+                emit_rail_strip(
+                    decor,
+                    ax,
+                    az,
+                    dir_x,
+                    dir_z,
+                    perp_x,
+                    perp_z,
+                    t0,
+                    t1,
+                    rail_lat,
+                    0.045,
+                    0.11,
+                    0.21,
+                    rail_tint,
+                    Surface::Concrete,
+                );
+            }
+            let tie_step = if lod == Lod::Far { 1.5 } else { 0.75 };
+            let first_tie = (t0 / tie_step).ceil() as i64;
+            let last_tie = ((t1 - 0.01) / tie_step).floor() as i64;
+            for idx in first_tie..=last_tie {
+                let s = idx as f64 * tie_step;
+                emit_rail_strip(
+                    decor,
+                    ax,
+                    az,
+                    dir_x,
+                    dir_z,
+                    perp_x,
+                    perp_z,
+                    s - 0.10,
+                    s + 0.10,
+                    0.0,
+                    1.05,
+                    0.07,
+                    0.12,
+                    tie_tint,
+                    Surface::Concrete,
+                );
+            }
+        }
+
+        // 4. Tangent-aligned sheltered canopy on the far platform (`lat = canopy_side * 3.35`,
+        //    outer edge `2.35 m` from track center -> `82 cm` clear of the `1.53 m` car body!).
+        if station.id.chunk() == coord && lod != Lod::Far {
+            let canopy_lat = canopy_side * 3.35;
+            for post_s in [-3.4_f64, 3.4_f64] {
+                emit_rail_strip(
+                    decor,
+                    ax,
+                    az,
+                    dir_x,
+                    dir_z,
+                    perp_x,
+                    perp_z,
+                    post_s - 0.08,
+                    post_s + 0.08,
+                    canopy_lat,
+                    0.08,
+                    0.50,
+                    3.05,
                     rail_tint,
                     Surface::Sheet,
                 );
-                decor.surface_box(
-                    c + Vec3::new(4.0, 1.35, -2.0),
-                    Vec3::new(0.14, 2.7, 0.14),
-                    rail_tint,
-                    Surface::Sheet,
-                );
-                decor.surface_box(
-                    c + Vec3::new(2.0, 2.75, -2.0),
-                    Vec3::new(5.4, 0.14, 2.2),
-                    canopy_tint,
-                    Surface::Sheet,
-                );
             }
+            emit_rail_strip(
+                decor,
+                ax,
+                az,
+                dir_x,
+                dir_z,
+                perp_x,
+                perp_z,
+                -4.8,
+                4.8,
+                canopy_lat,
+                1.00,
+                3.02,
+                3.18,
+                canopy_tint,
+                Surface::Sheet,
+            );
         }
     }
 
@@ -3637,57 +3977,31 @@ fn draw_surface_rail(decor: &mut Batch, region: &RegionalWorld, coord: ChunkCoor
         let perp_x = -dir_z;
         let perp_z = dir_x;
 
-        // Intersect segment [0..len] with expanded chunk AABB [lo-2..hi+2]
-        let mut t0 = 0.0_f64;
-        let mut t1 = len;
-        let margin = 2.0_f64;
-        for (o, d, min_v, max_v) in [
-            (ax, dir_x, lo - margin, hi + margin),
-            (az, dir_z, lo - margin, hi + margin),
-        ] {
-            if d.abs() < 1e-9 {
-                if o < min_v || o > max_v {
-                    t1 = -1.0;
-                    break;
-                }
-            } else {
-                let a = (min_v - o) / d;
-                let b = (max_v - o) / d;
-                t0 = t0.max(a.min(b));
-                t1 = t1.min(a.max(b));
-            }
-        }
-        if t1 <= t0 + 0.05 {
+        let is_main = seg.kind == worldgen::RailLineKind::Mainline;
+        // Keep industrial freight spurs from slicing diagonally across passenger platforms.
+        let min_s = if !is_main && stations.iter().any(|st| st.id == seg.from) {
+            24.0_f64
+        } else {
+            0.0_f64
+        };
+        if min_s >= len {
             continue;
         }
 
-        let emit_strip =
-            |decor: &mut Batch, s0: f64, s1: f64, lat: f64, hw: f64, y0: f64, y1: f64, tint| {
-                let pt = |s: f64, l: f64, y: f64| {
-                    Vec3::new(
-                        (ax + dir_x * s + perp_x * l) as f32,
-                        y as f32,
-                        (az + dir_z * s + perp_z * l) as f32,
-                    )
-                };
-                let lower = [
-                    pt(s0, lat - hw, y0),
-                    pt(s0, lat + hw, y0),
-                    pt(s1, lat + hw, y0),
-                    pt(s1, lat - hw, y0),
-                ];
-                let upper = [
-                    pt(s0, lat - hw, y1),
-                    pt(s0, lat + hw, y1),
-                    pt(s1, lat + hw, y1),
-                    pt(s1, lat - hw, y1),
-                ];
-                decor.surface_prism(lower, upper, tint, Surface::Concrete);
-            };
+        let Some((t0, t1)) =
+            clip_rail_interval(ax, az, dir_x, dir_z, min_s, len, lo - 2.0, hi + 2.0)
+        else {
+            continue;
+        };
 
-        let is_main = seg.kind == worldgen::RailLineKind::Mainline;
-        emit_strip(
+        emit_rail_strip(
             decor,
+            ax,
+            az,
+            dir_x,
+            dir_z,
+            perp_x,
+            perp_z,
             t0,
             t1,
             0.0,
@@ -3695,16 +4009,49 @@ fn draw_surface_rail(decor: &mut Batch, region: &RegionalWorld, coord: ChunkCoor
             0.0,
             0.07,
             ballast_tint,
+            Surface::Concrete,
         );
         for rail_lat in [-0.7175_f64, 0.7175_f64] {
-            emit_strip(decor, t0, t1, rail_lat, 0.045, 0.11, 0.21, rail_tint);
+            emit_rail_strip(
+                decor,
+                ax,
+                az,
+                dir_x,
+                dir_z,
+                perp_x,
+                perp_z,
+                t0,
+                t1,
+                rail_lat,
+                0.045,
+                0.11,
+                0.21,
+                rail_tint,
+                Surface::Concrete,
+            );
         }
         let tie_step = if lod == Lod::Far { 1.5 } else { 0.75 };
         let first_tie = (t0 / tie_step).ceil() as i64;
         let last_tie = (t1 / tie_step).floor() as i64;
         for idx in first_tie..=last_tie {
             let s = idx as f64 * tie_step;
-            emit_strip(decor, s - 0.10, s + 0.10, 0.0, 1.05, 0.07, 0.12, tie_tint);
+            emit_rail_strip(
+                decor,
+                ax,
+                az,
+                dir_x,
+                dir_z,
+                perp_x,
+                perp_z,
+                s - 0.10,
+                s + 0.10,
+                0.0,
+                1.05,
+                0.07,
+                0.12,
+                tie_tint,
+                Surface::Concrete,
+            );
         }
     }
 }

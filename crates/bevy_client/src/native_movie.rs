@@ -173,6 +173,7 @@ impl FrameRate {
 }
 
 const WARMUP: Duration = Duration::from_millis(650);
+const INITIAL_RING_WAIT_LIMIT: Duration = Duration::from_secs(12);
 const GPU_TIMEOUT: Duration = Duration::from_secs(4);
 const COLD_GPU_TIMEOUT: Duration = Duration::from_secs(90);
 const MIN_GPU_POLLS: u16 = 120;
@@ -185,6 +186,7 @@ pub(crate) struct MovieCapture {
     width: u32,
     height: u32,
     epoch: Option<Duration>,
+    ring_wait_started: Option<Instant>,
     pending: VecDeque<Request>,
     last_slot: Option<u64>,
     previous: Vec<u8>,
@@ -361,6 +363,7 @@ impl MovieCapture {
             width,
             height,
             epoch: None,
+            ring_wait_started: None,
             pending: VecDeque::new(),
             last_slot: None,
             previous: Vec::new(),
@@ -395,12 +398,29 @@ impl MovieCapture {
 pub(crate) fn capture_frame(
     mut commands: Commands,
     time: Res<Time<Real>>,
+    expedition: Option<Res<crate::Expedition>>,
     mut movie: ResMut<MovieCapture>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let now = time.elapsed();
-    if movie.fixed.is_none() && now < WARMUP {
-        return;
+    if movie.fixed.is_none() {
+        if now < WARMUP {
+            return;
+        }
+        // Wait for world generation and the initial `5x5` chunk ring around the player/vehicle
+        // to finish streaming before opening live capture so recordings never start over loading
+        // screens or unloaded chunk voids.
+        if !movie.has_live_frame {
+            let Some(exp) = expedition.as_deref() else {
+                return;
+            };
+            let started = *movie.ring_wait_started.get_or_insert_with(Instant::now);
+            if !crate::streaming::initial_chunk_ring_settled(exp)
+                && started.elapsed() < INITIAL_RING_WAIT_LIMIT
+            {
+                return;
+            }
+        }
     }
     if let Some(clock) = movie.fixed.as_mut() {
         match clock.ready() {
@@ -507,34 +527,77 @@ fn take_ready_frame(
     Some((request.slot, data, request.trace))
 }
 
-/// Reject solid-black startup buffers and uniform flat `ClearColor` sky frames captured before
-/// world chunks & lighting settle so live `--record` clips begin directly on crisp rendered frames.
-fn is_settled_scene_frame(rgba: &[u8]) -> bool {
-    let pixels = rgba.len() / 4;
-    if pixels < 64 {
+/// Reject solid-black startup 3D viewports (even when bright HUD text/cards are already drawn
+/// along screen margins!) and uniform flat `ClearColor` sky frames captured before world chunks
+/// & lighting settle, so live `--record` clips begin directly on crisp rendered frames.
+pub(crate) fn is_settled_scene_frame(rgba: &[u8], width: u32, height: u32) -> bool {
+    let expected = (width as usize).saturating_mul(height as usize);
+    if expected < 64 || rgba.len() < expected.saturating_mul(4) {
         return true;
     }
-    let stride = (pixels / 512).max(1);
+    let w = width as usize;
+    let h = height as usize;
+    // Sample strictly inside the central 3D viewport rectangle (`x in [26%, 74%]`,
+    // `y in [20%, 82%]`), excluding the top HUD header/pill, left Daily Life card,
+    // right Bag card, and bottom status/controls bar (`#167` `rec2 t02s`).
+    let (x0, x1) = if w >= 64 {
+        ((w * 26) / 100, ((w * 74) / 100).max((w * 26) / 100 + 1))
+    } else {
+        (0, w)
+    };
+    let (y0, y1) = if h >= 64 {
+        ((h * 20) / 100, ((h * 82) / 100).max((h * 20) / 100 + 1))
+    } else {
+        (0, h)
+    };
+    let roi_w = x1.saturating_sub(x0).max(1);
+    let roi_h = y1.saturating_sub(y0).max(1);
+    let step_x = (roi_w / 24).max(1);
+    let step_y = (roi_h / 16).max(1);
+
     let (mut min_r, mut max_r) = (255u8, 0u8);
     let (mut min_g, mut max_g) = (255u8, 0u8);
     let (mut min_b, mut max_b) = (255u8, 0u8);
     let mut max_luma = 0u16;
-    for i in (0..pixels).step_by(stride) {
-        let base = i * 4;
-        let (r, g, b) = (rgba[base], rgba[base + 1], rgba[base + 2]);
-        min_r = min_r.min(r);
-        max_r = max_r.max(r);
-        min_g = min_g.min(g);
-        max_g = max_g.max(g);
-        min_b = min_b.min(b);
-        max_b = max_b.max(b);
-        let luma = (u16::from(r) * 54 + u16::from(g) * 183 + u16::from(b) * 19) >> 8;
-        max_luma = max_luma.max(luma);
+    let mut total = 0usize;
+    let mut dead_black = 0usize;
+    let mut non_trivial = 0usize;
+
+    let mut y = y0;
+    while y < y1 {
+        let mut x = x0;
+        while x < x1 {
+            let base = (y * w + x) * 4;
+            let (r, g, b) = (rgba[base], rgba[base + 1], rgba[base + 2]);
+            min_r = min_r.min(r);
+            max_r = max_r.max(r);
+            min_g = min_g.min(g);
+            max_g = max_g.max(g);
+            min_b = min_b.min(b);
+            max_b = max_b.max(b);
+            let luma = (u16::from(r) * 54 + u16::from(g) * 183 + u16::from(b) * 19) >> 8;
+            max_luma = max_luma.max(luma);
+            if luma < 4 {
+                dead_black += 1;
+            }
+            if luma >= 8 {
+                non_trivial += 1;
+            }
+            total += 1;
+            x += step_x;
+        }
+        y += step_y;
+    }
+    if total == 0 {
+        return true;
     }
     let span = (max_r.saturating_sub(min_r))
         .max(max_g.saturating_sub(min_g))
         .max(max_b.saturating_sub(min_b));
-    max_luma >= 12 && span >= 18
+    max_luma >= 12
+        && span >= 18
+        && dead_black * 100 <= total * 35
+        && non_trivial * 100 >= total * 25
 }
 
 fn write_readback(
@@ -545,7 +608,7 @@ fn write_readback(
 ) -> Result<(), String> {
     if !movie.has_live_frame {
         let required_settled = if movie.fixed.is_some() { 2 } else { 6 };
-        if is_settled_scene_frame(&data) {
+        if is_settled_scene_frame(&data, movie.width, movie.height) {
             movie.settled_frames = movie.settled_frames.saturating_add(1);
             if movie.settled_frames >= required_settled {
                 movie.has_live_frame = true;
@@ -642,7 +705,10 @@ impl MovieOutput {
             .lock()
             .map_err(|_| "The movie encoder lock was lost.".to_string())?;
         if publish {
-            encoder.finish()?;
+            if let Err(err) = encoder.finish() {
+                encoder.stop();
+                return Err(err);
+            }
             if let Some(path) = action_clock {
                 if encoder.fixed {
                     // Hash the unpadded GPU pixels before FFmpeg's chroma conversion and interframe coding.
@@ -887,18 +953,38 @@ impl Encoder {
 
     fn finish(&mut self) -> Result<(), String> {
         let timeout = self.rate.finalization_timeout(self.frames);
-        let mut guard = self.child.take().ok_or("FFmpeg has already stopped.")?;
-        let status = guard
-            .wait_timeout(timeout)
-            .map_err(|err| format!("Video finalization failed. {err}"))?;
+        let mut guard = match self.child.take() {
+            Some(guard) => guard,
+            None => {
+                self.staged.cleanup();
+                return Err("FFmpeg has already stopped.".into());
+            }
+        };
+        let status = match guard.wait_timeout(timeout) {
+            Ok(status) => status,
+            Err(err) => {
+                drop(guard);
+                self.staged.cleanup();
+                return Err(format!("Video finalization failed. {err}"));
+            }
+        };
         if !status.success() {
+            self.staged.cleanup();
             return Err(format!("FFmpeg exited with {status}."));
         }
         if self.frames == 0 {
+            self.staged.cleanup();
             return Err("No native frames were written into the movie.".into());
         }
         // Always mux a 48 kHz stereo ALAC audio track and emit sound_events.json + audio_audit.json.
-        let (audit, synthesized_cues) = self.publish_with_sound()?;
+        let (audit, synthesized_cues) = match self.publish_with_sound() {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.staged.cleanup();
+                return Err(err);
+            }
+        };
+        self.staged.cleanup();
         self.write_audio_sidecars(&audit, &synthesized_cues)?;
         eprintln!(
             "Recorded {} native frames at {} fps to {}.",
@@ -1009,7 +1095,10 @@ impl Encoder {
     }
 
     fn stop(&mut self) {
-        self.child.take();
+        if let Some(mut guard) = self.child.take() {
+            guard.stop();
+        }
+        self.staged.cleanup();
     }
 }
 
@@ -1517,11 +1606,24 @@ impl StagedOutput {
             )
         })
     }
+
+    /// Remove the staged `.partial.mp4` file immediately (retrying briefly on Windows in case
+    /// a freshly reaped FFmpeg handle takes a few milliseconds to close).
+    fn cleanup(&self) {
+        for attempt in 0..4 {
+            match fs::remove_file(&self.temp) {
+                Ok(()) => return,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return,
+                Err(_) if attempt < 3 => thread::sleep(Duration::from_millis(15)),
+                Err(_) => return,
+            }
+        }
+    }
 }
 
 impl Drop for StagedOutput {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.temp);
+        self.cleanup();
     }
 }
 
@@ -1980,5 +2082,78 @@ mod tests {
             mix_slots_stereo(FrameRate::Fps30, &slots, &[], &mut silent_pcm).expect("mix silence");
         assert!(silent_audit.zero_clipping_pass);
         assert_eq!(silent_audit.max_abs_sample, 0);
+    }
+
+    #[test]
+    fn settled_scene_frame_rejects_black_viewport_behind_bright_hud_and_flat_clear_color() {
+        let (w, h) = (320u32, 200u32);
+
+        // 1. Pitch-black 3D viewport with bright HUD text/cards along top, left, right, and bottom
+        // margins (reproducing `#167` `rec2_drive_t02s.png`): MUST BE REJECTED.
+        let mut hud_only = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let in_hud_margin = !(32..170).contains(&y) || !(72..248).contains(&x);
+                let base = ((y * w + x) * 4) as usize;
+                if in_hud_margin {
+                    hud_only[base] = 220;
+                    hud_only[base + 1] = 210;
+                    hud_only[base + 2] = 185;
+                }
+                hud_only[base + 3] = 255;
+            }
+        }
+        assert!(
+            !is_settled_scene_frame(&hud_only, w, h),
+            "pitch-black 3D viewport behind bright HUD must not pass settled-frame check"
+        );
+
+        // 2. Uniform flat ClearColor teal frame: MUST BE REJECTED (`span < 18`).
+        let mut flat_clear = vec![0u8; (w * h * 4) as usize];
+        for px in flat_clear.chunks_exact_mut(4) {
+            px.copy_from_slice(&[34, 62, 62, 255]);
+        }
+        assert!(
+            !is_settled_scene_frame(&flat_clear, w, h),
+            "uniform flat ClearColor buffer must not pass settled-frame check"
+        );
+
+        // 3. Lit 3D scene with textured variation across the interior viewport: MUST PASS.
+        let mut live_scene = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let base = ((y * w + x) * 4) as usize;
+                let r = (45 + ((x * 3 + y) % 90)) as u8;
+                let g = (55 + ((x + y * 2) % 85)) as u8;
+                let b = (40 + ((x + y) % 60)) as u8;
+                live_scene[base..base + 4].copy_from_slice(&[r, g, b, 255]);
+            }
+        }
+        assert!(
+            is_settled_scene_frame(&live_scene, w, h),
+            "lit 3D scene viewport should pass settled-frame check"
+        );
+    }
+
+    #[test]
+    fn staged_output_cleanup_removes_partial_mp4_on_drop() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let target = std::env::temp_dir().join(format!("survival-lab-partial-test-{stamp}.mp4"));
+        let temp_path = {
+            let staged = StagedOutput::new(&target).expect("stage output");
+            assert!(
+                staged.temp.exists(),
+                "staged .partial.mp4 should be created"
+            );
+            staged.temp.clone()
+        };
+        assert!(
+            !temp_path.exists(),
+            "dropping StagedOutput without publishing must delete {}",
+            temp_path.display()
+        );
     }
 }

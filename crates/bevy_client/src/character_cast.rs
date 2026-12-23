@@ -30,8 +30,8 @@ use bevy::{
     prelude::*,
 };
 use sandbox_world::{
-    DinerSeatInput, DiningChoreographyFrame, DiningVenueKind, PrecipitationState,
-    SeatedMultiCourseDiningSession,
+    DinerSeatInput, DiningChoreographyFrame, DiningCourseStage, DiningServiceLedger,
+    DiningServicePhase, DiningVenueKind, PrecipitationState, SeatedMultiCourseDiningSession,
     ai::{
         social_acting::{
             MicroActingDirective, SlmMicroActAdapter, SocialActingInput, VisemeFrame,
@@ -86,7 +86,50 @@ use crate::{
 
 pub const CC0_LOD0_ASSET_PATH: &str = "kits/characters/cc0_human_v3_sculpt_lod0.glb";
 pub const CC0_LOD1_ASSET_PATH: &str = "kits/characters/cc0_human_v3_sculpt_lod1.glb";
+pub const CC0_LOD2_ASSET_PATH: &str = "kits/characters/cc0_human_v3_sculpt_lod2.glb";
 pub const MODULAR_WARDROBE_ASSET_PATH: &str = "kits/characters/modular_wardrobe_v3_sculpt.glb";
+
+/// Minimum linear per-channel albedo floor (`>= 0.045` linear, ~`0.24` sRGB) for dark garments
+/// and footwear so neither daylight ArchViz nor twilight/night storm produces `RGB(0,0,0)` dead-black
+/// trousers or coats.
+pub const GARMENT_DARK_ALBEDO_LINEAR_FLOOR: f32 = 0.048;
+
+/// Distance threshold (`m`) beyond which non-hero CC0 rigs step down from `LOD1` (`38j` mid) to
+/// `LOD2` (`38j` distant `cc0_human_v3_sculpt_lod2.glb`).
+pub const CC0_LOD2_MIN_DISTANCE_M: f32 = 38.0;
+
+/// Skeletal rig detail tier selected for sculpted CC0 characters.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum Cc0RigLod {
+    #[default]
+    Lod0,
+    Lod1,
+    Lod2,
+}
+
+/// Deterministic distance/rank selector across `LOD0` (`72j` hero), `LOD1` (`38j` mid), and
+/// `LOD2` (`38j` distant `cc0_human_v3_sculpt_lod2.glb`).
+pub fn select_cc0_rig_lod(distance_m: f32, visible: bool, rank: usize) -> Cc0RigLod {
+    if visible && rank < MAX_LOD0_HERO_ENTITIES && distance_m <= LOD0_MAX_DISTANCE_M {
+        Cc0RigLod::Lod0
+    } else if distance_m <= CC0_LOD2_MIN_DISTANCE_M {
+        Cc0RigLod::Lod1
+    } else {
+        Cc0RigLod::Lod2
+    }
+}
+
+/// Lift any crushed pitch-black garment/trouser/footwear pigment in linear space to at least
+/// [`GARMENT_DARK_ALBEDO_LINEAR_FLOOR`] (`>= 0.045` linear) while preserving hue ratios on brighter tones.
+pub fn enforce_garment_albedo_floor(color: Color) -> Color {
+    let lin = color.to_linear();
+    Color::linear_rgba(
+        lin.red.max(GARMENT_DARK_ALBEDO_LINEAR_FLOOR),
+        lin.green.max(GARMENT_DARK_ALBEDO_LINEAR_FLOOR),
+        lin.blue.max(GARMENT_DARK_ALBEDO_LINEAR_FLOOR),
+        lin.alpha,
+    )
+}
 
 const TOTAL_WARDROBE_MESHES: usize = 100;
 const HAIR_MESH_OFFSET: usize = 36;
@@ -370,6 +413,11 @@ struct ClerkUpgradeActorRoot(Entity);
 #[derive(Component)]
 struct CrowdCc0ActorTag;
 
+/// Marker indicating an actor spawned with the lightweight distant `cc0_human_v3_sculpt_lod2.glb`
+/// rig (`38`-joint skeleton matching `LOD1`).
+#[derive(Component, Clone, Copy, Debug)]
+struct Cc0Lod2Rig;
+
 #[derive(Component, Clone, Copy, Debug)]
 struct CivicGroupShowcaseActorTag(u64);
 
@@ -393,6 +441,11 @@ pub struct ActiveSeatedDiningState {
     pub latest_apron_prop_clearance_m: f32,
     pub latest_apron_body_penetrations: usize,
     pub table_world_center: Vec3,
+    /// Cumulative number of completed dining courses synchronized into `Sandbox::dining_ledger`.
+    pub synced_courses_total: u32,
+    synced_cycle_index: u32,
+    synced_course_mask: u8,
+    pending_ledger_deltas: Vec<DiningServiceLedger>,
     last_epoch: Option<u64>,
 }
 
@@ -609,10 +662,12 @@ impl ResidentMeshAssembler {
         ];
         let base = SWATCHES[(palette_idx as usize) % SWATCHES.len()];
         let micro = ((palette_idx >> 4) as f32) * 0.04 - 0.06;
+        // Clamp sRGB >= 0.245 (~0.048 linear) so dark navy/charcoal/espresso garments never crush
+        // to `RGB(0,0,0)` dead-black pixels in ArchViz daylight or twilight frames.
         [
-            (base[0] + micro).clamp(0.05, 0.94),
-            (base[1] + micro).clamp(0.05, 0.94),
-            (base[2] + micro).clamp(0.05, 0.94),
+            (base[0] + micro).clamp(0.245, 0.94),
+            (base[1] + micro).clamp(0.245, 0.94),
+            (base[2] + micro).clamp(0.245, 0.94),
         ]
     }
 
@@ -702,10 +757,12 @@ impl ResidentMeshAssembler {
             footwear_mesh_idx,
             skin_color,
             hair_color,
-            inner_color: Color::srgb(c_in[0], c_in[1], c_in[2]),
-            bottom_color: Color::srgb(c_bot[0], c_bot[1], c_bot[2]),
-            outer_color: Color::srgb(c_out[0], c_out[1], c_out[2]),
-            footwear_color: Color::srgb(c_shoe[0], c_shoe[1], c_shoe[2]),
+            inner_color: enforce_garment_albedo_floor(Color::srgb(c_in[0], c_in[1], c_in[2])),
+            bottom_color: enforce_garment_albedo_floor(Color::srgb(c_bot[0], c_bot[1], c_bot[2])),
+            outer_color: enforce_garment_albedo_floor(Color::srgb(c_out[0], c_out[1], c_out[2])),
+            footwear_color: enforce_garment_albedo_floor(Color::srgb(
+                c_shoe[0], c_shoe[1], c_shoe[2],
+            )),
             face_pca_weights,
             soma_weights,
             height_scale,
@@ -1009,6 +1066,9 @@ pub struct CharacterCastAssets {
     pub lod1_scene: Handle<WorldAsset>,
     pub lod1_graph: Handle<AnimationGraph>,
     pub lod1_idle_node: AnimationNodeIndex,
+    pub lod2_scene: Handle<WorldAsset>,
+    pub lod2_graph: Handle<AnimationGraph>,
+    pub lod2_idle_node: AnimationNodeIndex,
     pub wardrobe_meshes: Vec<Handle<Mesh>>,
     wardrobe_clean_cache: HashMap<(usize, bool), Handle<Mesh>>,
     wardrobe_material_cache: HashMap<(u8, [u8; 3]), Handle<StandardMaterial>>,
@@ -1023,6 +1083,14 @@ pub struct CharacterCastAssets {
 }
 
 impl CharacterCastAssets {
+    pub fn cc0_scene_for_lod(&self, lod: Cc0RigLod) -> Handle<WorldAsset> {
+        match lod {
+            Cc0RigLod::Lod0 => self.lod0_scene.clone(),
+            Cc0RigLod::Lod1 => self.lod1_scene.clone(),
+            Cc0RigLod::Lod2 => self.lod2_scene.clone(),
+        }
+    }
+
     fn hm08(&self, arch: ActorArchetype) -> &ArchetypeAssetBundle {
         match arch {
             ActorArchetype::ClaireParisian => &self.hm08_claire,
@@ -1068,6 +1136,11 @@ impl CharacterCastAssets {
         let lod1_clip: Handle<AnimationClip> =
             server.load(GltfAssetLabel::Animation(0).from_asset(CC0_LOD1_ASSET_PATH));
         let (lod1_graph, lod1_idle_node) = AnimationGraph::from_clip(lod1_clip);
+
+        let lod2_scene = server.load(GltfAssetLabel::Scene(0).from_asset(CC0_LOD2_ASSET_PATH));
+        let lod2_clip: Handle<AnimationClip> =
+            server.load(GltfAssetLabel::Animation(0).from_asset(CC0_LOD2_ASSET_PATH));
+        let (lod2_graph, lod2_idle_node) = AnimationGraph::from_clip(lod2_clip);
 
         let mut wardrobe_meshes = Vec::with_capacity(TOTAL_WARDROBE_MESHES);
         for mesh_idx in 0..TOTAL_WARDROBE_MESHES {
@@ -1166,6 +1239,9 @@ impl CharacterCastAssets {
             lod1_scene,
             lod1_graph: graphs.add(lod1_graph),
             lod1_idle_node,
+            lod2_scene,
+            lod2_graph: graphs.add(lod2_graph),
+            lod2_idle_node,
             wardrobe_meshes,
             wardrobe_clean_cache: HashMap::new(),
             wardrobe_material_cache: HashMap::new(),
@@ -1732,6 +1808,8 @@ fn step_seated_dining_choreography(
         }
         dining.session = None;
         dining.latest_frame = None;
+        dining.synced_cycle_index = 0;
+        dining.synced_course_mask = 0;
         return;
     }
 
@@ -1842,6 +1920,8 @@ fn step_seated_dining_choreography(
             -(urb.frame.obb.angle_rad as f32),
             inputs,
         );
+        dining.synced_cycle_index = 0;
+        dining.synced_course_mask = 0;
         dining.last_epoch = Some(epoch);
     }
 
@@ -1985,8 +2065,12 @@ fn step_seated_dining_choreography(
     }
 
     // Evaluate choreography frame (+2.25 s offset so arrival captures active table service & utensils).
-    let t_eval = (time.elapsed_secs() + 2.25) % session.total_duration_s.max(1.0);
+    let raw_elapsed = (time.elapsed_secs() + 2.25).max(0.0);
+    let cycle_dur = session.total_duration_s.max(1.0);
+    let cycle_index = (raw_elapsed / cycle_dur).floor() as u32;
+    let t_eval = raw_elapsed % cycle_dur;
     let frame = session.evaluate_at_time(t_eval);
+    let session_snapshot = session.clone();
 
     // Solve live OGC cloth-to-held-prop contact on the server's apron (`>= +4.0 mm` clearance, `0` pokes).
     let contact_prop = frame
@@ -2117,7 +2201,121 @@ fn step_seated_dining_choreography(
     }
     dining.latest_apron_prop_clearance_m = apron_clr;
     dining.latest_apron_body_penetrations = apron_body_pen;
+    queue_completed_dining_courses(&mut dining, &session_snapshot, cycle_index, &frame);
     dining.latest_frame = Some(frame);
+}
+
+/// Build an item- and cent-conserved [`DiningServiceLedger`] delta for a single completed course
+/// of `session` so live seated dining accumulates directly into `Sandbox::dining_ledger`.
+pub(crate) fn build_course_ledger_delta(
+    session: &SeatedMultiCourseDiningSession,
+    course: DiningCourseStage,
+) -> DiningServiceLedger {
+    let n = session.seats.len();
+    let bites = u32::from(course.bites_per_portion()).saturating_mul(n as u32);
+    let till = course.price_cents_per_portion().saturating_mul(n as i64);
+    let mut cum_sat: u8 = 0;
+    let mut cum_mor: u8 = 0;
+    for stage in DiningCourseStage::ALL {
+        let (ds, dm) = stage.satiety_morale_gain();
+        cum_sat = cum_sat.saturating_add(ds);
+        cum_mor = cum_mor.saturating_add(dm);
+        if stage == course {
+            break;
+        }
+    }
+    let diner_satiety = session
+        .diner_inputs
+        .iter()
+        .map(|d| d.initial_satiety.saturating_add(cum_sat).min(100))
+        .collect();
+    let diner_morale = session
+        .diner_inputs
+        .iter()
+        .map(|d| d.initial_morale.saturating_add(cum_mor).min(100))
+        .collect();
+    DiningServiceLedger {
+        kitchen_bite_units_provisioned: bites,
+        kitchen_bite_units_remaining: 0,
+        table_bite_units: 0,
+        consumed_bite_units: bites,
+        portions_served: n as u32,
+        cents_seeded_total: till,
+        diner_wallet_cents: vec![0; n],
+        host_till_cents: till,
+        diner_satiety,
+        diner_morale,
+    }
+}
+
+/// Queue any newly completed courses from `frame` into `dining.pending_ledger_deltas` without
+/// double-counting across frames or cycles.
+pub(crate) fn queue_completed_dining_courses(
+    dining: &mut ActiveSeatedDiningState,
+    session: &SeatedMultiCourseDiningSession,
+    cycle_index: u32,
+    frame: &DiningChoreographyFrame,
+) -> u32 {
+    let mut queued = 0_u32;
+    if cycle_index > dining.synced_cycle_index {
+        for course in DiningCourseStage::ALL {
+            let bit = 1_u8 << course.index();
+            if dining.synced_course_mask & bit == 0 {
+                dining
+                    .pending_ledger_deltas
+                    .push(build_course_ledger_delta(session, course));
+                dining.synced_course_mask |= bit;
+                queued = queued.saturating_add(1);
+            }
+        }
+        dining.synced_cycle_index = cycle_index;
+        dining.synced_course_mask = 0;
+    }
+    let active_idx = frame.course.index();
+    let active_done = matches!(
+        frame.phase,
+        DiningServicePhase::Savoring
+            | DiningServicePhase::ClearingPlates
+            | DiningServicePhase::Complete
+    );
+    for course in DiningCourseStage::ALL {
+        let idx = course.index();
+        let finished = idx < active_idx || (idx == active_idx && active_done);
+        let bit = 1_u8 << idx;
+        if finished && dining.synced_course_mask & bit == 0 {
+            dining
+                .pending_ledger_deltas
+                .push(build_course_ledger_delta(session, course));
+            dining.synced_course_mask |= bit;
+            queued = queued.saturating_add(1);
+        }
+    }
+    queued
+}
+
+/// Flush all pending completed dining courses from `ActiveSeatedDiningState` into
+/// `Sandbox::dining_ledger` while preserving exact item & integer-cent conservation.
+pub fn flush_seated_dining_to_sandbox(
+    dining: &mut ActiveSeatedDiningState,
+    world: &mut sandbox_world::Sandbox,
+) -> u32 {
+    let mut applied = 0_u32;
+    for delta in dining.pending_ledger_deltas.drain(..) {
+        world.dining_ledger_mut().accumulate_service_report(&delta);
+        dining.synced_courses_total = dining.synced_courses_total.saturating_add(1);
+        applied = applied.saturating_add(1);
+    }
+    applied
+}
+
+fn sync_seated_dining_ledger_to_sandbox(
+    mut dining: ResMut<ActiveSeatedDiningState>,
+    mut expedition: ResMut<Expedition>,
+) {
+    if dining.pending_ledger_deltas.is_empty() {
+        return;
+    }
+    flush_seated_dining_to_sandbox(&mut dining, &mut expedition.world);
 }
 
 // Cache the current utterance once for the cast. Iteration order and
@@ -2208,52 +2406,57 @@ pub(crate) fn spawn_crowd_cc0_actor(
     let detune = actor_speed_detune(&key);
     let archetype = archetype_for_dna(dna);
     let h_scale = living_height_scale(dna.seed);
-    let scene = if is_lod0 {
-        assets.lod0_scene.clone()
+    let rig_lod = if is_lod0 {
+        Cc0RigLod::Lod0
+    } else if world_pos.length_squared() > CC0_LOD2_MIN_DISTANCE_M * CC0_LOD2_MIN_DISTANCE_M {
+        Cc0RigLod::Lod2
     } else {
-        assets.lod1_scene.clone()
+        Cc0RigLod::Lod1
     };
-    commands
-        .spawn((
-            Name::new(format!("CrowdCC0_{id}")),
-            CrowdCc0ActorTag,
-            Cc0ProceduralRig,
-            SimCastActor {
-                actor_key: key,
-                archetype,
-                dna,
-                is_lod0,
-                desired_posture: posture,
-                active_posture: None,
-                desired_held_prop: ActorHeldProp::from_posture(posture),
-                working: false,
-                phase_offset_s,
-                move_speed_mps: if posture.is_locomotion() {
-                    dna_natural_walk_speed_mps(dna)
-                } else {
-                    0.0
-                },
-                prev_speed_mps: 0.0,
-                smoothed_yaw_rad: yaw_rad,
-                yaw_vel_rad_s: 0.0,
-                idle_speed_detune: detune,
-                prev_pos: world_pos,
-                wardrobe_tint: living_wardrobe_tint(dna.seed),
-                height_scale: h_scale,
-                yaw_inertial: InertialSpring1D::default(),
-                vor_head_yaw_rad: 0.0,
-                micro_acting: MicroActingDirective::default(),
-                seat_affordance: None,
-                nearby_furn_sdfs: Vec::new(),
-                sit_elapsed_s: 0.0,
+    let scene = assets.cc0_scene_for_lod(rig_lod);
+    let mut ent_cmd = commands.spawn((
+        Name::new(format!("CrowdCC0_{id}")),
+        CrowdCc0ActorTag,
+        Cc0ProceduralRig,
+        SimCastActor {
+            actor_key: key,
+            archetype,
+            dna,
+            is_lod0,
+            desired_posture: posture,
+            active_posture: None,
+            desired_held_prop: ActorHeldProp::from_posture(posture),
+            working: false,
+            phase_offset_s,
+            move_speed_mps: if posture.is_locomotion() {
+                dna_natural_walk_speed_mps(dna)
+            } else {
+                0.0
             },
-            WorldAssetRoot(scene),
-            Transform::from_translation(world_pos)
-                .with_rotation(Quat::from_rotation_y(yaw_rad))
-                .with_scale(Vec3::splat(h_scale)),
-            Visibility::Visible,
-        ))
-        .id()
+            prev_speed_mps: 0.0,
+            smoothed_yaw_rad: yaw_rad,
+            yaw_vel_rad_s: 0.0,
+            idle_speed_detune: detune,
+            prev_pos: world_pos,
+            wardrobe_tint: living_wardrobe_tint(dna.seed),
+            height_scale: h_scale,
+            yaw_inertial: InertialSpring1D::default(),
+            vor_head_yaw_rad: 0.0,
+            micro_acting: MicroActingDirective::default(),
+            seat_affordance: None,
+            nearby_furn_sdfs: Vec::new(),
+            sit_elapsed_s: 0.0,
+        },
+        WorldAssetRoot(scene),
+        Transform::from_translation(world_pos)
+            .with_rotation(Quat::from_rotation_y(yaw_rad))
+            .with_scale(Vec3::splat(h_scale)),
+        Visibility::Visible,
+    ));
+    if rig_lod == Cc0RigLod::Lod2 {
+        ent_cmd.insert(Cc0Lod2Rig);
+    }
+    ent_cmd.id()
 }
 
 pub(crate) fn update_crowd_cc0_actor(
@@ -3545,16 +3748,10 @@ fn sync_living_resident_actors(
             let tint = living_wardrobe_tint(obs.dna.seed);
             let archetype = portrait::living_face(obs.dna, obs.resident_id);
             let h_scale = living_height_scale(obs.dna.seed);
-            let is_lod0 = obs.visible
-                && idx < MAX_LOD0_HERO_ENTITIES
-                && obs_world_pos.distance_squared(cam_pos)
-                    <= LOD0_MAX_DISTANCE_M * LOD0_MAX_DISTANCE_M;
+            let rig_lod = select_cc0_rig_lod(obs_world_pos.distance(cam_pos), obs.visible, idx);
+            let is_lod0 = rig_lod == Cc0RigLod::Lod0;
             let scene = if want_cc0_v3 {
-                if is_lod0 {
-                    assets.lod0_scene.clone()
-                } else {
-                    assets.lod1_scene.clone()
-                }
+                assets.cc0_scene_for_lod(rig_lod)
             } else {
                 assets.hm08(archetype).scene.clone()
             };
@@ -3604,6 +3801,9 @@ fn sync_living_resident_actors(
             ));
             if want_cc0_v3 {
                 spawned_ent.insert(Cc0ProceduralRig);
+                if rig_lod == Cc0RigLod::Lod2 {
+                    spawned_ent.insert(Cc0Lod2Rig);
+                }
             }
         }
     }
@@ -4001,19 +4201,15 @@ fn sync_legacy_clerk_replacements(
                 Temperament::Steady,
                 clerk.appearance,
             );
-            let is_lod0 =
-                idx < MAX_LOD0_HERO_ENTITIES && d2 <= LOD0_MAX_DISTANCE_M * LOD0_MAX_DISTANCE_M;
+            let rig_lod = select_cc0_rig_lod(d2.sqrt(), true, idx);
+            let is_lod0 = rig_lod == Cc0RigLod::Lod0;
             let archetype = archetype_for_dna(dna);
-            let scene = if is_lod0 {
-                assets.lod0_scene.clone()
-            } else {
-                assets.lod1_scene.clone()
-            };
+            let scene = assets.cc0_scene_for_lod(rig_lod);
             let key = format!("clerk_{}", clerk.appearance);
             let detune = actor_speed_detune(&key);
             let tint = living_wardrobe_tint(dna.seed);
             let h_scale = living_height_scale(dna.seed);
-            commands.spawn((
+            let mut clerk_cmd = commands.spawn((
                 Name::new(format!("ClerkUpgradeCC0_{}", clerk.appearance)),
                 ClerkUpgradeActorRoot(body_ent),
                 Cc0ProceduralRig,
@@ -4048,6 +4244,9 @@ fn sync_legacy_clerk_replacements(
                     .with_scale(Vec3::splat(h_scale)),
                 Visibility::Visible,
             ));
+            if rig_lod == Cc0RigLod::Lod2 {
+                clerk_cmd.insert(Cc0Lod2Rig);
+            }
         }
     }
 
@@ -4094,8 +4293,12 @@ fn assemble_resident_wardrobe_meshes(
 
     for (body_ent, name_opt, skinned, morph_opt) in &mut bodies {
         let name = name_opt.map_or("", Name::as_str);
-        let is_cc0_body = name.contains("CC0HumanLOD0Body") || name.contains("CC0HumanLOD1Body");
-        let is_cc0_eyes = name.contains("CC0HumanLOD0Eyes") || name.contains("CC0HumanLOD1Eyes");
+        let is_cc0_body = name.contains("CC0HumanLOD0Body")
+            || name.contains("CC0HumanLOD1Body")
+            || name.contains("CC0HumanLOD2Body");
+        let is_cc0_eyes = name.contains("CC0HumanLOD0Eyes")
+            || name.contains("CC0HumanLOD1Eyes")
+            || name.contains("CC0HumanLOD2Eyes");
         if !is_cc0_body && !is_cc0_eyes {
             continue;
         }
@@ -4248,8 +4451,13 @@ fn assemble_resident_wardrobe_meshes(
 
             let is_hair = slot_name == "WardrobeHair";
             let is_shoe = slot_name == "WardrobeFootwear";
+            let safe_color = if is_hair {
+                color
+            } else {
+                enforce_garment_albedo_floor(color)
+            };
             let base_mat = StandardMaterial {
-                base_color: color,
+                base_color: safe_color,
                 base_color_texture: Some(tex_set.diffuse.clone()),
                 normal_map_texture: Some(tex_set.normal.clone()),
                 metallic_roughness_texture: Some(tex_set.arm.clone()),
@@ -4286,7 +4494,7 @@ fn assemble_resident_wardrobe_meshes(
                 && data.has_free_cloth
                 && !data.edges.is_empty()
             {
-                let lin = color.to_linear();
+                let lin = safe_color.to_linear();
                 let (job, ogc_mat) = create_ogc_garment_resources(
                     data,
                     actor_ent,
@@ -4321,7 +4529,7 @@ fn assemble_resident_wardrobe_meshes(
                 } else {
                     0_u8
                 };
-                let mat_key = (slot_kind, quantize_color_key(color));
+                let mat_key = (slot_kind, quantize_color_key(safe_color));
                 let mat_handle = if let Some(cached) = assets.wardrobe_material_cache.get(&mat_key)
                 {
                     cached.clone()
@@ -4529,9 +4737,12 @@ fn polish_v35_character_materials(
                 let sobel = compute_sobel_sole_tread_relief(footwear, actor_seed);
                 let base_lin = polished.base_color.to_linear();
                 polished.base_color = Color::linear_rgba(
-                    (base_lin.red * tint[0] * sobel.cavity_ao).clamp(0.018, 1.4),
-                    (base_lin.green * tint[1] * sobel.cavity_ao).clamp(0.018, 1.4),
-                    (base_lin.blue * tint[2] * sobel.cavity_ao).clamp(0.018, 1.4),
+                    (base_lin.red * tint[0] * sobel.cavity_ao)
+                        .clamp(GARMENT_DARK_ALBEDO_LINEAR_FLOOR, 1.4),
+                    (base_lin.green * tint[1] * sobel.cavity_ao)
+                        .clamp(GARMENT_DARK_ALBEDO_LINEAR_FLOOR, 1.4),
+                    (base_lin.blue * tint[2] * sobel.cavity_ao)
+                        .clamp(GARMENT_DARK_ALBEDO_LINEAR_FLOOR, 1.4),
                     base_lin.alpha,
                 );
                 polished.perceptual_roughness = (rough + sobel.roughness_delta).clamp(0.31, 0.90);
@@ -4543,9 +4754,9 @@ fn polish_v35_character_materials(
             V35MaterialSlot::Garment => {
                 let base_lin = polished.base_color.to_linear();
                 polished.base_color = Color::linear_rgba(
-                    (base_lin.red * actor.wardrobe_tint[0]).max(0.042),
-                    (base_lin.green * actor.wardrobe_tint[1]).max(0.044),
-                    (base_lin.blue * actor.wardrobe_tint[2]).max(0.050),
+                    (base_lin.red * actor.wardrobe_tint[0]).max(GARMENT_DARK_ALBEDO_LINEAR_FLOOR),
+                    (base_lin.green * actor.wardrobe_tint[1]).max(GARMENT_DARK_ALBEDO_LINEAR_FLOOR),
+                    (base_lin.blue * actor.wardrobe_tint[2]).max(0.052),
                     base_lin.alpha,
                 );
                 polished.perceptual_roughness = (0.78 + pcg_micro).clamp(0.70, 0.88);
@@ -4562,6 +4773,9 @@ fn polish_v35_character_materials(
                     look,
                     mesh_name.contains("_Coat"),
                 );
+                // Enforce physically plausible dark-garment albedo floor AFTER portrait cloth dye
+                // so dark trousers/coats never crush to `RGB(0,0,0)` dead-black in daylight or dusk.
+                polished.base_color = enforce_garment_albedo_floor(polished.base_color);
             }
             if mesh_name.contains("_Belt") {
                 // The standing HM08 belt primitive contains the brass fasteners.
@@ -4616,9 +4830,11 @@ fn polish_v35_character_materials(
                 polished.metallic_roughness_texture = None;
                 polished.normal_map_texture = None;
                 polished.metallic = 0.;
-                polished.base_color = Color::srgb(0.205, 0.160, 0.135);
+                polished.base_color =
+                    enforce_garment_albedo_floor(Color::srgb(0.205, 0.160, 0.135));
                 if mesh_name.contains("_Collar") {
                     portraits.knitted_edge(&mut polished, &mut images, look);
+                    polished.base_color = enforce_garment_albedo_floor(polished.base_color);
                 }
                 polished.perceptual_roughness = 0.91;
             }
@@ -4691,6 +4907,7 @@ fn drive_sim_cast_animations(
     mut actors: Query<(
         &mut SimCastActor,
         Option<&Cc0ProceduralRig>,
+        Has<Cc0Lod2Rig>,
         Has<PlayerCastActorRoot>,
     )>,
     mut players: Query<
@@ -4724,28 +4941,29 @@ fn drive_sim_cast_animations(
         let Some(actor_ent) = found else {
             continue;
         };
-        let Ok((mut actor, cc0_rig, visitor)) = actors.get_mut(actor_ent) else {
+        let Ok((mut actor, cc0_rig, is_lod2, visitor)) = actors.get_mut(actor_ent) else {
             continue;
         };
 
         if cc0_rig.is_some() {
-            let (graph, node) = if actor.is_lod0 {
+            let (graph, _node) = if actor.is_lod0 {
                 (&assets.lod0_graph, assets.lod0_idle_node)
+            } else if is_lod2 {
+                (&assets.lod2_graph, assets.lod2_idle_node)
             } else {
                 (&assets.lod1_graph, assets.lod1_idle_node)
             };
+            // Stop (rather than pause) glTF clip playback on procedural CC0 rigs so Bevy's
+            // `AnimationSystems` never writes frozen `t=0` A-pose keyframes over `drive_cc0_skeletal_biomech`
+            // bones on skipped LOD1/LOD2 cadence frames.
+            player.stop_all();
             if graph_opt.is_none() || transitions_opt.is_none() {
-                let mut transitions = AnimationTransitions::new();
-                let active = transitions.play(&mut player, node, Duration::ZERO).repeat();
-                active.set_speed(actor.idle_speed_detune);
-                player.pause_all();
                 commands.entity(player_ent).insert((
                     AnimationGraphHandle(graph.clone()),
-                    transitions,
+                    AnimationTransitions::new(),
                     Cc0AnimPaused,
                 ));
             } else {
-                player.pause_all();
                 commands.entity(player_ent).insert(Cc0AnimPaused);
             }
             actor.active_posture = Some(actor.desired_posture);
@@ -6762,6 +6980,15 @@ impl Plugin for CharacterCastPlugin {
                 ),
             )
             .add_systems(
+                Update,
+                sync_seated_dining_ledger_to_sandbox
+                    .in_set(crate::SimSet::Input)
+                    .after(crate::input)
+                    .after(crate::gameplay_panel::GameplayPanelInputSet)
+                    .after(crate::life_sim_hud::LifeSimInputSet)
+                    .run_if(resource_exists::<Expedition>),
+            )
+            .add_systems(
                 PostUpdate,
                 (
                     sync_peak_castle_cast_anchor,
@@ -7317,6 +7544,10 @@ mod tests {
             "kits/characters/cc0_human_v3_sculpt_lod1.glb"
         );
         assert_eq!(
+            CC0_LOD2_ASSET_PATH,
+            "kits/characters/cc0_human_v3_sculpt_lod2.glb"
+        );
+        assert_eq!(
             MODULAR_WARDROBE_ASSET_PATH,
             "kits/characters/modular_wardrobe_v3_sculpt.glb"
         );
@@ -7403,5 +7634,78 @@ mod tests {
         assert!(saw_reach && saw_receiver_custody);
         assert_eq!(mgr.completed_count, 1);
         assert!(mgr.handoffs.is_empty());
+    }
+
+    #[test]
+    fn cc0_lod2_selection_garment_albedo_floor_and_seated_dining_ledger_sync() {
+        // 1. LOD0 / LOD1 / LOD2 distance & hero-cap tier selection.
+        assert_eq!(select_cc0_rig_lod(8.0, true, 0), Cc0RigLod::Lod0);
+        assert_eq!(
+            select_cc0_rig_lod(8.0, true, MAX_LOD0_HERO_ENTITIES),
+            Cc0RigLod::Lod1
+        );
+        assert_eq!(select_cc0_rig_lod(26.0, true, 0), Cc0RigLod::Lod1);
+        assert_eq!(select_cc0_rig_lod(45.0, true, 0), Cc0RigLod::Lod2);
+        assert_eq!(select_cc0_rig_lod(52.0, false, 0), Cc0RigLod::Lod2);
+
+        // 2. Dark garment & trouser pigments never drop below >= 0.045 linear.
+        for palette_idx in 0u8..=255 {
+            let rgb = ResidentMeshAssembler::palette_rgb(palette_idx);
+            let lin = Color::srgb(rgb[0], rgb[1], rgb[2]).to_linear();
+            assert!(
+                lin.red >= 0.045 && lin.green >= 0.045 && lin.blue >= 0.045,
+                "palette_idx {palette_idx} crushed below 0.045 linear: {lin:?}"
+            );
+        }
+        let pitch_black = enforce_garment_albedo_floor(Color::srgb(0.0, 0.0, 0.0)).to_linear();
+        assert!(
+            pitch_black.red >= 0.045 && pitch_black.green >= 0.045 && pitch_black.blue >= 0.045
+        );
+
+        // 3. SeatedMultiCourseDiningSession accumulates completed courses into Sandbox::dining_ledger
+        //    with exact item & integer-cent conservation (0 leaks, 0 double-apply).
+        let inputs: Vec<DinerSeatInput> = (0..4)
+            .map(|i| DinerSeatInput {
+                actor_id: 70_000 + i,
+                age_years: 34.0 + i as f32 * 5.0,
+                initial_satiety: 30,
+                initial_morale: 60,
+                wallet_cents: 10_000,
+            })
+            .collect();
+        let session = SeatedMultiCourseDiningSession::new(
+            DiningVenueKind::OakAndBrassTavern,
+            70_099,
+            [0.0, 0.0, 0.0],
+            0.0,
+            inputs,
+        )
+        .expect("valid seated dining session");
+
+        let mut world = sandbox_world::Sandbox::new(42);
+        assert!(world.dining_ledger().is_empty());
+
+        let mut dining = ActiveSeatedDiningState::default();
+        let complete_frame = session.evaluate_at_time(session.total_duration_s);
+        let queued = queue_completed_dining_courses(&mut dining, &session, 0, &complete_frame);
+        assert_eq!(queued, 4);
+        let applied = flush_seated_dining_to_sandbox(&mut dining, &mut world);
+        assert_eq!(applied, 4);
+        assert_eq!(dining.synced_courses_total, 4);
+
+        let ledger = world.dining_ledger();
+        assert!(ledger.item_conservation_holds());
+        assert!(ledger.cent_conservation_holds());
+        assert_eq!(ledger.portions_served, 16);
+        assert!(ledger.consumed_bite_units > 0);
+        assert!(ledger.host_till_cents > 0);
+
+        // Re-evaluating the same cycle/frame must never double-count.
+        assert_eq!(
+            queue_completed_dining_courses(&mut dining, &session, 0, &complete_frame),
+            0
+        );
+        assert_eq!(flush_seated_dining_to_sandbox(&mut dining, &mut world), 0);
+        assert_eq!(world.dining_ledger().portions_served, 16);
     }
 }

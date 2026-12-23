@@ -158,7 +158,7 @@ fn load(
             .load(GltfAssetLabel::Scene(0).from_asset("kits/models/civic82-flowering-clump.glb")),
         botanical: wind_materials.add(ExtendedMaterial {
             base: StandardMaterial {
-                base_color: Color::linear_rgb(0.76, 0.82, 0.68),
+                base_color: seasonal_foliage_base_color(sandbox_world::Season::Summer),
                 base_color_texture: Some(load_understory("Diffuse", true)),
                 // Crossed vertical cards carry skyward (+Y) root normals without ATTRIBUTE_TANGENT;
                 // tangent-frame screen derivatives collapse when N || dP/dv, so omit normal maps here.
@@ -180,7 +180,7 @@ fn load(
         }),
         highstreet_cover: wind_materials.add(ExtendedMaterial {
             base: StandardMaterial {
-                base_color: Color::linear_rgb(0.74, 0.80, 0.66),
+                base_color: seasonal_foliage_base_color(sandbox_world::Season::Summer),
                 opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
                 cull_mode: None,
                 // Keep skyward (+Y) normals unflipped on backfaces so opposite grass blades stay sunlit.
@@ -446,11 +446,11 @@ fn meadow_carpet_mesh(
         ]);
         batch.normals.extend([n_root, n_root, n_tip, n_tip, n_tip]);
         batch.colors.extend([
-            color(root_rgb, 0.64),
-            color(root_rgb, 0.64),
-            color(mid_rgb, 0.88),
-            color(mid_rgb, 0.88),
-            color(tip_rgb, 1.04),
+            color(root_rgb, 0.86),
+            color(root_rgb, 0.86),
+            color(mid_rgb, 0.94),
+            color(mid_rgb, 0.94),
+            color(tip_rgb, 1.00),
         ]);
         let sw_m = (0.50 * sway_scale).clamp(0.0, 1.4);
         let sw_t = sway_scale.clamp(0.0, 1.4);
@@ -562,6 +562,7 @@ fn meadow_carpet_mesh(
             let warm_n = fbm2(wx * 0.085 + 31.4, wz * 0.085 - 14.2, seed ^ 0x3333_4444);
             let flower_n = fbm2(wx * 0.24 - 19.0, wz * 0.24 + 42.5, seed ^ 0x5555_6666);
 
+            let season = world.season();
             match terrain {
                 Terrain::Grass => {
                     // Check borders next to hardscape/trees/water for taller natural unmown edging.
@@ -575,11 +576,31 @@ fn meadow_carpet_mesh(
                                     Terrain::Road | Terrain::Floor | Terrain::Water | Terrain::Sand
                                 )
                             });
-                    // Rich natural meadow turf gradient (darker shaded roots -> warm sunlit tips).
-                    let cool_root = [0.24, 0.36, 0.17];
-                    let warm_root = [0.32, 0.41, 0.20];
-                    let cool_tip = [0.46, 0.62, 0.28];
-                    let warm_tip = [0.62, 0.68, 0.34];
+                    // Season-calibrated temperate turf (linear root luma >= 0.11 eliminates dawn
+                    // ink-blots; blue-balanced tips hold CIE Lab b* <= 19; winter renders cool frost-sage).
+                    let (cool_root, warm_root, cool_tip, warm_tip, spire_ref) = match season {
+                        sandbox_world::Season::Winter => (
+                            [0.43, 0.45, 0.43],
+                            [0.47, 0.48, 0.44],
+                            [0.54, 0.56, 0.53],
+                            [0.58, 0.58, 0.53],
+                            [0.62, 0.63, 0.59],
+                        ),
+                        sandbox_world::Season::Autumn => (
+                            [0.42, 0.41, 0.33],
+                            [0.47, 0.42, 0.33],
+                            [0.52, 0.50, 0.39],
+                            [0.57, 0.51, 0.39],
+                            [0.62, 0.56, 0.43],
+                        ),
+                        _ => (
+                            [0.37, 0.44, 0.34],
+                            [0.41, 0.46, 0.35],
+                            [0.45, 0.56, 0.41],
+                            [0.50, 0.58, 0.43],
+                            [0.56, 0.61, 0.47],
+                        ),
+                    };
                     let root_rgb = lerp3(cool_root, warm_root, warm_n);
                     let tip_rgb = lerp3(cool_tip, warm_tip, warm_n);
 
@@ -633,7 +654,7 @@ fn meadow_carpet_mesh(
                                 let tall = 0.24
                                     + 0.16 * drift_n
                                     + (((th >> 24) & 15) as f32 / 15.0) * 0.09;
-                                let spire_tip = lerp3(tip_rgb, [0.80, 0.82, 0.48], 0.38);
+                                let spire_tip = lerp3(tip_rgb, spire_ref, 0.38);
                                 for b in 0..2 {
                                     push_blade(
                                         &mut batch,
@@ -650,8 +671,11 @@ fn meadow_carpet_mesh(
                                 }
                             }
                         }
-                        // Layer 3: Natural clustered wildflower & clover drifts (not uniform polka dots).
-                        if flower_n > 0.61 && !h.is_multiple_of(3) {
+                        // Layer 3: Natural clustered wildflower & clover drifts (dormant in Winter).
+                        if season != sandbox_world::Season::Winter
+                            && flower_n > 0.61
+                            && !h.is_multiple_of(3)
+                        {
                             let species = ((wx * 0.09 + wz * 0.07).sin() * 2.0 + 2.0) as usize % 4;
                             let petal = match species {
                                 0 => [0.97, 0.87, 0.40], // buttercup / dandelion
@@ -710,10 +734,26 @@ fn meadow_carpet_mesh(
                     }
                 }
                 Terrain::Forest => {
-                    let moss_root = lerp3([0.19, 0.30, 0.14], [0.27, 0.33, 0.16], warm_n);
-                    let moss_tip = lerp3([0.39, 0.55, 0.25], [0.51, 0.58, 0.28], warm_n);
-                    let fern_root = [0.18, 0.32, 0.13];
-                    let fern_tip = lerp3([0.38, 0.58, 0.25], [0.50, 0.63, 0.29], warm_n);
+                    let (moss_root, moss_tip, fern_root, fern_tip) = match season {
+                        sandbox_world::Season::Winter => (
+                            lerp3([0.39, 0.42, 0.40], [0.43, 0.45, 0.41], warm_n),
+                            lerp3([0.48, 0.51, 0.48], [0.53, 0.54, 0.49], warm_n),
+                            [0.38, 0.42, 0.39],
+                            lerp3([0.47, 0.51, 0.47], [0.52, 0.54, 0.48], warm_n),
+                        ),
+                        sandbox_world::Season::Autumn => (
+                            lerp3([0.38, 0.39, 0.31], [0.44, 0.40, 0.31], warm_n),
+                            lerp3([0.48, 0.47, 0.37], [0.54, 0.48, 0.37], warm_n),
+                            [0.37, 0.39, 0.31],
+                            lerp3([0.46, 0.47, 0.37], [0.52, 0.49, 0.38], warm_n),
+                        ),
+                        _ => (
+                            lerp3([0.34, 0.42, 0.32], [0.38, 0.44, 0.33], warm_n),
+                            lerp3([0.43, 0.53, 0.39], [0.48, 0.55, 0.41], warm_n),
+                            [0.34, 0.43, 0.32],
+                            lerp3([0.43, 0.54, 0.40], [0.48, 0.57, 0.42], warm_n),
+                        ),
+                    };
 
                     if near {
                         // Layer 1: Soft overlapping mossy wood-grass & sorrel ground carpet.
@@ -779,8 +819,11 @@ fn meadow_carpet_mesh(
                                 }
                             }
                         }
-                        // Layer 3: Subtle woodland anemone / wild white blossoms in sunny clearings.
-                        if flower_n > 0.67 && h.is_multiple_of(2) {
+                        // Layer 3: Subtle woodland anemone / wild white blossoms (dormant in Winter).
+                        if season != sandbox_world::Season::Winter
+                            && flower_n > 0.67
+                            && h.is_multiple_of(2)
+                        {
                             let ox = ((h & 0x7f) as f32 / 127.0 - 0.5) * 0.76;
                             let oz = (((h >> 7) & 0x7f) as f32 / 127.0 - 0.5) * 0.76;
                             let mut base = tile_center + Vec3::new(ox, 0.0, oz);
@@ -1208,6 +1251,74 @@ fn flowering_clump(
     ));
 }
 
+/// Season-aware linear base tint applied to both `botanical` understory and `highstreet_cover`
+/// grass blades so Lab `b*` stays under `24.0` in summer and winter renders dormant frost-sage.
+pub(crate) fn seasonal_foliage_base_color(season: sandbox_world::Season) -> Color {
+    match season {
+        sandbox_world::Season::Spring => Color::linear_rgb(0.88, 0.94, 0.94),
+        sandbox_world::Season::Summer => Color::linear_rgb(0.88, 0.93, 0.94),
+        sandbox_world::Season::Autumn => Color::linear_rgb(0.92, 0.86, 0.82),
+        sandbox_world::Season::Winter => Color::linear_rgb(0.84, 0.85, 0.88),
+    }
+}
+
+/// Lift crushed dark linear roots (preventing dawn ink-blots), balance blue relative to green/red
+/// (preventing Lab `b* > 24` neon yellow-green cast), tilt normals skyward, and apply winter/autumn
+/// seasonal desaturation to baked `habitat_cover` / `highstreet_cover` meshes.
+pub(crate) fn polish_grass_cover_mesh(mesh: &mut Mesh, season: sandbox_world::Season) {
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x4(colors)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_COLOR)
+    {
+        for rgba in colors.iter_mut() {
+            let mut r = rgba[0].max(0.0);
+            let mut g = rgba[1].max(0.0);
+            let mut b = rgba[2].max(0.0);
+            // Lift dark linear grass roots (`0.03..0.05` -> `>= 0.12`) so 07:16 dawn tufts never
+            // collapse into pitch-black ink-blots.
+            let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+            if luma < 0.125 {
+                let lift = if luma > 1e-4 {
+                    (0.125 / luma).min(3.0)
+                } else {
+                    1.0
+                };
+                r = (r * lift).max(0.09);
+                g = (g * lift).max(0.12);
+                b = (b * lift).max(0.08);
+            }
+            // Keep blue channel balanced so warm directional sunlight never pushes CIE Lab `b* > 24`.
+            b = b.max(g * 0.56).max(r * 0.62);
+            match season {
+                sandbox_world::Season::Winter => {
+                    let y = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.12, 0.34);
+                    // Cool frost-sage / dormant oat winter palette (low chroma, Lab b* ~ 1..5).
+                    r = r * 0.25 + (y * 0.96) * 0.75;
+                    g = g * 0.25 + (y * 1.02) * 0.75;
+                    b = b * 0.25 + (y * 0.99) * 0.75;
+                }
+                sandbox_world::Season::Autumn => {
+                    let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    r = r * 0.65 + (y * 1.15) * 0.35;
+                    g = g * 0.65 + (y * 0.96) * 0.35;
+                    b = b * 0.65 + (y * 0.66) * 0.35;
+                }
+                _ => {}
+            }
+            rgba[0] = r;
+            rgba[1] = g;
+            rgba[2] = b;
+        }
+    }
+    if let Some(bevy::mesh::VertexAttributeValues::Float32x3(normals)) =
+        mesh.attribute_mut(Mesh::ATTRIBUTE_NORMAL)
+    {
+        for n in normals.iter_mut() {
+            let v = Vec3::from_array(*n);
+            *n = (v * 0.30 + Vec3::Y * 0.70).normalize_or(Vec3::Y).to_array();
+        }
+    }
+}
+
 fn sway(
     expedition: Res<Expedition>,
     assets: Res<FieldAssets>,
@@ -1215,11 +1326,15 @@ fn sway(
     mut stems: Query<(&Stem, &mut Transform)>,
 ) {
     let t = clock(&expedition);
+    let seasonal_tint = seasonal_foliage_base_color(expedition.world.season());
     for handle in [&assets.botanical, &assets.highstreet_cover] {
         if let Some(mut mat) = wind_materials.get_mut(handle) {
             let prev = mat.extension.wind_params.x;
             mat.extension.wind_params.w = if prev == 0.0 && t > 1.0 { t } else { prev };
             mat.extension.wind_params.x = t;
+            if mat.base.base_color != seasonal_tint {
+                mat.base.base_color = seasonal_tint;
+            }
         }
     }
     for (stem, mut pose) in &mut stems {
@@ -1491,8 +1606,15 @@ fn sync(
         {
             match plant.kind {
                 ParkPlantKind::Shrub => {
-                    let foliage = [[0.27, 0.43, 0.23], [0.31, 0.48, 0.26], [0.32, 0.43, 0.25]]
-                        [usize::from(plant.variant % 3)];
+                    let foliage = match world.season() {
+                        sandbox_world::Season::Winter => {
+                            [[0.40, 0.43, 0.41], [0.43, 0.46, 0.43], [0.42, 0.43, 0.42]]
+                        }
+                        sandbox_world::Season::Autumn => {
+                            [[0.44, 0.40, 0.29], [0.48, 0.42, 0.30], [0.46, 0.38, 0.29]]
+                        }
+                        _ => [[0.32, 0.45, 0.31], [0.35, 0.49, 0.34], [0.36, 0.45, 0.33]],
+                    }[usize::from(plant.variant % 3)];
                     tract::park_shrub(
                         &mut shrubs,
                         ground(plant.at) - origin,
@@ -1565,7 +1687,8 @@ fn sync(
                     )
                 })
             });
-        if let Some(mesh) = lower_cover_mesh {
+        if let Some(mut mesh) = lower_cover_mesh {
+            polish_grass_cover_mesh(&mut mesh, world.season());
             commands.spawn((
                 Mesh3d(meshes.add(mesh)),
                 MeshMaterial3d(assets.highstreet_cover.clone()),
@@ -1602,7 +1725,8 @@ fn sync(
                     )
                 })
             });
-        if let Some(mesh) = highstreet_mesh {
+        if let Some(mut mesh) = highstreet_mesh {
+            polish_grass_cover_mesh(&mut mesh, world.season());
             commands.spawn((
                 Mesh3d(meshes.add(mesh)),
                 MeshMaterial3d(assets.highstreet_cover.clone()),
@@ -2166,5 +2290,76 @@ fn spawn_non_grid_urban_canopy(
             Visibility::Inherited,
             ChildOf(parent),
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::mesh::{PrimitiveTopology, VertexAttributeValues};
+
+    #[test]
+    fn grass_cover_polish_lifts_dawn_roots_bounds_yellow_drift_and_tints_winter() {
+        let make_sample = || {
+            let mut mesh = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                bevy::asset::RenderAssetUsages::default(),
+            );
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_POSITION,
+                vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.05, 0.25, 0.0]],
+            );
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_NORMAL,
+                vec![[1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 1.0, 0.0]],
+            );
+            // Crushed dark root (dawn ink-blot) + neon yellow-green tip (`b` crushed).
+            mesh.insert_attribute(
+                Mesh::ATTRIBUTE_COLOR,
+                vec![
+                    [0.025, 0.050, 0.014, 1.0],
+                    [0.030, 0.055, 0.015, 1.0],
+                    [0.340, 0.420, 0.070, 1.0],
+                ],
+            );
+            mesh
+        };
+
+        let mut summer = make_sample();
+        polish_grass_cover_mesh(&mut summer, sandbox_world::Season::Summer);
+        let Some(VertexAttributeValues::Float32x4(sc)) = summer.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("expected Float32x4 vertex colors");
+        };
+        let root_luma = 0.2126 * sc[0][0] + 0.7152 * sc[0][1] + 0.0722 * sc[0][2];
+        assert!(
+            root_luma >= 0.12,
+            "dawn root luma must be lifted >= 0.12, got {root_luma}"
+        );
+        assert!(
+            sc[2][2] >= sc[2][1] * 0.55,
+            "summer tip blue channel must stay balanced against yellow Lab b* drift"
+        );
+        let Some(VertexAttributeValues::Float32x3(sn)) = summer.attribute(Mesh::ATTRIBUTE_NORMAL)
+        else {
+            panic!("expected Float32x3 normals");
+        };
+        assert!(
+            sn[0][1] > 0.65,
+            "grass normals must tilt skyward to prevent grazing silhouettes"
+        );
+
+        let mut winter = make_sample();
+        polish_grass_cover_mesh(&mut winter, sandbox_world::Season::Winter);
+        let Some(VertexAttributeValues::Float32x4(wc)) = winter.attribute(Mesh::ATTRIBUTE_COLOR)
+        else {
+            panic!("expected Float32x4 winter vertex colors");
+        };
+        let summer_chroma = (sc[2][1] - sc[2][2]).abs();
+        let winter_chroma = (wc[2][1] - wc[2][2]).abs();
+        assert!(
+            winter_chroma < summer_chroma * 0.45,
+            "winter grass must desaturate into frost-sage rather than bright summer green"
+        );
     }
 }

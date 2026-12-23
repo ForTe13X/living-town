@@ -26,6 +26,19 @@ ALLOWED_CHARACTER_JOINT_COUNTS = {18, 38, 72}
 GLTF_COMPONENT_SIZES = {5120: 1, 5121: 1, 5122: 2, 5123: 2, 5125: 4, 5126: 4}
 GLTF_TYPE_COMPONENTS = {'SCALAR': 1, 'VEC2': 2, 'VEC3': 3, 'VEC4': 4, 'MAT2': 4, 'MAT3': 9, 'MAT4': 16}
 
+MANIFEST_AABB_TOLERANCE_M = 0.005
+FLOOR_ORIGIN_TOLERANCE_M = 0.005
+# Intentional elevated panels, screen overlays mounted at parent origin, and hinged/lift door leaves
+INTENTIONAL_ELEVATED_FLOOR_GAP_MODELS = frozenset({
+    'kits/models/bank-divider-panel.glb',
+    'kits/models/focal-phosphor.glb',
+    'kits/models/home-activity-screen.glb',
+    'kits/models/works121-mesh-panel.glb',
+    'kits/models/hospital131-lift-left-leaf.glb',
+    'kits/models/hospital131-lift-right-leaf.glb',
+    'kits/models/partition133-leaf.glb',
+})
+
 
 TOLERANCE_M = 0.001
 SUPPORT_GRID = 21
@@ -261,6 +274,35 @@ def check_tier(assets, tier, expected):
 CHECK_ERRORS = (KeyError, IndexError, TypeError, ValueError, OSError, OverflowError, struct.error)
 
 
+def _check_tangent_accessor(document: dict, buffer, acc_idx: int) -> int:
+    """Count non-finite or non-unit-length VEC4 tangent entries."""
+    tans = accessor(document, buffer, acc_idx, 'VEC4', 4, {5126})
+    bad = 0
+    for tx, ty, tz, tw in tans:
+        if not (math.isfinite(tx) and math.isfinite(ty) and math.isfinite(tz) and math.isfinite(tw)):
+            bad += 1
+            continue
+        length = math.sqrt(tx * tx + ty * ty + tz * tz)
+        if abs(length - 1.0) > 0.05 or round(tw, 2) not in (-1.0, 1.0):
+            bad += 1
+    return bad
+
+
+def _tex_source_uri(document: dict, tex_info: dict | None) -> str | None:
+    if not isinstance(tex_info, dict) or 'index' not in tex_info:
+        return None
+    textures = document.get('textures', [])
+    images = document.get('images', [])
+    ti = tex_info['index']
+    if not (0 <= ti < len(textures)):
+        return None
+    tex = textures[ti]
+    src = tex.get('extensions', {}).get('KHR_texture_basisu', {}).get('source', tex.get('source'))
+    if src is None or not (0 <= src < len(images)):
+        return None
+    return images[src].get('uri')
+
+
 def _audit_single_glb(path: Path, assets: Path) -> dict:
     data = path.read_bytes()
     if len(data) < 20:
@@ -348,6 +390,8 @@ def _audit_single_glb(path: Path, assets: Path) -> dict:
     total_verts = 0
     total_tris = 0
     missing_tangents = 0
+    bad_tangents = 0
+    unsupported_color_attrs = 0
     for mesh in meshes:
         for primitive in mesh.get('primitives', []):
             attrs = primitive.get('attributes', {})
@@ -356,6 +400,8 @@ def _audit_single_glb(path: Path, assets: Path) -> dict:
                 raise ValueError('primitive missing POSITION attribute')
             for attr_name, acc_idx in attrs.items():
                 item(accessors, acc_idx, f'attribute {attr_name} accessor')
+                if attr_name.startswith('COLOR_') and attr_name != 'COLOR_0':
+                    unsupported_color_attrs += 1
             pos_acc = item(accessors, pos_idx, 'accessor')
             v_count = pos_acc['count']
             if type(v_count) is not int or v_count < 1:
@@ -369,6 +415,8 @@ def _audit_single_glb(path: Path, assets: Path) -> dict:
                 total_tris += i_count // 3
             else:
                 total_tris += v_count // 3
+            if 'TANGENT' in attrs:
+                bad_tangents += _check_tangent_accessor(document, buffer, attrs['TANGENT'])
             mat_idx = primitive.get('material')
             if mat_idx is not None:
                 mat = item(materials, mat_idx, 'material')
@@ -380,6 +428,8 @@ def _audit_single_glb(path: Path, assets: Path) -> dict:
 
     untextured = 0
     double_roughness = 0
+    incomplete_pbr_mats = 0
+    ao_ne_arm_mats = 0
     for mi, mat in enumerate(materials):
         pbr = mat.get('pbrMetallicRoughness', {})
         for tex_info in (
@@ -395,6 +445,18 @@ def _audit_single_glb(path: Path, assets: Path) -> dict:
             untextured += 1
         if 'metallicRoughnessTexture' in pbr and pbr.get('roughnessFactor', 1.0) != 1.0:
             double_roughness += 1
+        if not (
+            'baseColorTexture' in pbr
+            and 'metallicRoughnessTexture' in pbr
+            and 'normalTexture' in mat
+            and 'occlusionTexture' in mat
+        ):
+            incomplete_pbr_mats += 1
+        else:
+            mr_uri = _tex_source_uri(document, pbr.get('metallicRoughnessTexture'))
+            ao_uri = _tex_source_uri(document, mat.get('occlusionTexture'))
+            if mr_uri and ao_uri and mr_uri != ao_uri:
+                ao_ne_arm_mats += 1
 
     embedded_images = 0
     external_uri_images = 0
@@ -420,6 +482,10 @@ def _audit_single_glb(path: Path, assets: Path) -> dict:
         'materials': len(materials),
         'untextured_materials': untextured,
         'missing_tangents': missing_tangents,
+        'bad_tangents': bad_tangents,
+        'unsupported_color_attrs': unsupported_color_attrs,
+        'incomplete_pbr_materials': incomplete_pbr_mats,
+        'ao_ne_arm_materials': ao_ne_arm_mats,
         'double_roughness_materials': double_roughness,
         'embedded_images': embedded_images,
         'external_uri_images': external_uri_images,
@@ -552,6 +618,8 @@ def audit_character_glb(path: Path, assets: Path) -> dict:
     total_verts = 0
     total_tris = 0
     missing_tangents = 0
+    bad_tangents = 0
+    unsupported_color_attrs = 0
     max_morph_targets = 0
     primitives_missing_color0 = 0
     for mesh in meshes:
@@ -562,6 +630,8 @@ def audit_character_glb(path: Path, assets: Path) -> dict:
                 raise ValueError('primitive missing POSITION attribute')
             for attr_name, acc_idx in attrs.items():
                 item(accessors, acc_idx, f'attribute {attr_name} accessor')
+                if attr_name.startswith('COLOR_') and attr_name != 'COLOR_0':
+                    unsupported_color_attrs += 1
             if 'JOINTS_0' not in attrs or 'WEIGHTS_0' not in attrs:
                 raise ValueError('character primitive missing JOINTS_0 or WEIGHTS_0')
             if 'COLOR_0' not in attrs:
@@ -579,6 +649,8 @@ def audit_character_glb(path: Path, assets: Path) -> dict:
                 total_tris += i_count // 3
             else:
                 total_tris += v_count // 3
+            if 'TANGENT' in attrs:
+                bad_tangents += _check_tangent_accessor(document, buffer, attrs['TANGENT'])
 
             targets = primitive.get('targets', [])
             max_morph_targets = max(max_morph_targets, len(targets))
@@ -600,20 +672,27 @@ def audit_character_glb(path: Path, assets: Path) -> dict:
         raise ValueError('character GLB contains no triangles')
 
     fname = path.name
-    if fname == 'cc0_human_v2_lod0.glb':
+    if fname in ('cc0_human_v2_lod0.glb', 'cc0_human_v3_sculpt_lod0.glb'):
         if joint_counts[0] != 72:
             raise ValueError(f'{fname}: expected 72 joints, got {joint_counts[0]}')
         if max_morph_targets != 42:
             raise ValueError(f'{fname}: expected 42 morph targets, got {max_morph_targets}')
-    elif fname == 'cc0_human_v2_lod1.glb':
+    elif fname in ('cc0_human_v2_lod1.glb', 'cc0_human_v3_sculpt_lod1.glb'):
         if joint_counts[0] != 38:
             raise ValueError(f'{fname}: expected 38 joints, got {joint_counts[0]}')
         if max_morph_targets != 6:
             raise ValueError(f'{fname}: expected 6 morph targets, got {max_morph_targets}')
+    elif fname == 'cc0_human_v3_sculpt_lod2.glb':
+        if joint_counts[0] != 38:
+            raise ValueError(f'{fname}: expected 38 joints, got {joint_counts[0]}')
+        if max_morph_targets != 0:
+            raise ValueError(f'{fname}: expected 0 morph targets, got {max_morph_targets}')
+        if total_tris > 4000:
+            raise ValueError(f'{fname}: {total_tris} tris exceeds 4000 LOD2 budget')
     elif fname == 'humanoid_lod1.glb':
         if joint_counts[0] != 18:
             raise ValueError(f'{fname}: expected 18 joints, got {joint_counts[0]}')
-    elif fname == 'modular_wardrobe_v2.glb':
+    elif fname in ('modular_wardrobe_v2.glb', 'modular_wardrobe_v3_sculpt.glb'):
         if joint_counts[0] != 72:
             raise ValueError(f'{fname}: expected 72 joints, got {joint_counts[0]}')
         mesh_names = [m.get('name', '') for m in meshes]
@@ -631,6 +710,8 @@ def audit_character_glb(path: Path, assets: Path) -> dict:
 
     untextured = 0
     double_roughness = 0
+    incomplete_pbr_mats = 0
+    ao_ne_arm_mats = 0
     for mi, mat in enumerate(materials):
         pbr = mat.get('pbrMetallicRoughness', {})
         for tex_info in (
@@ -646,6 +727,18 @@ def audit_character_glb(path: Path, assets: Path) -> dict:
             untextured += 1
         if 'metallicRoughnessTexture' in pbr and pbr.get('roughnessFactor', 1.0) != 1.0:
             double_roughness += 1
+        if not (
+            'baseColorTexture' in pbr
+            and 'metallicRoughnessTexture' in pbr
+            and 'normalTexture' in mat
+            and 'occlusionTexture' in mat
+        ):
+            incomplete_pbr_mats += 1
+        else:
+            mr_uri = _tex_source_uri(document, pbr.get('metallicRoughnessTexture'))
+            ao_uri = _tex_source_uri(document, mat.get('occlusionTexture'))
+            if mr_uri and ao_uri and mr_uri != ao_uri:
+                ao_ne_arm_mats += 1
 
     embedded_images = 0
     external_uri_images = 0
@@ -677,6 +770,10 @@ def audit_character_glb(path: Path, assets: Path) -> dict:
         'materials': len(materials),
         'untextured_materials': untextured,
         'missing_tangents': missing_tangents,
+        'bad_tangents': bad_tangents,
+        'unsupported_color_attrs': unsupported_color_attrs,
+        'incomplete_pbr_materials': incomplete_pbr_mats,
+        'ao_ne_arm_materials': ao_ne_arm_mats,
         'double_roughness_materials': double_roughness,
         'embedded_images': embedded_images,
         'external_uri_images': external_uri_images,
@@ -740,6 +837,30 @@ def check_char_vram(assets: Path, *, max_mib: float = CHAR_VRAM_BUDGET_MIB) -> d
     if total_mib > max_mib:
         errors.append(f'character GPU VRAM {total_mib:.2f} MiB exceeds {max_mib:.1f} MiB budget')
 
+    # Verify VAT manifest <-> humanoid_lod1.glb <-> vat_{pos,nrm}.ktx2 (levels == 1) parity
+    vat_manifest_path = char_dir / 'vat_manifest.json'
+    if vat_manifest_path.is_file():
+        vm = json.loads(vat_manifest_path.read_text(encoding='utf-8'))
+        for key, fmt_key in (('vat_pos_file', 'vat_pos_vk_format'), ('vat_nrm_file', 'vat_nrm_vk_format')):
+            vp = char_dir / vm[key]
+            if not vp.is_file():
+                errors.append(f'missing VAT texture: {vp.name}')
+                continue
+            vimg = read_ktx2(vp)
+            if vimg.width != vm['vertex_count'] or vimg.height != vm['total_frames']:
+                errors.append(f'{vp.name}: dims {vimg.width}x{vimg.height} != {vm["vertex_count"]}x{vm["total_frames"]}')
+            if vimg.vk_format != vm[fmt_key]:
+                errors.append(f'{vp.name}: vkFormat {vimg.vk_format} != {vm[fmt_key]}')
+            if vimg.level_count != 1:
+                errors.append(f'{vp.name}: level_count={vimg.level_count}, expected 1 (mip-0 VAT lookup table)')
+        hum_path = char_dir / vm.get('mesh_file', 'humanoid_lod1.glb')
+        if hum_path.is_file():
+            hum_row = audit_character_glb(hum_path, assets)
+            if hum_row['vertices'] != vm['vertex_count'] or hum_row['triangles'] != vm['triangle_count']:
+                errors.append(
+                    f'{hum_path.name}: {hum_row["vertices"]}v/{hum_row["triangles"]}t != vat_manifest {vm["vertex_count"]}v/{vm["triangle_count"]}t'
+                )
+
     return {
         'glb_geometry_bytes': glb_geom_bytes,
         'glb_morph_bytes': glb_morph_bytes,
@@ -767,8 +888,29 @@ def audit_all_glbs(assets: Path, *, strict_p2: bool = False) -> dict:
     total_external_images = 0
     high_ratio = 0
     missing_tangent_glbs = 0
+    bad_tangent_glbs = 0
+    unsupported_color_glbs = 0
+    incomplete_pbr_mats = 0
+    ao_ne_arm_mats = 0
     double_roughness_mats = 0
+    floating_floor_glbs = 0
     character_glbs_audited = 0
+
+    cat_models: set[str] = set()
+    cat_path = kits / 'fixture_catalog.json'
+    if cat_path.is_file():
+        try:
+            cat_doc = json.loads(cat_path.read_text(encoding='utf-8'))
+            for fam in cat_doc.get('families', {}).values():
+                for tier in fam.get('tiers', {}).values():
+                    cat_models.add(tier['model'])
+            for sock in cat_doc.get('surface_sockets', []):
+                cat_models.add(sock['model'])
+            for prop in cat_doc.get('prop_bases', []):
+                cat_models.add(prop['model'])
+        except Exception:
+            pass
+
     for path in glbs:
         rel_posix = path.relative_to(assets).as_posix()
         is_char = rel_posix.startswith('kits/characters/')
@@ -794,10 +936,33 @@ def audit_all_glbs(assets: Path, *, strict_p2: bool = False) -> dict:
             missing_tangent_glbs += 1
             if strict_p2:
                 errors.append(f"{row['model']}: missing TANGENT on {row['missing_tangents']} normal-mapped primitives")
+        if row['bad_tangents'] > 0:
+            bad_tangent_glbs += 1
+            errors.append(f"{row['model']}: {row['bad_tangents']} invalid/non-unit TANGENT vertices")
+        if row['unsupported_color_attrs'] > 0:
+            unsupported_color_glbs += 1
+            errors.append(f"{row['model']}: {row['unsupported_color_attrs']} unsupported COLOR_1/2 primitive attributes")
+        if row['incomplete_pbr_materials'] > 0:
+            incomplete_pbr_mats += row['incomplete_pbr_materials']
+            if strict_p2:
+                errors.append(f"{row['model']}: {row['incomplete_pbr_materials']} materials missing full bc+nrm+arm+ao PBR")
+        if row['ao_ne_arm_materials'] > 0:
+            ao_ne_arm_mats += row['ao_ne_arm_materials']
+            if strict_p2:
+                errors.append(f"{row['model']}: {row['ao_ne_arm_materials']} materials have occlusionTexture != metallicRoughnessTexture")
         if row['double_roughness_materials'] > 0:
             double_roughness_mats += row['double_roughness_materials']
             if strict_p2:
                 errors.append(f"{row['model']}: double-multiplied roughnessFactor != 1.0")
+        if strict_p2 and not is_char and rel_posix not in cat_models and rel_posix not in INTENTIONAL_ELEVATED_FLOOR_GAP_MODELS:
+            try:
+                tris = scene_triangles(path.read_bytes())
+                min_y = min(v[1] for t in tris for v in t)
+                if FLOOR_ORIGIN_TOLERANCE_M < min_y < 0.30:
+                    floating_floor_glbs += 1
+                    errors.append(f"{rel_posix}: uncompensated floating floor asset min_y={min_y:+.4f} m > {FLOOR_ORIGIN_TOLERANCE_M} m")
+            except CHECK_ERRORS:
+                pass
     untextured_ratio = (total_untextured / total_materials) if total_materials else 0.0
     if strict_p2 and untextured_ratio >= 0.20:
         errors.append(f'untextured material ratio {untextured_ratio:.3f} >= 0.20')
@@ -816,11 +981,49 @@ def audit_all_glbs(assets: Path, *, strict_p2: bool = False) -> dict:
         'external_uri_images': total_external_images,
         'high_vertex_ratio_glbs': high_ratio,
         'missing_tangent_glbs': missing_tangent_glbs,
+        'bad_tangent_glbs': bad_tangent_glbs,
+        'unsupported_color_glbs': unsupported_color_glbs,
+        'incomplete_pbr_materials': incomplete_pbr_mats,
+        'ao_ne_arm_materials': ao_ne_arm_mats,
         'double_roughness_materials': double_roughness_mats,
+        'floating_floor_glbs': floating_floor_glbs,
         'strict_p2': strict_p2,
         'passed': not errors,
         'errors': errors,
     }
+
+
+def check_style_manifests(assets: Path) -> dict:
+    """Verify every model-backed style in coastal.json & survey.json matches actual GLB scene-0 AABB <= 5 mm."""
+    kits = assets / 'kits'
+    checked = 0
+    errors: list[str] = []
+    for name in ('coastal.json', 'survey.json'):
+        mpath = kits / name
+        if not mpath.is_file():
+            continue
+        data = json.loads(mpath.read_text(encoding='utf-8'))
+        for style_id, style in data.get('styles', {}).items():
+            model_rel = style.get('model')
+            if not model_rel:
+                continue
+            gpath = (assets / model_rel).resolve()
+            if not gpath.is_file():
+                errors.append(f'{name}:{style_id}: missing model {model_rel}')
+                continue
+            tris = scene_triangles(gpath.read_bytes())
+            xs = [v[0] for t in tris for v in t]
+            ys = [v[1] for t in tris for v in t]
+            zs = [v[2] for t in tris for v in t]
+            actual = [max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)]
+            expected = style['size']
+            checked += 1
+            for ax, e, a in zip('XYZ', expected, actual):
+                if abs(e - a) > MANIFEST_AABB_TOLERANCE_M:
+                    errors.append(
+                        f'{name}:{style_id} ({model_rel}): {ax} size {e:.4f} m differs from actual {a:.4f} m (> {MANIFEST_AABB_TOLERANCE_M} m)'
+                    )
+    return {'checked': checked, 'passed': not errors, 'errors': errors}
 
 
 def check_catalog(assets, catalog):
@@ -845,7 +1048,65 @@ def check_catalog(assets, catalog):
                 row = {'errors': [str(error)]}
             tiers[tier_name] = row
             problems.extend(f'{name}.{tier_name}: {e}' for e in row['errors'])
+
+    # Validate surface_sockets & prop_bases against actual GLB scene-0 AABBs
+    surface_sockets_checked = 0
+    for sock in catalog.get('surface_sockets', []):
+        surface_sockets_checked += 1
+        sid = sock['id']
+        gpath = (assets / sock['model']).resolve()
+        if not gpath.is_file():
+            problems.append(f'surface_sockets.{sid}: missing {sock["model"]}')
+            continue
+        try:
+            tris = scene_triangles(gpath.read_bytes())
+        except CHECK_ERRORS as error:
+            problems.append(f'surface_sockets.{sid}: {error}')
+            continue
+        xs = [v[0] for t in tris for v in t]
+        ys = [v[1] for t in tris for v in t]
+        zs = [v[2] for t in tris for v in t]
+        actual_min = [min(xs), min(ys), min(zs)]
+        actual_max = [max(xs), max(ys), max(zs)]
+        if abs(actual_min[1] - float(sock['base_min_y_m'])) > MANIFEST_AABB_TOLERANCE_M:
+            problems.append(f'surface_sockets.{sid}: base_min_y_m {sock["base_min_y_m"]} != actual {actual_min[1]:.4f}')
+        if abs(actual_max[1] - float(sock['socket_y_m'])) > MANIFEST_AABB_TOLERANCE_M:
+            problems.append(f'surface_sockets.{sid}: socket_y_m {sock["socket_y_m"]} != actual {actual_max[1]:.4f}')
+        for ax, lo, hi, elo, ehi in zip('XYZ', actual_min, actual_max, sock['bounds_min_m'], sock['bounds_max_m']):
+            if abs(lo - float(elo)) > MANIFEST_AABB_TOLERANCE_M or abs(hi - float(ehi)) > MANIFEST_AABB_TOLERANCE_M:
+                problems.append(f'surface_sockets.{sid}: {ax} bounds [{elo},{ehi}] != actual [{lo:.4f},{hi:.4f}]')
+
+    prop_bases_checked = 0
+    for prop in catalog.get('prop_bases', []):
+        prop_bases_checked += 1
+        pid = prop['id']
+        gpath = (assets / prop['model']).resolve()
+        if not gpath.is_file():
+            problems.append(f'prop_bases.{pid}: missing {prop["model"]}')
+            continue
+        try:
+            tris = scene_triangles(gpath.read_bytes())
+        except CHECK_ERRORS as error:
+            problems.append(f'prop_bases.{pid}: {error}')
+            continue
+        verts = [v for t in tris for v in t]
+        xs = [v[0] for v in verts]
+        ys = [v[1] for v in verts]
+        zs = [v[2] for v in verts]
+        min_y = min(ys)
+        max_y = max(ys)
+        height = max_y - min_y
+        rad_xz = math.hypot(0.5 * (max(xs) - min(xs)), 0.5 * (max(zs) - min(zs)))
+        if abs(min_y - float(prop['base_min_y_m'])) > MANIFEST_AABB_TOLERANCE_M:
+            problems.append(f'prop_bases.{pid}: base_min_y_m {prop["base_min_y_m"]} != actual {min_y:.4f}')
+        if abs(height - float(prop['height_m'])) > MANIFEST_AABB_TOLERANCE_M:
+            problems.append(f'prop_bases.{pid}: height_m {prop["height_m"]} != actual {height:.4f}')
+        if abs(rad_xz - float(prop['radius_xz_m'])) > MANIFEST_AABB_TOLERANCE_M:
+            problems.append(f'prop_bases.{pid}: radius_xz_m {prop["radius_xz_m"]} != actual {rad_xz:.4f}')
+
     return {'scene': 0, 'tolerance_m': TOLERANCE_M, 'support_grid': SUPPORT_GRID,
+            'surface_sockets_checked': surface_sockets_checked,
+            'prop_bases_checked': prop_bases_checked,
             'passed': not problems, 'families': variants, 'errors': problems}
 
 
@@ -871,6 +1132,9 @@ def main():
             glb_audit = audit_all_glbs(assets, strict_p2=args.strict_p2)
             receipt['all_glbs'] = glb_audit
             all_errors.extend(glb_audit['errors'])
+            style_audit = check_style_manifests(assets)
+            receipt['style_manifests'] = style_audit
+            all_errors.extend(style_audit['errors'])
         if args.check_normals:
             normal_audit = check_normal_polarity(assets)
             receipt['normal_polarity'] = {

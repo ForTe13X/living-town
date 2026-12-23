@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """100% CC0 / Procedural 72-Joint Parametric Character & Modular Wardrobe Compiler.
 
-Runs inside Blender 5.3.0 (`blender.exe --background --python ...`) and emits
+Runs inside Blender 5.2.2 LTS (`blender.exe --background --python ...`) and emits
 under `assets/kits/characters/`:
   - `cc0_human_v2_lod0.glb`     72-joint rig (incl. articulated fingers, eyeballs, jaw)
                                 + 42 morph targets (12 face PCA + 6 soma + 24 ARKit FACS)
@@ -586,8 +586,13 @@ def _pack_ktx2_array(
     write_ktx2_image(output_path, arr_img, zstd_level=9)
 
 
-def build_character_ktx2_textures(tex_dir: Path, *, fast: bool = True) -> dict[str, Path]:
-    """Build shared 2D KTX2 PBR maps + 2D Texture Arrays under `assets/kits/characters/textures/`."""
+def build_character_ktx2_textures(
+    tex_dir: Path,
+    *,
+    fast: bool = True,
+    include_arrays: bool = False,
+) -> dict[str, Path]:
+    """Build shared 2D KTX2 PBR maps (and optional 2D Texture Arrays) under `assets/kits/characters/textures/`."""
     tex_dir.mkdir(parents=True, exist_ok=True)
     jobs: list[dict[str, Any]] = []
     outputs: dict[str, Path] = {}
@@ -615,7 +620,11 @@ def build_character_ktx2_textures(tex_dir: Path, *, fast: bool = True) -> dict[s
                 }
             )
 
-    # 2. 2D Texture Array layers encoded via art_baker into temp dir, then packed into KTX2 arrays
+    if not include_arrays:
+        batch_encode_raw_mips(jobs, zstd_level=9)
+        return outputs
+
+    # 2. Optional 2D Texture Array layers encoded via art_baker into temp dir, then packed into KTX2 arrays
     array_specs = [
         ("char_skin_array", 4, _gen_skin_layer),
         ("wardrobe_fabrics_array", 12, _gen_fabric_layer),

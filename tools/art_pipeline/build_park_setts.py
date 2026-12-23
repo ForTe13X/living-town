@@ -32,10 +32,16 @@ def stone(size):
 
 def main():
     parser = ArgumentParser(description=__doc__)
-    parser.add_argument("--output", type=Path, default=ROOT / "assets/kits/surfaces/park-setts.png")
+    parser.add_argument("--output", type=Path, default=ROOT / "assets/kits/surfaces/park-setts-Diffuse.ktx2")
     path = parser.parse_args().output
-    path.parent.mkdir(parents=True, exist_ok=True)
-    stone(512).save(path, optimize=True)
+    img = stone(512)
+    if path.suffix.lower() == ".ktx2":
+        from compile_assets import write_surface_ktx2_triplet
+        stem = path.name.removesuffix("-Diffuse.ktx2").removesuffix(".ktx2")
+        write_surface_ktx2_triplet(path.parent, stem, img, 0.82, target_size=1024)
+    else:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        img.save(path, optimize=True)
 
 
 if __name__ == "__main__":

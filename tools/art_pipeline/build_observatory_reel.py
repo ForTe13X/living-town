@@ -6,8 +6,9 @@ from PIL import Image, ImageDraw
 
 OUTPUT = Path(__file__).resolve().parents[2] / "assets/kits/models/observatory-reel.jpg"
 W, H = 160, 90
-random = Random(481902)
-STARS = [(random.randrange(W), random.randrange(56), random.random()) for _ in range(56)]
+SEED = 481902
+_rng = Random(SEED)
+STARS = [(_rng.randrange(W), _rng.randrange(56), _rng.random()) for _ in range(56)]
 
 
 def frame(n):

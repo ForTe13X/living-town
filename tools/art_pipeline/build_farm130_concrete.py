@@ -12,8 +12,11 @@ ROOT = Path(__file__).resolve().parents[2]
 SIZE = 384
 
 
+SEED = 130940
+
+
 def bake(output):
-    random = Random(130940)
+    rng = Random(SEED)
     diffuse, normal = (Image.new("RGB", (SIZE, SIZE)) for _ in range(2))
     colors, normals = diffuse.load(), normal.load()
     heights = []
@@ -22,7 +25,7 @@ def bake(output):
         v = tau * (y + 0.5) / SIZE
         for x in range(SIZE):
             u = tau * (x + 0.5) / SIZE
-            aggregate = random.uniform(-6, 6) + 3 * sin(27 * u - 34 * v)
+            aggregate = rng.uniform(-6, 6) + 3 * sin(27 * u - 34 * v)
             pores = max(cos(41 * u + 9 * v) * sin(29 * v + 11 * u) - 0.62, 0)
             stain = 5 * sin(3 * u + 2 * v + 0.4 * sin(6 * v)) + 4 * sin(7 * v - 5 * u)
             grain = 3 * sin(8 * u + 57 * v)

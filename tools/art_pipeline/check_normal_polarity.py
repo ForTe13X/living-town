@@ -24,8 +24,14 @@ INTENTIONALLY_METALLIC_STEMS = (
     "brushed-aluminum",
     "copper",
     "brass",
-    "painted-metal",
+    "mirror-glass",
+    "vehicle-coat",
+    "v53-anodized-hvac-louver",
+    "v53-hammered-copper",
+    "rural-fluted-steel",
+    "rural-patinated-zinc",
 )
+SINGLE_MIP_VAT_FILES = frozenset({"vat_pos.ktx2", "vat_nrm.ktx2"})
 
 
 def _water_expected_green(size: int = 256) -> np.ndarray:
@@ -304,7 +310,9 @@ def check_mipmaps(assets_dir: Path, *, strict_p2: bool = False) -> dict:
         except (OSError, ValueError, Exception) as exc:
             errors.append(f"{path.relative_to(assets_dir).as_posix()}: {exc}")
             continue
-        expected_levels = max(img.width, img.height).bit_length()
+        expected_levels = (
+            1 if path.name in SINGLE_MIP_VAT_FILES else max(img.width, img.height).bit_length()
+        )
         if img.level_count != expected_levels:
             errors.append(
                 f"{path.relative_to(assets_dir).as_posix()}: has {img.level_count} mip levels, expected {expected_levels}"
@@ -322,6 +330,10 @@ def check_mipmaps(assets_dir: Path, *, strict_p2: bool = False) -> dict:
                 stem = path.name[: -len("-arm.ktx2")]
                 if stem not in INTENTIONALLY_METALLIC_STEMS:
                     arm_paths_to_check.append(path)
+        elif rel.startswith("shared_pbr/") and path.name.endswith("-arm.ktx2"):
+            stem = path.name[: -len("-arm.ktx2")]
+            if not stem.startswith(("emb_", "char_")) and stem not in INTENTIONALLY_METALLIC_STEMS:
+                arm_paths_to_check.append(path)
         ktx2_checked += 1
 
     surface_pngs = []

@@ -252,7 +252,7 @@ def build_headphones_player(inputs: Path) -> Model:
 def build_gaming_handheld(inputs: Path) -> Model:
     m = Model("gaming_handheld", inputs)
     shell = m.material("Handheld console shell", (0.20, 0.30, 0.36), 0.48, 0.15, pbr_trim="painted-metal")
-    screen = m.material("Backlit LCD lens", (0.28, 0.48, 0.44), 0.22, 0.0, pbr_trim="porcelain")
+    screen = m.material("Backlit LCD lens", (0.28, 0.48, 0.44), 0.22, 0.0, pbr_trim="emissive-optic")
     buttons = m.material("Rubber control pad", (0.10, 0.10, 0.12), 0.85, 0.0, pbr_trim="rubber")
     brass = m.material("Dock contact pins", (0.82, 0.65, 0.30), 0.34, 1.0, pbr_trim="brass")
 
@@ -341,7 +341,7 @@ def build_karaoke_booth(inputs: Path) -> Model:
     wood = m.material("Acoustic oak paneling", (0.56, 0.40, 0.24), 0.68, 0.0, pbr_trim="oak-timber")
     fabric = m.material("Acoustic wall baffle", (0.45, 0.24, 0.26), 0.90, 0.0, pbr_trim="linen-fabric")
     console = m.material("Karaoke cabinet metal", (0.16, 0.18, 0.22), 0.52, 0.20, pbr_trim="painted-metal")
-    screen = m.material("Display glass", (0.24, 0.42, 0.52), 0.20, 0.0, pbr_trim="porcelain")
+    screen = m.material("Display glass", (0.24, 0.42, 0.52), 0.20, 0.0, pbr_trim="clear-glass")
     mic = m.material("Brushed mic stand", (0.78, 0.80, 0.82), 0.30, 1.0, pbr_trim="brushed-aluminum")
     bench = m.material("Lounge bench leather", (0.24, 0.16, 0.14), 0.58, 0.0, pbr_trim="leather")
 

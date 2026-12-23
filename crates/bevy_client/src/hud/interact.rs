@@ -719,6 +719,18 @@ pub fn format_interaction_panel(world: &Sandbox, state: &InteractPanelState) -> 
     lines.join("\n")
 }
 
+/// True only when the player is actively throwing clay on a pottery wheel, so `KeyCode::KeyX`
+/// cancels wheel forming instead of cycling simulation time scale.
+pub(crate) fn is_actively_forming_pottery(world: &Sandbox) -> bool {
+    world
+        .pottery_station_in_reach()
+        .and_then(|at| world.pottery_machine(at))
+        .is_some_and(|m| {
+            m.stage == sandbox_world::pottery::PotteryStage::Forming
+                && m.operator == Some(sandbox_world::pottery::PotteryOperator::Player)
+        })
+}
+
 pub fn interact_controls(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
@@ -763,7 +775,7 @@ pub fn interact_controls(
         state.selected_npc = Some(slot);
         state.selected_action = 0;
     }
-    if keys.just_pressed(KeyCode::KeyX) {
+    if keys.just_pressed(KeyCode::KeyX) && !is_actively_forming_pottery(&expedition.world) {
         let next = expedition.world.time_scale().next();
         expedition.world.set_time_scale(next);
         expedition.status = format!("Simulation speed set to {}.", time_scale_label(next));
@@ -1499,6 +1511,7 @@ struct InteractHudKey {
     routine_stage_hint: Option<u8>,
     moving: bool,
     riding: bool,
+    driven_kind: Option<u8>,
     power_on: bool,
     water_on: bool,
     needs: [u8; 6],
@@ -1546,7 +1559,15 @@ fn sync_interact_hud(
     let moving = !expedition.path.is_empty()
         || expedition.stair_motion.is_some()
         || expedition.door_transfer.is_some();
-    let riding = world.riding_bus().is_some() || world.riding_train().is_some() || world.flying();
+    let driven_vehicle = world.driven_vehicle();
+    let riding = driven_vehicle.is_some()
+        || world.riding_bus().is_some()
+        || world.riding_airport_link().is_some()
+        || world.riding_airport_coach().is_some()
+        || world.active_surface_rail().is_some()
+        || world.active_ferry().is_some()
+        || world.riding_train().is_some()
+        || world.flying();
     let key = InteractHudKey {
         details: expedition.visit.details,
         seed: world.seed(),
@@ -1567,6 +1588,7 @@ fn sync_interact_hud(
         routine_stage_hint: state.routine_stage_hint.map(|s| stage_index(s) as u8),
         moving,
         riding,
+        driven_kind: driven_vehicle.as_ref().map(|d| d.kind as u8),
         power_on: util.power_on,
         water_on: util.water_on,
         needs: [n.health, n.hunger, n.thirst, n.fatigue, n.warmth, n.morale],
@@ -1662,7 +1684,17 @@ fn sync_interact_hud(
                         )
                     }
                     None => {
-                        let idle_label = if world.riding_bus().is_some() {
+                        let idle_label = if let Some(ref driven) = driven_vehicle {
+                            format!("Driving {}", driven.kind.label())
+                        } else if world.riding_airport_coach().is_some() {
+                            "Riding regional coach".into()
+                        } else if world.riding_airport_link().is_some() {
+                            "Riding Airport Link shuttle".into()
+                        } else if world.active_surface_rail().is_some() {
+                            "Riding surface railcar".into()
+                        } else if world.active_ferry().is_some() {
+                            "Riding harbor ferry".into()
+                        } else if world.riding_bus().is_some() {
                             "Riding local shuttle".into()
                         } else if let Some(hint) = &state.activity_hint {
                             hint.clone()
@@ -2106,5 +2138,32 @@ mod tests {
         assert_eq!(NeedSlot::Health.eval(15).2, CRIT_COLOR);
         assert_eq!(NeedSlot::Hunger.eval(85).2, CRIT_COLOR);
         assert_eq!(NeedSlot::Hunger.eval(20).2, NeedSlot::Hunger.base_color());
+    }
+
+    #[test]
+    fn key_x_cycles_time_scale_when_not_actively_forming_pottery() {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<InteractPanelState>()
+            .insert_resource(Expedition::test_instance(Sandbox::new(42)))
+            .add_systems(Update, interact_controls);
+
+        assert!(!is_actively_forming_pottery(
+            &app.world().resource::<Expedition>().world
+        ));
+        assert_eq!(
+            app.world().resource::<Expedition>().world.time_scale(),
+            TimeScale::X1
+        );
+
+        app.world_mut()
+            .resource_mut::<ButtonInput<KeyCode>>()
+            .press(KeyCode::KeyX);
+        app.update();
+        assert_eq!(
+            app.world().resource::<Expedition>().world.time_scale(),
+            TimeScale::X4
+        );
     }
 }

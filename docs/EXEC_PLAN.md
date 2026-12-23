@@ -1,5 +1,54 @@
 # Procedural sandbox execution anchor
 
+## Living-world architecture (`v47`–`v54`) & Wave 1–3 unification
+
+Active procedural sandbox work has advanced beyond the legacy `v215` regional grid baseline onto the unified **`v300` PCG V2 / `v47`–`v54` living-world architecture** (`feat/p0-p5-living-world`). All historical `v215` and earlier regional milestones are preserved below as the deterministic regional-generation record.
+
+### Wave 3 — Interactive driving, RTX 4090 long recordings & asset pipeline hardening (active)
+
+- **Interactive player driving & unified conveyance (`sandbox_world`, `bevy_client`):**
+  - First-class interactive player driving (`Car`, `Rv`, `Bicycle`) integrated with vehicle custody, road/bridge/parking-surface locomotion, preserved `FLAG_IN_TRANSIT`, safe adjacent curb alighting, and `[E]` boarding/alighting for `SurfaceRail` and `Ferry`.
+  - Live moving player custody for cutaway trips (`--visit bus-cutaway`, `--visit car-cutaway`, `--visit train-cutaway`) so the streamed 5×5 chunk ring stays loaded ahead of moving vehicles; IO task-pool stack sizing and settled interior-viewport gating (`native_movie.rs`) eliminate startup stack overflows, pitch-black intro frames, and leaked `.partial.mp4` files.
+  - Terrain-grounded vehicle/curb placement (`terrain_y`), entity-scoped `VehicleCutawayRoof` hiding, raised-plaza obstacle collision parity with crowd steering, live weather/season propagation in `scenery_snapshot()`, heading-aligned ArchViz vehicle follow, true wall/roof occlusion silhouette gating, live moving-vehicle Doppler passbys, and `character_cast` seated dining unified with `Sandbox::dining_ledger`.
+- **Asset pipeline hardening (`crates/art_baker`, `assets/shaders`, `tools/art_pipeline`, `tools/validate_asset_library.py`):**
+  - `crates/art_baker/src/glb_opt.rs`: idempotent vertical AO (`extras.ao_baked = true` + `--rebake-ao` / `GlbOptConfig::rebake_ao` fresh-`1.0` mode preventing repeated `COLOR_0` darkening down to `0.36` / `0.216`), crease-angle vertex welding (`<= 30°` smooth threshold preserving crisp 90° box normals and planar UV projections), stripping unsupported `COLOR_1`/`COLOR_2` vertex attributes while preserving skins/animations/morph targets, and word-boundary semantic `classify_material` rules enforcing dielectric (`M = 0.0`) vs conductor (`M = 1.0`) physics across dedicated `clear-glass`, `mirror-glass`, `emissive-optic`, `ceramic-glaze`, `foliage-matte`, `soil-loam`, and `matte-polymer` families.
+  - Shader dielectric hygiene: zeroed invalid non-zero `metallic` (`0.12` / `0.10` -> `0.0`) on glass and Shoji timber in `assets/shaders/facade_glass.wesl` and `assets/shaders/parallax_city_facade.wesl` while maintaining `G4` shader hygiene.
+  - Full 626-GLB library remediation (face-normal box UV0 eliminating zero-area degenerate side triangles, 1× AO restoration, `COLOR_1`/`COLOR_2` removal, flipped-normal & tangent repair, glass/mirror/optic/semantic PBR realignment, `min_y = 0.0` floor grounding, orphan GLB/KTX2 removal, single-mip VAT KTX2s, and 8 permanent asset CI gates in `validate_asset_library.py` & `check_fixture_catalog.py`).
+- **RTX 4090 long continuous gameplay recordings & visual truth audits:**
+  - Continuous 30 fps `1440×900` H.264 + 48 kHz stereo ALAC RTX 4090 playthrough captures (`walk_explore_long.mp4`, `drive_transit_long.mp4`, `wide_explore_archviz_long.mp4`, `archviz_wet_plaza_long.mp4`) verified with `ffprobe`, CIE Lab `b*` / Q-019 dark-tile audits (`tools/ci_dual_gpu_visual_diff.py`), and direct keyframe visual inspection.
+
+### Wave 2 — Engineering truth gates (`G1`–`G8`) & production hardening (`9d2733d`)
+
+Replaced proxy critic shortcuts with executable runtime and static invariants modeled on the Kevin Ngo Game Dev Guide (`crates/bevy_client/tests/advanced_critic_gates_g1_g8.rs`, `crates/sandbox_world/src/frontier_critic_engine.rs`):
+
+| Gate | Production invariant | Verified enforcement |
+| --- | --- | --- |
+| `G1` | Frame-rate invariance (`30 / 60 / 144 Hz`, `< 1.5%` divergence over `2.0 s`) | Exponential camera smoothing (`archviz_smooth_factor`, `IsoCameraFeelState`), dt-invariant OGC cloth XPBD damping/tether (`ogc_cloth_xpbd.wesl`), and locomotion cadence |
+| `G2` | Streaming & LOD hysteresis (`0` boundary churn) | `UNLOAD_RADIUS` chunk retention, Ring 2/3 distant-LOD hysteresis, normalized crowd LOD bands (`18 / 65 / 250 m`), and surgical donor-block lot-cache eviction in `worldgen` |
+| `G3` | Zero-orphan live wiring | Non-test live callers verified for `GpuIndirectFacadeMaterial` (skipping empty SSBOs), `local_astar` / `FlowFieldCache`, `CocktailPartyVoiceMixer`, and `DopplerVehiclePassbyClip` |
+| `G4` | Shader hygiene & tap budget | Static parser across `assets/shaders/*.{wesl,wgsl}` enforcing `<= 20` worst-case fragment taps (`natural_soil.wesl`), zero unwrapped `globals.time`, inverse-transpose normal scaling & real `previous_world_position` motion vectors in `crowd_vat.wesl`, dt-invariant `ogc_cloth_xpbd.wesl`, and Bevy `ShaderCache` WESL->WGSL compilation |
+| `G5` | Zero-per-frame allocation & polyphony | GPU-scrolled rain (`rain_mesh_build_count <= 1`), pooled ambient VFX (`MAX_AMBIENT_VFX_PARTICLES`), `0` steady-state `Assets<Mesh>` / `Assets<StandardMaterial>` growth, and `<= 24` active `AudioPlayer` voices |
+| `G6` | Untextured material & overdraw discipline | `0` `AlphaMode::Blend` on canopy cutaways / gravel shoulders; woven/textured PBR on `cloth_sim.rs` and `ambient_vfx.rs`; tightly bounded utility allowlist |
+| `G7` | Color-cast & frame-budget gate | Live 120-frame `[F1]` budget profiler (`TARGET_FRAME_MS = 16.7 ms`) and `tools/ci_dual_gpu_visual_diff.py` CIE Lab `b*` + Q-019 visual audits |
+| `G8` | Accessibility & honest ledger | `>= 44×44 px` interactive UI targets, WCAG AAA/AA contrast on exported palette constants, `AccessibilitySettings::reduce_motion`, zero hardcoded `"Dual-Critic 18/18 PASS"` HUD strings, and `RuntimeValidationEvidence` gating in `completion_metrics.rs` |
+
+### Wave 1 — Living-world unification & asset polish (`1899420`..`6f26711`)
+
+- **Unified `SLSAVE01` / JSON persistence (`b24e3d3`):** Wired `FourTierSkuCustodyLedger`, `DiningServiceLedger`, and `CountyShardedAgentStore` cleanly into `Sandbox` with deterministic binary and verbatim JSON round-trips.
+- **Live world-render wiring (`9306962`):** Connected live weather/puddles, `GpuIndirectFacadeMaterial`, 3-tier `HighRiseMassingProfiles`, live SKU shelf compilation, and camera/panic hardening.
+- **Spatial acoustics & HUD unification (`7433ddc`, `a5d853e`):** Wired `HrtfPinnaElevationFilter` and `CoupledApertureReverbBus` DSP, unified venue sound modules with `acoustics_3d`, and unified HUD visibility, Z-order, HiDPI layout, and `[F12]` diplomacy UX.
+- **Worldgen hardening & library polish (`a55467d`, `2050e90`, `1899420`):** Eliminated hardcoded paths and production panics in `worldgen`, added lot-cache invalidation across fringe/tract/urban donor passes, expanded the KTX2/GLB catalog, and hardened `tools/validate_asset_library.py`.
+
+### Living-world milestones (`v47`–`v54`)
+
+- **Systemic P0 visual remediation, root cellars & weather profiles, `v53`–`v54` (`3dd5b75`+):** Slim `0.20 / 0.11 m` poche cutaway walls, botanical linden plaza trees, monument stele clock, 3-tier high-rises with penthouse HVAC, 48 `-2.60 m` stone-vaulted `RootCellarPlan`s with bidirectional `BulkheadCellarStairLink`s, deterministic `WinterSnowDriftProfile` and `WetWeatherPuddleProfile`, 4-course `SeatedMultiCourseDiningSession` with continuous OGC held-prop cloth contact, bilateral `InterTownTradeTreaties` and `RivalGuildEmbargoStates`, HRTF pinna-elevation notch + coupled-aperture reverb, driver-keyed BLAKE3 PSO cache invalidation, and `144/144` Master Critic.
+- **Sculpted CC0 v3.2 characters, 1,248-SKU interiors & rural compounds, `v51`–`v52` (`5ee106a`, `eabeb6e`):** Sculpted CC0 v3.2 rigs (`cc0_human_v3_sculpt_lod0/1/2`, `modular_wardrobe_v3_sculpt`), `Q-013` 24-town 1-draw 1,248-SKU retail interiors + 4-tier custody ledger, `Q-011` 96 outer rural compounds with 48 4-season crop plots and 24 `+3.20 m` barn hayloft mezzanines, `Q-014` 102.4k-agent `CountyShardedAgentStore` soak, 5-actor `GroupSocialCircle` with cocktail-party ducking and 48 kHz Doppler, co-op guilds & municipal elections, 8-venue `InteriorTransitionDspBus`, `Crowd4000FastPath`, and dual-GPU CI.
+- **Unified `v300` PCG V2 default atlas, Two-Mode ISO/ArchViz & embodied kinematics, `v47`–`v50` (`3fe28d0`..`780e6ec`):** Default `< 10 s` `v300` PCG V2 worldgen across Z1–Z4 urban fabric and `[M]` worldview atlas, Two-Mode Isometric / ArchViz two-point perspective camera, HM08 biomechanical solver with `+2.00 mm` sole guard, `ResidentDNA` v2.1 + FACS facial speech/handoffs, `Q-004` `[F12]` civic/diplomacy UX, `Q-019` contrast/luminance guard, `Q-021` `acoustics_3d` convergence, and 48 kHz spatial stereo footwear audio.
+
+---
+
+## Historical regional baseline (`v215` and earlier)
+
 **Fitted river street ends, v215.** An ordinary grid street can stop on dry ground with a rounded asphalt cap and a connected pedestrian apron. Reclaimed bank ground follows the existing river geometry. Surveyed crossings keep their signed routes and deck contacts. [Signed fits and native walks](evidence/river-street-ends-v215.md)
 
 **Riverbank frontage setbacks, v214.** Ordinary houses and shops fit their foundations and private approaches outside a signed bank reserve. Released ground carries silt, grass, or woodland from the existing water geometry. The surveyed public routes connect the river edge to retained dry frontages. [Siting rules, measured plans, and native walks](evidence/riparian-frontages-v214.md)

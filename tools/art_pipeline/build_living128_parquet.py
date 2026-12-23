@@ -16,8 +16,8 @@ def bake():
     diffuse = Image.new("RGB", (SIZE, SIZE))
     pixels = diffuse.load()
     heights = []
-    random = Random(12877)
-    boards = [(random.uniform(-12, 12), random.uniform(0, 2 * pi)) for _ in range(16)]
+    rng = Random(12877)
+    boards = [(rng.uniform(-12, 12), rng.uniform(0, 2 * pi)) for _ in range(16)]
     for y in range(SIZE):
         row = []
         for x in range(SIZE):

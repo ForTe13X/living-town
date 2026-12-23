@@ -28,7 +28,7 @@ if str(TOOLS_DIR) not in sys.path:
 
 from art_pipeline import ktx2_io  # noqa: E402
 
-MANIFEST_PATH = Path(r"E:\Dev\Bevy\survival-lab-audit\local\research\cinema_frontier_poc\pbr_2k_manifest.json")
+MANIFEST_PATH = REPO_ROOT / "local" / "research" / "cinema_frontier_poc" / "pbr_2k_manifest.json"
 SURFACES_DIR = REPO_ROOT / "assets" / "kits" / "surfaces"
 POSTERS_DIR = REPO_ROOT / "assets" / "kits" / "cinema_posters"
 

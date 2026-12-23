@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""v35 Realistic Cycles-Baked CC0 HM08 Character Asset Pipeline (Blender 5.3.0 -> Bevy 0.20.1).
+"""v35 Realistic Cycles-Baked CC0 HM08 Character Asset Pipeline (Blender 5.2.2 LTS -> Bevy 0.20.1).
 
 Builds 4 genuinely attractive, natural, non-uncanny, Cycles-baked 27-joint rigged CC0 HM08 characters:
   1. char_claire_parisian.glb   (1.67 m, female — Parisian Konbini Artisan / Bistro / Tarn)
@@ -35,7 +35,8 @@ import numpy as np
 from mathutils import Euler, Matrix, Quaternion, Vector
 from mathutils.bvhtree import BVHTree
 
-ROLE_PIPE_DIR = Path(r"E:\Dev\Bevy\survival-lab-audit\local\research\role_anim_pipeline")
+REPO = Path(__file__).resolve().parents[2]
+ROLE_PIPE_DIR = REPO / "local" / "research" / "role_anim_pipeline"
 if str(ROLE_PIPE_DIR) not in sys.path:
     sys.path.insert(0, str(ROLE_PIPE_DIR))
 
@@ -50,10 +51,9 @@ from hm08_fullbody_core import (  # noqa: E402
     set_smooth,
 )
 
-REPO = Path(r"E:\Dev\Bevy\survival-lab-audit\bevy-survival-lab")
 OUT_GLB_DIR = REPO / "assets" / "kits" / "models"
 OUT_GLB_DIR.mkdir(parents=True, exist_ok=True)
-QA_DIR = Path(r"E:\Dev\Bevy\survival-lab-audit\captures\v35-char-bake-qa")
+QA_DIR = REPO / "local" / "captures" / "v35-char-bake-qa"
 QA_DIR.mkdir(parents=True, exist_ok=True)
 TEX_TMP_DIR = QA_DIR / "baked_textures"
 TEX_TMP_DIR.mkdir(parents=True, exist_ok=True)

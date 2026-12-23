@@ -22,9 +22,12 @@ def field(period, seed):
     return at
 
 
+SEED = 11903
+
+
 def build(folder):
     broad, mid, fleck = (field(n, seed) for n, seed in [(4, 711), (13, 507), (48, 916)])
-    random = Random(11903)
+    rng = Random(SEED)
     fabric, plaster, canvas = [], [], []
     for y in range(SIZE):
         for x in range(SIZE):
@@ -40,7 +43,7 @@ def build(folder):
             soft = 7 * broad(x, y) + 2.6 * mid(x, y)
             dirt = 5 * ((y / SIZE) ** 4)
             canvas.append(tuple(round(v + soft - dirt) for v in (244, 220, 199)))
-            plaster.append(round(183 + mottle * 0.64 + 4.7 * fleck(x, y) + random.uniform(-2.5, 2.5)))
+            plaster.append(round(183 + mottle * 0.64 + 4.7 * fleck(x, y) + rng.uniform(-2.5, 2.5)))
     folder.mkdir(parents=True, exist_ok=True)
     cloth = Image.new('RGB', (SIZE, SIZE))
     cloth.putdata(canvas)

@@ -344,18 +344,16 @@ def build_spray_pbr_mips(
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
+    repo_root = Path(__file__).resolve().parents[2]
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path(r"E:\Dev\Bevy\survival-lab-audit\bevy-survival-lab\assets\kits\vegetation"),
+        default=repo_root / "assets" / "kits" / "vegetation",
     )
     parser.add_argument(
         "--qa-png",
         type=Path,
-        default=Path(
-            r"C:\Users\yp\.gemini\antigravity\brain\d0dbfbff-09d8-439f-b52b-61566df55eb8"
-            r"\v6b_v7_slides\v37_alpine_conifer_spray_qa.png"
-        ),
+        default=repo_root / "local" / "captures" / "v37_alpine_conifer_spray_qa.png",
     )
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)

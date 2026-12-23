@@ -1,11 +1,14 @@
 """Upgrade untextured/flat-material & UV0-less GLBs to full external KTX2 PBR + UV0 + TANGENT.
 
 Geometry-preserving pass:
-- Preserves all scenes, nodes, transforms, bounding boxes, vertex counts, vertex order,
-  indices, skins, animations, morph targets, COLOR_0, alphaMode, doubleSided, and emissiveFactor.
-- Safe for VAT-indexed meshes (humanoid_lod1.glb keeps exact 334 vertices / 640 triangles).
-- Reuses existing mipmapped BC7/BC5 KTX2 textures under assets/kits/shared_pbr/ and
-  assets/kits/characters/textures/ (zero RGBA8 bloat, zero embedded images, roughnessFactor=1.0).
+- Preserves all scenes, nodes, transforms, bounding boxes, skins, animations, morph targets,
+  COLOR_0, alphaMode, doubleSided, and emissiveFactor.
+- Uses per-triangle face-normal box projection (splitting seam vertices across dominant planes)
+  so ZERO triangles collapse to degenerate zero-area UV0 (fixing smeared/stippled welded box sides).
+- Safe for VAT-indexed meshes (`humanoid_lod1.glb` keeps exact 334 vertices / 640 triangles).
+- Reuses mipmapped BC7/BC5 KTX2 textures under assets/kits/shared_pbr/ (including dedicated
+  clear-glass, mirror-glass, emissive-optic, matte-polymer, foliage-matte, soil-loam, ceramic-glaze)
+  and assets/kits/characters/textures/.
 """
 
 from __future__ import annotations
@@ -14,6 +17,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import struct
 import sys
 
@@ -43,20 +47,21 @@ TYPE_COMPONENTS = {
     "MAT4": 16,
 }
 
-# Explicit high-craft PBR rules for the 7 completely untextured GLBs (6 sku_archetypes + humanoid_lod1)
+# Explicit high-craft PBR rules for sku_archetypes & known named materials
 EXPLICIT_MATERIAL_MAP: dict[str, tuple[str, float | None, float, float]] = {
-    # (shared_pbr_stem_or_char_rel, metallic_override_or_None_for_keep, normal_scale, occlusion_strength)
+    # (shared_pbr_stem, metallic_override_or_None_for_keep, normal_scale, occlusion_strength)
     "seasoned_cast_iron": ("bare-steel", 0.78, 0.75, 0.80),
     "brushed_tin": ("brushed-aluminum", 0.92, 0.60, 0.75),
     "brass_lid": ("brass", 0.88, 0.60, 0.75),
     "linen_cover": ("linen-fabric", 0.0, 0.75, 0.80),
     "cream_paper": ("matte-print", 0.0, 0.35, 0.65),
-    "clear_jar_glass": ("porcelain", 0.0, 0.18, 0.40),
+    "clear_jar_glass": ("clear-glass", 0.0, 0.12, 0.30),
     "aged_brass_cap": ("brass", 0.86, 0.65, 0.75),
     "walnut_stopper": ("aged-wood", 0.0, 0.75, 0.80),
-    "amber_crystal_glass": ("porcelain", 0.0, 0.20, 0.40),
-    "dark_bottle_glass": ("porcelain", 0.0, 0.18, 0.40),
+    "amber_crystal_glass": ("clear-glass", 0.0, 0.14, 0.30),
+    "dark_bottle_glass": ("clear-glass", 0.0, 0.14, 0.30),
     "foil_capsule": ("brushed-aluminum", 0.85, 0.55, 0.70),
+    "mat_market_produce": ("foliage-matte", 0.0, 0.35, 0.65),
 }
 
 CYLINDRICAL_UV_GLBS = {
@@ -65,6 +70,78 @@ CYLINDRICAL_UV_GLBS = {
     "whisky_decanter.glb",
     "wine_bottle.glb",
 }
+
+# Word-boundary regex patterns run on underscore/hyphen-normalized names (`tok = re.sub(r"[_-]+", " ", low)`),
+# preventing substring collisions ("ironstone", "iron red", "low-iron", "endgrain lipping", "porcelain enamel")
+# while still cleanly matching snake_case tokens like `tire_rubber`, `mat_saddle_leather`, `alloy_rim`, `sedan_carpet`.
+_RE_MIRROR = re.compile(r"\b(?:mirror|silvered)\b", re.I)
+_RE_GLASS = re.compile(
+    r"\b(?:glass|glazing|windscreen|windshield|skylight|canopy\s+glass|dark\s+glass|tinted\s+glass|"
+    r"clear\s+jar\s+glass|amber\s+crystal\s+glass|dark\s+bottle\s+glass|guard\s+panel)\b",
+    re.I,
+)
+_RE_OPTIC = re.compile(
+    r"\b(?:headlamp|headlamps|headlight|headlights|taillamp|taillamps|taillight|taillights|"
+    r"beacon|mfd\s+screen|phosphor|backlit|strobe|diffuser|reflector|bulb|bulbs|led|crt|lcd|"
+    r"nav\s+\w+|marker\s+lens(?:es)?|light\s+lens(?:es)?|direction\s+lens|jewel\s+lens|"
+    r"amber\s+lens|annunciator\s+lens|digit\s+lens|display\s+lens|turn\s+and\s+step\s+lenses|"
+    r"amber\s+marker|red\s+marker|marker\s+light|indicator\s+lens|tail\s+lens)\b",
+    re.I,
+)
+_RE_PORCELAIN = re.compile(r"\b(?:porcelain|basin|toilet|sink)\b", re.I)
+_RE_CERAMIC = re.compile(
+    r"\b(?:stoneware|earthenware|ironstone|ceramic|ceramics|glaze|glazed|slip|bisque|"
+    r"pitcher|dish|teacup|mug|plate|bowl|crock|tile|tiles|teeth|tongue|preserves|"
+    r"fired\s+ochre)\b",
+    re.I,
+)
+_RE_FOLIAGE = re.compile(
+    r"\b(?:foliage|leaf|leaves|needle|needles|moss|frond|cactus|ficus|juniper|herb|herbs|"
+    r"produce|shrub|fern|bush|hedge|plant\s+blade|fresh\s+growth|prickly\s+pear|greenery|ivy|turf|grass)\b",
+    re.I,
+)
+_RE_SOIL = re.compile(
+    r"\b(?:soil|loam|akadama|mulch|peat|compost|potting|mineral\s+grit|dirt|earth|mud)\b",
+    re.I,
+)
+_RE_RUBBER = re.compile(r"\b(?:gasket|gaskets|rubber|belt|belts|tyre|tyres|tire|tires|seal|seals|tread|hose|bumper\s+rubber)\b", re.I)
+_RE_LEATHER = re.compile(r"\b(?:leather|vinyl|hide|saddle|suede)\b", re.I)
+_RE_FABRIC = re.compile(
+    r"\b(?:hair|linen|fabric|cloth|cotton|wool|felt|twill|chenille|canvas|cushion|carpet|rug|"
+    r"mattress|upholster\w*|curtain|drape|blanket|towel|bedding|sheet|welt|seat|seats|percale|"
+    r"jacquard|coverlet|dobby|wardrobe|garment|outfit|jacket|trousers|shirt|coat)\b",
+    re.I,
+)
+_RE_PAPER = re.compile(
+    r"\b(?:paper|card|cardboard|carton|print|printed|label|labels|poster|book|pages|chart|map|ticket|"
+    r"newsprint|document|sign\s+face|decals?|corrugated\s+board|boxboard|envelope|kraft|manila|notepad|correspondence|notice|notices)\b",
+    re.I,
+)
+_RE_OAK = re.compile(r"\b(?:oak|maple|birch|pine|beech|ash|cedar|spruce|lipping|larch|cypress)\b", re.I)
+_RE_WOOD = re.compile(r"\b(?:walnut|timber|wood|wooden|plank|planks|slat|slats|crate|teak|mahogany|plywood|bark|stave|barrel|ebony|cherry|balsa)\b", re.I)
+_RE_BRICK = re.compile(r"\b(?:brick|bricks|firebrick|masonry|clinker)\b", re.I)
+_RE_PLASTER = re.compile(r"\b(?:plaster|stucco|gypsum|unglazed|clay|terracotta|limewash|mortar|chalk)\b", re.I)
+_RE_CONCRETE = re.compile(r"\b(?:concrete|stone|cement|granite|kerb|curb|slate|limestone|asphalt|tarmac|paving|gravel|terrazzo|aggregate)\b", re.I)
+_RE_POLYMER = re.compile(
+    r"\b(?:chassis\s+dark|hvac\s+shroud|vent\s+grille|dashboard|dash|polymer|plastic|abs|pvc|resin|acrylic|"
+    r"bakelite|nylon|polycarb|shroud|grille|housing|casing|bumper|black\s+trim|trim\s+dark|keys|recess|recesses|"
+    r"lens\s+frame|graphite|laminate|moulding|key\s+bed|grip\s+strip|foot\s+grips|oxide\s+jacket|reveal)\b",
+    re.I,
+)
+_RE_BRASS = re.compile(r"\b(?:brass|bronze)\b", re.I)
+_RE_COPPER = re.compile(r"\bcopper\b", re.I)
+_RE_ALUMINUM = re.compile(r"\b(?:chrome|chromium|aluminum|aluminium|stainless|nickel|foil|brushed\s+tin|tin|silver|alloy|wheel\s+rim|alloy\s+rim|wheel\s+hub)\b", re.I)
+_RE_STEEL = re.compile(
+    r"\b(?:steel|galvaniz\w*|cast\s+iron|wrought\s+iron|forged\s+iron|blackened\s+lamp\s+arm|"
+    r"zinc|rebar|flange|bolt|bolts|hinge|hinges|clamp\s+steel|conduit|spindle|axle|rivet|rivets|"
+    r"fittings|hardware|cast\s+frame|rack|upright|uprights|channel|rail|rails)\b",
+    re.I,
+)
+_RE_PAINTED = re.compile(
+    r"\b(?:enamel|powdercoat\w*|powder\s+coat|paint|painted|lacquer|coachwork|livery|body\s+paint|"
+    r"primer|cabinet|frame|collision\s+bands|line\s+marker)\b",
+    re.I,
+)
 
 
 def parse_glb(path: Path) -> tuple[dict, bytes]:
@@ -134,8 +211,8 @@ def append_accessor(
     component_type: int = 5126,
     target: int = 34962,
     include_minmax: bool = False,
+    normalized: bool = False,
 ) -> int:
-    # 4-byte align
     pad = (-len(bin_buf)) % 4
     if pad:
         bin_buf.extend(b"\x00" * pad)
@@ -158,6 +235,8 @@ def append_accessor(
         "count": int(arr.shape[0]),
         "type": acc_type,
     }
+    if normalized:
+        acc["normalized"] = True
     if include_minmax and arr.size > 0:
         acc["min"] = [float(x) for x in arr.min(axis=0).tolist()]
         acc["max"] = [float(x) for x in arr.max(axis=0).tolist()]
@@ -167,11 +246,11 @@ def append_accessor(
 
 def compute_vertex_normals(pos: np.ndarray, indices: np.ndarray) -> np.ndarray:
     tris = indices.reshape(-1, 3)
-    p0 = pos[tris[:, 0]]
-    p1 = pos[tris[:, 1]]
-    p2 = pos[tris[:, 2]]
+    p0 = pos[tris[:, 0]].astype(np.float64)
+    p1 = pos[tris[:, 1]].astype(np.float64)
+    p2 = pos[tris[:, 2]].astype(np.float64)
     fn = np.cross(p1 - p0, p2 - p0)
-    norms = np.zeros_like(pos, dtype=np.float64)
+    norms = np.zeros((pos.shape[0], 3), dtype=np.float64)
     np.add.at(norms, tris[:, 0], fn)
     np.add.at(norms, tris[:, 1], fn)
     np.add.at(norms, tris[:, 2], fn)
@@ -182,54 +261,180 @@ def compute_vertex_normals(pos: np.ndarray, indices: np.ndarray) -> np.ndarray:
     return norms.astype(np.float32)
 
 
-def compute_uv0(pos: np.ndarray, nrm: np.ndarray, glb_name: str) -> np.ndarray:
-    """Compute clean deterministic UV0 without splitting vertices."""
-    if glb_name in CYLINDRICAL_UV_GLBS:
-        # Cylindrical mapping around Y-up axis with planar cap blend for top/bottom faces
-        center_x = 0.5 * (pos[:, 0].min() + pos[:, 0].max())
-        center_z = 0.5 * (pos[:, 2].min() + pos[:, 2].max())
-        min_y = pos[:, 1].min()
-        span_y = max(float(pos[:, 1].max() - min_y), 1e-4)
-        span_r = max(float(max(pos[:, 0].max() - pos[:, 0].min(), pos[:, 2].max() - pos[:, 2].min())), 1e-4)
+def project_face_box_uv0(
+    pos: np.ndarray,
+    indices: np.ndarray,
+    nrm: np.ndarray | None = None,
+    glb_name: str = "",
+    uv_scale: float | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Per-triangle face-normal box projection with seam-vertex splitting.
 
-        dx = pos[:, 0] - center_x
-        dz = pos[:, 2] - center_z
-        ang = np.arctan2(dz, dx) / (2.0 * np.pi) + 0.5
-        u = ang * 2.0
-        v = (pos[:, 1] - min_y) / span_y
+    Guarantees ZERO degenerate zero-area UV0 triangles for every non-degenerate 3D triangle.
+    Returns `(src_vertex_indices, new_indices, new_uv0, new_nrm)` where `src_vertex_indices[k]`
+    maps each emitted vertex `k` back to the original vertex index so all attributes (POSITION,
+    COLOR_0, JOINTS_0, WEIGHTS_0, morph targets, etc.) can be remapped identically.
+    """
+    tris = indices.reshape(-1, 3).astype(np.int64)
+    n_tris = tris.shape[0]
+    p0 = pos[tris[:, 0]].astype(np.float64)
+    p1 = pos[tris[:, 1]].astype(np.float64)
+    p2 = pos[tris[:, 2]].astype(np.float64)
+    fn = np.cross(p1 - p0, p2 - p0)
+    fn_len = np.linalg.norm(fn, axis=1)
 
-        cap_mask = np.abs(nrm[:, 1]) > 0.78
-        u[cap_mask] = dx[cap_mask] / span_r + 0.5
-        v[cap_mask] = dz[cap_mask] / span_r + 0.5
-        return np.stack((u, v), axis=1).astype(np.float32)
-
-    # Scale UV density sensibly based on primitive extent (~2-4 tiles per meter, normalized for small props)
     ext = np.maximum(pos.max(axis=0) - pos.min(axis=0), 1e-4)
     max_ext = float(ext.max())
-    # Keep micro-texture frequency readable both on 15cm props and 12m vehicles
-    uv_scale = 2.0 if max_ext >= 0.5 else (1.0 / max(max_ext, 0.05))
+    if uv_scale is None:
+        # Keep physical UV density clean and bounded (1.5-10 uv/m, never > 40 uv/m)
+        uv_scale = 2.0 if max_ext >= 0.5 else min(10.0, 1.0 / max(max_ext, 0.10))
 
-    ax = np.abs(nrm[:, 0])
-    ay = np.abs(nrm[:, 1])
-    az = np.abs(nrm[:, 2])
+    if glb_name in CYLINDRICAL_UV_GLBS:
+        center_x = 0.5 * (float(pos[:, 0].min()) + float(pos[:, 0].max()))
+        center_z = 0.5 * (float(pos[:, 2].min()) + float(pos[:, 2].max()))
+        min_y = float(pos[:, 1].min())
+        span_y = max(float(pos[:, 1].max()) - min_y, 1e-4)
+        span_r = max(float(max(ext[0], ext[2])), 1e-4)
 
-    u = np.empty(pos.shape[0], dtype=np.float32)
-    v = np.empty(pos.shape[0], dtype=np.float32)
+        fn_u = fn / np.maximum(fn_len[:, None], 1e-12)
+        is_cap = np.abs(fn_u[:, 1]) > 0.72
 
-    y_dom = (ay >= ax) & (ay >= az)
-    x_dom = (ax > ay) & (ax >= az)
-    z_dom = ~(y_dom | x_dom)
+        vert_map: dict[tuple[int, int], int] = {}
+        src_verts: list[int] = []
+        uvs: list[tuple[float, float]] = []
+        new_tris = np.empty_like(tris)
+        for ti in range(n_tris):
+            vids = tris[ti]
+            if is_cap[ti]:
+                # Planar cap projection (tag 10)
+                for k in range(3):
+                    vi = int(vids[k])
+                    key = (vi, 10)
+                    ni = vert_map.get(key)
+                    if ni is None:
+                        ni = len(src_verts)
+                        vert_map[key] = ni
+                        src_verts.append(vi)
+                        uvs.append(((float(pos[vi, 0]) - center_x) / span_r + 0.5, (float(pos[vi, 2]) - center_z) / span_r + 0.5))
+                    new_tris[ti, k] = ni
+            else:
+                angs = []
+                for k in range(3):
+                    vi = int(vids[k])
+                    a = float(np.arctan2(pos[vi, 2] - center_z, pos[vi, 0] - center_x)) / (2.0 * np.pi) + 0.5
+                    angs.append(a)
+                wrap = (max(angs) - min(angs)) > 0.5
+                for k in range(3):
+                    vi = int(vids[k])
+                    a = angs[k] + (1.0 if (wrap and angs[k] < 0.5) else 0.0)
+                    tag = 2 if (wrap and angs[k] < 0.5) else 1
+                    key = (vi, tag)
+                    ni = vert_map.get(key)
+                    if ni is None:
+                        ni = len(src_verts)
+                        vert_map[key] = ni
+                        src_verts.append(vi)
+                        uvs.append((a * 2.0, (float(pos[vi, 1]) - min_y) / span_y))
+                    new_tris[ti, k] = ni
+        src_arr = np.asarray(src_verts, dtype=np.int64)
+        uv_arr = np.asarray(uvs, dtype=np.float32)
+        new_nrm = nrm[src_arr].copy() if nrm is not None else compute_vertex_normals(pos[src_arr], new_tris.ravel())
+        return src_arr, new_tris.ravel(), uv_arr, new_nrm
 
-    u[y_dom] = pos[y_dom, 0] * uv_scale
-    v[y_dom] = pos[y_dom, 2] * uv_scale
+    # Per-triangle dominant plane axis from triangle face normal:
+    # 0 -> X-dominant (project Z, Y); 1 -> Y-dominant (project X, Z); 2 -> Z-dominant (project X, Y)
+    afn = np.abs(fn)
+    y_dom = (afn[:, 1] >= afn[:, 0]) & (afn[:, 1] >= afn[:, 2])
+    x_dom = (afn[:, 0] > afn[:, 1]) & (afn[:, 0] >= afn[:, 2])
+    tri_axis = np.where(y_dom, 1, np.where(x_dom, 0, 2)).astype(np.int32)
 
-    u[x_dom] = pos[x_dom, 2] * uv_scale
-    v[x_dom] = pos[x_dom, 1] * uv_scale
+    # Split seam vertices strictly by (orig_vertex_idx, tri_axis) so coplanar triangles stay welded
+    # while orthogonal faces (e.g. box sides vs top/bottom) get independent non-degenerate UVs.
+    pair_v = tris.ravel()
+    pair_a = np.repeat(tri_axis, 3)
+    # Encode pair into int64 key for vectorized unique
+    keys = pair_v * 3 + pair_a
+    uniq_keys, inv = np.unique(keys, return_inverse=True)
+    src_arr = (uniq_keys // 3).astype(np.int64)
+    v_axis = (uniq_keys % 3).astype(np.int32)
+    new_indices = inv.astype(np.int64)
 
-    u[z_dom] = pos[z_dom, 0] * uv_scale
-    v[z_dom] = pos[z_dom, 1] * uv_scale
+    new_pos = pos[src_arr]
+    u = np.empty(src_arr.shape[0], dtype=np.float32)
+    v = np.empty(src_arr.shape[0], dtype=np.float32)
+    m1 = v_axis == 1
+    m0 = v_axis == 0
+    m2 = v_axis == 2
+    u[m1] = new_pos[m1, 0] * uv_scale
+    v[m1] = new_pos[m1, 2] * uv_scale
+    u[m0] = new_pos[m0, 2] * uv_scale
+    v[m0] = new_pos[m0, 1] * uv_scale
+    u[m2] = new_pos[m2, 0] * uv_scale
+    v[m2] = new_pos[m2, 1] * uv_scale
+    uv_arr = np.stack((u, v), axis=1).astype(np.float32)
 
-    return np.stack((u, v), axis=1).astype(np.float32)
+    # Recompute normals for split corners whose old welded normal disagreed strongly with the face
+    face_nrm = compute_vertex_normals(new_pos, new_indices)
+    if nrm is not None:
+        old_nrm = nrm[src_arr].astype(np.float32)
+        dot_agree = np.sum(old_nrm.astype(np.float64) * face_nrm.astype(np.float64), axis=1)
+        new_nrm = np.where(dot_agree[:, None] >= 0.70, old_nrm, face_nrm).astype(np.float32)
+    else:
+        new_nrm = face_nrm
+
+    return src_arr, new_indices, uv_arr, new_nrm
+
+
+def subdivide_midpoint_attributes(
+    attr_arrays: dict[str, np.ndarray],
+    indices: np.ndarray,
+) -> tuple[dict[str, np.ndarray], np.ndarray]:
+    """1->4 midpoint subdivision preserving exact geometry/bounds/flat normals/UVs while reducing verts/tris."""
+    tris = indices.reshape(-1, 3).astype(np.int64)
+    n_orig = next(iter(attr_arrays.values())).shape[0]
+    edge_to_mid: dict[tuple[int, int], int] = {}
+    edge_pairs: list[tuple[int, int]] = []
+
+    def get_mid(a: int, b: int) -> int:
+        key = (a, b) if a < b else (b, a)
+        mid = edge_to_mid.get(key)
+        if mid is None:
+            mid = n_orig + len(edge_pairs)
+            edge_to_mid[key] = mid
+            edge_pairs.append(key)
+        return mid
+
+    out_tris = np.empty((tris.shape[0] * 4, 3), dtype=np.int64)
+    for ti in range(tris.shape[0]):
+        a, b, c = int(tris[ti, 0]), int(tris[ti, 1]), int(tris[ti, 2])
+        ab = get_mid(a, b)
+        bc = get_mid(b, c)
+        ca = get_mid(c, a)
+        base = ti * 4
+        out_tris[base] = (a, ab, ca)
+        out_tris[base + 1] = (ab, b, bc)
+        out_tris[base + 2] = (ca, bc, c)
+        out_tris[base + 3] = (ab, bc, ca)
+
+    ep = np.asarray(edge_pairs, dtype=np.int64)
+    ea, eb = ep[:, 0], ep[:, 1]
+    out_attrs: dict[str, np.ndarray] = {}
+    for k, arr in attr_arrays.items():
+        if k.startswith("JOINTS_"):
+            mid_vals = arr[ea].copy()
+        else:
+            af = arr.astype(np.float64)
+            mid_f = 0.5 * (af[ea] + af[eb])
+            if k == "NORMAL":
+                lens = np.linalg.norm(mid_f, axis=1, keepdims=True)
+                mid_f = np.where(lens > 1e-8, mid_f / np.maximum(lens, 1e-8), np.array([0.0, 1.0, 0.0]))
+            elif k == "TANGENT":
+                lens = np.linalg.norm(mid_f[:, :3], axis=1, keepdims=True)
+                mid_f[:, :3] = np.where(lens > 1e-8, mid_f[:, :3] / np.maximum(lens, 1e-8), np.array([1.0, 0.0, 0.0]))
+                mid_f[:, 3] = np.where(mid_f[:, 3] < 0.0, -1.0, 1.0)
+            mid_vals = mid_f.astype(arr.dtype)
+        out_attrs[k] = np.concatenate((arr, mid_vals), axis=0)
+    return out_attrs, out_tris.ravel()
 
 
 def compute_tangents(pos: np.ndarray, nrm: np.ndarray, uv: np.ndarray, indices: np.ndarray) -> np.ndarray:
@@ -257,7 +462,6 @@ def compute_tangents(pos: np.ndarray, nrm: np.ndarray, uv: np.ndarray, indices: 
     sdir = (dv2[:, None] * e1 - dv1[:, None] * e2) * inv_det[:, None]
     tdir = (du1[:, None] * e2 - du2[:, None] * e1) * inv_det[:, None]
 
-    # Weight by triangle area magnitude so tiny sliver triangles don't dominate
     area = 0.5 * np.linalg.norm(np.cross(e1, e2), axis=1, keepdims=True)
     sdir *= area
     tdir *= area
@@ -272,13 +476,11 @@ def compute_tangents(pos: np.ndarray, nrm: np.ndarray, uv: np.ndarray, indices: 
     nlen = np.linalg.norm(nf, axis=1, keepdims=True)
     nf = np.where(nlen > 1e-8, nf / np.where(nlen > 1e-8, nlen, 1.0), np.array([0.0, 1.0, 0.0]))
 
-    # Gram-Schmidt orthogonalize
     dot_nt = np.sum(nf * tan1, axis=1, keepdims=True)
     t = tan1 - nf * dot_nt
     tlen = np.linalg.norm(t, axis=1, keepdims=True)
 
-    # Safe deterministic tangent fallback for degenerate/zero-UV vertices
-    bad = tlen[:, 0] < 1e-8
+    bad = (~np.isfinite(tlen[:, 0])) | (tlen[:, 0] < 1e-8)
     if np.any(bad):
         nb = nf[bad]
         ref = np.where(np.abs(nb[:, 1:2]) < 0.9, np.array([0.0, 1.0, 0.0]), np.array([1.0, 0.0, 0.0]))
@@ -289,7 +491,6 @@ def compute_tangents(pos: np.ndarray, nrm: np.ndarray, uv: np.ndarray, indices: 
         tlen[bad] = 1.0
     t /= tlen
 
-    # Handedness sign
     cross_nt = np.cross(nf, t)
     w = np.where(np.sum(cross_nt * tan2, axis=1) < 0.0, -1.0, 1.0)
     out = np.concatenate((t, w[:, None]), axis=1).astype(np.float32)
@@ -297,9 +498,9 @@ def compute_tangents(pos: np.ndarray, nrm: np.ndarray, uv: np.ndarray, indices: 
 
 
 def classify_flat_material(mat: dict) -> tuple[str, float, float, float]:
-    """Return (shared_pbr_stem, metallicFactor, normalScale, occlusionStrength)."""
+    """Return `(shared_pbr_stem, metallicFactor, normalScale, occlusionStrength)` using word-boundary rules."""
     name = (mat.get("name") or "").strip()
-    low = name.lower()
+    low = re.sub(r"[_-]+", " ", name.lower())
     pbr = mat.get("pbrMetallicRoughness", {})
     orig_met = float(pbr.get("metallicFactor", 0.0))
     orig_rough = float(pbr.get("roughnessFactor", 0.5))
@@ -310,64 +511,116 @@ def classify_flat_material(mat: dict) -> tuple[str, float, float, float]:
         stem, met_ovr, nscale, ostr = EXPLICIT_MATERIAL_MAP[name]
         return stem, (orig_met if met_ovr is None else met_ovr), nscale, ostr
 
-    # 1. Mirrors & high-metallic bright alloys
-    if any(k in low for k in ("mirror", "nickel", "silvered", "chrome", "foil", "brushed_tin")):
-        return "brushed-aluminum", max(orig_met, 0.72), 0.28, 0.55
+    # 1. Mirrors (true specular mirror glass; exclude "Silvered edge" print frames)
+    if _RE_MIRROR.search(low) and "edge" not in low:
+        return "mirror-glass", 0.95, 0.08, 0.25
 
-    # 2. Brass / bronze / copper
-    if any(k in low for k in ("brass", "bronze")):
-        return "brass", max(orig_met, 0.85), 0.60, 0.75
-    if "copper" in low:
-        return "copper", max(orig_met, 0.85), 0.60, 0.75
-
-    # 3. Bare steel / clamp steel / cast iron (exclude iron glaze, iron red, ironstone, low-iron glass)
+    # 2. Emissive optics, headlamps, taillamps, marker lenses, backlit screens, diffusers, bulbs
     if (
-        any(k in low for k in ("clamp steel", "cast_iron", "blackened lamp arm", "galvaniz"))
-        or (orig_met >= 0.48 and not any(k in low for k in ("glass", "glaz", "lens", "mirror")))
+        (has_em or _RE_OPTIC.search(low))
+        and "gasket" not in low
+        and "frame" not in low
+        and ("recess" not in low or "display lens" in low or "lcd" in low)
+        and "line marker" not in low
+        and "check in marker" not in low
+        and "level marker" not in low
+        and "belt edge" not in low
     ):
-        return "bare-steel", orig_met, 0.70, 0.80
+        return "emissive-optic", 0.0, 0.18, 0.40
 
-    # 4. Rubber / gaskets / belts / bedding
-    if any(k in low for k in ("gasket", "rubber", "belt", "bedding", "tyre", "tire", "seal")):
+    # 3. Clear / tinted / laminated glazing & glass panels (exclude ceramic glaze, collision bands, sea-glass keys, preserves)
+    if (
+        (is_blend and not _RE_FOLIAGE.search(low) and not _RE_FABRIC.search(low))
+        or (
+            _RE_GLASS.search(low)
+            and "keys" not in low
+            and "collision" not in low
+            and "preserves" not in low
+        )
+    ):
+        return "clear-glass", 0.0, 0.10, 0.30
+
+    # 4. Foliage / organic plants / produce (checked before wood/paint so "Glossy fig leaves" never goes metal)
+    if _RE_FOLIAGE.search(low):
+        return "foliage-matte", 0.0, 0.65, 0.75
+
+    # 5. Soil / loam / potting grit
+    if _RE_SOIL.search(low):
+        return "soil-loam", 0.0, 0.80, 0.85
+
+    # 6. Rubber / gaskets / tyres / belts
+    if _RE_RUBBER.search(low):
         return "rubber", 0.0, 0.70, 0.80
 
-    # 5. Unglazed clay / terracotta / pot foot
-    if any(k in low for k in ("unglazed", "clay", "terracotta")):
+    # 7. Porcelain & ceramic glazes, stoneware, earthenware, ironstone (checked before steel/iron!)
+    if _RE_PORCELAIN.search(low):
+        return "porcelain", 0.0, 0.26, 0.60
+    if (
+        _RE_CERAMIC.search(low)
+        or ("iron" in low and any(k in low for k in ("red", "slip", "glaze", "stoneware", "enamel")))
+    ):
+        return "ceramic-glaze", 0.0, 0.28, 0.60
+
+    # 8. Paper / printed labels / books / cards / envelopes
+    if _RE_PAPER.search(low):
+        return "matte-print", 0.0, 0.35, 0.65
+
+    # 9. Leather / vinyl / hide
+    if _RE_LEATHER.search(low):
+        return "leather", 0.0, 0.65, 0.75
+
+    # 10. Fabric / cloth / linen / hair / upholstery / seats
+    if _RE_FABRIC.search(low):
+        return "linen-fabric", 0.0, 0.65, 0.75
+
+    # 11. True bare alloys with explicit metal names (brass/bronze/copper/chrome/aluminum/stainless)
+    # checked BEFORE wood/paint so "Arts and Crafts Smoked oak ... fittings" or "mat_brass_rivet" gets metal!
+    if _RE_BRASS.search(low) and not _RE_PAINTED.search(low):
+        return "brass", max(orig_met, 0.88), 0.55, 0.75
+    if _RE_COPPER.search(low) and not _RE_PAINTED.search(low):
+        return "copper", max(orig_met, 0.88), 0.55, 0.75
+    if (_RE_ALUMINUM.search(low) or "silvered edge" in low) and not _RE_PAINTED.search(low):
+        return "brushed-aluminum", max(orig_met, 0.85), 0.45, 0.70
+
+    # 12. Moulded polymers, dashboards, vehicle chassis_dark, hvac_shroud, vent_grille, dark recesses
+    if _RE_POLYMER.search(low) and not _RE_PAINTED.search(low):
+        return "matte-polymer", 0.0, 0.50, 0.75
+
+    # 13. Brick & masonry (checked before wood/concrete)
+    if _RE_BRICK.search(low):
+        return "brick", 0.0, 0.78, 0.80
+
+    # 14. Unglazed clay / plaster / terracotta
+    if _RE_PLASTER.search(low):
         return "plaster", 0.0, 0.75, 0.80
 
-    # 6. Hair / linen / cloth / fabric
-    if any(k in low for k in ("hair", "linen", "fabric", "cloth")):
-        return "linen-fabric", 0.0, 0.60, 0.75
+    # 15. Painted / powdercoated / baked enamel coatings -> dielectric painted-metal (M = 0.0!)
+    # Checked before bare steel so "Abraded clay enamel over steel" / "Worn blue-green frame enamel" stay painted-metal!
+    if _RE_PAINTED.search(low):
+        return "painted-metal", 0.0, 0.45, 0.70
 
-    # 7. Wood / walnut (exclude "Smoked oak ... enamel and glazed surface")
-    if any(k in low for k in ("walnut", "timber", "wood")) and "glaze" not in low and "enamel" not in low:
+    # 16. Bare steel / cast iron / galvanized / metal fittings (exclude wood rails like "Stained walnut rails and posts")
+    if _RE_STEEL.search(low) and not (_RE_OAK.search(low) or _RE_WOOD.search(low)):
+        return "bare-steel", max(orig_met, 0.82), 0.65, 0.80
+    if "fittings" in low and orig_met >= 0.45:
+        return "bare-steel", max(orig_met, 0.75), 0.60, 0.75
+
+    # 17. Wood / oak / walnut / lipping
+    if _RE_OAK.search(low):
+        return "oak-timber", 0.0, 0.72, 0.80
+    if _RE_WOOD.search(low):
         return "aged-wood", 0.0, 0.72, 0.80
 
-    # 8. Transparent / tinted / smoked glazing & glass panels
-    if is_blend or any(k in low for k in ("glass", "glazing", "windscreen", "windshield", "skylight", "guard panel", "window")):
-        # Very clean specular glass finish with subtle micro-normal variation; preserves BLEND & tint
-        return "porcelain", 0.0, 0.14, 0.35
+    # 18. Concrete / stone / slate / asphalt
+    if _RE_CONCRETE.search(low):
+        return "concrete", 0.0, 0.75, 0.80
 
-    # 9. Emissive / optical lenses, headlamps, taillamps, beacons, MFD screens, bulbs
-    if has_em or any(k in low for k in ("headlamp", "taillamp", "marker", "nav_", "mfd_screen", "lens", "bulb", "diffuser", "reflector", "display")):
-        return "porcelain", 0.0, 0.22, 0.45
-
-    # 10. Ceramic glazes, fired enamel, porcelain, earthenware, teeth, tongue, preserves
-    if any(k in low for k in ("glaze", "glazed", "enamel", "ceramic", "porcelain", "earthenware", "ironstone", "teeth", "tongue", "preserves", "pitcher", "dish", "keys")):
-        return "porcelain", 0.0, 0.32, 0.65
-
-    # 11. Matte dark mechanical clamps / frames / receiving screens / paper
-    if any(k in low for k in ("paper", "card", "graphite", "frame", "clamp", "load cell", "screen", "recess")):
-        if orig_rough >= 0.55:
-            return "painted-metal", (1.0 if orig_met >= 0.12 else 0.0), 0.50, 0.75
-        return "matte-print", 0.0, 0.40, 0.70
-
-    # Fallback by original roughness/metallic
-    if orig_met >= 0.5:
-        return "bare-steel", orig_met, 0.65, 0.75
-    if orig_rough >= 0.60:
-        return "painted-metal", 0.0, 0.50, 0.75
-    return "porcelain", 0.0, 0.30, 0.60
+    # Fallback by original metallic/roughness (strictly dielectric or conductor, never semi-metallic!)
+    if orig_met >= 0.60:
+        return "bare-steel", max(orig_met, 0.80), 0.65, 0.75
+    if orig_rough >= 0.55:
+        return "matte-polymer", 0.0, 0.50, 0.75
+    return "painted-metal", 0.0, 0.45, 0.70
 
 
 def is_flat_material(mat: dict) -> bool:
@@ -398,7 +651,6 @@ def upgrade_glb(path: Path, *, dry_run: bool = False) -> dict | None:
 
     is_humanoid_lod1 = path.name == "humanoid_lod1.glb" and path.parent.name == "characters"
 
-    # Prepare texture/image/sampler tables
     samplers = doc.setdefault("samplers", [])
     if not samplers:
         samplers.append({"magFilter": 9729, "minFilter": 9987, "wrapS": 10497, "wrapT": 10497})
@@ -412,7 +664,6 @@ def upgrade_glb(path: Path, *, dry_run: bool = False) -> dict | None:
     }
 
     def get_or_add_tex(uri: str) -> int:
-        # Sanity check target exists on disk
         target_disk = (path.parent / uri).resolve()
         if not target_disk.is_file():
             raise FileNotFoundError(f"{path}: resolved texture URI missing: {uri} -> {target_disk}")
@@ -449,12 +700,11 @@ def upgrade_glb(path: Path, *, dry_run: bool = False) -> dict | None:
         pbr["baseColorTexture"] = {"index": diff_ti}
         pbr["metallicRoughnessTexture"] = {"index": arm_ti}
         pbr["metallicFactor"] = float(met_factor)
-        pbr["roughnessFactor"] = 1.0  # Mandatory: never double-multiply ARM roughness!
+        pbr["roughnessFactor"] = 1.0  # Calibrated directly in ARM map (clear-glass=0.06, mirror=0.02, etc.)
         mat["normalTexture"] = {"index": nrm_ti, "scale": float(nrm_scale)}
         mat["occlusionTexture"] = {"index": arm_ti, "strength": float(occ_strength)}
         upgraded_mats += 1
 
-    # Determine which materials now have normalTexture
     normal_mat_indices = {mi for mi, m in enumerate(mats) if "normalTexture" in m}
 
     bin_buf = bytearray(bin_data)
@@ -478,21 +728,72 @@ def upgrade_glb(path: Path, *, dry_run: bool = False) -> dict | None:
             else:
                 indices = np.arange(pos.shape[0], dtype=np.int64)
 
-            if "NORMAL" in attrs:
-                nrm = read_accessor(doc, bin_data, attrs["NORMAL"]).astype(np.float32)
-            else:
-                nrm = compute_vertex_normals(pos, indices)
-                attrs["NORMAL"] = append_accessor(doc, bin_buf, nrm, "VEC3", 5126, 34962)
-                added_nrm += 1
+            old_nrm = (
+                read_accessor(doc, bin_data, attrs["NORMAL"]).astype(np.float32)
+                if "NORMAL" in attrs
+                else None
+            )
 
             if need_uv0:
-                uv0 = compute_uv0(pos, nrm, path.name)
-                attrs["TEXCOORD_0"] = append_accessor(doc, bin_buf, uv0, "VEC2", 5126, 34962)
+                src_map, new_idx, uv0, nrm = project_face_box_uv0(pos, indices, old_nrm, path.name)
+                if not is_humanoid_lod1 and (len(src_map) != pos.shape[0] or not np.array_equal(src_map, np.arange(pos.shape[0]))):
+                    # Remap all vertex attributes & morph targets to split-seam layout
+                    new_attrs: dict[str, int] = {}
+                    for ak, a_idx in list(attrs.items()):
+                        if ak in ("NORMAL", "TEXCOORD_0", "TANGENT"):
+                            continue
+                        acc_meta = doc["accessors"][a_idx]
+                        arr = read_accessor(doc, bin_data, a_idx)[src_map]
+                        new_attrs[ak] = append_accessor(
+                            doc,
+                            bin_buf,
+                            arr,
+                            acc_meta["type"],
+                            acc_meta["componentType"],
+                            34962,
+                            include_minmax=(ak == "POSITION"),
+                            normalized=bool(acc_meta.get("normalized", False)),
+                        )
+                    pos = pos[src_map]
+                    new_attrs["NORMAL"] = append_accessor(doc, bin_buf, nrm, "VEC3", 5126, 34962)
+                    new_attrs["TEXCOORD_0"] = append_accessor(doc, bin_buf, uv0, "VEC2", 5126, 34962)
+                    prim["attributes"] = new_attrs
+                    attrs = new_attrs
+                    idx_ct = 5123 if int(new_idx.max()) <= 65535 else 5125
+                    prim["indices"] = append_accessor(doc, bin_buf, new_idx, "SCALAR", idx_ct, 34963)
+                    indices = new_idx
+                    for tgt in prim.get("targets", []):
+                        for tk, t_acc_idx in list(tgt.items()):
+                            t_meta = doc["accessors"][t_acc_idx]
+                            t_arr = read_accessor(doc, bin_data, t_acc_idx)[src_map]
+                            tgt[tk] = append_accessor(
+                                doc,
+                                bin_buf,
+                                t_arr,
+                                t_meta["type"],
+                                t_meta["componentType"],
+                                34962,
+                                include_minmax=(tk == "POSITION"),
+                            )
+                else:
+                    if old_nrm is None:
+                        nrm = compute_vertex_normals(pos, indices)
+                        attrs["NORMAL"] = append_accessor(doc, bin_buf, nrm, "VEC3", 5126, 34962)
+                        added_nrm += 1
+                    else:
+                        nrm = old_nrm
+                    attrs["TEXCOORD_0"] = append_accessor(doc, bin_buf, uv0[: pos.shape[0]], "VEC2", 5126, 34962)
                 added_uv0 += 1
             else:
+                if old_nrm is None:
+                    nrm = compute_vertex_normals(pos, indices)
+                    attrs["NORMAL"] = append_accessor(doc, bin_buf, nrm, "VEC3", 5126, 34962)
+                    added_nrm += 1
+                else:
+                    nrm = old_nrm
                 uv0 = read_accessor(doc, bin_data, attrs["TEXCOORD_0"]).astype(np.float32)
 
-            if need_tan:
+            if need_tan or (prim.get("material") in normal_mat_indices and "TANGENT" not in attrs):
                 tan = compute_tangents(pos, nrm, uv0, indices)
                 attrs["TANGENT"] = append_accessor(doc, bin_buf, tan, "VEC4", 5126, 34962)
                 added_tan += 1

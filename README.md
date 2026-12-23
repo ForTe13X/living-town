@@ -17,49 +17,49 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/charts/kpi-strip-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/charts/kpi-strip-light.svg">
-    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town v54 key metrics: 152/152 Critic and live G1-G8 gates (96.21/100, R70 93.6% Net), 56.8 FPS RTX 4090 crowd-4000 and Dual-GPU SSIM 0.9231, 626/626 full-PBR CC0 GLBs, and 8.57 s cold v300 with 1,758 tests" width="100%" />
+    <img src="docs/charts/kpi-strip-light.svg" alt="Living Town v54 Wave-3 key metrics: 152/152 Critic and live G1-G8 gates (96.21/100, R70 93.6% Net), 56.8 FPS RTX 4090 crowd-4000 with driving and rail cutaways, 622/622 full-PBR CC0 GLBs under 8 CI gates, and 8.57 s cold v300 with 1,795 tests" width="100%" />
   </picture>
 </p>
 
 <p align="center">
-  <img src="docs/media/showcase-hero.gif" alt="Living Town highlight reel: CivicPlaza 2K flagstones and F8 Steadicam meadow walk, Glacial Tarn backlit botanical conifers, Guild Atelier wine press, Peak Castle candlelit banquet hall, and Burger Frontier craft grill" width="880" />
+  <img src="docs/media/showcase-hero.gif" alt="Living Town v54 Wave-3 live RTX 4090 highlight reel: rain-slicked Civic Commons Plaza ArchViz walk and crowd, tangent-aligned cutaway Surface Railcar departing crowded station, slim-wall Bookshop cutaway shopping, and Prairie Loop cutaway bus shuttle" width="880" />
 </p>
 
-> **Snapshot:** Active development runs in private `bevy-survival-lab` and syncs here on `main` (legacy prototype on [`master`](https://github.com/ForTe13X/living-town/tree/master)). Full `1440×900` RTX 4090 gameplay reels &amp; proof sheets live on [**Release `showcase-2026-12-22-v54`**](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-22-v54).
+> **Snapshot:** Active development runs in private `bevy-survival-lab` and syncs here on `main` (legacy prototype on [`master`](https://github.com/ForTe13X/living-town/tree/master)). Uncut `1440×900` RTX 4090 Wave-3 gameplay reels &amp; proof sheet live on [**Release `showcase-2026-12-22-v54-w3`**](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-22-v54-w3).
 
 ---
 
 ## Gallery
 
-Direct Vulkan and DirectX 12 captures from the native Rust/Bevy client (**`144 / 144` Master Critic + `8 / 8` live `G1–G8` gates**, **`626 / 626` full-PBR CC0 GLBs**, `48 kHz` stereo spatial acoustics with `0` clipping).
+Live `v54` Wave-3 Vulkan captures from the native Rust/Bevy client (**`144 / 144` Master Critic + `8 / 8` live `G1–G8` gates**, **`622 / 622` full-PBR CC0 GLBs** under 8 asset CI gates, `48 kHz` stereo spatial acoustics). Retired legacy `v37–v53` media remain archived on GitHub Releases.
 
 <table>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/media/showcase-v54-living-world.gif" alt="v54 live RTX 4090 Vulkan gameplay: rain-slicked Civic Commons Plaza ArchViz walk past Monument Stele and botanical lindens, slim-wall Bookshop cutaway shopping, and live cutaway Prairie Loop bus" width="100%" />
+      <img src="docs/media/showcase-v54-wet-plaza.gif" alt="v54 Wave-3 rain-slicked Civic Commons Plaza ArchViz walk past botanical lindens, Monument Stele clock, 3-part brick buildings, and strolling citizens" width="100%" />
       <br />
-      <strong><code>v54</code> Live World: Wet Plaza, Bookshop &amp; Transit</strong><br />
-      Native RTX 4090 walks across rain-slicked plazas, slim-wall cutaway shops, and live Prairie Loop shuttles.
+      <strong>Civic Commons Plaza · ArchViz Rain Walk &amp; Crowd</strong><br />
+      Botanical lindens, limestone Monument Stele clock, 3-part towers, wet paving, and live crowd steering.
     </td>
     <td width="50%" valign="top">
-      <img src="docs/media/showcase-v48-gameplay-zeroclip.gif" alt="ZeroClip embodied kinematics, 35mm CharGen cast, Glacial Tarn dock and moored skiff, Guild Atelier sunlit interior, and CivicPlaza F8 Steadicam meadow walk" width="100%" />
+      <img src="docs/media/showcase-v54-surface-rail.gif" alt="v54 Wave-3 tangent-aligned Surface Railcar cutaway with seated passengers, café tables, and conductor departing a crowded station platform" width="100%" />
       <br />
-      <strong>ZeroClip Kinematics, CC0 <code>v3.2</code> &amp; Follow-Cam</strong><br />
-      Bollo-2018 inertial motion, <code>4×</code> CCD + <code>dt</code>-invariant OGC cloth, 5-actor VOR gaze, and sticky <code>[F8]</code> camera.
+      <strong>Surface Railcar · Live Walkable Train Cutaway</strong><br />
+      Tangent-aligned railcar with trapezoidal cruise, CC0 operator, café tables, and live station crowd.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/media/showcase-v37-cinema-alpine-cast.gif" alt="2.39:1 CinemaScope 14 Rue de Seine Plan-Sequence, 1-draw 1,248-SKU town interiors, Glacial Tarn botanical conifers, and Alpine Pilgrim KCC climbers" width="100%" />
+      <img src="docs/media/showcase-v54-bookshop-cutaway.gif" alt="v54 slim 0.20/0.11 m poché Bookshop interior cutaway with live shelf shopping, bag UI, clerk, and active sidewalk crowd" width="100%" />
       <br />
-      <strong><code>2.39:1</code> CinemaScope, <em>14 Rue de Seine</em> &amp; <code>1</code>-Draw SKUs</strong><br />
-      Haussmann × Machiya streetscape, <code>404</code> walk-in <code>1,248</code>-SKU shops in 1 GPU draw call, and AVBD mooring.
+      <strong>Slim-Wall Bookshop Cutaway &amp; Shelf Shopping</strong><br />
+      <code>0.20/0.11 m</code> poché walls, conserved <code>1</code>-draw SKU shelves, bag pickup, and active street life.
     </td>
     <td width="50%" valign="top">
-      <img src="docs/media/showcase-v44-castle-anatomy-sanctuaries.gif" alt="GlacierCellar cleaver, BasaltHearth geothermal forge, Burger Frontier craft grill, Viceroy Vault brass lantern, and Peak Castle candlelit hall" width="100%" />
+      <img src="docs/media/showcase-v54-bus-shuttle.gif" alt="v54 Prairie Loop shuttle bus cutaway gliding smoothly down regional streets past bus shelters and foliage" width="100%" />
       <br />
-      <strong>Candlelit Sanctuaries, Props &amp; Anatomy HUD</strong><br />
-      <code>14 / 14</code> biopic &amp; castle sanctuaries, bone-socketed held props, and live <code>[F7]</code>/<code>[F12]</code> resident HUD.
+      <strong>Prairie Loop Shuttle · Live Cutaway Bus Transit</strong><br />
+      Zero-rabbithole bus commute with live chunk streaming, moving Doppler passbys, and curb alighting.
     </td>
   </tr>
 </table>
@@ -67,9 +67,9 @@ Direct Vulkan and DirectX 12 captures from the native Rust/Bevy client (**`144 /
 <table>
   <tr>
     <td width="33.3%" align="center" valign="top">
-      <img src="docs/media/v54-civic-plaza-rain.jpg" alt="v54 Civic Commons Plaza in rain with 5-actor social huddle, botanical linden tree, Monument Stele clock, and meadow rabbit" width="100%" />
+      <img src="docs/media/v54-surface-rail.jpg" alt="v54 Wave-3 tangent-aligned Surface Railcar cutaway crossing winter tracks with seated riders and café tables" width="100%" />
       <br />
-      <sub><em>Civic Commons Plaza · 5-Actor Huddle &amp; Stele</em></sub>
+      <sub><em>Surface Railcar · Walkable Cutaway</em></sub>
     </td>
     <td width="33.3%" align="center" valign="top">
       <img src="docs/media/v54-downtown-skyline.jpg" alt="v54 3-part articulated downtown high-rise skyline surrounding a central courtyard park" width="100%" />
@@ -92,17 +92,17 @@ Direct Vulkan and DirectX 12 captures from the native Rust/Bevy client (**`144 /
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/charts/critic-telemetry-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="docs/charts/critic-telemetry-light.svg">
-    <img src="docs/charts/critic-telemetry-light.svg" alt="Living Town v54 152-Gate Critic scorecard (144 Master + 8 live G1-G8 gates) and v37 to v54 progression" width="100%" />
+    <img src="docs/charts/critic-telemetry-light.svg" alt="Living Town v54 Wave-3 152-Gate Critic scorecard (144 Master + 8 live G1-G8 gates) and v37 to v54 progression" width="100%" />
   </picture>
 </p>
 
-- **Live Client Wiring &amp; Persistence (`v54`):** Live weather/puddles, `GpuIndirectFacadeMaterial`, 3-tier high-rises, `1`-draw SKU shelves, unified `SLSAVE01`/JSON saves (community, clock, county shards, dining, custody), and surgical donor-block lot-cache eviction.
-- **Frame-Rate Invariance, Shaders &amp; Nav (`G1–G6`):** `< 1.5%` divergence across `30/60/144 Hz` (camera, OGC cloth, locomotion), `0` chunk/LOD hysteresis thrash, `<= 20`-tap `natural_soil.wesl`, `crowd_vat.wesl` motion vectors, zero-alloc rain/VFX, `120 ms` input buffer, and live `A*`/`FlowField` routing.
-- **Spatial Audio, HUD &amp; Accessibility (`G5–G8`):** Live HRTF pinna notch + coupled-aperture reverb + cocktail ducking + Doppler under a `24`-voice cap, honest `[F1]` 120-frame profiler, WCAG AAA palette, `>= 44 px` hit targets, and `reduce_motion`.
-- **Scale, Catalog &amp; Parity:** Cold `v300` in **`8.57 s`** (`144,000 km²`, `48` `-2.60 m` root cellars, `404` SKU buildings), **`626 / 626` (`100%`) full-PBR CC0 GLBs** (`0` `--strict-p2` errors), RTX 4090 `--crowd 4000` at **`56.8 FPS`**, Dual-GPU CI **`SSIM = 0.9231`**, and **`1,758`** Rust tests.
+- **Interactive Driving &amp; Cutaway Conveyance (`Wave 3`):** Player driving custody (`Car`, `Rv`, `Bicycle`) with terrain-grounded curbs, live moving-chunk cutaway trips (`--visit bus-cutaway|car-cutaway|train-cutaway`), tangent-aligned `SurfaceRail` &amp; `Ferry` boarding, and live moving-vehicle Doppler.
+- **Asset Pipeline Hardening (`8` Permanent CI Gates):** All **`622 / 622`** (`100%`) CC0 GLBs remediated (box UV0, idempotent `1×` AO, crease-angle welding, dielectric glass/mirror/optic PBR, `0` flipped normals/tangents, `0` orphan KTX2s — reclaimed `26.9 MiB` VRAM).
+- **Executable Truth Gates (`G1–G8`, `8 / 8 PASS`):** `< 1.5%` `dt`-invariance across `30/60/144 Hz` (camera, OGC cloth, locomotion), `0` chunk/LOD hysteresis thrash, `<= 20`-tap `natural_soil.wesl`, zero-alloc rain/VFX, `24`-cap live HRTF/reverb/cocktail/Doppler, honest `[F1]` 120f profiler, and WCAG AAA / `>= 44 px` UI.
+- **Scale, Persistence &amp; Parity:** Cold `v300` in **`8.57 s`** (`144,000 km²`, `48` `-2.60 m` root cellars, `404` `1`-draw SKU buildings), unified `SLSAVE01`/JSON saves, RTX 4090 `--crowd 4000` at **`56.8 FPS`**, Dual-GPU CI **`SSIM = 0.9231`**, and **`1,795`** Rust tests.
 
 <details>
-<summary><strong>Report-70 Honest Completion Ledger (<code>v54</code> · <code>93.6%</code> Net · <code>G1–G8</code> Runtime-Validated)</strong></summary>
+<summary><strong>Report-70 Honest Completion Ledger (<code>93.6%</code> Net · <code>G1–G8</code> Runtime-Validated)</strong></summary>
 
 <br />
 
@@ -140,8 +140,8 @@ Direct Vulkan and DirectX 12 captures from the native Rust/Bevy client (**`144 /
 | Dimension | **Living Town (`v54`)** | Life Sims | City Builders | Colony Sims |
 | :--- | :--- | :--- | :--- | :--- |
 | **World Scale** | **`144,000 km²`** (`8.57 s` `v300`, `404` SKU buildings, `48` cellars, 3-part towers) | Compact lots | Zoning shells | Single tile |
-| **Interiors &amp; Transit** | **Slim-wall cutaways + `1`-draw `1,248`-SKU** + walkable bus/metro/rail/ferry | Small lots / rabbitholes | Shells only | Grid tiles |
-| **Audio &amp; Physics** | **24-cap HRTF + coupled reverb + Doppler** · `dt`-invariant OGC cloth &amp; KCC | Canned audio | Ambient loops | Minimal |
+| **Interiors &amp; Transit** | **Slim-wall cutaways + `1`-draw `1,248`-SKU** + drivable cars &amp; walkable rail/bus/ferry | Small lots / rabbitholes | Shells only | Grid tiles |
+| **Audio &amp; Physics** | **24-cap HRTF + coupled reverb + live Doppler** · `dt`-invariant OGC cloth &amp; KCC | Canned audio | Ambient loops | Minimal |
 | **Economy &amp; Runtime** | **Conserved 4-tier custody, treaties, `56.8 FPS` 4K-crowd, `152/152` gates, `$0` local** | Closed | Closed | Closed |
 
 ---
@@ -154,33 +154,30 @@ Requires [Rust `1.97.1`](https://rustup.rs/) (`rust-toolchain.toml`), Windows SD
 # Launch v54 in default ISO (PZ) mode (press [V] anytime for ArchViz Dev/Showcase)
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey
 
-# Jump directly to wet-weather puddles, slim-wall SKU shop, seated dining, or root cellars
-cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit wet-puddles
+# Jump directly to cutaway railcar, bus shuttle, drivable car, or slim-wall SKU shop
+cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit train-cutaway
 cargo run --release --locked -p bevy_client --bin sandbox -- --region --seed 42 --kit survey --visit sku-shop
 
-# Verify formatting, zero-warning Clippy, G1–G8 live gates, E2E, and 144-gate critics
+# Verify formatting, zero-warning Clippy, G1–G8 live gates, 8 asset CI gates, and 144-gate critics
 ./tools/dev.ps1 -Action Verify
 ```
 
-**Controls:** `[V]` ISO ↔ ArchViz · `WASD`/`RMB` move · `[Q]` orbit · `[F1]` 120f budget profiler · `[F4]` CinemaScope · `[F7]` 5-Tab HUD · `[F8]` follow-cam · `[F12]` Guilds/Treaties (`Alt+T`) · `[M]` Atlas · `[F5]`/`[F9]` save/load.
+**Controls:** `[V]` ISO ↔ ArchViz · `WASD`/`RMB` move or steer · `[E]` board/exit vehicle · `[Q]` orbit · `[F1]` 120f budget profiler · `[F4]` CinemaScope · `[F7]` 5-Tab HUD · `[F8]` follow-cam · `[F12]` Guilds/Treaties (`Alt+T`) · `[M]` Atlas · `[F5]`/`[F9]` save/load.
 
 ---
 
 ## Archive
 
 <details>
-<summary><strong><code>v54</code> &amp; <code>v53</code> Proof Sheets, Transit Cutaways &amp; Release Archive</strong></summary>
+<summary><strong><code>v54</code> Wave-3 Proof Sheet &amp; Release Archive</strong></summary>
 
 <br />
 
-![Living Town v54 9-panel proof sheet: Civic Commons Plaza 5-actor rain huddle, 3-part downtown high-rises, slim-wall SKU shop cutaway, ArchViz wet plaza walk, cutaway Prairie Loop bus, commercial corner, winter skyline, summer puddles, and outer rural compound](docs/media/showcase-v54-sheet.jpg)
+![Living Town v54 Wave-3 9-panel proof sheet: tangent-aligned Surface Railcar cutaway, ArchViz wet plaza crowd walk, grounded sedan driving, Civic Plaza 5-actor huddle, 3-part downtown high-rises, slim-wall SKU shop cutaway, Prairie Loop shuttle, winter streetscape, and outer rural compound](docs/media/showcase-v54-sheet.jpg)
 
-![Living Town v53 12-panel proof sheet: 4-course seated dining, F12 treaties and embargoes, -2.60 m vaulted root cellar, winter snow-drifts, and RTX 4090 Crowd-4000](docs/media/showcase-v53-sheet.jpg)
-
-![Walkable cutaway transit interiors: bus, metro, railcar, airliner, and harbor ferry](docs/media/showcase-transit-cutaways.gif)
-
-- **Latest (`v54`, `1440×900`, [`showcase-2026-12-22-v54`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-22-v54)):** Native RTX 4090 `w3_recordings` (`archviz_wet_plaza_long.mp4`, `walk_explore_long.mp4`, `drive_transit_long.mp4`), `v54` 9-panel proof sheet &amp; `SHA256SUMS.txt`
+- **Latest (`v54` Wave-3, `1440×900`, [`showcase-2026-12-22-v54-w3`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-22-v54-w3)):** Uncut RTX 4090 Wave-3 reels (`archviz_wet_plaza_long_after.mp4`, `train_cutaway_long_after.mp4`, `drive_sedan_after.mp4`), 9-panel proof sheet, `1440×900` stills &amp; `SHA256SUMS.txt`
 - **Previous:**
+  [`v54-w2`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-22-v54) ·
   [`v53`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-18-v53) ·
   [`v52`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-18-v52) ·
   [`v51`](https://github.com/ForTe13X/living-town/releases/tag/showcase-2026-12-18-v51) ·

@@ -2,13 +2,14 @@
 #![warn(clippy::unwrap_used)]
 
 use super::{
-    Batch, Surface, VehicleCutawayLight, VehicleCutawayRoof, ViewAssets, color,
+    Batch, Surface, VehicleCutawayLight, VehicleCutawayOwner, VehicleCutawayRoof,
+    VehicleCutawayTarget, ViewAssets, color,
     compound_grocery::grocery_clerk::{Clerk, ClerkLoad, ClerkMotion},
     ground, terrain_y,
 };
-use crate::Expedition;
+use crate::{Expedition, footfall_audio::Cue, sound};
 use bevy::{gltf::GltfAssetLabel, prelude::*};
-use sandbox_world::{FerryPose, Sandbox, VehicleCutawayKind, WorldSource};
+use sandbox_world::{FerryAction, FerryPose, Sandbox, VehicleCutawayKind, WORLD_TICK, WorldSource};
 use worldgen::Point;
 
 const HULL: &str = "kits/models/vehicle-ferry.glb";
@@ -24,7 +25,7 @@ fn dist(a: Point, b: Point) -> u32 {
     a.x.abs_diff(b.x) + a.y.abs_diff(b.y)
 }
 
-fn active_route(world: &Sandbox) -> Option<Point> {
+pub(super) fn active_route(world: &Sandbox) -> Option<Point> {
     if let Some(ride) = world.active_ferry() {
         return Some(ride.route);
     }
@@ -71,12 +72,82 @@ pub(crate) fn rider_forward(world: &Sandbox) -> Option<[f32; 2]> {
     Some(world.ferry_pose(route)?.forward)
 }
 
+fn eta_seconds(world: &Sandbox, ticks: u64) -> u64 {
+    ((ticks as f32 - world.tick_fraction()).max(0.0) * WORLD_TICK.as_secs_f32()).ceil() as u64
+}
+
+pub(crate) fn interact(expedition: &mut Expedition) -> Option<FerryAction> {
+    if expedition.stair_motion.is_some() || expedition.door_transfer.is_some() {
+        return None;
+    }
+    let riding = expedition.world.riding_ferry().is_some();
+    let action = if riding {
+        expedition.world.alight_ferry()
+    } else {
+        let (route, stop) = expedition.world.nearby_ferry(3)?;
+        expedition.world.board_ferry_at(route, stop, false)
+    };
+    expedition.status = match action {
+        FerryAction::Boarded => "Boarded the waterway ferry.",
+        FerryAction::Alighted => "Stepped onto the timber pier.",
+        FerryAction::DoorsClosed => "Wait for the ferry to berth at the pier.",
+        FerryAction::Full => "The ferry cabin is full. Wait for the next crossing.",
+        FerryAction::NotAtPier => "Step onto the ferry pier edge.",
+        FerryAction::AlreadyRiding => "Already aboard the ferry.",
+        FerryAction::NotRiding => "Stand by a ferry pier.",
+    }
+    .into();
+    if matches!(action, FerryAction::Boarded | FerryAction::Alighted) {
+        expedition.path.clear();
+        expedition.camera_focus = None;
+        sound(expedition, Cue::Wood(action == FerryAction::Boarded));
+    }
+    Some(action)
+}
+
+pub(crate) fn hint(world: &Sandbox) -> Option<String> {
+    if let Some(route) = world.riding_ferry() {
+        let pose = world.ferry_pose(route)?;
+        return Some(if world.can_alight_ferry() {
+            "Waterway ferry   /   E steps onto the pier".into()
+        } else if pose.berth.is_some() {
+            "Waterway ferry   /   Preparing to cast off".into()
+        } else {
+            format!(
+                "Waterway ferry   /   Next pier in {} s",
+                eta_seconds(world, pose.ticks_until_stop)
+            )
+        });
+    }
+    let (route, stop) = world.nearby_ferry(4)?;
+    let pose = world.ferry_pose(route)?;
+    let instruction = if pose.berth == Some(stop) {
+        if pose.passengers >= pose.capacity {
+            "Ferry full".into()
+        } else {
+            "E boards the ferry".into()
+        }
+    } else {
+        format!(
+            "Arriving in {} s",
+            eta_seconds(world, pose.ticks_until_stop)
+        )
+    };
+    Some(format!("Ferry pier   /   {instruction}"))
+}
+
+/// Transform rebasing a pier baked around `pier_origin` into the current `render_origin`.
+pub(crate) fn pier_rebase_transform(pier_origin: Point, render_origin: Point) -> Transform {
+    Transform::from_translation(ground(pier_origin) - ground(render_origin))
+}
+
 struct FerryView {
     route: Point,
     root: Entity,
     roof: Entity,
     passengers: [(Entity, Clerk, bool); 3],
     pier: Entity,
+    pier_origin: Point,
 }
 
 #[derive(Default)]
@@ -199,10 +270,12 @@ pub(crate) fn sync(
                 Visibility::Inherited,
             ))
             .id();
+        let owner = VehicleCutawayOwner(VehicleCutawayTarget::Ferry(route));
         let roof = commands
             .spawn((
                 WorldAssetRoot(server.load(GltfAssetLabel::Scene(0).from_asset(ROOF))),
                 VehicleCutawayRoof(VehicleCutawayKind::Ferry),
+                owner,
                 Transform::IDENTITY,
                 Visibility::Inherited,
                 ChildOf(root),
@@ -211,6 +284,7 @@ pub(crate) fn sync(
         for z in [-3.2_f32, 3.2] {
             commands.spawn((
                 VehicleCutawayLight(VehicleCutawayKind::Ferry),
+                owner,
                 PointLight {
                     color: Color::srgb(1.0, 0.94, 0.82),
                     intensity: 0.0,
@@ -271,6 +345,7 @@ pub(crate) fn sync(
             roof,
             passengers,
             pier,
+            pier_origin: origin,
         });
     }
 
@@ -281,7 +356,14 @@ pub(crate) fn sync(
         } else {
             commands.entity(view.root).insert(tf);
         }
-        let cutaway = world.vehicle_cutaway_target() == Some(VehicleCutawayKind::Ferry);
+        let pier_tf = pier_rebase_transform(view.pier_origin, origin);
+        if let Ok(mut t) = transforms.get_mut(view.pier) {
+            *t = pier_tf;
+        } else {
+            commands.entity(view.pier).insert(pier_tf);
+        }
+        let cutaway = super::active_vehicle_cutaway_target(world)
+            == Some(VehicleCutawayTarget::Ferry(view.route));
         commands.entity(view.roof).insert(if cutaway {
             Visibility::Hidden
         } else {
@@ -308,5 +390,33 @@ pub(crate) fn sync(
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ferry_pier_rebases_cleanly_on_origin_shift_and_interact_hint_work() {
+        let initial_origin = Point::new(16, 32);
+        let shifted_origin = Point::new(64, 16);
+        let tf = pier_rebase_transform(initial_origin, shifted_origin);
+        assert!((tf.translation.x - (-48.0)).abs() < 1e-4);
+        assert!((tf.translation.z - 16.0).abs() < 1e-4);
+        assert_eq!(
+            pier_rebase_transform(initial_origin, initial_origin).translation,
+            Vec3::ZERO
+        );
+
+        let mut world = Sandbox::new(42);
+        let route = world.player();
+        assert_eq!(world.board_ferry_at(route, 0, true), FerryAction::Boarded);
+        let ride_hint = hint(&world).expect("riding ferry produces a live hint");
+        assert!(ride_hint.contains("Waterway ferry"));
+        let mut expedition = Expedition::test_instance(world);
+        let action = interact(&mut expedition);
+        assert_eq!(action, Some(FerryAction::Alighted));
+        assert!(expedition.world.riding_ferry().is_none());
     }
 }

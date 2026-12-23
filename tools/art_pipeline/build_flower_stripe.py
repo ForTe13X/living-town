@@ -5,7 +5,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 SIZE = 512
-OUT = Path(__file__).resolve().parents[2] / "assets/kits/surfaces/upper-flower-stripe.png"
+OUT_DIR = Path(__file__).resolve().parents[2] / "assets/kits/surfaces"
 
 
 def flower_stripe():
@@ -56,7 +56,14 @@ def flower_stripe():
             rosette(cx+sign*25,cy-66,57)
             rosette(cx-sign*18,cy-49,31)
             rosette(cx+sign*55,cy-39,30)
-    paper.resize((SIZE,SIZE),Image.Resampling.LANCZOS).save(OUT)
+    from compile_assets import write_surface_ktx2_triplet
+    write_surface_ktx2_triplet(
+        OUT_DIR,
+        "upper-flower-stripe",
+        paper.resize((SIZE, SIZE), Image.Resampling.LANCZOS),
+        0.79,
+        target_size=SIZE,
+    )
 
 
 if __name__ == "__main__":

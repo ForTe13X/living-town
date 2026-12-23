@@ -622,10 +622,10 @@ fn v52_client_sku_visits_cocktail_doppler_pso_warm_cache_and_140_master_critic_p
     );
 
     let comp = evaluate_honest_project_completion();
-    assert_eq!(comp.milestone, "v53");
+    assert_eq!(comp.milestone, "v54");
     assert!(
         (92.5..=94.5).contains(&comp.overall_net_completion_pct),
-        "expected v53 Net completion in 92.5..=94.5%, got {:.1}%",
+        "expected v54 Net completion in 92.5..=94.5%, got {:.1}%",
         comp.overall_net_completion_pct
     );
     assert!(comp.overall_gap_deduction_pct >= 5.0);

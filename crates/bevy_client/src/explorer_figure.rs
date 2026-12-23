@@ -16,13 +16,13 @@ mod walk;
 type Rgb = [u8; 3];
 const PARKA: Rgb = [190, 108, 52];
 const SEAM: Rgb = [126, 68, 40];
-const DENIM: Rgb = [57, 77, 80];
-const BOOT: Rgb = [62, 46, 38];
-const SOLE: Rgb = [43, 43, 40];
+const DENIM: Rgb = [68, 86, 96];
+const BOOT: Rgb = [78, 65, 60];
+const SOLE: Rgb = [64, 64, 62];
 const CANVAS: Rgb = [92, 111, 90];
 const TRIM: Rgb = [177, 157, 114];
 const SKIN: Rgb = [182, 128, 92];
-const HAIR: Rgb = [65, 47, 39];
+const HAIR: Rgb = [76, 64, 60];
 
 #[derive(Default)]
 struct Surface {

@@ -34,12 +34,12 @@ if str(THIS_DIR) not in sys.path:
 
 import upgrade_v40_sota_arms_legs_and_12behaviors as v40  # noqa: E402
 
-REPO = Path(r"E:\Dev\Bevy\survival-lab-audit\bevy-survival-lab")
+REPO = Path(__file__).resolve().parents[2]
 MODELS_DIR = REPO / "assets" / "kits" / "models"
-QA_DIR = Path(r"C:\Users\yp\.gemini\antigravity\brain\d0dbfbff-09d8-439f-b52b-61566df55eb8\v6b_v7_slides")
-QA_DIR.mkdir(parents=True, exist_ok=True)
-OUT_DIR = Path(r"E:\Dev\Bevy\survival-lab-audit\captures\v41-held-props-tailored-weave-and-back-tuck")
+OUT_DIR = REPO / "local" / "captures" / "v41-held-props-tailored-weave-and-back-tuck"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
+QA_DIR = OUT_DIR / "qa"
+QA_DIR.mkdir(parents=True, exist_ok=True)
 REPORT_JSON = OUT_DIR / "v41_anim_biomech_telemetry.json"
 
 

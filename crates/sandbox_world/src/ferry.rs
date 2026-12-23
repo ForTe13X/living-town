@@ -89,9 +89,13 @@ struct FerryTrip {
 
 impl FerryTrip {
     fn new(stops: [Point; 2]) -> Self {
-        let dx = stops[0].x.abs_diff(stops[1].x);
-        let dy = stops[0].y.abs_diff(stops[1].y);
-        let dist = u64::from((dx * dx + dy * dy).isqrt()).max(1);
+        let dx = u64::from(stops[0].x.abs_diff(stops[1].x));
+        let dy = u64::from(stops[0].y.abs_diff(stops[1].y));
+        let dist = dx
+            .saturating_mul(dx)
+            .saturating_add(dy.saturating_mul(dy))
+            .isqrt()
+            .max(1);
         Self {
             stops,
             travel_ticks: dist.div_ceil(METRES_PER_TICK).max(1),
@@ -170,6 +174,35 @@ impl Sandbox {
         self.active_ferry().map(|r| r.route)
     }
 
+    pub fn nearby_ferry(&self, reach: u32) -> Option<(Point, usize)> {
+        if self.player_level != 0 || !self.activity().is_free() {
+            return None;
+        }
+        let WorldSource::Region(region) = self.worldgen() else {
+            return None;
+        };
+        let player = self.player;
+        region
+            .ferry_routes()
+            .iter()
+            .flat_map(|r| [(r.id, 0usize, r.pier_a), (r.id, 1usize, r.pier_b)])
+            .filter_map(|(route_id, stop, pier)| {
+                let d = pier
+                    .x
+                    .abs_diff(player.x)
+                    .saturating_add(pier.y.abs_diff(player.y));
+                (d <= reach).then_some((d, route_id, stop))
+            })
+            .min_by_key(|&(d, route_id, stop)| (d, route_id, stop))
+            .map(|(_, route_id, stop)| (route_id, stop))
+    }
+
+    pub fn can_alight_ferry(&self) -> bool {
+        self.active_ferry()
+            .and_then(|ride| self.ferry_pose(ride.route))
+            .is_some_and(|pose| pose.berth.is_some())
+    }
+
     pub fn ferry_pose(&self, route: Point) -> Option<FerryPose> {
         let stops = ferry_endpoints(self.worldgen(), route);
         let trip = FerryTrip::new(stops);
@@ -197,7 +230,11 @@ impl Sandbox {
     }
 
     pub fn board_ferry(&mut self, route: Point) -> FerryAction {
-        self.board_ferry_at(route, 0, false)
+        let stop = self
+            .nearby_ferry(4)
+            .filter(|&(r, _)| r == route)
+            .map_or(0, |(_, s)| s);
+        self.board_ferry_at(route, stop, false)
     }
 
     /// Deterministically board a ferry route at `route` (or showcase mode when `force_showcase` is true).
@@ -207,7 +244,7 @@ impl Sandbox {
         stop: usize,
         force_showcase: bool,
     ) -> FerryAction {
-        if !self.activity.is_free() {
+        if !self.activity().is_free() {
             return FerryAction::AlreadyRiding;
         }
         let stop = stop.min(1);
@@ -227,6 +264,7 @@ impl Sandbox {
             boarded_at: stop,
             boarded_tick,
         });
+        self.inspect_vehicle_cutaway = None;
         self.interior = None;
         self.player_level = 0;
         self.player = anchor;
@@ -242,14 +280,46 @@ impl Sandbox {
         let stops = ferry_endpoints(self.worldgen(), ride.route);
         let trip = FerryTrip::new(stops);
         let now = self.inhabitant_tick();
-        let stop = trip.berth(now).unwrap_or(ride.boarded_at);
-        let landing = stops[stop];
+        let stop = trip.berth(now).unwrap_or(ride.boarded_at).min(1);
+        let pier_target = match self.worldgen() {
+            WorldSource::Region(region) => region
+                .ferry_routes()
+                .iter()
+                .find(|r| {
+                    r.id == ride.route || r.pier_a == ride.route || r.channel_start == ride.route
+                })
+                .map_or(stops[stop], |r| if stop == 0 { r.pier_a } else { r.pier_b }),
+            WorldSource::Expedition(_) => stops[stop],
+        };
         self.activity = PlayerActivity::Free;
-        if !self.restore_position(StoreyPosition {
-            point: landing,
+        if self.inspect_vehicle_cutaway == Some(crate::VehicleCutawayKind::Ferry) {
+            self.inspect_vehicle_cutaway = None;
+        }
+        let mut landed = self.restore_position(StoreyPosition {
+            point: pier_target,
             level: 0,
-        }) {
-            self.player = landing;
+        });
+        if !landed {
+            'search: for r in 1..=16i32 {
+                for dy in -r..=r {
+                    for dx in -r..=r {
+                        if dx.abs().max(dy.abs()) != r {
+                            continue;
+                        }
+                        let cand = Point::new(pier_target.x + dx, pier_target.y + dy);
+                        if self.restore_position(StoreyPosition {
+                            point: cand,
+                            level: 0,
+                        }) {
+                            landed = true;
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+        if !landed {
+            self.player = pier_target;
             self.player_level = 0;
         }
         self.update_hall_sight(true);

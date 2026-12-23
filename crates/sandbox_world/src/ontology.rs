@@ -404,7 +404,8 @@ impl IcatusDivision {
             | PlayerActivity::Ferry(_)
             | PlayerActivity::AirportLink(_)
             | PlayerActivity::AirportCoach(_)
-            | PlayerActivity::Flying => Self::Employment,
+            | PlayerActivity::Flying
+            | PlayerActivity::DrivingVehicle(_) => Self::Employment,
         }
     }
 

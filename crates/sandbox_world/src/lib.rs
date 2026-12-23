@@ -41,6 +41,7 @@ pub use pso_soak_v53::{
     validate_or_invalidate_driver_pso_manifest,
 };
 pub mod actions;
+pub use actions::{DriveStepResult, DrivenVehicleState, VehicleBoardAction};
 pub mod agents;
 pub mod ai;
 pub use ai::social_acting::{
@@ -300,6 +301,7 @@ pub enum PlayerActivity {
     AirportLink(AirportLinkRider),
     AirportCoach(AirportCoachRider),
     Flying,
+    DrivingVehicle(VehicleId),
 }
 
 impl PlayerActivity {
@@ -316,6 +318,13 @@ impl PlayerActivity {
 
     pub fn can_interact_with_world(self) -> bool {
         matches!(self, Self::Free | Self::CarryingStretcher(_))
+    }
+
+    pub const fn driving_vehicle(self) -> Option<VehicleId> {
+        match self {
+            Self::DrivingVehicle(id) => Some(id),
+            _ => None,
+        }
     }
 }
 
@@ -521,7 +530,8 @@ impl Sandbox {
 
     /// View for background terrain and building geometry. Reuse the immutable
     /// generator, including its atlas, caches and world options. Copy only the
-    /// edits visible to the geometry builders, never agents, inventories or tasks.
+    /// edits visible to the geometry builders (including live weather, seasonal clock,
+    /// and shelf/fixture display stock), never agents, accounts or tasks.
     /// Edits after this snapshot must be drawn from the authoritative world.
     pub fn scenery_snapshot(&self) -> std::sync::Arc<Self> {
         let mut view = Self::from_shared_source(self.shared_worldgen());
@@ -535,8 +545,37 @@ impl Sandbox {
         view.closed_curtains.clone_from(&self.closed_curtains);
         view.emptied_caches.clone_from(&self.emptied_caches);
         view.relay_active = self.relay_active;
+        view.weather = self.weather;
+        view.clock_start_minute = self.clock_start_minute;
+        view.clock_time_scale = self.clock_time_scale;
+        view.tick_phase = self.tick_phase;
+        view.life.elapse_outdoors(self.inhabitant_tick());
+        view.stock.recipe = self.stock.recipe;
+        view.stock.changes.clone_from(&self.stock.changes);
+        view.stock.pottery.clone_from(&self.stock.pottery);
+        view.stock.oilseed.clone_from(&self.stock.oilseed);
+        view.stock.construction.clone_from(&self.stock.construction);
+        view.stock.corrugated.clone_from(&self.stock.corrugated);
+        view.stock.groceries.clone_from(&self.stock.groceries);
         view.sku_custody.clone_from(&self.sku_custody);
         std::sync::Arc::new(view)
+    }
+
+    /// True if an existing background `scenery_snapshot()` still matches this world's
+    /// chunk-geometry inputs (worldgen, player chunk/level, weather, seasonal day/step,
+    /// display stock, and SKU custody) so async workers can reuse it without seams.
+    pub fn scenery_snapshot_matches(&self, snapshot: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.generator, &snapshot.generator)
+            && self.player.chunk() == snapshot.player.chunk()
+            && self.player_level == snapshot.player_level
+            && self.pinned_legacy_building == snapshot.pinned_legacy_building
+            && self.weather == snapshot.weather
+            && self.world_clock().day_of_year == snapshot.world_clock().day_of_year
+            && self.inhabitant_tick() / weather::TICKS_PER_WEATHER_STEP
+                == snapshot.inhabitant_tick() / weather::TICKS_PER_WEATHER_STEP
+            && self.stock.recipe == snapshot.stock.recipe
+            && self.stock.changes == snapshot.stock.changes
+            && self.sku_custody == snapshot.sku_custody
     }
 
     /// Move loaded base chunks across a matching quick restore without rebuilding them.
@@ -549,6 +588,7 @@ impl Sandbox {
             || self.player.chunk() != previous.player.chunk()
             || self.player_level != previous.player_level
             || self.pinned_legacy_building != previous.pinned_legacy_building
+            || self.weather != previous.weather
             || self.opened_doors != previous.opened_doors
             || self.opened_storey_doors != previous.opened_storey_doors
             || self.changed_door_locks != previous.changed_door_locks
@@ -1187,29 +1227,35 @@ impl Sandbox {
     }
 
     pub fn activity(&self) -> PlayerActivity {
+        if self.activity.is_free()
+            && let Some(vid) = self.npc_custody.player_vehicle
+            && self.parking.vehicles.contains_key(&vid)
+        {
+            return PlayerActivity::DrivingVehicle(vid);
+        }
         self.activity
     }
 
     pub fn active_rv(&self) -> Option<VehicleId> {
-        let vid = self.npc_custody.player_vehicle?;
+        let vid = self.driving_vehicle()?;
         let v = self.parking.vehicles.get(&vid)?;
         (v.kind == nav::VehicleKind::Rv).then_some(vid)
     }
 
     pub fn active_car(&self) -> Option<VehicleId> {
-        let vid = self.npc_custody.player_vehicle?;
+        let vid = self.driving_vehicle()?;
         let v = self.parking.vehicles.get(&vid)?;
         (v.kind == nav::VehicleKind::Car).then_some(vid)
     }
 
     pub fn active_bicycle(&self) -> Option<VehicleId> {
-        let vid = self.npc_custody.player_vehicle?;
+        let vid = self.driving_vehicle()?;
         let v = self.parking.vehicles.get(&vid)?;
         (v.kind == nav::VehicleKind::Bicycle).then_some(vid)
     }
 
     pub fn active_vehicle_kind(&self) -> Option<nav::VehicleKind> {
-        let vid = self.npc_custody.player_vehicle?;
+        let vid = self.driving_vehicle()?;
         self.parking.vehicles.get(&vid).map(|v| v.kind)
     }
 
@@ -1222,7 +1268,7 @@ impl Sandbox {
     }
 
     pub fn vehicle_cutaway_target(&self) -> Option<VehicleCutawayKind> {
-        if let Some(vid) = self.npc_custody.player_vehicle
+        if let Some(vid) = self.driving_vehicle()
             && let Some(v) = self.parking.vehicles.get(&vid)
         {
             match v.kind {
@@ -1232,7 +1278,7 @@ impl Sandbox {
                 nav::VehicleKind::Bicycle => {}
             }
         }
-        match self.activity {
+        match self.activity() {
             PlayerActivity::Bus(_)
             | PlayerActivity::AirportLink(_)
             | PlayerActivity::AirportCoach(_) => Some(VehicleCutawayKind::Bus),
@@ -1337,7 +1383,7 @@ impl Sandbox {
     /// Deterministically start/board or inspect a vehicle cutaway for any of the 7 vehicle types.
     pub fn board_showcase_vehicle(&mut self, kind: VehicleCutawayKind) -> bool {
         self.ensure_player_agent();
-        if self.npc_custody.player_vehicle.is_some() {
+        if self.driving_vehicle().is_some() {
             let _ = self.alight_vehicle_for(agents::AgentId(0), None);
         }
         if !self.activity.is_free() {
@@ -1415,8 +1461,48 @@ impl Sandbox {
                 self.sync_player_to_agent();
                 true
             }
-            VehicleCutawayKind::Bus | VehicleCutawayKind::Subway => {
-                // Uses inspect_vehicle_cutaway when not physically at a stop berth, or boards if at stop.
+            VehicleCutawayKind::Bus => {
+                let line_info = match self.worldgen() {
+                    WorldSource::Region(region) => region
+                        .bus_loops()
+                        .find(|bus| bus.stops.iter().any(|s| s.boarding == self.player))
+                        .or_else(|| region.bus_loops().next())
+                        .map(|bus| (bus.id, [bus.stops[0].boarding, bus.stops[1].boarding])),
+                    WorldSource::Expedition(_) => None,
+                };
+                if let Some((line, stops)) = line_info {
+                    let target_stop = self
+                        .bus_pose(line)
+                        .and_then(|pose| pose.berth)
+                        .filter(|&s| s < stops.len())
+                        .unwrap_or(0);
+                    self.interior = None;
+                    self.player_level = 0;
+                    self.player = stops[target_stop];
+                    self.sync_player_to_agent();
+                    if self.board_bus(line) != BusAction::Boarded
+                        && let Some(wait_ticks) = self.bus_arrival_ticks(line, target_stop)
+                        && wait_ticks > 0
+                    {
+                        self.advance_time(WORLD_TICK.saturating_mul(wait_ticks.min(4_096) as u32));
+                        self.interior = None;
+                        self.player_level = 0;
+                        self.player = stops[target_stop];
+                        self.sync_player_to_agent();
+                        let _ = self.board_bus(line);
+                    }
+                    if self.riding_bus().is_some() {
+                        self.inspect_vehicle_cutaway = None;
+                    }
+                }
+                self.vehicle_cutaway_target() == Some(kind)
+            }
+            VehicleCutawayKind::Subway => {
+                if let Some((line, _)) = self.nearby_train()
+                    && self.board_train(line) == TrainAction::Boarded
+                {
+                    self.inspect_vehicle_cutaway = None;
+                }
                 self.vehicle_cutaway_target() == Some(kind)
             }
         }
@@ -1424,7 +1510,7 @@ impl Sandbox {
 
     pub fn exit_showcase_vehicle(&mut self) {
         self.inspect_vehicle_cutaway = None;
-        if self.npc_custody.player_vehicle.is_some() {
+        if self.driving_vehicle().is_some() {
             let _ = self.alight_vehicle_for(agents::AgentId(0), None);
         }
         match self.activity {
@@ -1434,11 +1520,27 @@ impl Sandbox {
             PlayerActivity::Ferry(_) => {
                 let _ = self.alight_ferry();
             }
-            PlayerActivity::Bus(_) => {
-                let _ = self.alight_bus();
+            PlayerActivity::Bus(ride) => {
+                if self.alight_bus() != BusAction::Alighted {
+                    let landing = match self.worldgen() {
+                        WorldSource::Region(region) => {
+                            region.bus_loop(ride.line).map(|bus| bus.stops[0].boarding)
+                        }
+                        WorldSource::Expedition(_) => None,
+                    };
+                    self.activity = PlayerActivity::Free;
+                    if let Some(pt) = landing {
+                        let _ = self.restore_position(StoreyPosition {
+                            point: pt,
+                            level: 0,
+                        });
+                    }
+                }
             }
             PlayerActivity::Train(_) => {
-                let _ = self.alight_train();
+                if self.alight_train() != TrainAction::Alighted {
+                    self.activity = PlayerActivity::Free;
+                }
             }
             PlayerActivity::AirportLink(_) => {
                 let _ = self.alight_airport_link();
@@ -1446,7 +1548,7 @@ impl Sandbox {
             PlayerActivity::AirportCoach(_) => {
                 let _ = self.alight_airport_coach();
             }
-            PlayerActivity::Flying => {
+            PlayerActivity::Flying | PlayerActivity::DrivingVehicle(_) => {
                 self.activity = PlayerActivity::Free;
             }
             _ => {}
@@ -1581,7 +1683,7 @@ impl Sandbox {
     }
 
     fn at_service_fixture(&self) -> bool {
-        self.activity.is_free()
+        self.activity().is_free()
     }
 
     pub fn player(&self) -> Point {
@@ -1780,7 +1882,7 @@ impl Sandbox {
 
     /// Operate a closed private latch from the square on its interior side.
     pub fn toggle_door_lock(&mut self, target: Point) -> Option<bool> {
-        if !self.activity.is_free() || !cardinal_neighbors(self.player, target) {
+        if !self.activity().is_free() || !cardinal_neighbors(self.player, target) {
             return None;
         }
         let anchor = match self
@@ -1943,6 +2045,11 @@ impl Sandbox {
             return false;
         }
         let tile = self.tile(point);
+        if tile.terrain != Terrain::Floor
+            && self.is_raised_plaza_obstacle([point.x as f32, point.y as f32])
+        {
+            return false;
+        }
         if tile.feature == Some(Feature::Door) && self.door_open(point) {
             return Tile {
                 feature: None,
@@ -1986,7 +2093,7 @@ impl Sandbox {
 
     /// Passage across the specified boundary and occupancy of the destination on the current floor.
     pub fn can_step_between(&self, from: Point, to: Point) -> bool {
-        self.activity.can_step()
+        self.activity().can_step()
             && (self.player_level != 0
                 || (!self.bus_blocks_ground(to)
                     && !self.airport_link_blocks_ground(to)
@@ -2027,6 +2134,16 @@ impl Sandbox {
                 self.is_walkable(to)
             }
         }) {
+            return false;
+        }
+        if self.player_level == 0
+            && self.base_tile(from).terrain != Terrain::Floor
+            && self.base_tile(to).terrain != Terrain::Floor
+            && self.is_raised_plaza_obstacle([
+                (from.x + to.x) as f32 * 0.5,
+                (from.y + to.y) as f32 * 0.5,
+            ])
+        {
             return false;
         }
         if self.player_level == 0 && !self.terrain_grade_allows_step(from, to) {
@@ -2076,6 +2193,11 @@ impl Sandbox {
     }
 
     pub fn drive_step(&mut self, target: Point) -> bool {
+        if self.driving_vehicle().is_some() {
+            return self
+                .drive_vehicle_step(target.x - self.player.x, target.y - self.player.y)
+                .moved();
+        }
         self.player_level == 0
             && self
                 .player
@@ -2093,7 +2215,7 @@ impl Sandbox {
     /// Operate a feature under the player or on an orthogonally adjacent tile.
     /// Invalid or repeated actions leave existing state intact.
     pub fn interact(&mut self, target: Point) -> ActionResult {
-        if !self.activity.can_interact_with_world()
+        if !self.activity().can_interact_with_world()
             || !target.in_bounds()
             || u64::from(self.player.x.abs_diff(target.x))
                 + u64::from(self.player.y.abs_diff(target.y))

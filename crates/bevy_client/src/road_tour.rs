@@ -1,4 +1,7 @@
-use bevy::{mesh::Indices, prelude::*, render::renderer::RenderAdapterInfo, time::Real};
+use bevy::{
+    gltf::GltfAssetLabel, mesh::Indices, prelude::*, render::renderer::RenderAdapterInfo,
+    time::Real,
+};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -740,53 +743,22 @@ fn timing(samples: &mut [u64]) -> Value {
     })
 }
 
+pub(super) const TOUR_VEHICLE_MODEL: &str = "kits/models/street-sedan.glb";
+
 pub(super) fn spawn_vehicle(
     commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
+    asset_server: &AssetServer,
     position: Vec3,
 ) -> Entity {
-    let paint = materials.add(Color::srgb(0.92, 0.54, 0.25));
-    let glass = materials.add(Color::srgb(0.24, 0.44, 0.47));
-    let tyres = materials.add(Color::srgb(0.13, 0.14, 0.14));
     commands
         .spawn((
+            Name::new("Tour sedan"),
             ExplorerView,
+            WorldAssetRoot(
+                asset_server.load(GltfAssetLabel::Scene(0).from_asset(TOUR_VEHICLE_MODEL)),
+            ),
             Transform::from_translation(position),
             Visibility::Inherited,
         ))
-        .with_children(|vehicle| {
-            let mut part = |size, at, material| {
-                vehicle.spawn((
-                    Mesh3d(meshes.add(Cuboid::from_size(size))),
-                    MeshMaterial3d(material),
-                    Transform::from_translation(at),
-                ));
-            };
-            part(
-                Vec3::new(1.64, 0.56, 3.28),
-                Vec3::new(0.0, 0.52, 0.0),
-                paint.clone(),
-            );
-            part(
-                Vec3::new(1.46, 0.42, 1.62),
-                Vec3::new(0.0, 0.97, 0.19),
-                glass,
-            );
-            part(
-                Vec3::new(1.49, 0.08, 1.61),
-                Vec3::new(0.0, 1.22, 0.19),
-                paint,
-            );
-            for x in [-0.77, 0.77] {
-                for z in [-1.02, 1.02] {
-                    part(
-                        Vec3::new(0.25, 0.48, 0.52),
-                        Vec3::new(x, 0.24, z),
-                        tyres.clone(),
-                    );
-                }
-            }
-        })
         .id()
 }

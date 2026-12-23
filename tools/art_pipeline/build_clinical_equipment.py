@@ -44,7 +44,8 @@ def wall_paint():
             value = round(229 + stain + rng.uniform(-4, 4))
             pixels.append((value, value - 2, value - 6))
     wall.putdata(pixels)
-    wall.save(ROOT / "assets/kits/surfaces/clinical-plaster.png")
+    from compile_assets import write_surface_ktx2_triplet
+    write_surface_ktx2_triplet(ROOT / "assets/kits/surfaces", "clinical-plaster", wall, 0.79, target_size=512)
 
 
 def resilient_floor():
@@ -59,8 +60,13 @@ def resilient_floor():
         for px in (x, x - 256) if x + size >= 256 else (x,):
             for py in (y, y - 256) if y + size >= 256 else (y,):
                 brush.ellipse((px, py, px + size, py + size // 2), fill=tint)
-    tile.filter(ImageFilter.GaussianBlur(0.32)).save(
-        ROOT / "assets/kits/surfaces/clinical-sheet.png"
+    from compile_assets import write_surface_ktx2_triplet
+    write_surface_ktx2_triplet(
+        ROOT / "assets/kits/surfaces",
+        "clinical-sheet",
+        tile.filter(ImageFilter.GaussianBlur(0.32)),
+        0.82,
+        target_size=512,
     )
 
 

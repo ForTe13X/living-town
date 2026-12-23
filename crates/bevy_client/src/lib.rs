@@ -175,6 +175,9 @@ use worldgen::{CHUNK_SIZE, ChunkCoord, Feature, Point, regional::SiteKind};
 use worldgen::{CourtKind, DetachedHouseFamily, IndustryKind};
 
 pub const DEFAULT_SEED: u64 = 573_114;
+/// Thread stack size (`8 MiB`) for Bevy `IO`, `AsyncCompute`, and `Compute` task pools on
+/// Windows so deep `bevy_gltf` / KTX2 / `worldgen` async futures never trigger `0xC00000FD`.
+pub const TASK_POOL_STACK_SIZE_BYTES: usize = 8 * 1024 * 1024;
 pub const STEP_SECONDS: f32 = 0.09;
 pub const STAIR_SECONDS: f32 = 0.46;
 pub const LOAD_BUDGET: usize = 3;
@@ -466,7 +469,15 @@ impl Plugin for ClientPlugins {
                     enable_sound_bank: self.enable_sound_bank,
                 },
                 SavePlugin,
-            ));
+            ))
+            .add_systems(
+                Update,
+                gate_occlusion_cue
+                    .in_set(SimSet::Cutaway)
+                    .after(assembly_view::update_occlusion_cue)
+                    .run_if(resource_exists::<Expedition>)
+                    .run_if(native_movie::fixed::gameplay_step),
+            );
     }
 }
 
@@ -1601,8 +1612,11 @@ pub fn archviz_camera_pose(expedition: &Expedition, cam_anchor: Vec3) -> Transfo
                 return Transform::from_translation(eye).with_rotation(rot);
             }
         }
+        let vehicle_yaw = archviz_vehicle_aligned_yaw(&expedition.world);
         let base_yaw = if let Some(yaw_deg) = expedition.archviz_yaw_deg {
             yaw_deg.to_radians() + orbit_rad
+        } else if let Some(veh_yaw) = vehicle_yaw {
+            veh_yaw + orbit_rad
         } else if let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
             && region.features().geology_v3
         {
@@ -1646,7 +1660,13 @@ pub fn archviz_camera_pose(expedition: &Expedition, cam_anchor: Vec3) -> Transfo
             -32.0_f32.to_radians() + orbit_rad
         };
         let forward = Vec3::new(-base_yaw.sin(), 0.0, -base_yaw.cos());
-        let mut eye_pos = cam_anchor + Vec3::Y * eye_h - forward * 2.8;
+        let chase_dist = if vehicle_yaw.is_some() { 3.6 } else { 2.8 };
+        let chase_eye_h = if vehicle_yaw.is_some() {
+            eye_h.max(1.85)
+        } else {
+            eye_h
+        };
+        let mut eye_pos = cam_anchor + Vec3::Y * chase_eye_h - forward * chase_dist;
         if let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
             && region.features().geology_v3
         {
@@ -1662,6 +1682,22 @@ pub fn archviz_camera_pose(expedition: &Expedition, cam_anchor: Vec3) -> Transfo
 
     let rot = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
     Transform::from_translation(eye).with_rotation(rot)
+}
+
+/// Camera yaw (radians, Bevy `-Z` forward) aligned with the active vehicle's driving heading
+/// (`vehicle_seat_heading` uses `+Z` forward, so adding `PI` points the ArchViz lens downrange).
+pub(crate) fn archviz_vehicle_aligned_yaw(world: &Sandbox) -> Option<f32> {
+    vehicle_seat_heading(world).map(|heading| heading + std::f32::consts::PI)
+}
+
+/// Avatar hide radius in ArchViz mode: `24 m` only for pure architectural interior/castle/fixed
+/// studio shots, and `1.15 m` for live outdoor walking and driving ArchViz so the avatar stays visible.
+pub(crate) fn archviz_avatar_hide_radius(expedition: &Expedition, fixed_photo: bool) -> f32 {
+    if expedition.proc_interior.is_some() || expedition.castle_focus.is_some() || fixed_photo {
+        24.0
+    } else {
+        1.15
+    }
 }
 
 pub struct StairMotion {
@@ -4460,6 +4496,67 @@ fn build_ordinary_expedition(options: &Options) -> Result<Expedition, String> {
     })
 }
 
+fn assign_pool_threads(
+    policy: &bevy::app::TaskPoolThreadAssignmentPolicy,
+    remaining: usize,
+    total: usize,
+) -> usize {
+    let proportion = total as f32 * policy.percent.max(0.0);
+    let mut desired = proportion as usize;
+    if proportion - desired as f32 >= 0.5 {
+        desired += 1;
+    }
+    desired
+        .min(remaining)
+        .clamp(policy.min_threads, policy.max_threads)
+}
+
+/// Pre-initialize Bevy's global `IoTaskPool`, `AsyncComputeTaskPool`, and `ComputeTaskPool`
+/// with an explicit `8 MiB` thread stack before `TaskPoolPlugin::build` runs.
+///
+/// Bevy 0.20's `TaskPoolOptions` does not pass `TaskPoolBuilder::stack_size`, leaving Windows
+/// worker threads on the small OS default stack that overflows (`0xC00000FD`) when loading
+/// deep glTF/KTX2 asset graphs (e.g. `--visit train-cutaway --pcg-v2 --non-grid-towns`).
+/// Because `TaskPoolOptions::create_default_pools` calls `get_or_init`, pre-initializing here
+/// preserves thread-count policy while giving every pool an `8 MiB` stack.
+pub(crate) fn init_task_pools_with_stack_size(options: &bevy::app::TaskPoolOptions) {
+    use bevy::tasks::{
+        AsyncComputeTaskPool, ComputeTaskPool, IoTaskPool, TaskPoolBuilder, available_parallelism,
+    };
+
+    let total = available_parallelism().clamp(options.min_total_threads, options.max_total_threads);
+    let mut remaining = total;
+
+    let io_threads = assign_pool_threads(&options.io, remaining, total);
+    remaining = remaining.saturating_sub(io_threads);
+    IoTaskPool::get_or_init(|| {
+        TaskPoolBuilder::default()
+            .num_threads(io_threads)
+            .stack_size(TASK_POOL_STACK_SIZE_BYTES)
+            .thread_name("IO Task Pool".to_string())
+            .build()
+    });
+
+    let async_threads = assign_pool_threads(&options.async_compute, remaining, total);
+    remaining = remaining.saturating_sub(async_threads);
+    AsyncComputeTaskPool::get_or_init(|| {
+        TaskPoolBuilder::default()
+            .num_threads(async_threads)
+            .stack_size(TASK_POOL_STACK_SIZE_BYTES)
+            .thread_name("Async Compute Task Pool".to_string())
+            .build()
+    });
+
+    let compute_threads = assign_pool_threads(&options.compute, remaining, total);
+    ComputeTaskPool::get_or_init(|| {
+        TaskPoolBuilder::default()
+            .num_threads(compute_threads)
+            .stack_size(TASK_POOL_STACK_SIZE_BYTES)
+            .thread_name("Compute Task Pool".to_string())
+            .build()
+    });
+}
+
 pub fn run_sandbox(options: Options) -> AppExit {
     let mut kit = match options.kit.as_str() {
         "coastal" | "survey" => Kit::builtin(&options.kit),
@@ -4494,7 +4591,9 @@ pub fn run_sandbox(options: Options) -> AppExit {
     });
     // The development launcher sets a per-pool budget. Keep one IO thread
     // and one async worker, while leaving direct launches on Bevy defaults.
-    let plugins = if let Some(requested) = std::env::var_os("SURVIVAL_LAB_WORKERS") {
+    // Pre-initialize all global task pools with an 8 MiB stack so Windows never hits
+    // `0xC00000FD` stack overflow inside `IO Task Pool (0)` or async chunk workers.
+    let task_pool_options = if let Some(requested) = std::env::var_os("SURVIVAL_LAB_WORKERS") {
         let workers = requested
             .to_str()
             .and_then(|n| n.parse::<usize>().ok())
@@ -4505,12 +4604,12 @@ pub fn run_sandbox(options: Options) -> AppExit {
         pools.async_compute.max_threads = 1;
         pools.compute.max_threads = workers;
         eprintln!("Development workers: compute <= {workers}, async = 1, IO = 1");
-        plugins.set(bevy::app::TaskPoolPlugin {
-            task_pool_options: pools,
-        })
+        pools
     } else {
-        plugins
+        bevy::app::TaskPoolOptions::default()
     };
+    init_task_pools_with_stack_size(&task_pool_options);
+    let plugins = plugins.set(bevy::app::TaskPoolPlugin { task_pool_options });
     let plugins = if options.capture_fixed {
         plugins
             .set(bevy::render::RenderPlugin {
@@ -4627,39 +4726,6 @@ pub fn run_sandbox(options: Options) -> AppExit {
             });
     }
 
-    let movie = options
-        .record
-        .as_ref()
-        .map(|path| {
-            native_movie::MovieCapture::start_with_capture_dir(
-                path,
-                Some(&options.capture),
-                CAPTURE_WIDTH,
-                CAPTURE_HEIGHT,
-                options.capture_fixed,
-                options.record_rate.unwrap_or_default(),
-            )
-        })
-        .transpose()
-        .unwrap_or_else(|error| {
-            eprintln!("Cannot start in-game recording: {error}");
-            std::process::exit(2);
-        });
-    let movie_output = if let Some((capture, output)) = movie {
-        app.insert_resource(capture);
-        if options.capture_fixed {
-            app.add_plugins(native_movie::CaptureTracePlugin)
-                .add_systems(
-                    First,
-                    native_movie::fixed::advance.before(bevy::time::TimeSystems),
-                );
-        }
-        app.add_systems(Last, native_movie::capture_frame);
-        Some(output)
-    } else {
-        None
-    };
-
     app.insert_resource(CommonsenseTracePath(options.dump_commonsense_trace.clone()));
     #[cfg_attr(not(feature = "demos"), allow(unused_assignments))]
     let mut open_inventory = false;
@@ -4763,6 +4829,41 @@ pub fn run_sandbox(options: Options) -> AppExit {
             }
         }
     }
+    // Start native movie staging only after world/extension setup succeeds so early startup
+    // errors never spawn FFmpeg or leave behind orphan `.partial.mp4` files.
+    let movie = options
+        .record
+        .as_ref()
+        .map(|path| {
+            native_movie::MovieCapture::start_with_capture_dir(
+                path,
+                Some(&options.capture),
+                CAPTURE_WIDTH,
+                CAPTURE_HEIGHT,
+                options.capture_fixed,
+                options.record_rate.unwrap_or_default(),
+            )
+        })
+        .transpose()
+        .unwrap_or_else(|error| {
+            eprintln!("Cannot start in-game recording: {error}");
+            std::process::exit(2);
+        });
+    let movie_output = if let Some((capture, output)) = movie {
+        app.insert_resource(capture);
+        if options.capture_fixed {
+            app.add_plugins(native_movie::CaptureTracePlugin)
+                .add_systems(
+                    First,
+                    native_movie::fixed::advance.before(bevy::time::TimeSystems),
+                );
+        }
+        app.add_systems(Last, native_movie::capture_frame);
+        Some(output)
+    } else {
+        None
+    };
+
     configure_sim_sets(&mut app);
     app.insert_resource(region_map_ui::RegionMapLaunch {
         open_on_start: options.region_map,
@@ -5530,7 +5631,7 @@ pub fn setup(
 
     #[cfg(feature = "demos")]
     if visuals.is_tour {
-        demos::enabled::spawn_tour_vehicle(&mut commands, &mut meshes, &mut materials, player);
+        demos::enabled::spawn_tour_vehicle(&mut commands, &asset_server, player);
         return;
     }
 
@@ -5564,7 +5665,7 @@ pub fn setup(
         );
     } else {
         let canvas = materials.add(Color::srgb(0.82, 0.40, 0.15));
-        let boots = materials.add(Color::srgb(0.13, 0.20, 0.22));
+        let boots = materials.add(Color::srgb(0.24, 0.29, 0.31));
         let cap = materials.add(Color::srgb(0.94, 0.84, 0.58));
         commands.entity(explorer).with_children(|body| {
             for (size, position, material) in [
@@ -5598,8 +5699,7 @@ pub fn setup(
     }
     #[cfg(feature = "demos")]
     if visuals.is_industry {
-        let vehicle =
-            demos::enabled::spawn_industry_vehicle(&mut commands, &mut meshes, &mut materials);
+        let vehicle = demos::enabled::spawn_industry_vehicle(&mut commands, &asset_server);
         commands
             .entity(vehicle)
             .remove::<ExplorerView>()
@@ -5744,6 +5844,8 @@ pub enum TransitControlMode {
     AirportLinkOrCoach,
     Bus,
     Train,
+    SurfaceRail,
+    Ferry,
     HotelEscalator,
     SubwayLift,
     HospitalLift,
@@ -5761,6 +5863,7 @@ pub enum ClientControlState {
     StairTraversal,
     ActionLock,
     InTransit(TransitControlMode),
+    DrivingVehicle,
     StretcherDrive,
     FreeRoam,
 }
@@ -5797,6 +5900,12 @@ impl ClientControlState {
         if expedition.world.riding_train().is_some() {
             return Self::InTransit(TransitControlMode::Train);
         }
+        if expedition.world.active_surface_rail().is_some() {
+            return Self::InTransit(TransitControlMode::SurfaceRail);
+        }
+        if expedition.world.active_ferry().is_some() {
+            return Self::InTransit(TransitControlMode::Ferry);
+        }
         if expedition.world.riding_hotel_escalator() {
             return Self::InTransit(TransitControlMode::HotelEscalator);
         }
@@ -5805,6 +5914,9 @@ impl ClientControlState {
         }
         if expedition.world.hospital_lift_rider().is_some() {
             return Self::InTransit(TransitControlMode::HospitalLift);
+        }
+        if expedition.world.driving_vehicle().is_some() {
+            return Self::DrivingVehicle;
         }
         if expedition.stair_motion.is_some() {
             return Self::StairTraversal;
@@ -5827,7 +5939,7 @@ impl ClientControlState {
     pub const fn allows_manual_movement(self) -> bool {
         matches!(
             self,
-            Self::FreeRoam | Self::ActionLock | Self::StairTraversal
+            Self::FreeRoam | Self::ActionLock | Self::StairTraversal | Self::DrivingVehicle
         )
     }
 
@@ -5841,7 +5953,11 @@ impl ClientControlState {
     pub const fn allows_inventory_toggle(self) -> bool {
         matches!(
             self,
-            Self::FreeRoam | Self::StretcherDrive | Self::StairTraversal | Self::ActionLock
+            Self::FreeRoam
+                | Self::DrivingVehicle
+                | Self::StretcherDrive
+                | Self::StairTraversal
+                | Self::ActionLock
         )
     }
 
@@ -6052,8 +6168,12 @@ pub(crate) fn archviz_camera_occlusion_clear(
         {
             return false;
         }
+        if expedition.world.effective_building_id_at(pt).is_some() {
+            return false;
+        }
         if let sandbox_world::WorldSource::Region(region) = expedition.world.worldgen()
-            && region.building_id_at(pt).is_some()
+            && region
+                .point_blocked_by_non_grid_building(pt, expedition.world.pinned_legacy_building())
         {
             return false;
         }
@@ -6138,14 +6258,231 @@ fn record_buffered_world_actions(
     }
 }
 
+/// Returns `true` only when the player is actively throwing clay on a pottery wheel
+/// so `KeyCode::KeyX` cancels pottery ONLY during forming and cycles time scale everywhere else.
+pub(crate) fn is_actively_forming_pottery(world: &Sandbox) -> bool {
+    world
+        .pottery_station_in_reach()
+        .and_then(|at| world.pottery_machine(at))
+        .is_some_and(|m| {
+            m.stage == sandbox_world::pottery::PotteryStage::Forming
+                && m.operator == Some(sandbox_world::pottery::PotteryOperator::Player)
+        })
+}
+
+/// Returns `true` only when the orthographic occlusion silhouette is permitted: player is
+/// outdoors in ISO mode (never inside an open building cutaway, aboard a cutaway vehicle,
+/// or in ArchViz perspective).
+pub(crate) fn should_allow_occlusion_cue(expedition: &Expedition) -> bool {
+    if expedition.is_archviz() {
+        return false;
+    }
+    if expedition.world.vehicle_cutaway_target().is_some() {
+        return false;
+    }
+    if expedition.force_exterior && expedition.world.active_building_plan().is_some() {
+        return false;
+    }
+    if streaming::active_building(&expedition.world).is_some() {
+        return false;
+    }
+    true
+}
+
+fn mesh_blocks_orthographic_ray(
+    mesh: &Mesh,
+    world_from_mesh: &bevy::math::Affine3A,
+    ray: Ray3d,
+    distance: f32,
+) -> bool {
+    let Ok(bevy::mesh::Indices::U32(indices)) = mesh.try_indices() else {
+        return false;
+    };
+    let Some(positions) = mesh
+        .try_attribute(Mesh::ATTRIBUTE_POSITION)
+        .ok()
+        .and_then(|v| v.as_float3())
+    else {
+        return false;
+    };
+    bevy::picking::mesh_picking::ray_cast::ray_mesh_intersection(
+        ray,
+        world_from_mesh,
+        positions,
+        None,
+        Some(indices),
+        None,
+        bevy::picking::mesh_picking::ray_cast::Backfaces::Cull,
+    )
+    .is_some_and(|hit| hit.distance < distance - 0.025)
+}
+
+/// Gate `OcclusionCue` visibility right after `assembly_view::update_occlusion_cue` so the blocky
+/// 2D silhouette NEVER appears over an unoccluded player inside an open cutaway room (`#167`
+/// `rec1_walk_t08s.png`) or standing visibly beside a low exterior wall (`rec1_walk_t34s.png`).
+/// It stays visible ONLY when both the player's torso and head (`y = 1.42 m`) are genuinely
+/// occluded behind a solid non-cutaway exterior wall/roof.
+#[allow(clippy::type_complexity)]
+pub(crate) fn gate_occlusion_cue(
+    expedition: Res<Expedition>,
+    viewer: Query<
+        &Transform,
+        (
+            With<OcclusionViewer>,
+            Without<OcclusionCue>,
+            Without<Camera3d>,
+        ),
+    >,
+    camera: Query<
+        &Transform,
+        (
+            With<Camera3d>,
+            Without<OcclusionCue>,
+            Without<OcclusionViewer>,
+        ),
+    >,
+    chunks: Query<
+        &Transform,
+        (
+            Without<OcclusionCue>,
+            Without<OcclusionViewer>,
+            Without<Camera3d>,
+        ),
+    >,
+    exteriors: Query<
+        (
+            &Visibility,
+            Option<&InheritedVisibility>,
+            Option<&Cutaway>,
+            &ChildOf,
+            &bevy::camera::primitives::Aabb,
+            &Mesh3d,
+        ),
+        (With<RegionalOccluder>, Without<OcclusionCue>),
+    >,
+    meshes: Res<Assets<Mesh>>,
+    mut cue: Query<&mut Visibility, With<OcclusionCue>>,
+) {
+    let Ok(mut cue_vis) = cue.single_mut() else {
+        return;
+    };
+    if *cue_vis == Visibility::Hidden {
+        return;
+    }
+    if !should_allow_occlusion_cue(&expedition) {
+        cue_vis.set_if_neq(Visibility::Hidden);
+        return;
+    }
+    let (Ok(viewer), Ok(camera)) = (viewer.single(), camera.single()) else {
+        return;
+    };
+    let viewer_pos = vehicle_rider_position(&expedition.world, expedition.render_origin)
+        .unwrap_or(viewer.translation);
+    let subject = viewer_pos + Vec3::Y * 1.42;
+    let back = camera.back();
+    let distance = (camera.translation - subject).dot(*back);
+    if distance <= 2.0 {
+        cue_vis.set_if_neq(Visibility::Hidden);
+        return;
+    }
+    let ray = Ray3d::new(subject + distance * *back, -back);
+    let head_occluded = exteriors
+        .iter()
+        .any(|(vis, inherited, cutaway, root, bounds, mesh)| {
+            if *vis == Visibility::Hidden || inherited.is_some_and(|iv| !iv.get()) {
+                return false;
+            }
+            if cutaway.is_some_and(|c| c.inside) {
+                return false;
+            }
+            let Ok(chunk) = chunks.get(root.parent()) else {
+                return false;
+            };
+            let world_from_mesh = chunk.compute_affine();
+            bevy::picking::mesh_picking::ray_cast::ray_aabb_intersection_3d(
+                ray,
+                &(*bounds).into(),
+                &world_from_mesh,
+            )
+            .is_some_and(|entry| entry < distance)
+                && meshes.get(&mesh.0).is_some_and(|m| {
+                    mesh_blocks_orthographic_ray(m, &world_from_mesh, ray, distance)
+                })
+        });
+    if !head_occluded {
+        cue_vis.set_if_neq(Visibility::Hidden);
+    }
+}
+
+fn try_board_personal_vehicle(expedition: &mut Expedition) -> bool {
+    if expedition.stair_motion.is_some()
+        || expedition.door_transfer.is_some()
+        || expedition.world.player_level() != 0
+    {
+        return false;
+    }
+    parking::ensure_nearby_curb_vehicles(&mut expedition.world);
+    if expedition.world.nearby_drivable_vehicle(2).is_none() {
+        return false;
+    }
+    match expedition.world.board_nearest_vehicle(2) {
+        sandbox_world::VehicleBoardAction::Boarded { kind, .. } => {
+            expedition.path.clear();
+            expedition.camera_focus = None;
+            expedition.status = format!(
+                "Seated in {}. WASD to drive, E to park and exit.",
+                kind.label()
+            );
+            sound(expedition, footfall_audio::Cue::Open);
+            true
+        }
+        sandbox_world::VehicleBoardAction::AlreadyInVehicle => true,
+        sandbox_world::VehicleBoardAction::NoVehicleNearby
+        | sandbox_world::VehicleBoardAction::NotDriving
+        | sandbox_world::VehicleBoardAction::BlockedExit
+        | sandbox_world::VehicleBoardAction::Unavailable
+        | sandbox_world::VehicleBoardAction::Alighted { .. } => false,
+    }
+}
+
+fn alight_personal_vehicle(
+    expedition: &mut Expedition,
+    camera_trauma: Option<&mut CameraTrauma>,
+) -> bool {
+    match expedition.world.alight_current_vehicle() {
+        sandbox_world::VehicleBoardAction::Alighted { kind, .. } => {
+            expedition.path.clear();
+            expedition.camera_focus = None;
+            expedition.status = format!("Parked the {} and stepped onto the curb.", kind.label());
+            sound(expedition, footfall_audio::Cue::Close);
+            if let Some(trauma) = camera_trauma {
+                trauma.add_interaction_recoil(Vec3::new(0.0, -0.014, 0.0), 0.12);
+            }
+            true
+        }
+        sandbox_world::VehicleBoardAction::BlockedExit => {
+            expedition.status =
+                "No clear curb space to exit here. Pull forward onto an open street to park."
+                    .into();
+            if let Some(trauma) = camera_trauma {
+                trauma.add_interaction_recoil(Vec3::new(0.02, 0.0, 0.0), 0.16);
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
 fn try_world_interact(
     expedition: &mut Expedition,
-    mut camera_trauma: Option<&mut CameraTrauma>,
+    camera_trauma: Option<&mut CameraTrauma>,
 ) -> bool {
     if airport_link::interact(expedition).is_some()
         || airport::interact(expedition).is_some()
         || transit::interact(expedition).is_some()
         || rail::interact(expedition).is_some()
+        || surface_rail::interact(expedition).is_some()
+        || ferry::interact(expedition).is_some()
         || subway::interact(expedition)
         || interact_hospital_lift(expedition)
         || board_hotel_escalator(expedition)
@@ -6160,7 +6497,7 @@ fn try_world_interact(
         || laundry::interact(expedition).is_some()
         || library_print::interact(expedition).is_some()
     {
-        if let Some(trauma) = camera_trauma.as_deref_mut() {
+        if let Some(trauma) = camera_trauma {
             trauma.add_interaction_recoil(Vec3::new(0.0, -0.014, 0.0), 0.12);
         }
         return true;
@@ -6206,6 +6543,11 @@ fn try_world_interact(
                 }
                 _ => {}
             }
+        }
+        true
+    } else if try_board_personal_vehicle(expedition) {
+        if let Some(trauma) = camera_trauma {
+            trauma.add_interaction_recoil(Vec3::new(0.0, -0.014, 0.0), 0.12);
         }
         true
     } else {
@@ -6384,6 +6726,16 @@ pub(crate) fn input(
                         rail::interact(&mut expedition);
                     }
                 }
+                TransitControlMode::SurfaceRail => {
+                    if keys.just_pressed(KeyCode::KeyE) {
+                        surface_rail::interact(&mut expedition);
+                    }
+                }
+                TransitControlMode::Ferry => {
+                    if keys.just_pressed(KeyCode::KeyE) {
+                        ferry::interact(&mut expedition);
+                    }
+                }
                 TransitControlMode::HotelEscalator => {}
                 TransitControlMode::SubwayLift => {
                     use sandbox_world::subway_lift::LiftAction;
@@ -6448,6 +6800,12 @@ pub(crate) fn input(
             }
             return;
         }
+        ClientControlState::DrivingVehicle => {
+            if keys.just_pressed(KeyCode::KeyE) {
+                alight_personal_vehicle(&mut expedition, camera_trauma.as_deref_mut());
+            }
+            return;
+        }
         ClientControlState::FreeRoam | ClientControlState::StretcherDrive => {}
     }
 
@@ -6504,7 +6862,7 @@ pub(crate) fn input(
     if keys.just_pressed(KeyCode::KeyP) {
         houseplants::interact(&mut expedition, None);
     }
-    if keys.just_pressed(KeyCode::KeyX) {
+    if keys.just_pressed(KeyCode::KeyX) && is_actively_forming_pottery(&expedition.world) {
         pottery::cancel(&mut expedition);
     }
     if keys.just_pressed(KeyCode::KeyJ) {
@@ -6855,7 +7213,12 @@ pub fn vehicle_seat_heading(world: &Sandbox) -> Option<f32> {
         .or_else(|| surface_rail::rider_forward(world))
         .or_else(|| parking::car_or_rv_rider_forward(world))
         .or_else(|| airport::airplane_rider_forward(world))
-        .or_else(|| ferry::rider_forward(world))?;
+        .or_else(|| ferry::rider_forward(world))
+        .or_else(|| {
+            world
+                .driven_vehicle()
+                .map(|v| [v.forward[0] as f32, v.forward[1] as f32])
+        })?;
     Some(fwd[0].atan2(fwd[1]))
 }
 
@@ -7581,7 +7944,11 @@ pub(crate) fn move_explorer(
     let demo_active = visuals.is_some_and(|v| v.demo_active);
     let map_open = region_map_ui::is_open(region_map.as_deref());
     let control_state = ClientControlState::evaluate(&expedition, demo_active, map_open);
-    if !control_state.allows_path_movement() && control_state != ClientControlState::StretcherDrive
+    if !control_state.allows_path_movement()
+        && !matches!(
+            control_state,
+            ClientControlState::StretcherDrive | ClientControlState::DrivingVehicle
+        )
     {
         if let Some(loco) = locomotion.as_deref_mut() {
             loco.reset();
@@ -7590,6 +7957,85 @@ pub(crate) fn move_explorer(
     }
 
     expedition.step_cooldown -= dt;
+    if control_state == ClientControlState::DrivingVehicle {
+        let intent = wasd_intent(
+            keys.pressed(KeyCode::KeyW),
+            keys.pressed(KeyCode::KeyS),
+            keys.pressed(KeyCode::KeyA),
+            keys.pressed(KeyCode::KeyD),
+        );
+        let speed_tiles = expedition.world.drive_speed_tiles_per_tick().unwrap_or(2);
+        let drive_step_secs =
+            (STEP_SECONDS * 1.45 / f32::from(speed_tiles.max(1))).clamp(0.032, STEP_SECONDS);
+        let (was_moving, prev_speed) = locomotion
+            .as_deref()
+            .map_or((false, 0.0), |l| (l.moving, l.velocity.length()));
+        if let Some(loco) = locomotion.as_deref_mut() {
+            loco.advance(intent, dt, drive_step_secs);
+        }
+        if intent == IVec2::ZERO {
+            expedition.step_cooldown = expedition.step_cooldown.max(0.0);
+            return;
+        }
+        expedition.path.clear();
+        let player = expedition.world.player();
+        let prefer_x = locomotion.as_deref().is_none_or(|l| l.diagonal_prefer_x);
+        let resolved = resolve_diagonal_step(player, intent, prefer_x, |a, b| {
+            expedition.world.can_drive_vehicle_between(a, b)
+        });
+        let Some(((dx, dy), is_diag, next_prefer_x)) = resolved else {
+            if let Some(loco) = locomotion.as_deref_mut() {
+                loco.distance_accum = loco.distance_accum.min(0.95);
+            }
+            expedition.step_cooldown = expedition.step_cooldown.max(0.0);
+            return;
+        };
+        let step_cost = if is_diag {
+            std::f32::consts::FRAC_1_SQRT_2
+        } else {
+            1.0
+        };
+        let should_step = if let Some(loco) = locomotion.as_deref_mut() {
+            if !was_moving && prev_speed < 0.05 && expedition.step_cooldown <= 0.0 {
+                loco.distance_accum += step_cost;
+            }
+            if loco.consume_step(step_cost) {
+                loco.diagonal_prefer_x = next_prefer_x;
+                expedition.step_cooldown = ((step_cost - loco.distance_accum).max(0.0)
+                    * drive_step_secs)
+                    .clamp(0.001, drive_step_secs);
+                true
+            } else {
+                expedition.step_cooldown = expedition.step_cooldown.max(0.0);
+                false
+            }
+        } else if expedition.step_cooldown <= 0.0 {
+            let step_dur = drive_step_secs * step_cost;
+            let remainder = expedition.step_cooldown.max(-step_dur * 0.5);
+            expedition.step_cooldown = (remainder + step_dur).max(0.0);
+            true
+        } else {
+            false
+        };
+        if should_step {
+            match expedition.world.drive_vehicle_step(dx, dy) {
+                sandbox_world::DriveStepResult::Moved { to, .. } => {
+                    expedition.visited.insert(to.chunk());
+                    expedition.camera_focus = None;
+                }
+                sandbox_world::DriveStepResult::BlockedSurface => {
+                    expedition.status =
+                        "Stay on roads, bridges, or parking aprons while driving.".into();
+                }
+                sandbox_world::DriveStepResult::BlockedObstacle => {
+                    expedition.status = "The street ahead is blocked.".into();
+                }
+                sandbox_world::DriveStepResult::NotDriving
+                | sandbox_world::DriveStepResult::InvalidDirection => {}
+            }
+        }
+        return;
+    }
     if control_state == ClientControlState::StretcherDrive {
         if let Some(loco) = locomotion.as_deref_mut() {
             loco.reset();
@@ -8060,15 +8506,7 @@ pub fn follow_explorer(
                     *cascades = next_cascades.clone();
                 }
             }
-            // Hide the explorer avatar if the eye-level real-estate/landscape lens sits near them
-            // (prevents a bobbing cap peeking into the bottom edge of scenic outdoor ArchViz shots).
-            let hide_radius = if expedition.proc_interior.is_some()
-                || expedition.world.active_building_plan().is_none()
-            {
-                24.0
-            } else {
-                1.15
-            };
+            let hide_radius = archviz_avatar_hide_radius(&expedition, fixed_photo);
             if let Ok((ptf, Some(mut pvis))) = player.single_mut() {
                 let d_xz = (ptf.translation.xz() - transform.translation.xz()).length();
                 if d_xz < hide_radius {
@@ -8103,7 +8541,7 @@ pub fn follow_explorer(
             }
             let focus = if let Some(iso) = feel.iso_feel.as_deref_mut() {
                 iso.rebase(origin_shift.xz());
-                let live_iso_follow = walking
+                let live_iso_follow = (walking || ride.is_some())
                     && !fixed_photo
                     && !orbiting
                     && !expedition.camera_snap
@@ -8685,6 +9123,201 @@ mod tests {
         assert_eq!(stair, ClientControlState::StairTraversal);
         assert!(stair.should_buffer_world_action());
         assert!(!stair.allows_world_interact());
+    }
+
+    #[test]
+    fn client_control_state_covers_driving_vehicle_surface_rail_and_ferry() {
+        // 1. Driving personal car (`Car` cutaway / vehicle custody).
+        let mut car_world = Sandbox::new_region(DEFAULT_SEED).expect("regional world");
+        assert!(car_world.board_showcase_vehicle(sandbox_world::VehicleCutawayKind::Car));
+        let car_exp = Expedition::test_instance(car_world);
+        assert_eq!(
+            ClientControlState::evaluate(&car_exp, false, false),
+            ClientControlState::DrivingVehicle
+        );
+        assert!(ClientControlState::DrivingVehicle.allows_manual_movement());
+        assert!(!ClientControlState::DrivingVehicle.allows_path_movement());
+        assert!(!ClientControlState::DrivingVehicle.allows_world_interact());
+
+        // 2. Riding SurfaceRail (`--visit train-cutaway`).
+        let mut rail_world = Sandbox::new_region(DEFAULT_SEED).expect("regional world");
+        assert!(rail_world.board_showcase_vehicle(sandbox_world::VehicleCutawayKind::SurfaceRail));
+        let rail_exp = Expedition::test_instance(rail_world);
+        assert_eq!(
+            ClientControlState::evaluate(&rail_exp, false, false),
+            ClientControlState::InTransit(TransitControlMode::SurfaceRail)
+        );
+        assert!(
+            !ClientControlState::InTransit(TransitControlMode::SurfaceRail)
+                .allows_manual_movement()
+        );
+
+        // 3. Riding Ferry (`--visit ferry-cutaway`).
+        let mut ferry_world = Sandbox::new_region(DEFAULT_SEED).expect("regional world");
+        assert!(ferry_world.board_showcase_vehicle(sandbox_world::VehicleCutawayKind::Ferry));
+        let ferry_exp = Expedition::test_instance(ferry_world);
+        assert_eq!(
+            ClientControlState::evaluate(&ferry_exp, false, false),
+            ClientControlState::InTransit(TransitControlMode::Ferry)
+        );
+        assert!(!ClientControlState::InTransit(TransitControlMode::Ferry).allows_manual_movement());
+    }
+
+    #[test]
+    fn archviz_camera_occlusion_clear_uses_effective_and_non_grid_buildings() {
+        let world = VisitRegion::new(DEFAULT_SEED, true, true, true)
+            .enter(VisitMap::Ordinary, |region| {
+                let start = region.spawn();
+                Sandbox::from_region_near_outdoor(region, start, 32)
+            })
+            .expect("non-grid regional world");
+        let exp = Expedition::test_instance(world);
+        let player = exp.world.player();
+        let cam_anchor = ground(player) - ground(exp.render_origin);
+        let desired = cam_anchor + Vec3::new(0.0, 1.65, 2.8);
+        let cleared = archviz_camera_occlusion_clear(&exp, cam_anchor, desired);
+        assert!(
+            cleared.is_finite(),
+            "cleared ArchViz camera eye must remain finite"
+        );
+        // Outdoor ArchViz walking/driving uses `1.15 m` hide radius, never `24.0 m`.
+        assert!((archviz_avatar_hide_radius(&exp, false) - 1.15).abs() < 1e-6);
+        assert!((archviz_avatar_hide_radius(&exp, true) - 24.0).abs() < 1e-6);
+
+        // ArchViz driving yaw aligns with vehicle_seat_heading (+PI for Bevy -Z forward).
+        let mut car_world = Sandbox::new_region(DEFAULT_SEED).expect("regional world");
+        assert!(car_world.board_showcase_vehicle(sandbox_world::VehicleCutawayKind::Car));
+        let seat_heading = vehicle_seat_heading(&car_world).expect("car seat heading");
+        let cam_yaw = archviz_vehicle_aligned_yaw(&car_world).expect("aligned ArchViz yaw");
+        assert!(
+            (cam_yaw - (seat_heading + std::f32::consts::PI)).abs() < 1e-5,
+            "ArchViz yaw {cam_yaw} must equal seat_heading + PI ({})",
+            seat_heading + std::f32::consts::PI
+        );
+        // KeyX pottery guard stays false during free roam / driving so X cycles time scale cleanly.
+        assert!(!is_actively_forming_pottery(&car_world));
+    }
+
+    #[test]
+    fn occlusion_cue_gating_hides_inside_open_cutaway_and_aboard_vehicles() {
+        // 1. Inside an open shop cutaway -> occlusion silhouette MUST be hidden.
+        let shop_world = StartSite::Building(SiteKind::Shop)
+            .start_with_options(DEFAULT_SEED, true, true, true)
+            .expect("shop visit");
+        let mut shop_exp = Expedition::test_instance(shop_world);
+        shop_exp.camera_mode = CameraMode::Orthographic;
+        shop_exp.force_exterior = false;
+        assert!(
+            !should_allow_occlusion_cue(&shop_exp),
+            "occlusion cue must stay hidden inside an open cutaway building"
+        );
+
+        // 2. Aboard a cutaway vehicle -> occlusion silhouette MUST be hidden.
+        let mut bus_world = Sandbox::new_region(DEFAULT_SEED).expect("regional world");
+        bus_world.board_showcase_vehicle(sandbox_world::VehicleCutawayKind::Bus);
+        let bus_exp = Expedition::test_instance(bus_world);
+        assert!(
+            !should_allow_occlusion_cue(&bus_exp),
+            "occlusion cue must stay hidden while aboard a cutaway vehicle"
+        );
+
+        // 3. Outdoors in ISO mode -> allowed (subject to dual torso+head ray occlusion).
+        let outdoor_world = Sandbox::new_region(DEFAULT_SEED).expect("regional world");
+        let mut outdoor_exp = Expedition::test_instance(outdoor_world);
+        let p = outdoor_exp.world.player();
+        assert!(outdoor_exp.world.move_near_outdoor(p, 24));
+        outdoor_exp.camera_mode = CameraMode::Orthographic;
+        assert!(should_allow_occlusion_cue(&outdoor_exp));
+        outdoor_exp.camera_mode = CameraMode::ArchVizPerspective;
+        assert!(
+            !should_allow_occlusion_cue(&outdoor_exp),
+            "occlusion cue must stay hidden in ArchViz mode"
+        );
+
+        // 4. ECS dual-height ray gating: low 0.8m wall (clear head) hides cue; tall 3.0m solid
+        // exterior wall (occluded head) keeps cue visible.
+        use bevy::asset::RenderAssetUsages;
+        use bevy::camera::primitives::Aabb;
+        use bevy::ecs::system::RunSystemOnce;
+        use bevy::mesh::{Indices, PrimitiveTopology};
+
+        let make_wall_mesh = |max_y: f32| {
+            let positions = vec![
+                [-1.5, 0.0, 0.0],
+                [1.5, 0.0, 0.0],
+                [1.5, max_y, 0.0],
+                [-1.5, max_y, 0.0],
+            ];
+            let aabb = Aabb::enclosing(positions.iter().copied().map(Vec3::from_array)).unwrap();
+            let mesh = Mesh::new(
+                PrimitiveTopology::TriangleList,
+                RenderAssetUsages::default(),
+            )
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+            .with_inserted_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]));
+            (mesh, aabb)
+        };
+
+        let mut app = App::new();
+        app.init_resource::<Assets<Mesh>>();
+        outdoor_exp.camera_mode = CameraMode::Orthographic;
+        app.insert_resource(outdoor_exp);
+        app.world_mut()
+            .spawn((OcclusionViewer, Transform::IDENTITY));
+        app.world_mut()
+            .spawn((Camera3d::default(), Transform::from_xyz(0.0, 1.42, 12.0)));
+        let cue = app
+            .world_mut()
+            .spawn((OcclusionCue, Visibility::Visible))
+            .id();
+        let chunk = app
+            .world_mut()
+            .spawn(Transform::from_xyz(0.0, 0.0, 3.0))
+            .id();
+
+        let (low_mesh, low_aabb) = make_wall_mesh(0.8);
+        let low_handle = app.world_mut().resource_mut::<Assets<Mesh>>().add(low_mesh);
+        let wall = app
+            .world_mut()
+            .spawn((
+                RegionalOccluder {
+                    level: 0,
+                    storeys: 1,
+                },
+                low_aabb,
+                Mesh3d(low_handle),
+                ChildOf(chunk),
+                Visibility::Inherited,
+                InheritedVisibility::VISIBLE,
+            ))
+            .id();
+
+        app.world_mut()
+            .run_system_once(gate_occlusion_cue)
+            .expect("gate_occlusion_cue low wall");
+        assert_eq!(
+            *app.world().get::<Visibility>(cue).unwrap(),
+            Visibility::Hidden,
+            "low 0.8m wall must not trigger occlusion silhouette when player head is visible"
+        );
+
+        let (tall_mesh, tall_aabb) = make_wall_mesh(3.0);
+        let tall_handle = app
+            .world_mut()
+            .resource_mut::<Assets<Mesh>>()
+            .add(tall_mesh);
+        app.world_mut()
+            .entity_mut(wall)
+            .insert((Mesh3d(tall_handle), tall_aabb));
+        app.world_mut().entity_mut(cue).insert(Visibility::Visible);
+        app.world_mut()
+            .run_system_once(gate_occlusion_cue)
+            .expect("gate_occlusion_cue tall wall");
+        assert_eq!(
+            *app.world().get::<Visibility>(cue).unwrap(),
+            Visibility::Visible,
+            "solid 3.0m non-cutaway wall occluding head must preserve occlusion silhouette"
+        );
     }
 
     #[test]

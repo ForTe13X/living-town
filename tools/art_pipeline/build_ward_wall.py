@@ -7,7 +7,7 @@ from PIL import Image
 
 WIDTH, HEIGHT = 256, 512
 BASE = (110, 129, 136)
-OUTPUT = Path(__file__).resolve().parents[2] / "assets/kits/surfaces/washable-ward-paint.png"
+OUTPUT_DIR = Path(__file__).resolve().parents[2] / "assets/kits/surfaces"
 
 
 def noise_field(rng, count):
@@ -48,4 +48,5 @@ def paint():
 
 
 if __name__ == "__main__":
-    paint().save(OUTPUT)
+    from compile_assets import write_surface_ktx2_triplet
+    write_surface_ktx2_triplet(OUTPUT_DIR, "washable-ward-paint", paint(), 0.69, target_size=512)

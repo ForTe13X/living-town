@@ -14,7 +14,7 @@ replacing the stiff v35 clips with 6 biomechanically authentic, high-fluidity an
   5. `Climb_Stairs`     (40f / 1.33s) — NEW 6th clip: steep alpine stair ascent (high-knee `-52 deg` thigh / `+74 deg` shin,
                                          `+13 deg` forward trunk lean, dorsiflexed riser clearance & strong counter-arm drive!)
 
-Run headless via Blender 5.3:
+Run headless via Blender 5.2.2 LTS:
   blender --background --python tools/art_pipeline/upgrade_v38_fluid_character_anims.py
 """
 from __future__ import annotations
@@ -27,11 +27,11 @@ from typing import Any
 import bpy
 from mathutils import Euler, Matrix, Quaternion, Vector
 
-REPO = Path(r"E:\Dev\Bevy\survival-lab-audit\bevy-survival-lab")
+REPO = Path(__file__).resolve().parents[2]
 MODELS_DIR = REPO / "assets" / "kits" / "models"
-QA_DIR = Path(r"C:\Users\yp\.gemini\antigravity\brain\d0dbfbff-09d8-439f-b52b-61566df55eb8\v6b_v7_slides")
+QA_DIR = REPO / "local" / "captures" / "v38-fluid-motion-and-living-world" / "qa"
 QA_DIR.mkdir(parents=True, exist_ok=True)
-REPORT_JSON = Path(r"E:\Dev\Bevy\survival-lab-audit\captures\v38-fluid-motion-and-living-world\v38_anim_biomech_telemetry.json")
+REPORT_JSON = REPO / "local" / "captures" / "v38-fluid-motion-and-living-world" / "v38_anim_biomech_telemetry.json"
 REPORT_JSON.parent.mkdir(parents=True, exist_ok=True)
 
 CHARACTERS: list[dict[str, Any]] = [
@@ -93,7 +93,7 @@ def _periodic_cubic_hermite(phase: float, knots: list[tuple[float, float]]) -> f
 
 
 # Perry & Burnfield Clinical Human Gait Curves (phase 0.0 = Heel Strike, 0.50 = Opposite Heel Strike)
-# HM08 sign conventions (verified via Blender 5.3 right-hand rule, character facing -Y, +Z up, +X left):
+# HM08 sign conventions (verified via Blender 5.2.2 LTS right-hand rule, character facing -Y, +Z up, +X left):
 #   Thigh X: negative = forward flexion, positive = backward extension
 #   Shin  X: positive = backward knee flexion (never negative hyperextension!)
 #   Foot  X: negative = dorsiflexion (toes up), positive = plantarflexion (toes down)
@@ -207,7 +207,7 @@ def eval_fluid_clip_pose(clip_name: str, phase: float, is_male: bool) -> tuple[d
     s1, c1 = math.sin(w), math.cos(w)
     s2, c2 = math.sin(2.0 * w), math.cos(2.0 * w)
 
-    # Calibrated anatomical arm drape (verified visually in Blender 5.3 studio QA):
+    # Calibrated anatomical arm drape (verified visually in Blender 5.2.2 LTS studio QA):
     # HM08 A-pose upper arm is 42.7 deg from vertical; `arm_down = 33.5/34.5` + `Shoulder Y = 2.0`
     # yields ~35.5-36.5 deg natural drape — hands clear outer thighs cleanly (~4.5 cm) with ZERO coat clipping!
     arm_down = 33.5 if is_male else 34.5

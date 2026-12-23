@@ -3,8 +3,8 @@
 Zero external Blender or ktx CLI dependency: uses numpy, struct, json, and ktx2_io.
 Outputs under assets/kits/characters/:
   - humanoid_lod1.glb      (~760 tris, 18-joint skinned mesh with TEXCOORD_1 = (vx + 0.5) / N)
-  - vat_pos.ktx2           (VK_FORMAT_R16G16B16A16_SFLOAT, Zstd, full mip chain)
-  - vat_nrm.ktx2           (VK_FORMAT_R8G8B8A8_SNORM octahedral normal + blend weight, Zstd, full mip chain)
+  - vat_pos.ktx2           (VK_FORMAT_R16G16B16A16_SFLOAT, Zstd, single mip 0 lookup table)
+  - vat_nrm.ktx2           (VK_FORMAT_R8G8B8A8_SNORM octahedral normal + blend weight, Zstd, single mip 0)
   - billboard_impostor.ktx2(BC7_SRGB 8-angle impostor atlas for LOD2, Zstd, full mip chain)
   - vat_manifest.json      (frozen bake_vat.py <-> crowd.rs schema)
 """
@@ -215,9 +215,11 @@ class HumanoidMeshBuilder:
 
         if cap_bottom:
             y, _, _, z_off, col_w, skin = rows[0]
+            v_span = v_range[1] - v_range[0]
+            v_cap_bot = v_range[0] + 0.04 * (v_span if abs(v_span) > 1e-4 else 1.0)
             c_idx = self.add_vertex(
                 (cx, y, cz + z_off),
-                ((u_range[0] + u_range[1]) * 0.5, v_range[0]),
+                ((u_range[0] + u_range[1]) * 0.5, v_cap_bot),
                 col_w,
                 skin,
             )
@@ -228,9 +230,11 @@ class HumanoidMeshBuilder:
 
         if cap_top:
             y, _, _, z_off, col_w, skin = rows[-1]
+            v_span = v_range[1] - v_range[0]
+            v_cap_top = v_range[1] - 0.04 * (v_span if abs(v_span) > 1e-4 else 1.0)
             c_idx = self.add_vertex(
                 (cx, y, cz + z_off),
-                ((u_range[0] + u_range[1]) * 0.5, v_range[1]),
+                ((u_range[0] + u_range[1]) * 0.5, v_cap_top),
                 col_w,
                 skin,
             )
@@ -1076,7 +1080,8 @@ def bake_vat_assets(output_dir: Path, *, encode_billboard_bc7: bool = True) -> d
     pos_rgba16[..., :3] = norm_pos.astype("<f2")
     pos_rgba16[..., 3] = np.float16(1.0)
 
-    pos_levels = _build_full_mip_chain_array(pos_rgba16)
+    # VAT lookup textures are sampled strictly at mip 0 in crowd_vat.wesl; levels=1 saves ~33% VAT VRAM.
+    pos_levels = [pos_rgba16]
     pos_dfd = _dfd_r16g16b16a16_sfloat()
     pos_kvd = _aligned_kvd(len(pos_levels), len(pos_dfd), b"Survival Lab bake_vat.py")
     pos_ktx2 = Ktx2Image(
@@ -1106,7 +1111,7 @@ def bake_vat_assets(output_dir: Path, *, encode_billboard_bc7: bool = True) -> d
     nrm_rgba8s[..., 2] = np.rint(smooth_w * 127.0).astype(np.int8)
     nrm_rgba8s[..., 3] = 127
 
-    nrm_levels = _build_full_mip_chain_array(nrm_rgba8s)
+    nrm_levels = [nrm_rgba8s]
     nrm_dfd = _dfd_r8g8b8a8_snorm()
     nrm_kvd = _aligned_kvd(len(nrm_levels), len(nrm_dfd), b"Survival Lab bake_vat.py")
     nrm_ktx2 = Ktx2Image(
